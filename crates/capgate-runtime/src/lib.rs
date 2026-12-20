@@ -158,7 +158,7 @@ pub struct ActionResult {
     pub output: Option<Vec<u8>>,
 }
 
-fn auth_record_common(
+fn next_record_common(
     tx: &rusqlite::Transaction<'_>,
     epoch: &capgate_crypto::ValidatedEpoch,
     signer_kid: [u8; 32],
@@ -994,7 +994,7 @@ impl Gateway {
             }
         }
 
-        let common = auth_record_common(&tx, &epoch, gw_kid, now)?;
+        let common = next_record_common(&tx, &epoch, gw_kid, now)?;
         let log_index = common.log_index;
         let auth_receipt_id = random_object_id()?;
         let start = Instant::now();
@@ -1097,25 +1097,12 @@ impl Gateway {
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
         ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
 
-        let (att_b, status, stored_sub, stored_call): (Vec<u8>, String, Vec<u8>, Vec<u8>) = tx
-            .query_row(
-                "SELECT attempt_id, status, submission_bytes, call_bytes FROM attempts WHERE auth_receipt_id = ?1",
-                params![auth_receipt_id.as_bytes().as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let attempt_arr: [u8; 16] = att_b
-            .try_into()
-            .map_err(|_| RuntimeError::State("corrupt attempt_id".into()))?;
-        let attempt_id = ObjectId::from_bytes(attempt_arr)?;
-        if status != "PENDING" {
-            return Err(RuntimeError::Conflict("attempt is no longer pending"));
-        }
-        if stored_sub != sub.encode() || stored_call.as_slice() != sub.action().call_bytes() {
-            return Err(RuntimeError::Conflict(
-                "persisted attempt bytes do not match verified submission",
-            ));
-        }
+        let attempt_id = attempts::pending_id(
+            &tx,
+            auth_receipt_id,
+            &sub.encode(),
+            sub.action().call_bytes(),
+        )?;
 
         let mut eligible = true;
         let disp_comp_owners = ownership::for_hops(&tx, sub.chain().hops())?;
@@ -1272,17 +1259,15 @@ impl Gateway {
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
         ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
 
-        let (att_b, stored_exec_id, started_at): (Vec<u8>, String, i64) = tx
-            .query_row(
-                "SELECT attempt_id, executor_id, started_at FROM attempts WHERE auth_receipt_id = ?1 AND status = 'CLAIMED'",
-                params![auth_receipt_id.as_bytes().as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let attempt_arr: [u8; 16] = att_b
-            .try_into()
-            .map_err(|_| RuntimeError::State("corrupt attempt_id".into()))?;
-        let attempt_id = ObjectId::from_bytes(attempt_arr)?;
+        let attempt = attempts::load(&tx, auth_receipt_id)?;
+        let attempt_id = attempt.attempt_id;
+        let attempts::Phase::Claimed {
+            executor,
+            started_at,
+        } = attempt.phase
+        else {
+            return Err(RuntimeError::Conflict("attempt has not been claimed"));
+        };
 
         let output_digest = match (outcome, output_bytes) {
             (ExecOutcome::Succeeded, Some(bytes)) => {
@@ -1305,8 +1290,8 @@ impl Gateway {
             },
             auth_receipt_id,
             attempt_id,
-            executor_id: CanonicalName::parse(&stored_exec_id)?,
-            started_at: started_at as u64,
+            executor_id: executor,
+            started_at,
             outcome,
             output_digest,
         }
@@ -1494,7 +1479,7 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?
             .is_some();
 
-        let common = auth_record_common(&tx, &epoch, gw_kid, now)?;
+        let common = next_record_common(&tx, &epoch, gw_kid, now)?;
         let log_index = common.log_index;
         let auth_receipt_id = random_object_id()?;
         let start = Instant::now();
@@ -1559,7 +1544,7 @@ impl Gateway {
     /// using the stored `executor_id` and `started_at`, validating signer and persisting clock HWM
     /// under `BEGIN IMMEDIATE`.
     pub fn recover_incomplete(&mut self) -> Result<(u64, u64), RuntimeError> {
-        let rows = self.store.list_incomplete_attempts()?;
+        let rows = self.store.incomplete_attempts()?;
         let gw_kid = self.gateway_key.kid();
         let exec_id_str = self.executor.executor_id().to_string();
         let mut canceled = 0u64;
@@ -1580,82 +1565,40 @@ impl Gateway {
             epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
             ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
 
-            let cur: Option<(String, Option<String>, Option<i64>)> = tx
-                .query_row(
-                    "SELECT status, executor_id, started_at FROM attempts WHERE auth_receipt_id = ?1",
-                    params![row.auth_receipt_id.as_bytes().as_slice()],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .map_err(|e| RuntimeError::State(e.to_string()))?;
-            let Some((status, stored_exec, stored_start)) = cur else {
+            if attempts::load(&tx, row.auth_receipt_id)? != row {
                 return Err(RuntimeError::State(
-                    "incomplete attempt row vanished during recovery".into(),
-                ));
-            };
-            if status != row.status {
-                return Err(RuntimeError::State(
-                    "attempt status changed unexpectedly during recovery".into(),
+                    "attempt changed during recovery".into(),
                 ));
             }
-            let (prev_idx, prev_hash) = log_head(&tx)?;
-            let log_index = prev_idx
-                .checked_add(1)
-                .ok_or_else(|| RuntimeError::State("log_index overflow".into()))?;
-
-            let body = match status.as_str() {
-                "PENDING" => {
+            let (executor_id, started_at, outcome) = match row.phase {
+                attempts::Phase::Pending => {
                     canceled += 1;
-                    ExecRecordBody {
-                        common: RecordCommon {
-                            deployment: epoch.policy().deployment.clone(),
-                            log_index,
-                            recorded_at: now,
-                            policy_digest: *epoch.policy_digest().as_bytes(),
-                            signer_kid: gw_kid,
-                            previous_record_hash: prev_hash,
-                        },
-                        auth_receipt_id: row.auth_receipt_id,
-                        attempt_id: row.attempt_id,
-                        executor_id: CanonicalName::parse(&exec_id_str)?,
-                        started_at: 0,
-                        outcome: ExecOutcome::NotExecuted,
-                        output_digest: [0u8; 64],
-                    }
-                    .to_bytes()
+                    (
+                        CanonicalName::parse(&exec_id_str)?,
+                        0,
+                        ExecOutcome::NotExecuted,
+                    )
                 }
-                "CLAIMED" => {
+                attempts::Phase::Claimed {
+                    executor,
+                    started_at,
+                } => {
                     unknown += 1;
-                    let eid = stored_exec.ok_or_else(|| {
-                        RuntimeError::State("claimed attempt missing executor_id".into())
-                    })?;
-                    let sat = stored_start.ok_or_else(|| {
-                        RuntimeError::State("claimed attempt missing started_at".into())
-                    })?;
-                    ExecRecordBody {
-                        common: RecordCommon {
-                            deployment: epoch.policy().deployment.clone(),
-                            log_index,
-                            recorded_at: now,
-                            policy_digest: *epoch.policy_digest().as_bytes(),
-                            signer_kid: gw_kid,
-                            previous_record_hash: prev_hash,
-                        },
-                        auth_receipt_id: row.auth_receipt_id,
-                        attempt_id: row.attempt_id,
-                        executor_id: CanonicalName::parse(&eid)?,
-                        started_at: sat as u64,
-                        outcome: ExecOutcome::Unknown,
-                        output_digest: [0u8; 64],
-                    }
-                    .to_bytes()
-                }
-                other => {
-                    return Err(RuntimeError::State(format!(
-                        "unexpected attempt status '{other}' during recovery"
-                    )));
+                    (executor, started_at, ExecOutcome::Unknown)
                 }
             };
+            let common = next_record_common(&tx, &epoch, gw_kid, now)?;
+            let log_index = common.log_index;
+            let body = ExecRecordBody {
+                common,
+                auth_receipt_id: row.auth_receipt_id,
+                attempt_id: row.attempt_id,
+                executor_id,
+                started_at,
+                outcome,
+                output_digest: [0; 64],
+            }
+            .to_bytes();
             let (rec_bytes, rec_hash) =
                 sign_log_record(&self.gateway_key, RecordDomain::Exec, &body)?;
             insert_log_row(

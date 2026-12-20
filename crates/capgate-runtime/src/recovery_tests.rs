@@ -323,3 +323,34 @@ fn grant_expires_between_authorization_and_claim() {
     drop(store);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn invalid_attempt_shapes_stop_recovery_before_it_appends_evidence() {
+    let _guard = SPAWN_OR_REOPEN.lock().unwrap();
+    let dir = private_dir();
+    let (_, bytes) = setup(&dir, 300);
+    let mut gw = open(&dir);
+    gw.authorize_action_tx(&bytes).unwrap();
+    for (status, executor, started) in [
+        ("PENDING", Some("local"), None),
+        ("PENDING", None, Some(1)),
+        ("CLAIMED", None, Some(1)),
+        ("CLAIMED", Some("local"), None),
+        ("CLAIMED", Some("local"), Some(-1)),
+        ("CLAIMED", Some("Invalid"), Some(1)),
+    ] {
+        gw.store
+            .conn_mut()
+            .execute(
+                "UPDATE attempts SET status=?1, executor_id=?2, started_at=?3",
+                params![status, executor, started],
+            )
+            .unwrap();
+        assert!(gw.store().list_incomplete_attempts().is_err());
+        assert!(gw.recover_incomplete().is_err());
+        assert_eq!(gw.store().load_log_records().unwrap().len(), 1);
+        assert!(!dir.join("ws/output").exists());
+    }
+    drop(gw);
+    fs::remove_dir_all(dir).unwrap();
+}

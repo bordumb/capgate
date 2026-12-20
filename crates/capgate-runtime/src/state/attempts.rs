@@ -1,0 +1,145 @@
+//! Live incomplete attempts. Offline log replay derives its own expected rows.
+use super::{AttemptRow, StateStore};
+use crate::{CanonicalName, ObjectId, RuntimeError};
+use rusqlite::{Connection, Row};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Pending,
+    Claimed {
+        executor: CanonicalName,
+        started_at: u64,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Attempt {
+    pub auth_receipt_id: ObjectId,
+    pub attempt_id: ObjectId,
+    pub phase: Phase,
+}
+
+fn storage(e: rusqlite::Error) -> RuntimeError {
+    RuntimeError::State(format!("attempt row: {e}"))
+}
+
+fn decode(row: &Row<'_>) -> Result<Attempt, RuntimeError> {
+    let status: String = row.get("status").map_err(storage)?;
+    let executor: Option<String> = row.get("executor_id").map_err(storage)?;
+    let started_at: Option<i64> = row.get("started_at").map_err(storage)?;
+    let phase = match (status.as_str(), executor, started_at) {
+        ("PENDING", None, None) => Phase::Pending,
+        ("CLAIMED", Some(name), Some(started_at)) => Phase::Claimed {
+            executor: CanonicalName::parse(&name)?,
+            started_at: u64::try_from(started_at)
+                .map_err(|_| RuntimeError::State("negative attempt start time".into()))?,
+        },
+        _ => {
+            return Err(RuntimeError::State(
+                "inconsistent incomplete attempt".into(),
+            ));
+        }
+    };
+    Ok(Attempt {
+        auth_receipt_id: ObjectId::from_bytes(row.get("auth_receipt_id").map_err(storage)?)?,
+        attempt_id: ObjectId::from_bytes(row.get("attempt_id").map_err(storage)?)?,
+        phase,
+    })
+}
+
+pub(crate) fn load(conn: &Connection, id: ObjectId) -> Result<Attempt, RuntimeError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT auth_receipt_id, attempt_id, status, executor_id, started_at \
+             FROM attempts WHERE auth_receipt_id = ?1",
+        )
+        .map_err(storage)?;
+    let mut rows = stmt.query([id.as_bytes()]).map_err(storage)?;
+    decode(
+        rows.next()
+            .map_err(storage)?
+            .ok_or_else(|| RuntimeError::State("missing attempt".into()))?,
+    )
+}
+
+pub(crate) fn pending_id(
+    conn: &Connection,
+    id: ObjectId,
+    submission: &[u8],
+    call: &[u8],
+) -> Result<ObjectId, RuntimeError> {
+    use rusqlite::types::ValueRef;
+    let mut stmt = conn.prepare(
+        "SELECT auth_receipt_id, attempt_id, status, executor_id, started_at, submission_bytes, call_bytes
+         FROM attempts WHERE auth_receipt_id = ?1"
+    ).map_err(storage)?;
+    let mut rows = stmt.query([id.as_bytes()]).map_err(storage)?;
+    let row = rows
+        .next()
+        .map_err(storage)?
+        .ok_or_else(|| RuntimeError::State("missing attempt".into()))?;
+    let attempt = decode(row)?;
+    if attempt.phase != Phase::Pending {
+        return Err(RuntimeError::Conflict("attempt is no longer pending"));
+    }
+    if row.get_ref("submission_bytes").map_err(storage)? != ValueRef::Blob(submission)
+        || row.get_ref("call_bytes").map_err(storage)? != ValueRef::Blob(call)
+    {
+        return Err(RuntimeError::Conflict(
+            "persisted attempt bytes do not match verified submission",
+        ));
+    }
+    Ok(attempt.attempt_id)
+}
+
+impl StateStore {
+    pub(crate) fn incomplete_attempts(&self) -> Result<Vec<Attempt>, RuntimeError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT auth_receipt_id, attempt_id, status, executor_id, started_at \
+             FROM attempts WHERE status IN ('PENDING','CLAIMED')",
+            )
+            .map_err(storage)?;
+        let mut rows = stmt.query([]).map_err(storage)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(storage)? {
+            out.push(decode(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Preserve the original public row shape only at the API boundary.
+    pub fn list_incomplete_attempts(&self) -> Result<Vec<AttemptRow>, RuntimeError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT auth_receipt_id, attempt_id, status, executor_id, started_at, submission_bytes, call_bytes
+             FROM attempts WHERE status IN ('PENDING','CLAIMED')"
+        ).map_err(storage)?;
+        let mut rows = stmt.query([]).map_err(storage)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(storage)? {
+            let attempt = decode(row)?;
+            let (status, executor_id, started_at) = match attempt.phase {
+                Phase::Pending => ("PENDING", None, None),
+                Phase::Claimed {
+                    executor,
+                    started_at,
+                } => (
+                    "CLAIMED",
+                    Some(executor.as_str().to_owned()),
+                    Some(started_at),
+                ),
+            };
+            out.push(AttemptRow {
+                auth_receipt_id: attempt.auth_receipt_id,
+                attempt_id: attempt.attempt_id,
+                status: status.into(),
+                executor_id,
+                started_at,
+                submission_bytes: row.get("submission_bytes").map_err(storage)?,
+                call_bytes: row.get("call_bytes").map_err(storage)?,
+            });
+        }
+        Ok(out)
+    }
+}

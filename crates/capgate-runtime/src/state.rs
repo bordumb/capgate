@@ -1,6 +1,7 @@
 //! Durable single-writer SQLite WAL store for deployments, epoch/clock high-water marks,
 //! stream counters, permanent tombstones, dispatch claims, and signed log export (Spec 0001 §4.D.2).
 
+pub(crate) mod attempts;
 pub(crate) mod ownership;
 use crate::RuntimeError;
 use capgate_crypto::{
@@ -1203,57 +1204,6 @@ impl StateStore {
             )
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         Ok(count > 0)
-    }
-
-    pub fn list_incomplete_attempts(&self) -> Result<Vec<AttemptRow>, RuntimeError> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT auth_receipt_id, attempt_id, status, submission_bytes, call_bytes, executor_id, started_at \
-                 FROM attempts WHERE status IN ('PENDING', 'CLAIMED')",
-            )
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| {
-                let auth_b: Vec<u8> = r.get(0)?;
-                let att_b: Vec<u8> = r.get(1)?;
-                let status: String = r.get(2)?;
-                let sub_b: Vec<u8> = r.get(3)?;
-                let call_b: Vec<u8> = r.get(4)?;
-                let executor_id: Option<String> = r.get(5)?;
-                let started_at: Option<i64> = r.get(6)?;
-                Ok((
-                    auth_b,
-                    att_b,
-                    status,
-                    sub_b,
-                    call_b,
-                    executor_id,
-                    started_at,
-                ))
-            })
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let mut out = Vec::new();
-        for r in rows {
-            let (a, att, status, sub_b, call_b, executor_id, started_at) =
-                r.map_err(|e| RuntimeError::State(e.to_string()))?;
-            let a_arr: [u8; 16] = a
-                .try_into()
-                .map_err(|_| RuntimeError::State("corrupt auth_receipt_id".into()))?;
-            let att_arr: [u8; 16] = att
-                .try_into()
-                .map_err(|_| RuntimeError::State("corrupt attempt_id".into()))?;
-            out.push(AttemptRow {
-                auth_receipt_id: ObjectId::from_bytes(a_arr)?,
-                attempt_id: ObjectId::from_bytes(att_arr)?,
-                status,
-                submission_bytes: sub_b,
-                call_bytes: call_b,
-                executor_id,
-                started_at: started_at.map(|v| v as u64),
-            });
-        }
-        Ok(out)
     }
 
     pub fn non_checkpoint_since_last(&self) -> Result<u64, RuntimeError> {

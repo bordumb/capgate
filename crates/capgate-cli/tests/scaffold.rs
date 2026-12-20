@@ -49,8 +49,78 @@ fn cli_fails_closed_on_missing_or_invalid_inputs() {
     );
 }
 
-#[test]
-fn full_cli_acceptance_workflow() {
+fn live_grant(
+    dir: &std::path::Path,
+    session: &std::path::Path,
+    now: u64,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let live_chain = dir.join("live.cap");
+    let live_leaf_k = dir.join("live_leaf.key");
+    let live_leaf_p = dir.join("live_leaf.pub");
+    assert!(
+        capgate()
+            .args([
+                "keygen",
+                "--suite",
+                "hybrid",
+                "--out-key",
+                live_leaf_k.to_str().unwrap(),
+                "--out-pub",
+                live_leaf_p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "attenuate",
+                "--parent-key",
+                dir.join("issuer.key").to_str().unwrap(),
+                "--parent-chain",
+                session.to_str().unwrap(),
+                "--child-pub",
+                live_leaf_p.to_str().unwrap(),
+                "--match",
+                "prefix",
+                "--scope",
+                "src/auth",
+                "--mask",
+                "1",
+                "--not-before",
+                &(now - 30).to_string(),
+                "--exp",
+                &(now + 120).to_string(),
+                "--out",
+                live_chain.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    (live_chain, live_leaf_k)
+}
+struct CliScenario {
+    now: u64,
+    aud: &'static str,
+    ws_hex: &'static str,
+    mode: &'static str,
+    dir: std::path::PathBuf,
+    ws: std::path::PathBuf,
+    db: std::path::PathBuf,
+    pol: std::path::PathBuf,
+    trusted_hist: std::path::PathBuf,
+    session: std::path::PathBuf,
+    child: std::path::PathBuf,
+    jsonl: std::path::PathBuf,
+    sidecar: std::path::PathBuf,
+    anchor: std::path::PathBuf,
+    rev: std::path::PathBuf,
+    intervals_file: std::path::PathBuf,
+}
+
+fn cli_scenario() -> CliScenario {
     let dir = temp_dir("e2e");
     let ws = dir.join("ws");
     std::fs::create_dir_all(ws.join("src/auth")).unwrap();
@@ -387,7 +457,39 @@ fn full_cli_acceptance_workflow() {
         format!("1 {pol_hex} {} {}\n", now - 600, now + 86_400),
     )
     .unwrap();
+    CliScenario {
+        now,
+        aud,
+        ws_hex,
+        mode,
+        dir,
+        ws,
+        db,
+        pol,
+        trusted_hist,
+        session,
+        child,
+        jsonl,
+        sidecar,
+        anchor,
+        rev,
+        intervals_file,
+    }
+}
 
+#[test]
+fn full_cli_acceptance_workflow() {
+    let CliScenario {
+        aud,
+        ws_hex,
+        db,
+        trusted_hist,
+        jsonl,
+        sidecar,
+        anchor,
+        intervals_file,
+        ..
+    } = cli_scenario();
     // The one-time migration cannot replace a provisioned schedule.
     let replacement = capgate()
         .args([
@@ -472,6 +574,13 @@ fn full_cli_acceptance_workflow() {
     );
 
     // Negative CLI checks from Codex review:
+}
+
+#[test]
+fn revoke_rejects_truncated_index() {
+    let CliScenario {
+        dir, pol, child, ..
+    } = cli_scenario();
     // 1. revoke --index 256 must fail (no silent u64 -> u8 truncation to 0)
     assert_eq!(
         capgate()
@@ -493,6 +602,18 @@ fn full_cli_acceptance_workflow() {
             .code(),
         Some(2)
     );
+}
+
+#[test]
+fn host_claim_requires_support() {
+    let CliScenario {
+        aud,
+        ws_hex,
+        jsonl,
+        sidecar,
+        intervals_file,
+        ..
+    } = cli_scenario();
     // 2. --check-host-claim fails closed
     let hc_out = capgate()
         .args([
@@ -515,6 +636,11 @@ fn full_cli_acceptance_workflow() {
         .unwrap();
     assert_eq!(hc_out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&hc_out.stderr).contains("--check-host-claim"));
+}
+
+#[test]
+fn duplicate_and_unknown_flags_fail() {
+    let CliScenario { dir, .. } = cli_scenario();
     // 3. Unknown flag and duplicate flag rejected
     assert_eq!(
         capgate()
@@ -534,6 +660,19 @@ fn full_cli_acceptance_workflow() {
             .code(),
         Some(2)
     );
+}
+
+#[test]
+fn verification_rejects_noncanonical_records() {
+    let CliScenario {
+        aud,
+        ws_hex,
+        dir,
+        jsonl,
+        sidecar,
+        intervals_file,
+        ..
+    } = cli_scenario();
     // 4. CRLF or uppercase hex in JSONL rejected
     let crlf_jsonl = dir.join("crlf.jsonl");
     let orig_jsonl = std::fs::read_to_string(&jsonl).unwrap();
@@ -558,6 +697,18 @@ fn full_cli_acceptance_workflow() {
         .unwrap();
     assert_eq!(crlf_out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&crlf_out.stderr).contains("CRLF"));
+}
+
+#[test]
+fn secret_key_rejects_group_access() {
+    let CliScenario {
+        dir,
+        pol,
+        child,
+        jsonl,
+        sidecar,
+        ..
+    } = cli_scenario();
     // 5. Secret key with group/world-readable mode 0644 rejected
     #[cfg(unix)]
     {
@@ -595,6 +746,13 @@ fn full_cli_acceptance_workflow() {
             0
         );
     }
+}
+
+#[test]
+fn tool_arguments_require_exact_content() {
+    let CliScenario {
+        dir, pol, child, ..
+    } = cli_scenario();
     // 6. write_file requires explicit --content; read_file forbids --content
     assert_eq!(
         capgate()
@@ -646,6 +804,11 @@ fn full_cli_acceptance_workflow() {
             .code(),
         Some(2)
     );
+}
+
+#[test]
+fn keygen_rejects_identical_paths() {
+    let CliScenario { dir, .. } = cli_scenario();
     // 7. Identical keygen paths rejected before creating files
     let dup_k = dir.join("dup.key");
     assert_eq!(
@@ -665,6 +828,19 @@ fn full_cli_acceptance_workflow() {
         Some(2)
     );
     assert!(!dup_k.exists());
+}
+
+#[test]
+fn exports_require_a_pair() {
+    let CliScenario {
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        jsonl,
+        ..
+    } = cli_scenario();
     // 8. Unpaired --export-jsonl rejected
     assert_eq!(
         capgate()
@@ -688,7 +864,11 @@ fn full_cli_acceptance_workflow() {
             .code(),
         Some(2)
     );
-    // 9. Codex 44404da regressions:
+}
+
+#[test]
+fn keygen_rejects_aliased_paths() {
+    let CliScenario { dir, ws, .. } = cli_scenario();
     // 9a. Aliased keygen paths (new.key vs ws/../new.key) rejected without creating either.
     let alias_k = dir.join("alias.key");
     let alias_k2 = ws.join("..").join("alias.key");
@@ -709,7 +889,20 @@ fn full_cli_acceptance_workflow() {
         Some(2)
     );
     assert!(!alias_k.exists());
+}
 
+#[test]
+fn anchor_cannot_alias_audit_log() {
+    let CliScenario {
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        jsonl,
+        sidecar,
+        ..
+    } = cli_scenario();
     // 9b. checkpoint --out-anchor == --export-jsonl rejected before mutation.
     let before_jsonl = std::fs::read_to_string(&jsonl).unwrap();
     assert_eq!(
@@ -739,7 +932,21 @@ fn full_cli_acceptance_workflow() {
         Some(2)
     );
     assert_eq!(std::fs::read_to_string(&jsonl).unwrap(), before_jsonl);
+}
 
+#[test]
+fn private_artifacts_require_exact_modes() {
+    let CliScenario {
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        pol,
+        child,
+        rev,
+        ..
+    } = cli_scenario();
     // 9c. Revocation file created with mode 0600, and 0700 secret key rejected.
     #[cfg(unix)]
     {
@@ -803,7 +1010,19 @@ fn full_cli_acceptance_workflow() {
         );
         assert_eq!(std::fs::read_to_string(&unsafe_anchor).unwrap(), "keepme");
     }
+}
 
+#[test]
+fn proxy_preserves_ids_and_initialization() {
+    let CliScenario {
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        child,
+        ..
+    } = cli_scenario();
     // 9d. mcp-proxy preserves request id=3 & returns -32601 for unknown method, rejects duplicate
     // initialize while Ready without resetting state, and auto-resumes stream seq on restart.
     let mut proxy_child = capgate()
@@ -855,53 +1074,22 @@ fn full_cli_acceptance_workflow() {
     assert!(lines[1].contains("\"id\":2") && lines[1].contains("already initialized"));
     assert!(lines[2].contains("\"id\":3") && lines[2].contains("-32601"));
     assert!(lines[3].contains("\"id\":4") && lines[3].contains("\"result\""));
+}
 
+#[test]
+fn proxy_resumes_sequence_after_restart() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        session,
+        ..
+    } = cli_scenario();
+    let (live_chain, live_leaf_k) = live_grant(&dir, &session, now);
     // 9e. Durable seq resume on mcp-proxy restart (fresh grant, 1st run consumes seq=1, 2nd run resumes seq=2).
-    let live_chain = dir.join("live.cap");
-    let live_leaf_k = dir.join("live_leaf.key");
-    let live_leaf_p = dir.join("live_leaf.pub");
-    assert!(
-        capgate()
-            .args([
-                "keygen",
-                "--suite",
-                "hybrid",
-                "--out-key",
-                live_leaf_k.to_str().unwrap(),
-                "--out-pub",
-                live_leaf_p.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        capgate()
-            .args([
-                "attenuate",
-                "--parent-key",
-                dir.join("issuer.key").to_str().unwrap(),
-                "--parent-chain",
-                session.to_str().unwrap(),
-                "--child-pub",
-                live_leaf_p.to_str().unwrap(),
-                "--match",
-                "prefix",
-                "--scope",
-                "src/auth",
-                "--mask",
-                "1",
-                "--not-before",
-                &(now - 30).to_string(),
-                "--exp",
-                &(now + 120).to_string(),
-                "--out",
-                live_chain.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap()
-            .success()
-    );
     let run_one_read = || {
         let mut c = capgate()
             .args([
@@ -944,8 +1132,19 @@ fn full_cli_acceptance_workflow() {
     let r2 = run_one_read();
     assert!(r1.contains("\"text\":\"ok\""), "run1: {r1}");
     assert!(r2.contains("\"text\":\"ok\""), "run2 (resumed seq=2): {r2}");
+}
 
-    // 10. Codex f833e8f regressions:
+#[test]
+fn signing_preserves_input_keys() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        dir,
+        pol,
+        child,
+        ..
+    } = cli_scenario();
     // 10a. grant / sign-action refuse overwriting their own signing key (direct & hardlink).
     let root_key_before = std::fs::read(dir.join("root.key")).unwrap();
     assert_eq!(
@@ -1014,7 +1213,19 @@ fn full_cli_acceptance_workflow() {
         assert_eq!(std::fs::read(dir.join("leaf.key")).unwrap(), leaf_before);
         std::fs::remove_file(&hl_leaf).unwrap();
     }
+}
 
+#[test]
+fn provision_rejects_unsafe_destinations() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        mode,
+        dir,
+        ws,
+        ..
+    } = cli_scenario();
     // 10b. provision refuses --out-policy == --root-pub and refuses --state inside workspace.
     let rp_before = std::fs::read(dir.join("root.pub")).unwrap();
     assert_eq!(
@@ -1084,7 +1295,19 @@ fn full_cli_acceptance_workflow() {
             .code(),
         Some(2)
     );
+}
 
+#[test]
+fn relative_workspace_with_external_state() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        mode,
+        dir,
+        ws,
+        ..
+    } = cli_scenario();
     // 10c. Valid --workspace-dir . with DB in parent dir succeeds.
     assert!(
         capgate()
@@ -1118,7 +1341,20 @@ fn full_cli_acceptance_workflow() {
             .unwrap()
             .success()
     );
+}
 
+#[test]
+fn case_insensitive_path_collisions() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        mode,
+        dir,
+        ws,
+        db,
+        ..
+    } = cli_scenario();
     // 10d. Case-insensitive collision checks (runs when filesystem folds ASCII case, e.g. APFS).
     let probe_lower = dir.join("caseprobe");
     let probe_upper = dir.join("CASEPROBE");
@@ -1190,7 +1426,18 @@ fn full_cli_acceptance_workflow() {
     } else {
         let _ = std::fs::remove_file(&probe_lower);
     }
+}
 
+#[test]
+fn checkpoint_rejects_nonprivate_anchor() {
+    let CliScenario {
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        ..
+    } = cli_scenario();
     // 10e. Exact 0600 enforced on pre-existing anchor file (0700 rejected).
     #[cfg(unix)]
     {
@@ -1222,7 +1469,21 @@ fn full_cli_acceptance_workflow() {
         );
         assert_eq!(std::fs::read_to_string(&anchor_0700).unwrap(), "keep0700");
     }
+}
 
+#[test]
+fn proxy_requires_valid_initialization() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        session,
+        ..
+    } = cli_scenario();
+    let (live_chain, live_leaf_k) = live_grant(&dir, &session, now);
     // 10f. Malformed notifications/initialized dropped silently (no reply, no advance),
     // duplicate initialize during Initializing rejected (-32600), unknown tool & bad args -> -32602.
     let mut pc = capgate()
@@ -1284,8 +1545,20 @@ fn full_cli_acceptance_workflow() {
     assert!(pl[2].contains("\"id\":3") && pl[2].contains("-32002"));
     assert!(pl[3].contains("\"id\":4") && pl[3].contains("-32602"));
     assert!(pl[4].contains("\"id\":5") && pl[4].contains("-32602"));
+}
 
-    // 11. Codex ae8f7ff regressions:
+#[test]
+fn checkpoint_and_provision_reject_companions() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        mode,
+        dir,
+        ws,
+        db,
+        ..
+    } = cli_scenario();
     // 11a. Companion targets (db-wal, db-shm, db-journal) rejected on checkpoint and provision.
     let db_wal = dir.join("capgate.db-wal");
     assert_eq!(
@@ -1344,7 +1617,22 @@ fn full_cli_acceptance_workflow() {
             .code(),
         Some(2)
     );
+}
 
+#[test]
+fn signing_and_gateway_refuse_hard_links() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        pol,
+        session,
+        ..
+    } = cli_scenario();
+    let (live_chain, live_leaf_k) = live_grant(&dir, &session, now);
     // 11b. Unrelated hard-linked root key cannot be overwritten by sign-action.
     #[cfg(unix)]
     {
@@ -1403,7 +1691,18 @@ fn full_cli_acceptance_workflow() {
         );
         std::fs::remove_file(&gw_ws_hl).unwrap();
     }
+}
 
+#[test]
+fn exports_require_ordinary_external_files() {
+    let CliScenario {
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        ..
+    } = cli_scenario();
     // 11d. Export inside workspace and directory as --export-sidecar both fail closed.
     assert_eq!(
         capgate()
@@ -1453,7 +1752,21 @@ fn full_cli_acceptance_workflow() {
             .code(),
         Some(2)
     );
+}
 
+#[test]
+fn proxy_returns_protocol_error_codes() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        session,
+        ..
+    } = cli_scenario();
+    let (live_chain, live_leaf_k) = live_grant(&dir, &session, now);
     // 11e. Malformed JSON -> -32700; ping / tools/list with unexpected params -> -32602.
     let mut pc2 = capgate()
         .args([
@@ -1499,8 +1812,20 @@ fn full_cli_acceptance_workflow() {
     assert!(pl2[0].contains("-32700"), "got: {}", pl2[0]);
     assert!(pl2[1].contains("\"id\":10") && pl2[1].contains("-32602"));
     assert!(pl2[2].contains("\"id\":11") && pl2[2].contains("-32602"));
+}
 
-    // 12. Codex 580aa02 APFS Unicode companion test: café.db + CAFÉ.db-wal leaves NO DB behind.
+#[test]
+fn unicode_database_alias_leaves_no_state() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        mode,
+        dir,
+        ws,
+        ..
+    } = cli_scenario();
+    // 12. APFS Unicode companion test: café.db + CAFÉ.db-wal leaves NO DB behind.
     let u_p1 = dir.join("caféprobe");
     let u_p2 = dir.join("CAFÉprobe");
     std::fs::write(&u_p1, b"x").unwrap();

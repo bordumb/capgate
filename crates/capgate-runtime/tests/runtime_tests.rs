@@ -2394,4 +2394,83 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         assert_eq!(ok.decision.decision, DecisionKind::Allow);
         assert_eq!(ok.outcome, Some(capgate_protocol::ExecOutcome::Succeeded));
     }
+
+    // 23. Codex ae3fc71 regressions:
+    // 23a. Provisioning rejects any pre-existing SQLite companion sentinel (even 0600).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let db23 = dir.join(format!("comp23{suffix}.db"));
+            let comp = std::path::PathBuf::from(format!("{}{suffix}", db23.display()));
+            std::fs::write(&comp, b"sentinel").unwrap();
+            std::fs::set_permissions(&comp, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(
+                StateStore::provision_with_root(&db23, &epoch1, &ws).is_err(),
+                "provision must reject pre-existing {suffix}"
+            );
+            assert_eq!(
+                std::fs::read(&comp).unwrap(),
+                b"sentinel",
+                "provision must NOT delete pre-existing {suffix}"
+            );
+        }
+    }
+
+    // 23b. preflight_exports_or_halt does not pin a bogus sidecar (non-sidecar bytes) on JSONL
+    // conflict, and never populates an empty sidecar slot from a mismatched request.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let db23b = dir.join("p23b.db");
+        let s23b = StateStore::provision_with_root(&db23b, &epoch1, &ws).unwrap();
+        let e23b = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw23b = Gateway::new(
+            s23b,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e23b,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        let (cp_idx, cp_hash) = gw23b.append_checkpoint().unwrap();
+        // 23c. verify_anchor_matches_log accepts real checkpoint and rejects foreign/ahead anchors.
+        gw23b
+            .store()
+            .verify_anchor_matches_log(cp_idx, &cp_hash)
+            .unwrap();
+        assert!(
+            gw23b
+                .store()
+                .verify_anchor_matches_log(cp_idx, &[0xFF; 64])
+                .is_err()
+        );
+        assert!(
+            gw23b
+                .store()
+                .verify_anchor_matches_log(cp_idx + 1, &cp_hash)
+                .is_err()
+        );
+
+        let j23a = dir.join("p23a.jsonl");
+        let fake_sc = dir.join("fake_key_sidecar.bin");
+        std::fs::write(&j23a, "{\"bad\":1}\n").unwrap();
+        std::fs::set_permissions(&j23a, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&fake_sc, b"not-a-sidecar-key-bytes").unwrap();
+        std::fs::set_permissions(&fake_sc, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(gw23b.preflight_exports_or_halt(&j23a, &fake_sc).is_err());
+        let (pj, ps) = gw23b.store().pinned_export_paths().unwrap();
+        assert!(pj.is_some(), "conflicting JSONL must be pinned");
+        assert!(ps.is_none(), "bogus sidecar must NOT be pinned");
+
+        // Mismatched preflight(B, other) must NOT populate the empty sidecar slot.
+        let j23b = dir.join("p23b.jsonl");
+        let other_sc = dir.join("other23.bin");
+        std::fs::write(&j23b, "{\"bad\":2}\n").unwrap();
+        std::fs::set_permissions(&j23b, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(gw23b.preflight_exports_or_halt(&j23b, &other_sc).is_err());
+        let (pj2, ps2) = gw23b.store().pinned_export_paths().unwrap();
+        assert_eq!(pj2, pj);
+        assert!(ps2.is_none());
+    }
 }

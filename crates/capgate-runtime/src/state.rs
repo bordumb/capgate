@@ -120,6 +120,28 @@ impl StateStore {
                 "store already exists; refusing reset".into(),
             ));
         }
+        // Reject ANY pre-existing SQLite companion (-wal, -shm, -journal) before opening SQLite
+        // so fresh provisioning can never delete or consume an existing sentinel file (even 0600).
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut s = path.as_os_str().to_os_string();
+            s.push(suffix);
+            let comp = PathBuf::from(s);
+            match std::fs::symlink_metadata(&comp) {
+                Ok(_) => {
+                    return Err(RuntimeError::State(format!(
+                        "database companion already exists ({}); refusing provision",
+                        comp.display()
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(RuntimeError::State(format!(
+                        "stat database companion ({}): {e}",
+                        comp.display()
+                    )));
+                }
+            }
+        }
         // Create the DB file exclusively first so we can lock by its stable (dev, ino) identity
         // without conflicting with SQLite's own internal locking on macOS/Linux.
         {
@@ -132,6 +154,7 @@ impl StateStore {
                 .map_err(|e| RuntimeError::State(format!("create db: {e}")))?;
         }
         let (lock_file, db_identity, lock_path) = acquire_db_inode_lock(path)?;
+        verify_private_db_file(&lock_path, "lock")?;
         let canon_db = canonical_export_path(path)?;
         let mut conn =
             Connection::open(&canon_db).map_err(|e| RuntimeError::State(e.to_string()))?;
@@ -333,40 +356,64 @@ impl StateStore {
                 "export path must be an ordinary non-symlink file".into(),
             )));
         }
-        let mut f = open_private_regular_checked(canon_export, true, false, false)
+        let f = open_private_regular_checked(canon_export, true, false, false)
             .map_err(ExportPreflightError::InvalidTarget)?;
-        let mut existing = Vec::new();
-        f.read_to_end(&mut existing).map_err(|e| {
-            ExportPreflightError::InvalidTarget(RuntimeError::State(format!("read export: {e}")))
-        })?;
-        let existing_str = core::str::from_utf8(&existing).map_err(|_| {
-            ExportPreflightError::PrefixConflict(RuntimeError::State(
-                "export contains non-UTF-8".into(),
-            ))
-        })?;
         let records = self
             .load_log_records()
             .map_err(ExportPreflightError::InvalidTarget)?;
-        let mut cursor = 0usize;
+        use std::io::{BufRead, BufReader};
+        let mut reader = BufReader::new(f);
+        let mut line_buf = Vec::new();
+        const MAX_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
         for (i, raw) in records.iter().enumerate() {
-            let rem = &existing_str[cursor..];
-            if rem.is_empty() {
+            line_buf.clear();
+            let n = (&mut reader)
+                .take((MAX_JSONL_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut line_buf)
+                .map_err(|e| {
+                    ExportPreflightError::InvalidTarget(RuntimeError::State(format!(
+                        "read export: {e}"
+                    )))
+                })?;
+            if n == 0 {
                 return Ok(());
             }
+            if line_buf.len() > MAX_JSONL_LINE_BYTES {
+                return Err(ExportPreflightError::PrefixConflict(RuntimeError::State(
+                    format!("export conflict at record {} (line exceeds cap)", i + 1),
+                )));
+            }
+            let line_str = core::str::from_utf8(&line_buf).map_err(|_| {
+                ExportPreflightError::PrefixConflict(RuntimeError::State(
+                    "export contains non-UTF-8".into(),
+                ))
+            })?;
             let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
             let exp_line = format!("{{\"record\":\"{hex}\"}}\n");
-            if rem.starts_with(exp_line.as_str()) {
-                cursor += exp_line.len();
+            if line_str == exp_line {
                 continue;
             }
-            if !rem.contains('\n') && exp_line.starts_with(rem) {
-                return Ok(());
+            if !line_str.ends_with('\n') && exp_line.starts_with(line_str) {
+                // Only valid if EOF immediately follows the torn final line.
+                let mut probe = [0u8; 1];
+                let more = reader.read(&mut probe).map_err(|e| {
+                    ExportPreflightError::InvalidTarget(RuntimeError::State(format!(
+                        "read export: {e}"
+                    )))
+                })?;
+                if more == 0 {
+                    return Ok(());
+                }
             }
             return Err(ExportPreflightError::PrefixConflict(RuntimeError::State(
                 format!("export conflict at record {}", i + 1),
             )));
         }
-        if cursor != existing_str.len() {
+        let mut extra = [0u8; 1];
+        let more = reader.read(&mut extra).map_err(|e| {
+            ExportPreflightError::InvalidTarget(RuntimeError::State(format!("read export: {e}")))
+        })?;
+        if more != 0 {
             return Err(ExportPreflightError::PrefixConflict(RuntimeError::State(
                 "export contains extra records beyond authoritative log".into(),
             )));
@@ -375,14 +422,13 @@ impl StateStore {
     }
 
     /// Reject overwriting an existing non-empty sidecar file unless it decodes cleanly as a
-    /// history sidecar belonging to THIS deployment (prevents clobbering unrelated 0600 files
-    /// such as issuer/leaf keys).
+    /// history sidecar belonging to THIS deployment (streams bounded epoch pairs so arbitrary
+    /// rotation counts work without rejecting valid >16 MiB sidecars).
     pub(crate) fn validate_existing_sidecar_for_deployment(
         &self,
         canon_sidecar: &Path,
     ) -> Result<(), RuntimeError> {
-        use std::io::Read;
-        const MAX_SIDECAR_BYTES: u64 = 16 * 1024 * 1024;
+        use std::io::{BufReader, Read};
         let meta = match std::fs::symlink_metadata(canon_sidecar) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -393,42 +439,58 @@ impl StateStore {
                 "sidecar destination must be an ordinary non-symlink file".into(),
             ));
         }
-        let f = open_private_regular_checked(canon_sidecar, true, false, false)?;
-        let mut buf = Vec::new();
-        f.take(MAX_SIDECAR_BYTES + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| RuntimeError::State(format!("read existing sidecar: {e}")))?;
-        if buf.len() as u64 > MAX_SIDECAR_BYTES {
-            return Err(RuntimeError::State(
-                "existing sidecar exceeds 16 MiB limit; refusing overwrite".into(),
-            ));
-        }
-        if buf.is_empty() {
+        if meta.len() == 0 {
             return Ok(());
         }
+        let f = open_private_regular_checked(canon_sidecar, true, false, false)?;
         let expected_dep = self.current_epoch()?.policy().deployment.clone();
-        let mut r = capgate_protocol::Reader::new(&buf);
+        let mut r = BufReader::new(f);
         let mut count = 0usize;
-        while r.remaining() > 0 {
-            let p_bytes = r.read_blob(4096, "sidecar.policy").map_err(|_| {
-                RuntimeError::State(
+        let read_blob_stream = |rdr: &mut BufReader<std::fs::File>,
+                                max_len: usize,
+                                eof_ok: bool|
+         -> Result<Option<Vec<u8>>, RuntimeError> {
+            let mut len_buf = [0u8; 4];
+            let mut got = 0usize;
+            while got < 4 {
+                let n = rdr
+                    .read(&mut len_buf[got..])
+                    .map_err(|e| RuntimeError::State(format!("read existing sidecar: {e}")))?;
+                if n == 0 {
+                    if got == 0 && eof_ok {
+                        return Ok(None);
+                    }
+                    return Err(RuntimeError::State(
+                        "existing sidecar file is truncated or invalid; refusing overwrite".into(),
+                    ));
+                }
+                got += n;
+            }
+            let len = u32::from_le_bytes(len_buf) as usize;
+            if len > max_len {
+                return Err(RuntimeError::State(
                     "existing sidecar file is not a valid history sidecar; refusing overwrite"
                         .into(),
-                )
-            })?;
-            let t_bytes = r.read_blob(1_048_576, "sidecar.trust").map_err(|_| {
+                ));
+            }
+            let mut buf = vec![0u8; len];
+            rdr.read_exact(&mut buf).map_err(|_| {
                 RuntimeError::State(
-                    "existing sidecar file is not a valid history sidecar; refusing overwrite"
-                        .into(),
+                    "existing sidecar file is truncated or invalid; refusing overwrite".into(),
                 )
             })?;
-            let p = PolicyRecord::decode_exact(p_bytes).map_err(|_| {
+            Ok(Some(buf))
+        };
+        while let Some(p_bytes) = read_blob_stream(&mut r, 4096, true)? {
+            let t_bytes = read_blob_stream(&mut r, 1_048_576, false)?
+                .expect("eof_ok=false never returns None");
+            let p = PolicyRecord::decode_exact(&p_bytes).map_err(|_| {
                 RuntimeError::State(
                     "existing sidecar file does not contain valid policy records; refusing overwrite"
                         .into(),
                 )
             })?;
-            let t = TrustBundle::decode_exact(t_bytes).map_err(|_| {
+            let t = TrustBundle::decode_exact(&t_bytes).map_err(|_| {
                 RuntimeError::State(
                     "existing sidecar file does not contain valid trust bundles; refusing overwrite"
                         .into(),
@@ -453,6 +515,30 @@ impl StateStore {
             ));
         }
         Ok(())
+    }
+
+    /// Confirm `(index, hash)` matches an existing `Checkpoint` record in THIS store's log.
+    pub fn verify_anchor_matches_log(
+        &self,
+        index: u64,
+        hash: &[u8; 64],
+    ) -> Result<(), RuntimeError> {
+        let row: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT record_hash FROM log WHERE log_index = ?1 AND domain = 8",
+                params![index as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        match row {
+            Some(stored) if stored.as_slice() == hash.as_slice() => Ok(()),
+            _ => Err(RuntimeError::State(
+                "existing anchor does not match any checkpoint in this store; refusing overwrite"
+                    .into(),
+            )),
+        }
     }
 
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {

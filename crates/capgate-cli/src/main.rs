@@ -616,17 +616,17 @@ fn read_bounded_regular_file(path: &Path, max_bytes: u64, label: &str) -> Result
 /// Reject overwriting an existing non-empty anchor file unless it already matches the canonical
 /// checkpoint anchor format `<u64> <128 lowercase hex chars>\n` (prevents destroying unrelated
 /// 0600 files such as issuer/leaf keys).
-fn validate_existing_anchor_file(path: &Path) -> Result<(), String> {
+fn parse_existing_anchor_pair(path: &Path) -> Result<Option<(u64, [u8; 64])>, String> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("stat --out-anchor: {e}")),
     };
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err("--out-anchor must be an ordinary non-symlink regular file".into());
     }
     if meta.len() == 0 {
-        return Ok(());
+        return Ok(None);
     }
     let bytes = read_bounded_regular_file(path, 256, "--out-anchor")?;
     let s = core::str::from_utf8(&bytes).map_err(
@@ -644,7 +644,6 @@ fn validate_existing_anchor_file(path: &Path) -> Result<(), String> {
     };
     if idx_s.is_empty()
         || !idx_s.bytes().all(|b| b.is_ascii_digit())
-        || idx_s.parse::<u64>().is_err()
         || hash_s.len() != 128
         || !hash_s
             .bytes()
@@ -654,23 +653,72 @@ fn validate_existing_anchor_file(path: &Path) -> Result<(), String> {
             "existing --out-anchor is not a valid checkpoint anchor; refusing overwrite".into(),
         );
     }
+    let idx = idx_s
+        .parse::<u64>()
+        .map_err(|_| "existing --out-anchor index overflow; refusing overwrite".to_string())?;
+    let hash: [u8; 64] = parse_lower_hex(hash_s)?
+        .try_into()
+        .map_err(|_| "existing --out-anchor hash must be 64 bytes".to_string())?;
+    Ok(Some((idx, hash)))
+}
+
+fn validate_existing_anchor_file(path: &Path) -> Result<(), String> {
+    let _ = parse_existing_anchor_pair(path)?;
     Ok(())
 }
 
+/// Stream bounded `(policy_bytes, trust_bytes)` epoch pairs from a sidecar file so >16 MiB
+/// histories with many rotations verify consistently with `StateStore::load_sidecar_bytes`.
 fn parse_sidecar(path: &Path) -> Result<(BTreeMap<u64, ValidatedEpoch>, Vec<u8>), String> {
-    let bytes = read_bounded_regular_file(path, MAX_INPUT_BYTES, "sidecar")?;
-    let mut r = Reader::new(&bytes);
+    use std::io::{BufReader, Read};
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts.open(path).map_err(|e| format!("open sidecar: {e}"))?;
+    let meta = f.metadata().map_err(|e| format!("stat sidecar: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("sidecar must be an ordinary non-symlink regular file".into());
+    }
+    let mut r = BufReader::new(f);
+    let read_blob_stream = |rdr: &mut BufReader<std::fs::File>,
+                            max_len: usize,
+                            label: &str,
+                            eof_ok: bool|
+     -> Result<Option<Vec<u8>>, String> {
+        let mut len_buf = [0u8; 4];
+        let mut got = 0usize;
+        while got < 4 {
+            let n = rdr
+                .read(&mut len_buf[got..])
+                .map_err(|e| format!("read {label}: {e}"))?;
+            if n == 0 {
+                if got == 0 && eof_ok {
+                    return Ok(None);
+                }
+                return Err(format!("truncated {label}"));
+            }
+            got += n;
+        }
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len > max_len {
+            return Err(format!("{label} exceeds {max_len}-byte limit"));
+        }
+        let mut buf = vec![0u8; len];
+        rdr.read_exact(&mut buf)
+            .map_err(|e| format!("truncated {label}: {e}"))?;
+        Ok(Some(buf))
+    };
     let mut history = BTreeMap::new();
     let mut last_epoch: Option<u64> = None;
-    while r.remaining() > 0 {
-        let p_bytes = r
-            .read_blob(4096, "sidecar.policy")
-            .map_err(|e| e.to_string())?;
-        let t_bytes = r
-            .read_blob(1_048_576, "sidecar.trust")
-            .map_err(|e| e.to_string())?;
-        let p = PolicyRecord::decode_exact(p_bytes).map_err(|e| e.to_string())?;
-        let t = TrustBundle::decode_exact(t_bytes).map_err(|e| e.to_string())?;
+    while let Some(p_bytes) = read_blob_stream(&mut r, 4096, "sidecar.policy", true)? {
+        let t_bytes = read_blob_stream(&mut r, 1_048_576, "sidecar.trust", false)?
+            .expect("eof_ok=false never returns None");
+        let p = PolicyRecord::decode_exact(&p_bytes).map_err(|e| e.to_string())?;
+        let t = TrustBundle::decode_exact(&t_bytes).map_err(|e| e.to_string())?;
         let ep = ValidatedEpoch::validate(p, t).map_err(|e| e.to_string())?;
         let num = ep.policy().epoch;
         if let Some(prev) = last_epoch
@@ -684,7 +732,7 @@ fn parse_sidecar(path: &Path) -> Result<(BTreeMap<u64, ValidatedEpoch>, Vec<u8>)
     if history.is_empty() {
         return Err("sidecar bundle is empty".into());
     }
-    Ok((history, bytes))
+    Ok((history, Vec::new()))
 }
 
 fn parse_canonical_jsonl(path: &Path) -> Result<Vec<Vec<u8>>, String> {
@@ -1162,17 +1210,31 @@ fn run(args: &[String]) -> Result<(), String> {
                 "--submission",
             )?;
             let mut gw = open_gateway(&p)?;
+            if let Some(a) = p.opt("--out-anchor")
+                && let Some((existing_idx, existing_hash)) =
+                    parse_existing_anchor_pair(Path::new(a))?
+            {
+                gw.store()
+                    .verify_anchor_matches_log(existing_idx, &existing_hash)
+                    .map_err(|e| e.to_string())?;
+            }
             validate_configured_exports(&mut gw, &p)?;
             let res = gw.submit_action(&sub_bytes).map_err(|e| e.to_string())?;
-            // Finalize a clean one-shot exit checkpoint before the final export (§4.D.3).
-            if gw
+            // Finalize a clean one-shot exit checkpoint without skipping committed output or
+            // configured export if checkpoint insertion fails (§4.D.2–3).
+            let checkpoint_res = gw
                 .store()
                 .non_checkpoint_since_last()
-                .map_err(|e| e.to_string())?
-                > 0
-            {
-                let _ = gw.append_checkpoint().map_err(|e| e.to_string())?;
-            }
+                .map_err(|e| e.to_string())
+                .and_then(|n| {
+                    if n > 0 {
+                        gw.append_checkpoint()
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    } else {
+                        Ok(())
+                    }
+                });
             // Report committed receipt/outcome fallibly BEFORE post-commit export so a broken pipe
             // never panics or skips durable export / halt persistence.
             let line = format!(
@@ -1187,7 +1249,9 @@ fn run(args: &[String]) -> Result<(), String> {
             let print_res = writeln!(stdout, "{line}")
                 .and_then(|()| stdout.flush())
                 .map_err(|e| format!("stdout write failed: {e}"));
-            maybe_export(&mut gw, &p)?;
+            let export_res = maybe_export(&mut gw, &p);
+            export_res?;
+            checkpoint_res?;
             print_res?;
             if res.decision.decision != DecisionKind::Allow {
                 return Err(format!("denied: {:?}", res.decision.reason));
@@ -1237,16 +1301,29 @@ fn run(args: &[String]) -> Result<(), String> {
                 "--revocation",
             )?;
             let mut gw = open_gateway(&p)?;
+            if let Some(a) = p.opt("--out-anchor")
+                && let Some((existing_idx, existing_hash)) =
+                    parse_existing_anchor_pair(Path::new(a))?
+            {
+                gw.store()
+                    .verify_anchor_matches_log(existing_idx, &existing_hash)
+                    .map_err(|e| e.to_string())?;
+            }
             validate_configured_exports(&mut gw, &p)?;
             let res = gw.submit_revoke(&rev_bytes).map_err(|e| e.to_string())?;
-            if gw
+            let checkpoint_res = gw
                 .store()
                 .non_checkpoint_since_last()
-                .map_err(|e| e.to_string())?
-                > 0
-            {
-                let _ = gw.append_checkpoint().map_err(|e| e.to_string())?;
-            }
+                .map_err(|e| e.to_string())
+                .and_then(|n| {
+                    if n > 0 {
+                        gw.append_checkpoint()
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    } else {
+                        Ok(())
+                    }
+                });
             let line = format!(
                 "decision={:?} reason={:?} replayed={} receipt_id={}",
                 res.decision.decision,
@@ -1258,7 +1335,9 @@ fn run(args: &[String]) -> Result<(), String> {
             let print_res = writeln!(stdout, "{line}")
                 .and_then(|()| stdout.flush())
                 .map_err(|e| format!("stdout write failed: {e}"));
-            maybe_export(&mut gw, &p)?;
+            let export_res = maybe_export(&mut gw, &p);
+            export_res?;
+            checkpoint_res?;
             print_res?;
             Ok(())
         }
@@ -1310,6 +1389,14 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             reserved.verify_not_db_companion(Path::new(p.req("--state")?))?;
             let mut gw = open_gateway(&p)?;
+            if let Some(a) = p.opt("--out-anchor")
+                && let Some((existing_idx, existing_hash)) =
+                    parse_existing_anchor_pair(Path::new(a))?
+            {
+                gw.store()
+                    .verify_anchor_matches_log(existing_idx, &existing_hash)
+                    .map_err(|e| e.to_string())?;
+            }
             validate_configured_exports(&mut gw, &p)?;
             let anchor_str = publish_checkpoint_and_anchor(&mut gw, &p, reserved, |_| Ok(()))?;
             print!("{anchor_str}");
@@ -1352,6 +1439,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 Path::new(p.req("--workspace-dir")?),
             )?;
             let mut gw = open_gateway(&p)?;
+            if let Some(a) = p.opt("--out-anchor")
+                && let Some((existing_idx, existing_hash)) =
+                    parse_existing_anchor_pair(Path::new(a))?
+            {
+                gw.store()
+                    .verify_anchor_matches_log(existing_idx, &existing_hash)
+                    .map_err(|e| e.to_string())?;
+            }
             validate_configured_exports(&mut gw, &p)?;
             if gw
                 .store()

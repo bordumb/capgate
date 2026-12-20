@@ -426,9 +426,37 @@ impl Gateway {
         if let Err(err) = self.store.preflight_jsonl_export(&canon_j) {
             match err {
                 ExportPreflightError::PrefixConflict(e) => {
+                    // Check existing pins FIRST before halting so a failed preflight(B, other)
+                    // on a JSONL-only halt for A never fills an empty sidecar slot!
+                    if self.export_failed || self.store.is_export_halted()? {
+                        let (pin_j, pin_s) = self.store.pinned_export_paths()?;
+                        if let Some(ref pj) = pin_j
+                            && !matches_pinned_path(pj, &canon_j)
+                        {
+                            return Err(RuntimeError::State(
+                                "halted export recovery must reconcile the original pinned JSONL path".into(),
+                            ));
+                        }
+                        if let Some(ref ps) = pin_s
+                            && !matches_pinned_path(ps, &canon_s)
+                        {
+                            return Err(RuntimeError::State(
+                                "halted export recovery must reconcile the original pinned sidecar path".into(),
+                            ));
+                        }
+                    }
                     let cj_b = path_to_bytes(&canon_j);
                     let cs_b = path_to_bytes(&canon_s);
-                    self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
+                    let sidecar_pin = if self
+                        .store
+                        .validate_existing_sidecar_for_deployment(&canon_s)
+                        .is_ok()
+                    {
+                        Some(cs_b.as_slice())
+                    } else {
+                        None
+                    };
+                    self.halt_with_error(Some(&cj_b), sidecar_pin)?;
                     return Err(e);
                 }
                 ExportPreflightError::InvalidTarget(e) => return Err(e),

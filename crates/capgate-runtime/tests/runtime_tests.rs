@@ -3013,4 +3013,129 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             "P1-G reverse: new root reusing recorded leaf component must fail"
         );
     }
+
+    // 27. Codex 22a55f7 regressions:
+    // 27a (P1-3d): same-second epoch 0 -> epoch 1 MUST fail reconciliation.
+    {
+        let make_ep_num = |ep: u64| {
+            let mut entries = vec![
+                TrustEntry {
+                    role: TrustRole::Root,
+                    key: root_pub.clone(),
+                    valid_from: now - 3600,
+                    valid_until: now + 86_400,
+                    revoked_at: 0,
+                },
+                TrustEntry {
+                    role: TrustRole::ReceiptSigner,
+                    key: gw_pub.clone(),
+                    valid_from: now - 3600,
+                    valid_until: now + 86_400,
+                    revoked_at: 0,
+                },
+            ];
+            entries.sort_by_key(|e| (e.role, key_id(&e.key)));
+            let trust = TrustBundle { epoch: ep, entries };
+            let pol = PolicyRecord {
+                deployment: deployment.clone(),
+                profile: ProfileId::Ed25519Compat,
+                mode: EnforcementMode::Cooperative,
+                epoch: ep,
+                ttl_limit: 86_400,
+                skew: 30,
+                schema: SCHEMA_VERSION,
+                trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust),
+            };
+            ValidatedEpoch::validate(pol, trust).unwrap()
+        };
+        let ep0 = make_ep_num(0);
+        let ep1_z = make_ep_num(1);
+        let gw_kp = KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap();
+        let mk_cp = |idx: u64, prev: [u8; 64], ep: &ValidatedEpoch| {
+            let body = capgate_protocol::CheckpointRecordBody {
+                common: capgate_protocol::RecordCommon {
+                    deployment: deployment.clone(),
+                    log_index: idx,
+                    recorded_at: now,
+                    policy_digest: *ep.policy_digest().as_bytes(),
+                    signer_kid: key_id(&gw_pub),
+                    previous_record_hash: prev,
+                },
+                record_count: idx - 1,
+                head_record_hash: prev,
+            };
+            let mut w = capgate_protocol::Writer::new();
+            body.encode(&mut w);
+            capgate_crypto::sign_log_record(
+                &gw_kp,
+                capgate_protocol::RecordDomain::Checkpoint,
+                &w.into_bytes(),
+            )
+            .unwrap()
+        };
+        let (r1, h1) = mk_cp(1, [0u8; 64], &ep0);
+        let (r2, _) = mk_cp(2, h1.into_bytes(), &ep1_z);
+        let mut h01 = BTreeMap::new();
+        h01.insert(0, ep0);
+        h01.insert(1, ep1_z);
+        assert!(
+            capgate_crypto::verify_log_for_store_reconciliation(&[r1, r2], &deployment, &h01)
+                .unwrap_err()
+                .to_string()
+                .contains("same recorded_at"),
+            "P1-3d: same-second epoch 0 -> 1 must fail reconciliation"
+        );
+    }
+
+    // 27b (P1-4c & P1-5a): binary file at genesis does not halt; corrupt row 2 after valid row 1
+    // halts; independent checkpoint_debt is NOT cleared by export_bundle alone and clears on checkpoint.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let db27 = dir.join("p27.db");
+        let s27 = StateStore::provision_with_root(&db27, &epoch1, &ws).unwrap();
+        let e27 = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw27 = Gateway::new(
+            s27,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e27,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        let bin2 = dir.join("bin2_genesis.bin");
+        let sc27 = dir.join("sc27.bin");
+        std::fs::write(&bin2, [0xff, 0xfe]).unwrap();
+        std::fs::set_permissions(&bin2, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(gw27.preflight_exports_or_halt(&bin2, &sc27).is_err());
+        assert!(!gw27.store().is_export_halted().unwrap());
+        assert_eq!(gw27.store().pinned_export_paths().unwrap(), (None, None));
+
+        // Append two records, export row 1, append corrupt non-UTF-8 row 2 -> must halt!
+        gw27.append_checkpoint().unwrap();
+        let j27 = dir.join("j27.jsonl");
+        gw27.export_bundle(&j27, &sc27).unwrap();
+        gw27.append_checkpoint().unwrap();
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&j27).unwrap();
+            f.write_all(&[0xff, 0xfe, b'\n']).unwrap();
+        }
+        assert!(gw27.preflight_exports_or_halt(&j27, &sc27).is_err());
+        assert!(gw27.store().is_export_halted().unwrap());
+
+        // Clear export halt by repairing j27, then verify independent checkpoint_debt (P1-5a).
+        std::fs::write(&j27, "").unwrap();
+        gw27.export_bundle(&j27, &sc27).unwrap();
+        assert!(!gw27.store().is_export_halted().unwrap());
+        gw27.persist_checkpoint_halt().unwrap();
+        assert!(gw27.store().is_checkpoint_required().unwrap());
+        assert!(!gw27.store().is_export_halted().unwrap());
+        // export_bundle alone MUST NOT clear checkpoint_debt!
+        gw27.export_bundle(&j27, &sc27).unwrap();
+        assert!(gw27.store().is_checkpoint_required().unwrap());
+        // Successful append_checkpoint clears checkpoint_debt atomically!
+        gw27.append_checkpoint().unwrap();
+        assert!(!gw27.store().is_checkpoint_required().unwrap());
+    }
 }

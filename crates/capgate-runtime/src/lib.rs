@@ -547,16 +547,42 @@ impl Gateway {
         self.store.set_export_halted(true, jp, sp)
     }
 
-    /// Persist a fail-closed admission halt when a required final checkpoint fails (P1-5),
-    /// preserving any existing export pins until the checkpoint succeeds and exports reconcile.
+    /// Persist independent checkpoint debt when a required final checkpoint fails (P1-5a/5b).
+    /// Separate from `export_halted` so `export_bundle` alone can NEVER clear it; cleared ONLY
+    /// inside a successful `append_checkpoint` transaction.
     pub fn persist_checkpoint_halt(&mut self) -> Result<(), RuntimeError> {
-        self.halt_with_error(None, None)
+        self.store.set_checkpoint_required(true)
+    }
+
+    /// Finalize a required clean-exit checkpoint (shared across submit, submit-revoke, mcp-proxy,
+    /// and shutdown); on failure persists independent `checkpoint_debt` and surfaces BOTH errors.
+    pub fn finalize_checkpoint_or_halt(&mut self) -> Result<(), RuntimeError> {
+        let pending = self.store.non_checkpoint_since_last()?;
+        if pending == 0 {
+            return Ok(());
+        }
+        match self.append_checkpoint() {
+            Ok(_) => Ok(()),
+            Err(cp_err) => {
+                if let Err(debt_err) = self.store.set_checkpoint_required(true) {
+                    return Err(RuntimeError::State(format!(
+                        "checkpoint failed ({cp_err}); persisting checkpoint debt also failed ({debt_err})"
+                    )));
+                }
+                Err(cp_err)
+            }
+        }
     }
 
     fn ensure_admitting(&self) -> Result<(), RuntimeError> {
         self.ensure_workspace_unmoved_and_outside(&[self.store.db_path()])?;
         if self.export_failed || self.store.is_export_halted()? {
             return Err(RuntimeError::AuditHalted);
+        }
+        if self.store.is_checkpoint_required()? {
+            return Err(RuntimeError::Conflict(
+                "pending required checkpoint must succeed before admitting new work",
+            ));
         }
         if self.store.has_incomplete_attempts()? {
             return Err(RuntimeError::Conflict(
@@ -573,13 +599,11 @@ impl Gateway {
     }
 
     /// Clean shutdown helper: refuse clean exit if a timed-out worker is still active, otherwise
-    /// append a final checkpoint if any non-checkpoint records exist since the last checkpoint.
+    /// append a final checkpoint if any non-checkpoint records exist since the last checkpoint,
+    /// persisting `checkpoint_debt` if the checkpoint fails (P1-5b).
     pub fn shutdown(mut self) -> Result<(), RuntimeError> {
         self.check_worker_idle()?;
-        if self.store.non_checkpoint_since_last()? > 0 {
-            self.append_checkpoint()?;
-        }
-        Ok(())
+        self.finalize_checkpoint_or_halt()
     }
 
     /// Transaction 1 + 2 + Execution + Transaction 3 for a signed `ActionSubmission`.
@@ -1164,6 +1188,18 @@ impl Gateway {
         let verified = verify_revoke_submission(&sub, &epoch, now)?;
         let rev_comp_owners = load_global_component_owners(&tx)?;
         ensure_delegated_components_valid(&rev_comp_owners, sub.target_chain().hops())?;
+        // Check historical trust-role exclusion on ALL target hops before commit (P1-H2);
+        // keep time and revocation-cutoff checks scoped to the issuer prefix only.
+        for hop in sub.target_chain().hops() {
+            let hkid = capgate_crypto::key_id(&hop.body().child);
+            if trusted_kids.contains(&hkid) {
+                return Err(RuntimeError::Crypto(
+                    capgate_crypto::CryptoError::InvalidDelegation(
+                        "revocation target-chain key collides with historically trusted root or receipt key",
+                    ),
+                ));
+            }
+        }
         ensure_not_retroactively_revoked(&revs, verified.root_kid(), now)?;
         if !verified.signed_by_root() {
             ensure_delegated_kids_valid(&revs, &trusted_kids, &[sub.order().issuer_kid], now)?;
@@ -1477,6 +1513,13 @@ impl Gateway {
         tx.execute(
             "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
             params![now as i64],
+        )
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+        // Clear independent checkpoint debt atomically inside the successful checkpoint tx (P1-5a).
+        tx.execute(
+            "INSERT INTO checkpoint_debt (id, required) VALUES (1, 0) \
+             ON CONFLICT(id) DO UPDATE SET required = 0",
+            [],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
         tx.commit()

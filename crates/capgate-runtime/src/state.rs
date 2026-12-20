@@ -240,6 +240,10 @@ impl StateStore {
         verify_db_file_unchanged(&canon_db, db_identity)?;
         verify_db_and_companions_private(&canon_db, &lock_path)?;
         configure_and_verify_pragmas(&conn)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS checkpoint_debt (id INTEGER PRIMARY KEY CHECK (id = 1), required INTEGER NOT NULL DEFAULT 0);",
+        )
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
         let row: Option<(Vec<u8>, i64)> = conn
             .query_row(
                 "SELECT deployment, provisioned FROM meta WHERE id = 1",
@@ -413,18 +417,33 @@ impl StateStore {
                 return Ok(());
             }
             if line_buf.len() > MAX_JSONL_LINE_BYTES {
-                return Err(ExportPreflightError::InvalidTarget(RuntimeError::State(
-                    format!("export line {} exceeds cap", i + 1),
-                )));
+                // After a confirmed canonical prefix, an oversized line is a prefix conflict (P1-4c).
+                return Err(if i > 0 {
+                    ExportPreflightError::PrefixConflict(RuntimeError::State(format!(
+                        "export conflict at record {} (line exceeds cap)",
+                        i + 1
+                    )))
+                } else {
+                    ExportPreflightError::InvalidTarget(RuntimeError::State(format!(
+                        "export line {} exceeds cap",
+                        i + 1
+                    )))
+                });
             }
             let line_str = match core::str::from_utf8(&line_buf) {
                 Ok(s) => s,
                 Err(_) => {
-                    // Reject unrelated binary files (e.g. a keypair) without displacing the real
-                    // audit log recovery pin; treat only canonical-log-shaped content as conflict.
-                    return Err(ExportPreflightError::InvalidTarget(RuntimeError::State(
-                        "export contains non-UTF-8 (not a canonical JSONL audit log)".into(),
-                    )));
+                    // After a confirmed canonical prefix, corrupt bytes are a PrefixConflict;
+                    // at record 0, reject unrelated binary files without displacing pins (P1-4c).
+                    return Err(if i > 0 {
+                        ExportPreflightError::PrefixConflict(RuntimeError::State(
+                            "export contains corrupt non-UTF-8 bytes after valid prefix".into(),
+                        ))
+                    } else {
+                        ExportPreflightError::InvalidTarget(RuntimeError::State(
+                            "export contains non-UTF-8 (not a canonical JSONL audit log)".into(),
+                        ))
+                    });
                 }
             };
             let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
@@ -454,13 +473,30 @@ impl StateStore {
                 "existing file is not a canonical JSONL audit log".into(),
             )));
         }
-        let mut extra = [0u8; 1];
-        let more = reader.read(&mut extra).map_err(|e| {
-            ExportPreflightError::InvalidTarget(RuntimeError::State(format!("read export: {e}")))
-        })?;
-        if more != 0 {
-            return Err(ExportPreflightError::PrefixConflict(RuntimeError::State(
-                "export contains extra records beyond authoritative log".into(),
+        // Check trailing bytes after the authoritative log (including at genesis when i == 0).
+        // Only treat trailing bytes as PrefixConflict if we matched a valid prefix OR the content
+        // looks like a canonical JSONL audit log; otherwise reject as InvalidTarget (P1-4c).
+        let mut head = [0u8; 11];
+        let mut got = 0usize;
+        while got < head.len() {
+            let n = reader.read(&mut head[got..]).map_err(|e| {
+                ExportPreflightError::InvalidTarget(RuntimeError::State(format!(
+                    "read export: {e}"
+                )))
+            })?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        if got > 0 {
+            if i > 0 || head[..got].starts_with(b"{\"record\":\"") {
+                return Err(ExportPreflightError::PrefixConflict(RuntimeError::State(
+                    "export contains extra records beyond authoritative log".into(),
+                )));
+            }
+            return Err(ExportPreflightError::InvalidTarget(RuntimeError::State(
+                "existing file is not a canonical JSONL audit log".into(),
             )));
         }
         Ok(())
@@ -603,6 +639,30 @@ impl StateStore {
             (None, None) => Ok(None),
             _ => Err(RuntimeError::State("corrupt workspace root binding".into())),
         }
+    }
+
+    pub fn is_checkpoint_required(&self) -> Result<bool, RuntimeError> {
+        let v: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT required FROM checkpoint_debt WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        Ok(v.unwrap_or(0) != 0)
+    }
+
+    pub fn set_checkpoint_required(&mut self, required: bool) -> Result<(), RuntimeError> {
+        self.conn
+            .execute(
+                "INSERT INTO checkpoint_debt (id, required) VALUES (1, ?1) \
+                 ON CONFLICT(id) DO UPDATE SET required = excluded.required",
+                params![i64::from(required)],
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        Ok(())
     }
 
     pub fn is_export_halted(&self) -> Result<bool, RuntimeError> {
@@ -2861,6 +2921,10 @@ pub(crate) fn path_to_bytes(path: &Path) -> Vec<u8> {
 }
 
 const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS checkpoint_debt (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    required INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     deployment BLOB NOT NULL,

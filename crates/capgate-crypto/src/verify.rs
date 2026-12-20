@@ -987,7 +987,7 @@ fn verify_log_inner(
 
     let mut prev_hash = [0u8; 64];
     let mut last_recorded_at = 0u64;
-    let mut last_epoch = 0u64;
+    let mut last_epoch: Option<u64> = None;
 
     let mut root_bindings: BTreeMap<(Vec<u8>, [u8; 32], ObjectId), Vec<u8>> = BTreeMap::new();
     let mut streams: BTreeMap<StreamKey, u64> = BTreeMap::new();
@@ -1059,21 +1059,20 @@ fn verify_log_inner(
                     "record {expected_index}: unknown policy_digest (missing trust history)"
                 ))
             })?;
-        if epoch.policy().epoch < last_epoch {
-            return Err(CryptoError::LogVerificationFailed(format!(
-                "record {expected_index}: policy epoch regressed"
-            )));
-        }
-        // Reject advancing policy epoch at the exact same recorded_at second (P1-3c): no valid
-        // half-open [valid_from, valid_until) interval schedule can ever verify it.
-        if last_epoch != 0
-            && epoch.policy().epoch > last_epoch
-            && common.recorded_at <= prev_recorded_at
-        {
-            return Err(CryptoError::LogVerificationFailed(format!(
-                "record {expected_index}: epoch advanced from {last_epoch} to {} at same recorded_at {prev_recorded_at}",
-                epoch.policy().epoch
-            )));
+        if let Some(prev_ep) = last_epoch {
+            if epoch.policy().epoch < prev_ep {
+                return Err(CryptoError::LogVerificationFailed(format!(
+                    "record {expected_index}: policy epoch regressed"
+                )));
+            }
+            // Reject advancing policy epoch at the exact same recorded_at second (P1-3c/3d):
+            // uses Option so epoch 0 is never confused with the no-previous-record sentinel.
+            if epoch.policy().epoch > prev_ep && common.recorded_at <= prev_recorded_at {
+                return Err(CryptoError::LogVerificationFailed(format!(
+                    "record {expected_index}: epoch advanced from {prev_ep} to {} at same recorded_at {prev_recorded_at}",
+                    epoch.policy().epoch
+                )));
+            }
         }
         if let Some(ref intervals) = options.effective_intervals {
             let active = intervals
@@ -1095,7 +1094,7 @@ fn verify_log_inner(
                 )));
             }
         }
-        last_epoch = epoch.policy().epoch;
+        last_epoch = Some(epoch.policy().epoch);
 
         let signer_entry = epoch.lookup_key(
             &common.signer_kid,

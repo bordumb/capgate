@@ -1221,20 +1221,8 @@ fn run(args: &[String]) -> Result<(), String> {
             validate_configured_exports(&mut gw, &p)?;
             let res = gw.submit_action(&sub_bytes).map_err(|e| e.to_string())?;
             // Finalize a clean one-shot exit checkpoint without skipping committed output or
-            // configured export if checkpoint insertion fails (§4.D.2–3).
-            let checkpoint_res = gw
-                .store()
-                .non_checkpoint_since_last()
-                .map_err(|e| e.to_string())
-                .and_then(|n| {
-                    if n > 0 {
-                        gw.append_checkpoint()
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    } else {
-                        Ok(())
-                    }
-                });
+            // configured export; persists independent checkpoint_debt on failure (P1-5a/5b).
+            let checkpoint_res = gw.finalize_checkpoint_or_halt().map_err(|e| e.to_string());
             // Report committed receipt/outcome fallibly BEFORE post-commit export so a broken pipe
             // never panics or skips durable export / halt persistence.
             let line = format!(
@@ -1250,9 +1238,6 @@ fn run(args: &[String]) -> Result<(), String> {
                 .and_then(|()| stdout.flush())
                 .map_err(|e| format!("stdout write failed: {e}"));
             let export_res = maybe_export(&mut gw, &p);
-            if checkpoint_res.is_err() {
-                let _ = gw.persist_checkpoint_halt();
-            }
             export_res?;
             checkpoint_res?;
             print_res?;
@@ -1314,19 +1299,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             validate_configured_exports(&mut gw, &p)?;
             let res = gw.submit_revoke(&rev_bytes).map_err(|e| e.to_string())?;
-            let checkpoint_res = gw
-                .store()
-                .non_checkpoint_since_last()
-                .map_err(|e| e.to_string())
-                .and_then(|n| {
-                    if n > 0 {
-                        gw.append_checkpoint()
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    } else {
-                        Ok(())
-                    }
-                });
+            let checkpoint_res = gw.finalize_checkpoint_or_halt().map_err(|e| e.to_string());
             let line = format!(
                 "decision={:?} reason={:?} replayed={} receipt_id={}",
                 res.decision.decision,
@@ -1339,9 +1312,6 @@ fn run(args: &[String]) -> Result<(), String> {
                 .and_then(|()| stdout.flush())
                 .map_err(|e| format!("stdout write failed: {e}"));
             let export_res = maybe_export(&mut gw, &p);
-            if checkpoint_res.is_err() {
-                let _ = gw.persist_checkpoint_halt();
-            }
             export_res?;
             checkpoint_res?;
             print_res?;
@@ -1670,15 +1640,9 @@ fn run(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            if gw
-                .store()
-                .non_checkpoint_since_last()
-                .map_err(|e| e.to_string())?
-                > 0
-            {
-                gw.append_checkpoint().map_err(|e| e.to_string())?;
-                maybe_export(&mut gw, &p)?;
-            }
+            gw.finalize_checkpoint_or_halt()
+                .map_err(|e| e.to_string())?;
+            maybe_export(&mut gw, &p)?;
             Ok(())
         }
         "verify-receipt" => {

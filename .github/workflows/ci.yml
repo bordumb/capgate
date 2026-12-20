@@ -22,6 +22,19 @@ jobs:
         with:
           node-version: 22
       - run: cargo fmt --all -- --check
+      - name: Check SDK and gateway dependencies
+        run: |
+          cargo build --locked -p capgate-sdk
+          deps=$(cargo tree --locked -p capgate-sdk --edges normal,build --prefix none)
+          if grep -Eq '^(capgate-runtime|capgate-cli|rusqlite|libsqlite3-sys) ' <<< "$deps"; then
+            echo "The SDK must stay independent of the gateway and SQLite."
+            exit 1
+          fi
+          deps=$(cargo tree --locked -p capgate-runtime --edges normal,build --prefix none)
+          if grep -Eq '^(capgate-sdk|capgate-cli) ' <<< "$deps"; then
+            echo "The gateway must stay independent of the SDK and CLI."
+            exit 1
+          fi
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo test --workspace --locked
         env:

@@ -36,9 +36,12 @@ The last line starts with `VERIFIED` and includes `pending=0`, `anchored=true` a
 | --- | --- |
 | [Protocol](crates/capgate-protocol) | Canonical codecs, resource scopes and the pure Rust evaluator |
 | [Crypto](crates/capgate-crypto) | Hybrid ML-DSA-65 + Ed25519 by default, ML-DSA-87 and Ed25519 compatibility profiles, signed log replay and [interop fixtures](docs/vectors/README.md) |
-| [Runtime](crates/capgate-runtime) | Typed MCP calls, SQLite WAL state, revocation, dispatch and checkpoints |
-| [CLI](crates/capgate-cli) and [SDK](crates/capgate-sdk) | Provisioning, delegation, signed submissions, daemon and offline verification |
+| [SDK](crates/capgate-sdk) | Caller keys, provisioning inputs, delegation, signed submissions and offline verification |
+| [Runtime](crates/capgate-runtime) | Gateway startup and recovery, MCP sessions, SQLite WAL state, dispatch, revocation, checkpoints and exports |
+| [CLI](crates/capgate-cli) | Command arguments, standard streams, result formatting and exit status |
 | [Node adapter](packages/mcp-proxy) | Launches `capgate mcp-proxy` over standard input and output |
+
+Rust callers can use `capgate-sdk` without the gateway or SQLite. The [Rust workflow test](crates/capgate-cli/tests/library_workflow.rs) shows how to provision a gateway, submit signed requests and verify an anchored export with independently pinned trust inputs. Check the receipt, checkpoint and export results separately. A failed export can follow a committed action.
 
 `capgate serve` holds the receipt key, state and workspace. Give the caller-side `mcp-proxy` only `--socket`, `--gateway-pub`, `--chain` and `--leaf-key`. For direct submissions use `submit --socket` with the leaf key or `submit-revoke --socket` with the issuer key. Keep all keys, state and audit files outside the workspace.
 

@@ -1,18 +1,23 @@
 //! Caller-side signing adapter and key-management helpers for `capgate` v1 (Spec 0001 §3–§4).
 
-use capgate_crypto::{CryptoError, KeyPair, digest_slot};
+mod evidence;
+mod provisioning;
+
+pub use evidence::*;
+pub use provisioning::*;
+
+use capgate_crypto::{CryptoError, KeyPair, digest_slot, random_object_id};
 use capgate_protocol::{
     ActionBody, DelegationChain, Deployment, DomainId, EncodedKey, HopBody, PolicyRecord,
     ProtocolError, ResourceScope, RevokeOrderBody, ToolCallRecord, Writer,
 };
-use capgate_runtime::{RuntimeError, random_object_id};
 use std::path::Path;
 
 #[derive(Debug)]
 pub enum SdkError {
     Protocol(ProtocolError),
     Crypto(CryptoError),
-    Runtime(RuntimeError),
+    Evidence(String),
     Io(std::io::Error),
     InvalidInput(&'static str),
 }
@@ -27,11 +32,6 @@ impl From<CryptoError> for SdkError {
         Self::Crypto(e)
     }
 }
-impl From<RuntimeError> for SdkError {
-    fn from(e: RuntimeError) -> Self {
-        Self::Runtime(e)
-    }
-}
 impl From<std::io::Error> for SdkError {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e)
@@ -43,7 +43,7 @@ impl core::fmt::Display for SdkError {
         match self {
             Self::Protocol(e) => write!(f, "{e}"),
             Self::Crypto(e) => write!(f, "{e}"),
-            Self::Runtime(e) => write!(f, "{e}"),
+            Self::Evidence(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::InvalidInput(m) => write!(f, "invalid input: {m}"),
         }
@@ -86,6 +86,17 @@ pub fn save_secret_key(path: &Path, kp: &KeyPair) -> Result<(), SdkError> {
     }
 }
 
+/// Generate and persist a keypair, returning only the public key ID.
+pub fn generate_keypair(
+    suite: capgate_protocol::SuiteId,
+    secret_path: &Path,
+    public_path: &Path,
+) -> Result<[u8; 32], SdkError> {
+    let pair = KeyPair::generate(suite)?;
+    save_keypair_exclusive(secret_path, public_path, &pair)?;
+    Ok(pair.kid())
+}
+
 /// Atomically reserve BOTH key output paths with exclusive creation before writing either file.
 /// Cleans up only the file(s) created by this call on failure.
 pub fn save_keypair_exclusive(
@@ -93,6 +104,9 @@ pub fn save_keypair_exclusive(
     pub_path: &Path,
     kp: &KeyPair,
 ) -> Result<(), SdkError> {
+    if secret_path == pub_path {
+        return Err(SdkError::InvalidInput("key outputs must be distinct paths"));
+    }
     let secret_bytes = kp.to_secret_bytes();
     let pub_bytes = kp.public_key().to_bytes();
     #[cfg(unix)]
@@ -222,7 +236,7 @@ pub fn save_public_key(path: &Path, key: &EncodedKey) -> Result<(), SdkError> {
 }
 
 pub fn load_public_key(path: &Path) -> Result<EncodedKey, SdkError> {
-    let bytes = std::fs::read(path)?;
+    let bytes = read_input(path)?;
     let mut r = capgate_protocol::Reader::new(&bytes);
     let key = EncodedKey::decode(&mut r)?;
     r.finish()?;
@@ -346,6 +360,18 @@ pub fn sign_action_submission(
     call: ToolCallRecord,
 ) -> Result<Vec<u8>, SdkError> {
     let chain = DelegationChain::decode_exact(chain_bytes)?;
+    sign_typed_action(&chain, leaf, policy, seq, issued_at, call)
+}
+
+/// Sign for a long-lived caller session using its already parsed delegation.
+pub fn sign_typed_action(
+    chain: &DelegationChain,
+    leaf: &KeyPair,
+    policy: &PolicyRecord,
+    seq: u64,
+    issued_at: u64,
+    call: ToolCallRecord,
+) -> Result<Vec<u8>, SdkError> {
     let last = chain
         .hops()
         .last()
@@ -380,7 +406,7 @@ pub fn sign_action_submission(
     let action_bytes = action.to_bytes();
     let sig = leaf.sign_domain(DomainId::ActionPoP, &action_bytes)?;
     let mut w = Writer::new();
-    w.write_blob(chain_bytes);
+    w.write_blob(chain.raw());
     w.write_blob(&action_bytes);
     w.write_bytes(&sig);
     Ok(w.into_bytes())

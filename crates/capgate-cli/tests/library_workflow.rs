@@ -1,0 +1,448 @@
+//! An external Rust consumer of the public APIs. Only the parity test starts a CLI.
+use capgate_crypto::{KeyPair, ValidatedEpoch, random_object_id};
+use capgate_protocol::{
+    CallOperation, CanonicalName, DecisionKind, Deployment, EnforcementMode, ExecOutcome,
+    MatchMode, ObjectId, ProfileId, ReasonCode, RequestKind, ResourceScope, SCHEMA_VERSION,
+    SuiteId, ToolCallRecord, Writer, to_hex,
+};
+use capgate_runtime::{
+    Artifact, ExportPaths, GatewayConfig, McpSession, ProvisionFiles, StateStore, write_artifact,
+};
+use capgate_sdk::{
+    GrantParams, Provisioning, ReceiptBundle, VerificationRequirements, attenuate_grant,
+    load_secret_key, mint_root_grant, save_keypair_exclusive, sign_action_submission,
+    sign_revoke_submission, sign_typed_action,
+};
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct Fixture {
+    dir: PathBuf,
+    workspace: PathBuf,
+    state: PathBuf,
+    gateway: PathBuf,
+    epoch: ValidatedEpoch,
+    issuer: KeyPair,
+    leaf: KeyPair,
+    chain: Vec<u8>,
+    now: u64,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "capgate-api-{}",
+            to_hex(random_object_id().unwrap().as_bytes())
+        ));
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/data"), "hello").unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let deployment = Deployment {
+            audience: CanonicalName::parse("consumer").unwrap(),
+            workspace: ObjectId::from_bytes([0x41; 16]).unwrap(),
+        };
+        let key = || KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+        let (root, gw, issuer, leaf) = (key(), key(), key(), key());
+        for (name, k) in [("root", &root), ("gateway", &gw), ("leaf", &leaf)] {
+            save_keypair_exclusive(&dir.join(name), &dir.join(format!("{name}.pub")), k).unwrap();
+        }
+        let epoch = Provisioning {
+            deployment: deployment.clone(),
+            profile: ProfileId::Ed25519Compat,
+            mode: EnforcementMode::Cooperative,
+            epoch: 1,
+            ttl_limit: 86400,
+            skew: 30,
+            root: root.public_key(),
+            gateway: gw.public_key(),
+            valid_from: now - 600,
+            valid_until: now + 86400,
+        }
+        .build()
+        .unwrap();
+        let state = dir.join("state.db");
+        let gateway = dir.join("gateway");
+        ProvisionFiles {
+            policy: Some(&dir.join("policy")),
+            trust: Some(&dir.join("trust")),
+            ..Default::default()
+        }
+        .provision(&state, &workspace, &epoch, now - 600, now + 86400)
+        .unwrap();
+        // Pin the original provisioning inputs independently of the gateway's export.
+        let mut history = Writer::new();
+        history.write_blob(epoch.policy_bytes());
+        history.write_blob(epoch.trust_bytes());
+        fs::write(dir.join("history"), history.into_bytes()).unwrap();
+        fs::write(
+            dir.join("windows"),
+            format!(
+                "1 {} {} {}\n",
+                to_hex(epoch.policy_digest().as_bytes()),
+                now - 600,
+                now + 86400
+            ),
+        )
+        .unwrap();
+        let grant = GrantParams {
+            scope: ResourceScope::parse_fs_cli(MatchMode::PrefixSubtree, "src").unwrap(),
+            mask: 1,
+            can_delegate: true,
+            not_before: now - 60,
+            exp: now + 600,
+        };
+        let parent =
+            mint_root_grant(&root, &issuer.public_key(), deployment, grant.clone()).unwrap();
+        let chain = attenuate_grant(
+            &issuer,
+            &parent,
+            &leaf.public_key(),
+            GrantParams {
+                scope: ResourceScope::parse_fs_cli(MatchMode::Exact, "src/data").unwrap(),
+                can_delegate: false,
+                ..grant
+            },
+        )
+        .unwrap();
+        write_artifact(&dir.join("chain"), Artifact::Grant(&chain), &[]).unwrap();
+        Self {
+            dir,
+            workspace,
+            state,
+            gateway,
+            epoch,
+            issuer,
+            leaf,
+            chain,
+            now,
+        }
+    }
+
+    fn config(&self) -> GatewayConfig<'_> {
+        GatewayConfig {
+            state: &self.state,
+            workspace: &self.workspace,
+            gateway_key: &self.gateway,
+            deployment: self.epoch.policy().deployment.clone(),
+            exports: None,
+        }
+    }
+
+    fn action(&self, seq: u64, path: &str) -> Vec<u8> {
+        let call = ToolCallRecord {
+            schema: SCHEMA_VERSION,
+            operation: CallOperation::ReadFile,
+            resource: ResourceScope::parse_fs_cli(MatchMode::Exact, path).unwrap(),
+            content: Vec::new(),
+        };
+        sign_action_submission(
+            &self.chain,
+            &self.leaf,
+            self.epoch.policy(),
+            seq,
+            self.now,
+            call,
+        )
+        .unwrap()
+    }
+
+    fn revoke(&self) -> Vec<u8> {
+        sign_revoke_submission(&self.chain, 1, &self.issuer, self.epoch.policy(), self.now).unwrap()
+    }
+}
+
+#[test]
+fn public_workflow_and_independent_replay() {
+    let f = Fixture::new();
+    let mut config = f.config();
+    let jsonl = f.dir.join("audit");
+    let sidecar = f.dir.join("sidecar");
+    let anchor = f.dir.join("anchor");
+    config.exports = Some(ExportPaths {
+        jsonl: &jsonl,
+        sidecar: &sidecar,
+    });
+    let submit = |kind, bytes: Vec<u8>| {
+        let input = f.dir.join("request");
+        write_artifact(&input, Artifact::Submission(&bytes), &[]).unwrap();
+        let report = config
+            .submit_file(kind, &input, load_secret_key, |_| {})
+            .unwrap();
+        report.checkpoint.unwrap();
+        assert!(report.export.unwrap().is_some());
+        report.receipt
+    };
+    let allowed = submit(RequestKind::Action, f.action(1, "src/data"));
+    assert_eq!(allowed.decision.decision, DecisionKind::Allow);
+    assert_eq!(allowed.outcome, Some(ExecOutcome::Succeeded));
+    assert_eq!(allowed.output.unwrap(), b"hello");
+    let denied = submit(RequestKind::Action, f.action(2, "src/other"));
+    assert_eq!(denied.decision.reason, ReasonCode::ResourceDenied);
+    assert_eq!(denied.outcome, None);
+    assert_eq!(
+        submit(RequestKind::Revoke, f.revoke()).decision.decision,
+        DecisionKind::RevokedAck
+    );
+    assert_eq!(
+        submit(RequestKind::Action, f.action(2, "src/data"))
+            .decision
+            .reason,
+        ReasonCode::Revoked
+    );
+
+    let cp = config.checkpoint(Some(&anchor), load_secret_key).unwrap();
+    assert_eq!(
+        fs::read_to_string(&anchor).unwrap(),
+        format!("{} {}\n", cp.index, to_hex(&cp.hash))
+    );
+    let history = f.dir.join("history");
+    let windows = f.dir.join("windows");
+    let mut bundle = ReceiptBundle {
+        jsonl: &jsonl,
+        sidecar: &sidecar,
+        trusted_history: &history,
+        effective_intervals: &windows,
+        anchor: Some(&anchor),
+    };
+    let requirements = VerificationRequirements {
+        require_anchor: true,
+        require_final_anchor: true,
+        ..Default::default()
+    };
+    let report = bundle.verify(&config.deployment, requirements).unwrap();
+    assert!(report.anchored);
+    assert_eq!(report.head_hash, cp.hash);
+    assert_eq!(
+        (
+            report.allowed_count,
+            report.denied_count,
+            report.revoked_count,
+            report.succeeded_count
+        ),
+        (1, 2, 1, 1)
+    );
+    bundle.anchor = None;
+    assert!(bundle.verify(&config.deployment, requirements).is_err());
+    bundle.anchor = Some(&anchor);
+    let absent = f.dir.join("absent");
+    bundle.trusted_history = &absent;
+    assert!(bundle.verify(&config.deployment, requirements).is_err());
+    bundle.trusted_history = &history;
+    bundle.effective_intervals = &absent;
+    assert!(bundle.verify(&config.deployment, requirements).is_err());
+    bundle.effective_intervals = &windows;
+    // A valid sidecar from a different deployment authority is not an independent pin.
+    let other = Fixture::new();
+    let other_history = other.dir.join("history");
+    bundle.trusted_history = &other_history;
+    let err = bundle.verify(&config.deployment, requirements).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("differs from independently trusted history")
+    );
+    bundle.trusted_history = &history;
+    let audit = fs::read(&jsonl).unwrap();
+    fs::write(&jsonl, &audit[..audit.len() - 1]).unwrap();
+    assert!(bundle.verify(&config.deployment, requirements).is_err());
+    fs::write(&jsonl, audit).unwrap();
+    fs::write(&sidecar, [1, 0, 0]).unwrap();
+    assert!(bundle.verify(&config.deployment, requirements).is_err());
+}
+
+#[test]
+fn failed_export_retains_the_committed_action_and_outcome() {
+    let f = Fixture::new();
+    let mut config = f.config();
+    let jsonl = f.dir.join("audit");
+    let sidecar = f.dir.join("sidecar");
+    config.exports = Some(ExportPaths {
+        jsonl: &jsonl,
+        sidecar: &sidecar,
+    });
+    let input = f.dir.join("signed");
+    let bytes = f.action(1, "src/data");
+    write_artifact(&input, Artifact::Submission(&bytes), &[]).unwrap();
+    let mut observed = None;
+    let report = config
+        .submit_file(RequestKind::Action, &input, load_secret_key, |receipt| {
+            observed = Some(receipt.auth_receipt_id);
+            // Invalidate a destination after preflight and commit, before publication.
+            fs::create_dir(&sidecar).unwrap();
+        })
+        .unwrap();
+    assert_eq!(observed, Some(report.receipt.auth_receipt_id));
+    assert_eq!(report.receipt.decision.decision, DecisionKind::Allow);
+    assert_eq!(report.receipt.outcome, Some(ExecOutcome::Succeeded));
+    report.checkpoint.unwrap();
+    assert!(report.export.is_err());
+}
+
+#[test]
+fn invalid_exports_cannot_trigger_recovery() {
+    let f = Fixture::new();
+    let mut config = f.config();
+    let bytes = f.action(1, "src/data");
+    {
+        let mut gw = config.open(load_secret_key).unwrap();
+        assert_eq!(
+            gw.authorize_action_tx(&bytes).unwrap().1.decision,
+            DecisionKind::Allow
+        );
+        // Simulate interruption between authorization and claiming the attempt.
+    }
+    let bad = f.dir.join("invalid");
+    write_artifact(&bad, Artifact::Submission(b"unrelated data"), &[]).unwrap();
+    let jsonl = f.dir.join("audit");
+    config.exports = Some(ExportPaths {
+        jsonl: &jsonl,
+        sidecar: &bad,
+    });
+    assert!(config.open(load_secret_key).is_err());
+    {
+        let store = StateStore::open_existing(&f.state, &config.deployment).unwrap();
+        assert!(store.has_incomplete_attempts().unwrap());
+        assert_eq!(store.load_log_records().unwrap().len(), 1);
+    }
+    assert_eq!(fs::read(&bad).unwrap(), b"unrelated data");
+    config.exports = None;
+    let mut gw = config.open(load_secret_key).unwrap();
+    assert!(!gw.store().has_incomplete_attempts().unwrap());
+    assert_eq!(gw.store().load_log_records().unwrap().len(), 2);
+    gw.finalize_checkpoint_or_halt().unwrap();
+    assert!(gw.submit_action(&bytes).unwrap().replayed);
+}
+
+#[test]
+fn mcp_session_uses_caller_signing_and_resumes_the_stream() {
+    let f = Fixture::new();
+    let input = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"src/data"}}}"#,
+        "\n",
+    );
+    for _ in 0..2 {
+        let session = McpSession::local(
+            &f.config(),
+            &f.dir.join("chain"),
+            &f.dir.join("leaf"),
+            None,
+            load_secret_key,
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        session
+            .run(input.as_bytes(), &mut output, sign_typed_action)
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("-32002"));
+        assert!(lines[2].contains("hello"), "{output}");
+    }
+}
+
+#[test]
+fn same_signed_requests_match_cli_on_equivalent_state() {
+    use std::process::Command;
+    let f = Fixture::new();
+    let run = |command: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_capgate"))
+            .current_dir(&f.dir)
+            .args([
+                command,
+                "--audience",
+                "consumer",
+                "--workspace",
+                &"41".repeat(16),
+                "--state",
+                "cli.db",
+                "--workspace-dir",
+                "workspace",
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let provision = run(
+        "provision",
+        &[
+            "--profile",
+            "ed25519",
+            "--mode",
+            "cooperative",
+            "--epoch",
+            "1",
+            "--root-pub",
+            "root.pub",
+            "--gateway-pub",
+            "gateway.pub",
+            "--valid-from",
+            &(f.now - 600).to_string(),
+            "--valid-until",
+            &(f.now + 86400).to_string(),
+            "--out-policy",
+            "cli.policy",
+            "--out-trust",
+            "cli.trust",
+        ],
+    );
+    assert!(provision.status.success(), "{:?}", provision.stderr);
+    for name in ["policy", "trust"] {
+        assert_eq!(
+            fs::read(f.dir.join(name)).unwrap(),
+            fs::read(f.dir.join(format!("cli.{name}"))).unwrap()
+        );
+    }
+    let config = f.config();
+    let input = f.dir.join("signed");
+    for (kind, bytes) in [
+        (RequestKind::Action, f.action(1, "src/data")),
+        (RequestKind::Action, f.action(2, "src/other")),
+        (RequestKind::Revoke, f.revoke()),
+        (RequestKind::Action, f.action(2, "src/data")),
+    ] {
+        write_artifact(&input, Artifact::Submission(&bytes), &[]).unwrap();
+        let report = config
+            .submit_file(kind, &input, load_secret_key, |_| {})
+            .unwrap();
+        report.checkpoint.unwrap();
+        report.export.unwrap();
+        let receipt = report.receipt;
+        let (cmd, flag) = match kind {
+            RequestKind::Action => ("submit", "--submission"),
+            RequestKind::Revoke => ("submit-revoke", "--revocation"),
+        };
+        let cli = run(cmd, &["--gateway-key", "gateway", flag, "signed"]);
+        assert_eq!(
+            cli.status.success(),
+            receipt.decision.decision != DecisionKind::Deny
+        );
+        let stdout = String::from_utf8(cli.stdout).unwrap();
+        let (line, id) = stdout.trim_end().split_once(" receipt_id=").unwrap();
+        let mut expected = format!(
+            "decision={:?} reason={:?} replayed={}",
+            receipt.decision.decision, receipt.decision.reason, receipt.replayed
+        );
+        if kind == RequestKind::Action {
+            expected.push_str(&format!(" outcome={:?}", receipt.outcome));
+        }
+        assert_eq!(line, expected);
+        assert_eq!(capgate_protocol::parse_lower_hex(id).unwrap().len(), 16);
+    }
+}

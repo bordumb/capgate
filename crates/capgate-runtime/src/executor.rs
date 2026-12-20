@@ -52,9 +52,9 @@ impl AuthorizedInvocation {
         executor.run_call(&self.call)
     }
 
-    /// Consume the invocation and run it with a wall-clock deadline.
-    /// Returns `Ok(Err(RuntimeError::Executor("execution timed out")))` on timeout so callers
-    /// can conservatively record `ExecOutcome::Unknown` (since background I/O may still finish).
+    /// Consume the invocation and run it on a named worker thread with a wall-clock deadline.
+    /// On timeout, returns the live `JoinHandle` so callers retain and bound unresolved workers.
+    /// Handles spawn failure without panicking.
     pub fn execute_with_timeout(
         self,
         executor: &WorkspaceExecutor,
@@ -65,13 +65,27 @@ impl AuthorizedInvocation {
             .map_err(ExecutionTimeoutError::Failed)?;
         let call = self.call;
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(exec_clone.run_call(&call));
-        });
+        let handle = std::thread::Builder::new()
+            .name("capgate-exec".into())
+            .spawn(move || {
+                let res = exec_clone.run_call(&call);
+                let _ = tx.send(res);
+            })
+            .map_err(|e| {
+                ExecutionTimeoutError::Failed(RuntimeError::Executor(format!(
+                    "spawn executor worker: {e}"
+                )))
+            })?;
         match rx.recv_timeout(timeout) {
-            Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(e)) => Err(ExecutionTimeoutError::Failed(e)),
-            Err(_) => Err(ExecutionTimeoutError::TimedOut),
+            Ok(Ok(bytes)) => {
+                let _ = handle.join();
+                Ok(bytes)
+            }
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                Err(ExecutionTimeoutError::Failed(e))
+            }
+            Err(_) => Err(ExecutionTimeoutError::TimedOut(handle)),
         }
     }
 }
@@ -80,7 +94,7 @@ impl AuthorizedInvocation {
 #[derive(Debug)]
 pub enum ExecutionTimeoutError {
     Failed(RuntimeError),
-    TimedOut,
+    TimedOut(std::thread::JoinHandle<()>),
 }
 
 /// Pinned workspace root executor.

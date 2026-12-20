@@ -848,4 +848,96 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         c.execute("DELETE FROM root_bindings", []).unwrap();
     }
     assert!(StateStore::open_existing(&p_rb, &deployment).is_err());
+
+    // 7h. Stale epochs.policy_digest fails open_existing immediately.
+    let p_pd = copy_db("pd");
+    {
+        let c = rusqlite::Connection::open(&p_pd).unwrap();
+        c.execute(
+            "UPDATE epochs SET policy_digest = ?1 WHERE epoch = 1",
+            rusqlite::params![vec![0x55u8; 64]],
+        )
+        .unwrap();
+    }
+    assert!(StateStore::open_existing(&p_pd, &deployment).is_err());
+
+    // 8. Codex 7ad96a4 regressions:
+    // 8a. Empty log with nonzero clock_hwm (lost checkpoint-only log) fails open_existing.
+    let empty_hwm_db = dir.join("empty_hwm.db");
+    drop(StateStore::provision_with_root(&empty_hwm_db, &epoch1, &ws).unwrap());
+    {
+        let c = rusqlite::Connection::open(&empty_hwm_db).unwrap();
+        c.execute("UPDATE meta SET clock_hwm = 100 WHERE id = 1", [])
+            .unwrap();
+    }
+    assert!(StateStore::open_existing(&empty_hwm_db, &deployment).is_err());
+
+    // 8b. Empty log with mismatched epochs deployment fails open_existing.
+    let empty_dep_db = dir.join("empty_dep.db");
+    drop(StateStore::provision_with_root(&empty_dep_db, &epoch1, &ws).unwrap());
+    let wrong_dep = Deployment {
+        audience: CanonicalName::parse("other-aud").unwrap(),
+        workspace: ObjectId::from_bytes([0x99; 16]).unwrap(),
+    };
+    {
+        let c = rusqlite::Connection::open(&empty_dep_db).unwrap();
+        c.execute(
+            "UPDATE meta SET deployment = ?1 WHERE id = 1",
+            rusqlite::params![wrong_dep.to_bytes()],
+        )
+        .unwrap();
+    }
+    assert!(StateStore::open_existing(&empty_dep_db, &wrong_dep).is_err());
+
+    // 8c. export_bundle targeting DB or WAL path fails closed without touching DB!
+    let guard_db = dir.join("guard.db");
+    let guard_store = StateStore::provision_with_root(&guard_db, &epoch1, &ws).unwrap();
+    let guard_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+    let mut guard_gw = Gateway::new(
+        guard_store,
+        EvaluatorBackend::ReferenceRust,
+        KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+        guard_exec,
+        AnchoredClock::from_system_checked(0).unwrap(),
+    )
+    .unwrap();
+    let ok_j = dir.join("guard.jsonl");
+    let wal_path = dir.join("guard.db-wal");
+    assert!(guard_gw.export_bundle(&ok_j, &guard_db).is_err());
+    assert!(guard_gw.export_bundle(&ok_j, &wal_path).is_err());
+    assert!(guard_gw.sync_jsonl_export(&guard_db).is_err());
+
+    // 8d. First halt pin cannot be replaced by a failing sync_jsonl_export(&B).
+    let conflict_a = dir.join("conflict_a.jsonl");
+    let conflict_b = dir.join("conflict_b.jsonl");
+    let ok_sc = dir.join("guard.sidecar");
+    std::fs::write(&conflict_a, "{\"record\":\"aaaa\"}\n").unwrap();
+    std::fs::write(&conflict_b, "{\"record\":\"bbbb\"}\n").unwrap();
+    assert!(guard_gw.export_bundle(&conflict_a, &ok_sc).is_err());
+    assert!(guard_gw.store().is_export_halted().unwrap());
+    assert!(guard_gw.sync_jsonl_export(&conflict_b).is_err());
+    // Original pin A is preserved! Repairing B cannot clear the halt.
+    let _ = std::fs::remove_file(&conflict_b);
+    assert!(guard_gw.export_bundle(&conflict_b, &ok_sc).is_err());
+    assert!(guard_gw.store().is_export_halted().unwrap());
+    drop(guard_gw);
+
+    // 8e. Missing parent dir on export_bundle still persists halt flag.
+    let miss_db = dir.join("miss.db");
+    let miss_store = StateStore::provision_with_root(&miss_db, &epoch1, &ws).unwrap();
+    let miss_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+    let mut miss_gw = Gateway::new(
+        miss_store,
+        EvaluatorBackend::ReferenceRust,
+        KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+        miss_exec,
+        AnchoredClock::from_system_checked(0).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        miss_gw
+            .export_bundle(&dir.join("no_such_dir/a.jsonl"), &dir.join("sc.bin"))
+            .is_err()
+    );
+    assert!(miss_gw.store().is_export_halted().unwrap());
 }

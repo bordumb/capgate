@@ -106,6 +106,7 @@ pub struct Gateway {
     executor: WorkspaceExecutor,
     clock: AnchoredClock,
     export_failed: bool,
+    inflight_worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Gateway {
@@ -142,6 +143,7 @@ impl Gateway {
             executor,
             clock,
             export_failed: halted,
+            inflight_worker: None,
         })
     }
 
@@ -149,7 +151,21 @@ impl Gateway {
         &self.store
     }
 
+    fn check_worker_idle(&mut self) -> Result<(), RuntimeError> {
+        if let Some(handle) = self.inflight_worker.take() {
+            if !handle.is_finished() {
+                self.inflight_worker = Some(handle);
+                return Err(RuntimeError::Conflict(
+                    "previous timed-out execution worker is still running; refusing overlapping effect",
+                ));
+            }
+            let _ = handle.join();
+        }
+        Ok(())
+    }
+
     pub fn sync_jsonl_export(&mut self, export_path: &Path) -> Result<u64, RuntimeError> {
+        self.store.ensure_not_store_path(export_path)?;
         let canon = match canonical_export_path(export_path) {
             Ok(p) => p,
             Err(e) => {
@@ -157,7 +173,18 @@ impl Gateway {
                 return Err(e);
             }
         };
+        self.store.ensure_not_store_path(&canon)?;
         let canon_str = canon.to_string_lossy().into_owned();
+        if self.export_failed || self.store.is_export_halted()? {
+            let (pin_j, _) = self.store.pinned_export_paths()?;
+            if let Some(ref pj) = pin_j
+                && pj != &canon_str
+            {
+                return Err(RuntimeError::State(
+                    "halted export recovery must reconcile the original pinned JSONL path".into(),
+                ));
+            }
+        }
         match self.store.sync_jsonl_export(&canon) {
             Ok(count) => Ok(count),
             Err(e) => {
@@ -174,8 +201,9 @@ impl Gateway {
     ) -> Result<(), RuntimeError> {
         self.export_failed = true;
         let (existing_j, existing_s) = self.store.pinned_export_paths()?;
-        let jp = jsonl_pin.or(existing_j.as_deref());
-        let sp = sidecar_pin.or(existing_s.as_deref());
+        // Never replace an existing pin with a different path until the first conflict is reconciled.
+        let jp = existing_j.as_deref().or(jsonl_pin);
+        let sp = existing_s.as_deref().or(sidecar_pin);
         self.store.set_export_halted(true, jp, sp)
     }
 
@@ -192,13 +220,15 @@ impl Gateway {
     }
 
     fn ensure_admitting_and_catchup(&mut self) -> Result<(), RuntimeError> {
+        self.check_worker_idle()?;
         self.ensure_admitting()?;
         self.maybe_auto_checkpoint()
     }
 
-    /// Clean shutdown helper: append a final checkpoint if any non-checkpoint records exist
-    /// since the last checkpoint.
+    /// Clean shutdown helper: refuse clean exit if a timed-out worker is still active, otherwise
+    /// append a final checkpoint if any non-checkpoint records exist since the last checkpoint.
     pub fn shutdown(mut self) -> Result<(), RuntimeError> {
+        self.check_worker_idle()?;
         if self.store.non_checkpoint_since_last()? > 0 {
             self.append_checkpoint()?;
         }
@@ -242,7 +272,8 @@ impl Gateway {
                 self.record_exec_outcome_tx(auth_receipt_id, ExecOutcome::Failed, None)?;
                 (ExecOutcome::Failed, None)
             }
-            Err(ExecutionTimeoutError::TimedOut) => {
+            Err(ExecutionTimeoutError::TimedOut(handle)) => {
+                self.inflight_worker = Some(handle);
                 self.record_exec_outcome_tx(auth_receipt_id, ExecOutcome::Unknown, None)?;
                 (ExecOutcome::Unknown, None)
             }
@@ -1062,8 +1093,24 @@ impl Gateway {
         sidecar_path: &Path,
     ) -> Result<u64, RuntimeError> {
         use std::io::Write;
-        let canon_jsonl = canonical_export_path(jsonl_path)?;
-        let canon_sidecar = canonical_export_path(sidecar_path)?;
+        self.store.ensure_not_store_path(jsonl_path)?;
+        self.store.ensure_not_store_path(sidecar_path)?;
+        let canon_jsonl = match canonical_export_path(jsonl_path) {
+            Ok(p) => p,
+            Err(e) => {
+                self.halt_with_error(None, None)?;
+                return Err(e);
+            }
+        };
+        let canon_sidecar = match canonical_export_path(sidecar_path) {
+            Ok(p) => p,
+            Err(e) => {
+                self.halt_with_error(None, None)?;
+                return Err(e);
+            }
+        };
+        self.store.ensure_not_store_path(&canon_jsonl)?;
+        self.store.ensure_not_store_path(&canon_sidecar)?;
         ensure_distinct_export_files(&canon_jsonl, &canon_sidecar)?;
         let cj_str = canon_jsonl.to_string_lossy().into_owned();
         let cs_str = canon_sidecar.to_string_lossy().into_owned();
@@ -1102,23 +1149,22 @@ impl Gateway {
         };
 
         let parent = canon_sidecar.parent().unwrap_or_else(|| Path::new("."));
-        let tmp_name = format!(
-            ".capgate-sidecar-{}-{}.tmp",
-            std::process::id(),
-            random_object_id()?.as_bytes()[0]
-        );
-        let tmp_path = parent.join(tmp_name);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let res = opts
-            .open(&tmp_path)
-            .and_then(|mut f| f.write_all(&sidecar).and_then(|_| f.sync_all()))
-            .and_then(|()| std::fs::rename(&tmp_path, &canon_sidecar));
+        let (tmp_path, mut tmp_file) = match create_unique_sidecar_temp(parent) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.halt_with_error(Some(&cj_str), Some(&cs_str))?;
+                return Err(e);
+            }
+        };
+        // Only unlink tmp_path now that create_new succeeded for THIS invocation.
+        let res = tmp_file
+            .write_all(&sidecar)
+            .and_then(|()| tmp_file.sync_all())
+            .and_then(|()| {
+                drop(tmp_file);
+                std::fs::rename(&tmp_path, &canon_sidecar)
+            })
+            .and_then(|()| sync_parent_dir(parent));
         if let Err(e) = res {
             let _ = std::fs::remove_file(&tmp_path);
             self.halt_with_error(Some(&cj_str), Some(&cs_str))?;
@@ -1134,6 +1180,50 @@ impl Gateway {
         if self.store.non_checkpoint_since_last()? >= AUTO_CHECKPOINT_INTERVAL {
             self.append_checkpoint()?;
         }
+        Ok(())
+    }
+}
+
+fn create_unique_sidecar_temp(
+    parent: &Path,
+) -> Result<(std::path::PathBuf, std::fs::File), RuntimeError> {
+    for _ in 0..16 {
+        let id_hex: String = random_object_id()?
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let tmp_path = parent.join(format!(
+            ".capgate-sidecar-{}-{id_hex}.tmp",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&tmp_path) {
+            Ok(f) => return Ok((tmp_path, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(RuntimeError::State(format!("create sidecar temp: {e}"))),
+        }
+    }
+    Err(RuntimeError::State(
+        "exhausted retries creating unique sidecar temp file".into(),
+    ))
+}
+
+fn sync_parent_dir(parent: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = std::fs::File::open(parent)?;
+        dir.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
         Ok(())
     }
 }

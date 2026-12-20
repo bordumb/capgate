@@ -82,6 +82,10 @@ pub struct AttemptRow {
 /// Durable SQLite WAL transactional state authority holding an inode-bound `flock` on the DB file.
 pub struct StateStore {
     conn: Connection,
+    db_path: PathBuf,
+    #[cfg(unix)]
+    db_identity: (u64, u64),
+    lock_path: PathBuf,
     _lock_file: std::fs::File,
 }
 
@@ -122,8 +126,11 @@ impl StateStore {
                 .open(path)
                 .map_err(|e| RuntimeError::State(format!("create db: {e}")))?;
         }
-        let lock_file = acquire_db_inode_lock(path)?;
-        let mut conn = Connection::open(path).map_err(|e| RuntimeError::State(e.to_string()))?;
+        let (lock_file, db_identity, lock_path) = acquire_db_inode_lock(path)?;
+        let canon_db = canonical_export_path(path)?;
+        let mut conn =
+            Connection::open(&canon_db).map_err(|e| RuntimeError::State(e.to_string()))?;
+        verify_db_file_unchanged(&canon_db, db_identity)?;
         configure_and_verify_pragmas(&conn)?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|e| RuntimeError::State(e.to_string()))?;
@@ -155,6 +162,10 @@ impl StateStore {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         Ok(Self {
             conn,
+            db_path: canon_db,
+            #[cfg(unix)]
+            db_identity,
+            lock_path,
             _lock_file: lock_file,
         })
     }
@@ -173,9 +184,10 @@ impl StateStore {
             ));
         }
         // Acquire exclusive flock on the database inode BEFORE opening SQLite so aliases fail immediately.
-        let lock_file = acquire_db_inode_lock(path)?;
-        let conn = Connection::open(path).map_err(|e| RuntimeError::State(e.to_string()))?;
-        verify_db_file_unchanged(path, &lock_file)?;
+        let (lock_file, db_identity, lock_path) = acquire_db_inode_lock(path)?;
+        let canon_db = canonical_export_path(path)?;
+        let conn = Connection::open(&canon_db).map_err(|e| RuntimeError::State(e.to_string()))?;
+        verify_db_file_unchanged(&canon_db, db_identity)?;
         configure_and_verify_pragmas(&conn)?;
         let row: Option<(Vec<u8>, i64)> = conn
             .query_row(
@@ -195,8 +207,50 @@ impl StateStore {
         verify_log_consistency(&conn, expected_deployment)?;
         Ok(Self {
             conn,
+            db_path: canon_db,
+            #[cfg(unix)]
+            db_identity,
+            lock_path,
             _lock_file: lock_file,
         })
+    }
+
+    /// Reject export targets that match the SQLite DB, WAL, SHM, journal, or lockfile
+    /// (by canonical path or existing inode).
+    pub(crate) fn ensure_not_store_path(&self, candidate: &Path) -> Result<(), RuntimeError> {
+        let mut reserved = vec![self.db_path.clone(), self.lock_path.clone()];
+        let db_os = self.db_path.as_os_str().to_string_lossy();
+        reserved.push(PathBuf::from(format!("{db_os}-wal")));
+        reserved.push(PathBuf::from(format!("{db_os}-shm")));
+        reserved.push(PathBuf::from(format!("{db_os}-journal")));
+
+        for r in &reserved {
+            if candidate == r {
+                return Err(RuntimeError::State(
+                    "export path must not target database, WAL, SHM, journal, or lock file".into(),
+                ));
+            }
+        }
+        #[cfg(unix)]
+        if let Ok(cand_meta) = std::fs::symlink_metadata(candidate) {
+            use std::os::unix::fs::MetadataExt;
+            let cand_id = (cand_meta.dev(), cand_meta.ino());
+            if cand_id == self.db_identity {
+                return Err(RuntimeError::State(
+                    "export path resolves to the active database inode".into(),
+                ));
+            }
+            for r in &reserved[1..] {
+                if let Ok(rm) = std::fs::symlink_metadata(r)
+                    && cand_id == (rm.dev(), rm.ino())
+                {
+                    return Err(RuntimeError::State(
+                        "export path resolves to a reserved database companion/lock inode".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {
@@ -543,9 +597,14 @@ fn load_log_records_conn(conn: &Connection) -> Result<Vec<Vec<u8>>, RuntimeError
     Ok(out)
 }
 
-fn load_all_epochs(conn: &Connection) -> Result<BTreeMap<u64, ValidatedEpoch>, RuntimeError> {
+fn load_all_epochs(
+    conn: &Connection,
+    expected_deployment: &Deployment,
+) -> Result<BTreeMap<u64, ValidatedEpoch>, RuntimeError> {
     let mut stmt = conn
-        .prepare("SELECT epoch, policy_bytes, trust_bytes FROM epochs ORDER BY epoch ASC")
+        .prepare(
+            "SELECT epoch, policy_bytes, trust_bytes, policy_digest FROM epochs ORDER BY epoch ASC",
+        )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
     let rows = stmt
         .query_map([], |r| {
@@ -553,15 +612,31 @@ fn load_all_epochs(conn: &Connection) -> Result<BTreeMap<u64, ValidatedEpoch>, R
                 r.get::<_, i64>(0)?,
                 r.get::<_, Vec<u8>>(1)?,
                 r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
             ))
         })
         .map_err(|e| RuntimeError::State(e.to_string()))?;
     let mut map = BTreeMap::new();
     for r in rows {
-        let (ep_num, p_b, t_b) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
+        let (ep_num, p_b, t_b, db_digest) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
         let p = PolicyRecord::decode_exact(&p_b)?;
         let t = TrustBundle::decode_exact(&t_b)?;
         let ep = ValidatedEpoch::validate(p, t)?;
+        if ep.policy().epoch != ep_num as u64 {
+            return Err(RuntimeError::State(
+                "epochs.epoch key disagrees with encoded policy epoch".into(),
+            ));
+        }
+        if ep.policy().deployment != *expected_deployment {
+            return Err(RuntimeError::State(
+                "epochs row deployment disagrees with expected deployment".into(),
+            ));
+        }
+        if db_digest.as_slice() != ep.policy_digest().as_bytes().as_slice() {
+            return Err(RuntimeError::State(
+                "cached epochs.policy_digest disagrees with policy bytes".into(),
+            ));
+        }
         map.insert(ep_num as u64, ep);
     }
     Ok(map)
@@ -574,14 +649,19 @@ fn verify_log_consistency(
     conn: &Connection,
     expected_deployment: &Deployment,
 ) -> Result<(), RuntimeError> {
-    let history = load_all_epochs(conn)?;
-    let (meta_epoch, clock_hwm): (i64, i64) = conn
+    let history = load_all_epochs(conn, expected_deployment)?;
+    let (meta_dep, meta_epoch, clock_hwm, provisioned): (Vec<u8>, i64, i64, i64) = conn
         .query_row(
-            "SELECT current_epoch, clock_hwm FROM meta WHERE id = 1",
+            "SELECT deployment, current_epoch, clock_hwm, provisioned FROM meta WHERE id = 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
+    if provisioned != 1 || meta_dep != expected_deployment.to_bytes() {
+        return Err(RuntimeError::State(
+            "meta.deployment disagrees with expected deployment".into(),
+        ));
+    }
     let max_epoch: Option<i64> = conn
         .query_row("SELECT MAX(epoch) FROM epochs", [], |r| r.get(0))
         .map_err(|e| RuntimeError::State(e.to_string()))?;
@@ -630,6 +710,11 @@ fn verify_log_consistency(
         if roots_cnt + streams_cnt + actions_cnt + orders_cnt + tomb_cnt + attempts_cnt > 0 {
             return Err(RuntimeError::State(
                 "state rows exist but signed log is empty (possible log loss)".into(),
+            ));
+        }
+        if clock_hwm != 0 {
+            return Err(RuntimeError::State(
+                "nonzero meta.clock_hwm with empty signed log (possible log loss)".into(),
             ));
         }
         return Ok(());
@@ -1088,7 +1173,9 @@ fn verify_log_consistency(
 
 /// Reject symlinks, non-regular files, and multiply-linked (hard-linked) DB files, and lock a
 /// companion lockfile in the canonical parent directory keyed by `(st_dev, st_ino)`.
-fn acquire_db_inode_lock(db_path: &Path) -> Result<std::fs::File, RuntimeError> {
+fn acquire_db_inode_lock(
+    db_path: &Path,
+) -> Result<(std::fs::File, (u64, u64), PathBuf), RuntimeError> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let meta = std::fs::symlink_metadata(db_path)
@@ -1104,6 +1191,7 @@ fn acquire_db_inode_lock(db_path: &Path) -> Result<std::fs::File, RuntimeError> 
             meta.nlink()
         )));
     }
+    let db_identity = (meta.dev(), meta.ino());
     let parent = db_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1126,19 +1214,22 @@ fn acquire_db_inode_lock(db_path: &Path) -> Result<std::fs::File, RuntimeError> 
             "state store is already locked by another active gateway".into(),
         ));
     }
-    Ok(file)
+    Ok((file, db_identity, lock_path))
 }
 
-fn verify_db_file_unchanged(db_path: &Path, lock_file: &std::fs::File) -> Result<(), RuntimeError> {
+fn verify_db_file_unchanged(db_path: &Path, expected_id: (u64, u64)) -> Result<(), RuntimeError> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(db_path)
         .map_err(|e| RuntimeError::State(format!("re-stat db: {e}")))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.nlink() != 1 {
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.nlink() != 1
+        || (meta.dev(), meta.ino()) != expected_id
+    {
         return Err(RuntimeError::State(
-            "database file changed or gained hard links during open".into(),
+            "database file changed identity or gained hard links during open".into(),
         ));
     }
-    let _ = lock_file;
     Ok(())
 }
 

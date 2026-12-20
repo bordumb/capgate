@@ -914,7 +914,80 @@ pub struct ToolCallRecord {
     pub content: Vec<u8>,
 }
 
-impl ToolCallRecord {
+/// An immutable, exact-scope operation. Only a write can carry text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedToolCall {
+    resource: ResourceScope,
+    kind: ToolKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolKind {
+    Read,
+    List,
+    Write(String),
+}
+
+impl TypedToolCall {
+    pub fn new(
+        operation: CallOperation,
+        resource: ResourceScope,
+        content: Option<String>,
+    ) -> Result<Self, ProtocolError> {
+        let kind = match (operation, content) {
+            (CallOperation::ReadFile, None) => ToolKind::Read,
+            (CallOperation::ListDirectory, None) => ToolKind::List,
+            (CallOperation::WriteFile, Some(text)) => ToolKind::Write(text),
+            (CallOperation::WriteFile, None) => {
+                return Err(ProtocolError::InvalidScope(
+                    "write content must be explicit",
+                ));
+            }
+            (_, Some(_)) => {
+                return Err(ProtocolError::InvalidScope(
+                    "read/list content must be empty",
+                ));
+            }
+        };
+        let call = Self { resource, kind };
+        check_call_size(call.content().len())?;
+        if resource.match_mode() != MatchMode::Exact {
+            return Err(ProtocolError::InvalidScope("call resource must be Exact"));
+        }
+        Ok(call)
+    }
+
+    pub const fn operation(&self) -> CallOperation {
+        match self.kind {
+            ToolKind::Read => CallOperation::ReadFile,
+            ToolKind::List => CallOperation::ListDirectory,
+            ToolKind::Write(_) => CallOperation::WriteFile,
+        }
+    }
+
+    pub const fn resource(&self) -> &ResourceScope {
+        &self.resource
+    }
+
+    pub fn content(&self) -> &str {
+        match &self.kind {
+            ToolKind::Write(text) => text,
+            _ => "",
+        }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::with_capacity(CALL_HEADER_BYTES + self.content().len());
+        encode_call(
+            &mut w,
+            SCHEMA_VERSION,
+            self.operation(),
+            &self.resource,
+            self.content().as_bytes(),
+        );
+        w.into_bytes()
+    }
+
     pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
         if bytes.len() > MAX_CALL_BYTES {
             return Err(ProtocolError::LengthOutOfBounds {
@@ -923,7 +996,7 @@ impl ToolCallRecord {
             });
         }
         let mut r = Reader::new(bytes);
-        let schema = r.read_schema()?;
+        r.read_schema()?;
         let op_raw = r.read_u8()?;
         let operation = CallOperation::from_u8(op_raw).ok_or(ProtocolError::InvalidEnum {
             field: "call.operation",
@@ -935,48 +1008,103 @@ impl ToolCallRecord {
         }
         let content = r.read_blob(MAX_CALL_BYTES, "call.content")?.to_vec();
         r.finish()?;
-        match operation {
-            CallOperation::ReadFile | CallOperation::ListDirectory => {
-                if !content.is_empty() {
-                    return Err(ProtocolError::InvalidScope(
-                        "read/list content must be empty",
-                    ));
-                }
-            }
+        Self::from_parts(operation, resource, content)
+    }
+
+    fn from_parts(
+        operation: CallOperation,
+        resource: ResourceScope,
+        content: Vec<u8>,
+    ) -> Result<Self, ProtocolError> {
+        let kind = match operation {
             CallOperation::WriteFile => {
-                if core::str::from_utf8(&content).is_err() {
-                    return Err(ProtocolError::InvalidScope(
-                        "write content must be valid UTF-8",
-                    ));
-                }
+                ToolKind::Write(String::from_utf8(content).map_err(|_| {
+                    ProtocolError::InvalidScope("write content must be valid UTF-8")
+                })?)
             }
+            _ if !content.is_empty() => {
+                return Err(ProtocolError::InvalidScope(
+                    "read/list content must be empty",
+                ));
+            }
+            CallOperation::ReadFile => ToolKind::Read,
+            CallOperation::ListDirectory => ToolKind::List,
+        };
+        Ok(Self { resource, kind })
+    }
+}
+
+const CALL_HEADER_BYTES: usize = 2 + 1 + SCOPE_BYTES + 4;
+
+fn check_call_size(content: usize) -> Result<(), ProtocolError> {
+    let len = CALL_HEADER_BYTES + content;
+    if len > MAX_CALL_BYTES {
+        return Err(ProtocolError::LengthOutOfBounds { field: "call", len });
+    }
+    Ok(())
+}
+
+fn encode_call(
+    w: &mut Writer,
+    schema: u16,
+    operation: CallOperation,
+    resource: &ResourceScope,
+    content: &[u8],
+) {
+    w.write_u16(schema);
+    w.write_u8(operation as u8);
+    resource.encode(w);
+    w.write_blob(content);
+}
+
+impl TryFrom<ToolCallRecord> for TypedToolCall {
+    type Error = ProtocolError;
+    fn try_from(raw: ToolCallRecord) -> Result<Self, ProtocolError> {
+        check_call_size(raw.content.len())?;
+        if raw.schema != SCHEMA_VERSION {
+            return Err(ProtocolError::UnsupportedSchema(raw.schema));
         }
-        Ok(Self {
-            schema,
-            operation,
-            resource,
-            content,
-        })
+        if raw.resource.match_mode() != MatchMode::Exact {
+            return Err(ProtocolError::InvalidScope("call resource must be Exact"));
+        }
+        Self::from_parts(raw.operation, raw.resource, raw.content)
+    }
+}
+
+impl From<TypedToolCall> for ToolCallRecord {
+    fn from(call: TypedToolCall) -> Self {
+        Self {
+            schema: SCHEMA_VERSION,
+            operation: call.operation(),
+            resource: call.resource,
+            content: match call.kind {
+                ToolKind::Write(text) => text.into_bytes(),
+                _ => Vec::new(),
+            },
+        }
+    }
+}
+
+impl ToolCallRecord {
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        TypedToolCall::decode_exact(bytes).map(Into::into)
     }
 
     pub fn encode(&self, w: &mut Writer) {
-        w.write_u16(self.schema);
-        w.write_u8(self.operation as u8);
-        self.resource.encode(w);
-        w.write_blob(&self.content);
+        encode_call(
+            w,
+            self.schema,
+            self.operation,
+            &self.resource,
+            &self.content,
+        );
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, ProtocolError> {
-        let mut w = Writer::with_capacity(4 + SCOPE_BYTES + 4 + self.content.len());
+        check_call_size(self.content.len())?;
+        let mut w = Writer::with_capacity(CALL_HEADER_BYTES + self.content.len());
         self.encode(&mut w);
-        let bytes = w.into_bytes();
-        if bytes.len() > MAX_CALL_BYTES {
-            return Err(ProtocolError::LengthOutOfBounds {
-                field: "call",
-                len: bytes.len(),
-            });
-        }
-        Ok(bytes)
+        Ok(w.into_bytes())
     }
 }
 
@@ -991,7 +1119,7 @@ pub struct ActionBody {
     seq: u64,
     action_id: ObjectId,
     issued_at: u64,
-    call: ToolCallRecord,
+    call: TypedToolCall,
     call_bytes: Vec<u8>,
 }
 
@@ -1008,8 +1136,32 @@ impl ActionBody {
         issued_at: u64,
         call: ToolCallRecord,
     ) -> Result<Self, ProtocolError> {
-        let call_bytes = call.to_bytes()?;
-        let _ = ToolCallRecord::decode_exact(&call_bytes)?;
+        Self::from_typed(
+            deployment,
+            policy_digest,
+            chain_id,
+            chain_digest,
+            leaf_kid,
+            seq,
+            action_id,
+            issued_at,
+            call.try_into()?,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_typed(
+        deployment: Deployment,
+        policy_digest: [u8; 64],
+        chain_id: ObjectId,
+        chain_digest: CanonicalDigest64,
+        leaf_kid: [u8; 32],
+        seq: u64,
+        action_id: ObjectId,
+        issued_at: u64,
+        call: TypedToolCall,
+    ) -> Result<Self, ProtocolError> {
+        let call_bytes = call.to_bytes();
         Ok(Self {
             deployment,
             policy_digest,
@@ -1048,7 +1200,7 @@ impl ActionBody {
     pub const fn issued_at(&self) -> u64 {
         self.issued_at
     }
-    pub const fn call(&self) -> &ToolCallRecord {
+    pub const fn call(&self) -> &TypedToolCall {
         &self.call
     }
     pub fn call_bytes(&self) -> &[u8] {
@@ -1068,7 +1220,7 @@ impl ActionBody {
         let action_id = ObjectId::decode(&mut r)?;
         let issued_at = r.read_u64()?;
         let call_bytes = r.read_blob(MAX_CALL_BYTES, "action.call")?.to_vec();
-        let call = ToolCallRecord::decode_exact(&call_bytes)?;
+        let call = TypedToolCall::decode_exact(&call_bytes)?;
         r.finish()?;
         Ok(Self {
             deployment,

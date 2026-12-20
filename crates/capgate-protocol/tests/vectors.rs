@@ -266,9 +266,12 @@ fn codex_review_regressions() {
     let ev = ActionSubmission::decode_exact(&auth.evidence).unwrap();
     let (_, sub_req_payload) = decode_envelope(&auth.eval_request).unwrap();
     let frame_req = EvaluateActionRequestV1::decode_exact(sub_req_payload).unwrap();
-    assert_eq!(ev.action().call().resource.path_str(), "src/auth/login.rs");
+    assert_eq!(
+        ev.action().call().resource().path_str(),
+        "src/auth/login.rs"
+    );
     assert_eq!(frame_req.req_resource().path_str(), "src/auth/login.rS");
-    assert_ne!(ev.action().call().resource, *frame_req.req_resource());
+    assert_ne!(ev.action().call().resource(), frame_req.req_resource());
 
     // 4. Auth with empty evidence must fail structural decode.
     let mut bad_auth = auth.clone();

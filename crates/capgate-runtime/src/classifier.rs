@@ -4,9 +4,7 @@
 //! at every depth, nesting is strictly bounded to 16, and exact integer bounds (`<= 2^53 - 1`)
 //! are enforced before any allocation.
 
-use capgate_protocol::{
-    CallOperation, MatchMode, ProtocolError, ResourceScope, SCHEMA_VERSION, ToolCallRecord,
-};
+use capgate_protocol::{CallOperation, MatchMode, ProtocolError, ResourceScope, TypedToolCall};
 use std::collections::BTreeSet;
 
 pub const MAX_MCP_MESSAGE_BYTES: usize = 524_288;
@@ -400,7 +398,7 @@ pub enum McpMessage {
     InitializedNotification,
     Ping { id: RpcId },
     ToolsList { id: RpcId },
-    ToolsCall { id: RpcId, call: ToolCallRecord },
+    ToolsCall { id: RpcId, call: TypedToolCall },
     IgnoredNotification,
 }
 
@@ -585,7 +583,7 @@ fn valid_turn_metadata(value: &JsonValue) -> bool {
     })
 }
 
-// Transport metadata is consumed here. It never reaches ToolCallRecord or selects a key.
+// Transport metadata is consumed here. It never reaches TypedToolCall or selects a key.
 fn validate_tool_metadata(params: &[(String, JsonValue)], call: bool) -> Result<(), JsonError> {
     for (key, value) in params {
         if call && matches!(key.as_str(), "name" | "arguments") {
@@ -675,7 +673,7 @@ fn validate_initialize_params(p: &[(String, JsonValue)]) -> Result<(), JsonError
 fn classify_tool_args(
     op: CallOperation,
     args: &[(String, JsonValue)],
-) -> Result<ToolCallRecord, JsonError> {
+) -> Result<TypedToolCall, JsonError> {
     match op {
         CallOperation::ReadFile | CallOperation::ListDirectory => {
             if args.len() != 1 {
@@ -685,12 +683,7 @@ fn classify_tool_args(
                 .and_then(JsonValue::as_str)
                 .ok_or(JsonError::InvalidRequest("path must be string"))?;
             let resource = ResourceScope::parse_fs(MatchMode::Exact, path)?;
-            Ok(ToolCallRecord {
-                schema: SCHEMA_VERSION,
-                operation: op,
-                resource,
-                content: Vec::new(),
-            })
+            Ok(TypedToolCall::new(op, resource, None)?)
         }
         CallOperation::WriteFile => {
             if args.len() != 2 {
@@ -705,34 +698,25 @@ fn classify_tool_args(
                 .and_then(JsonValue::as_str)
                 .ok_or(JsonError::InvalidRequest("content must be string"))?;
             let resource = ResourceScope::parse_fs(MatchMode::Exact, path)?;
-            let call = ToolCallRecord {
-                schema: SCHEMA_VERSION,
-                operation: op,
-                resource,
-                content: content.as_bytes().to_vec(),
-            };
-            // Re-validate total Call byte budget (65536).
-            let _ = call.to_bytes()?;
-            Ok(call)
+            Ok(TypedToolCall::new(op, resource, Some(content.to_owned()))?)
         }
     }
 }
 
 /// Reconstruct a canonical downstream JSON-RPC `tools/call` payload strictly from a validated
-/// `ToolCallRecord` (never forwarding original untrusted JSON).
-pub fn reconstruct_tools_call_json(id: &RpcId, call: &ToolCallRecord) -> String {
+/// `TypedToolCall` (never forwarding original untrusted JSON).
+pub fn reconstruct_tools_call_json(id: &RpcId, call: &TypedToolCall) -> String {
     let id_json = match id {
         RpcId::Str(s) => json_escape(s),
         RpcId::Int(n) => n.to_string(),
     };
-    let path_json = json_escape(call.resource.path_str());
-    let args_json = match call.operation {
+    let path_json = json_escape(call.resource().path_str());
+    let args_json = match call.operation() {
         CallOperation::ReadFile | CallOperation::ListDirectory => {
             format!("{{\"path\":{path_json}}}")
         }
         CallOperation::WriteFile => {
-            let content =
-                core::str::from_utf8(&call.content).expect("ToolCallRecord validates UTF-8");
+            let content = call.content();
             format!(
                 "{{\"path\":{path_json},\"content\":{}}}",
                 json_escape(content)
@@ -741,7 +725,7 @@ pub fn reconstruct_tools_call_json(id: &RpcId, call: &ToolCallRecord) -> String 
     };
     format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"method\":\"tools/call\",\"params\":{{\"name\":\"{}\",\"arguments\":{args_json}}}}}",
-        call.operation.tool_name()
+        call.operation().tool_name()
     )
 }
 

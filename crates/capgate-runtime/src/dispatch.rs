@@ -201,7 +201,7 @@ impl Gateway {
 
         let attempt = attempts::load(&tx, auth_receipt_id)?;
         let attempt_id = attempt.attempt_id;
-        let attempts::Phase::Claimed {
+        let AttemptPhase::Claimed {
             executor,
             started_at,
         } = attempt.phase

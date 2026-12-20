@@ -135,7 +135,7 @@ fn sign(
     policy: &PolicyRecord,
     seq: u64,
     _now: u64,
-    call: ToolCallRecord,
+    call: capgate_protocol::TypedToolCall,
 ) -> Result<Vec<u8>, RuntimeError> {
     let grant = chain.hops()[0].body();
     Ok(build_action_submission(
@@ -148,7 +148,7 @@ fn sign(
         seq,
         ObjectId::from_bytes([4; 16])?,
         grant.not_before + 30,
-        call,
+        call.into(),
     ))
 }
 

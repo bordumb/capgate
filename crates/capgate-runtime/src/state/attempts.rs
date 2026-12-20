@@ -4,7 +4,7 @@ use crate::{CanonicalName, ObjectId, RuntimeError};
 use rusqlite::{Connection, Row};
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Phase {
+pub enum AttemptPhase {
     Pending,
     Claimed {
         executor: CanonicalName,
@@ -13,10 +13,10 @@ pub(crate) enum Phase {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Attempt {
+pub struct IncompleteAttempt {
     pub auth_receipt_id: ObjectId,
     pub attempt_id: ObjectId,
-    pub phase: Phase,
+    pub phase: AttemptPhase,
 }
 
 fn storage(e: rusqlite::Error) -> RuntimeError {
@@ -55,13 +55,13 @@ pub(super) fn prepare_index(conn: &Connection) -> Result<(), RuntimeError> {
     Ok(())
 }
 
-fn decode(row: &Row<'_>) -> Result<Attempt, RuntimeError> {
+fn decode(row: &Row<'_>) -> Result<IncompleteAttempt, RuntimeError> {
     let status: String = row.get("status").map_err(storage)?;
     let executor: Option<String> = row.get("executor_id").map_err(storage)?;
     let started_at: Option<i64> = row.get("started_at").map_err(storage)?;
     let phase = match (status.as_str(), executor, started_at) {
-        ("PENDING", None, None) => Phase::Pending,
-        ("CLAIMED", Some(name), Some(started_at)) => Phase::Claimed {
+        ("PENDING", None, None) => AttemptPhase::Pending,
+        ("CLAIMED", Some(name), Some(started_at)) => AttemptPhase::Claimed {
             executor: CanonicalName::parse(&name)?,
             started_at: u64::try_from(started_at)
                 .map_err(|_| RuntimeError::State("negative attempt start time".into()))?,
@@ -72,14 +72,14 @@ fn decode(row: &Row<'_>) -> Result<Attempt, RuntimeError> {
             ));
         }
     };
-    Ok(Attempt {
+    Ok(IncompleteAttempt {
         auth_receipt_id: ObjectId::from_bytes(row.get("auth_receipt_id").map_err(storage)?)?,
         attempt_id: ObjectId::from_bytes(row.get("attempt_id").map_err(storage)?)?,
         phase,
     })
 }
 
-pub(crate) fn load(conn: &Connection, id: ObjectId) -> Result<Attempt, RuntimeError> {
+pub(crate) fn load(conn: &Connection, id: ObjectId) -> Result<IncompleteAttempt, RuntimeError> {
     let mut stmt = conn
         .prepare(
             "SELECT auth_receipt_id, attempt_id, status, executor_id, started_at \
@@ -111,7 +111,7 @@ pub(crate) fn pending_id(
         .map_err(storage)?
         .ok_or_else(|| RuntimeError::State("missing attempt".into()))?;
     let attempt = decode(row)?;
-    if attempt.phase != Phase::Pending {
+    if attempt.phase != AttemptPhase::Pending {
         return Err(RuntimeError::Conflict("attempt is no longer pending"));
     }
     if row.get_ref("submission_bytes").map_err(storage)? != ValueRef::Blob(submission)
@@ -136,7 +136,7 @@ impl StateStore {
             .map_err(storage)
     }
 
-    pub(crate) fn incomplete_attempts(&self) -> Result<Vec<Attempt>, RuntimeError> {
+    pub fn incomplete_attempts(&self) -> Result<Vec<IncompleteAttempt>, RuntimeError> {
         let mut stmt = self
             .conn
             .prepare(
@@ -163,8 +163,8 @@ impl StateStore {
         while let Some(row) = rows.next().map_err(storage)? {
             let attempt = decode(row)?;
             let (status, executor_id, started_at) = match attempt.phase {
-                Phase::Pending => ("PENDING", None, None),
-                Phase::Claimed {
+                AttemptPhase::Pending => ("PENDING", None, None),
+                AttemptPhase::Claimed {
                     executor,
                     started_at,
                 } => (

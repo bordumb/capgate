@@ -9,7 +9,7 @@ use RuntimeError::{Filesystem, Mcp};
 use capgate_crypto::{KeyPair, key_id};
 use capgate_protocol::{
     CallOperation, DecisionKind, DelegationChain, EnforcementMode, ExecOutcome, PolicyRecord,
-    Reader, ToolCallRecord, to_hex,
+    Reader, TypedToolCall, to_hex,
 };
 use std::{
     fmt::Display,
@@ -20,7 +20,7 @@ use std::{
 
 /// Pass the SDK's sign_typed_action. Only classified calls are offered for signing.
 pub type SignAction<E> =
-    fn(&DelegationChain, &KeyPair, &PolicyRecord, u64, u64, ToolCallRecord) -> Result<Vec<u8>, E>;
+    fn(&DelegationChain, &KeyPair, &PolicyRecord, u64, u64, TypedToolCall) -> Result<Vec<u8>, E>;
 
 #[derive(PartialEq, Eq)]
 enum Phase {
@@ -241,7 +241,7 @@ impl<'a> McpSession<'a> {
                     .duration_since(UNIX_EPOCH)
                     .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
                     .as_secs();
-                let op = call.operation;
+                let op = call.operation();
                 let submit = match &mut self.endpoint {
                     Endpoint::Local { gw, leaf, exports } => {
                         submit_and_publish(gw, *exports, |gw| {

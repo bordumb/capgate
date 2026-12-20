@@ -217,6 +217,20 @@ fn process_exit_at_commit_and_export_boundaries() {
         let parsed = ActionSubmission::decode_exact(&sub).unwrap();
         let owners = ownership::for_hops(gw.store.conn_mut(), parsed.chain().hops()).unwrap();
         assert_eq!(owners.is_empty(), count == 0, "{stop}");
+        let active = gw.store().incomplete_attempts().unwrap();
+        match recovered {
+            (1, 0) => assert!(matches!(
+                active.as_slice(),
+                [IncompleteAttempt {
+                    phase: AttemptPhase::Pending,
+                    ..
+                }]
+            )),
+            (0, 1) => assert!(
+                matches!(active.as_slice(),[IncompleteAttempt{phase:AttemptPhase::Claimed{executor,started_at},..}] if executor.as_str()=="local" && *started_at>0)
+            ),
+            _ => assert!(active.is_empty()),
+        }
         assert_eq!(gw.recover_incomplete().unwrap(), recovered, "{stop}");
         assert_eq!(gw.recover_incomplete().unwrap(), (0, 0));
         gw.finalize_checkpoint_or_halt().unwrap();

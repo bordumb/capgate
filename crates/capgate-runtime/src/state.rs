@@ -2,6 +2,7 @@
 //! stream counters, permanent tombstones, dispatch claims, and signed log export (Spec 0001 §4.D.2).
 
 pub(crate) mod attempts;
+pub use attempts::{AttemptPhase, IncompleteAttempt};
 mod epochs;
 mod exports;
 mod log;

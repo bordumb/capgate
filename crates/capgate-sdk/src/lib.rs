@@ -9,7 +9,7 @@ pub use provisioning::*;
 use capgate_crypto::{CryptoError, KeyPair, digest_slot, random_object_id};
 use capgate_protocol::{
     ActionBody, DelegationChain, Deployment, DomainId, EncodedKey, HopBody, PolicyRecord,
-    ProtocolError, ResourceScope, RevokeOrderBody, ToolCallRecord, Writer,
+    ProtocolError, ResourceScope, RevokeOrderBody, ToolCallRecord, TypedToolCall, Writer,
 };
 use std::path::Path;
 
@@ -360,7 +360,7 @@ pub fn sign_action_submission(
     call: ToolCallRecord,
 ) -> Result<Vec<u8>, SdkError> {
     let chain = DelegationChain::decode_exact(chain_bytes)?;
-    sign_typed_action(&chain, leaf, policy, seq, issued_at, call)
+    sign_typed_action(&chain, leaf, policy, seq, issued_at, call.try_into()?)
 }
 
 /// Sign for a long-lived caller session using its already parsed delegation.
@@ -370,7 +370,7 @@ pub fn sign_typed_action(
     policy: &PolicyRecord,
     seq: u64,
     issued_at: u64,
-    call: ToolCallRecord,
+    call: TypedToolCall,
 ) -> Result<Vec<u8>, SdkError> {
     let last = chain
         .hops()
@@ -392,7 +392,7 @@ pub fn sign_typed_action(
     let chain_digest = digest_slot(leaf.suite(), DomainId::ChainDigest, chain.raw());
     let pol_digest = capgate_crypto::policy_digest(policy).into_bytes();
     let action_id = random_object_id()?;
-    let action = ActionBody::new(
+    let action = ActionBody::from_typed(
         policy.deployment.clone(),
         pol_digest,
         last.body().chain_id,

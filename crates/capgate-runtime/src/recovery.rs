@@ -33,7 +33,7 @@ impl Gateway {
                 ));
             }
             let (executor_id, started_at, outcome) = match row.phase {
-                attempts::Phase::Pending => {
+                AttemptPhase::Pending => {
                     canceled += 1;
                     (
                         CanonicalName::parse(&exec_id_str)?,
@@ -41,7 +41,7 @@ impl Gateway {
                         ExecOutcome::NotExecuted,
                     )
                 }
-                attempts::Phase::Claimed {
+                AttemptPhase::Claimed {
                     executor,
                     started_at,
                 } => {

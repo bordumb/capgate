@@ -1,7 +1,7 @@
 use capgate_protocol::{
     CallOperation, CanonicalName, DecisionKind, Deployment, EnforcementMode, ExecOutcome,
-    MatchMode, ObjectId, PolicyRecord, ProfileId, RequestKind, ResourceScope, SCHEMA_VERSION,
-    SuiteId, parse_lower_hex, to_hex,
+    MatchMode, ObjectId, PolicyRecord, ProfileId, RequestKind, ResourceScope, SuiteId,
+    TypedToolCall, parse_lower_hex, to_hex,
 };
 use capgate_runtime::{
     ActionResult, Artifact, ExportPaths, GatewayConfig, McpSession, ProvisionFiles,
@@ -10,7 +10,7 @@ use capgate_runtime::{
 use capgate_sdk::{
     GrantParams, Provisioning, ReceiptBundle, VerificationRequirements, attenuate_grant,
     generate_keypair, load_effective_intervals, load_public_key, load_secret_key, mint_root_grant,
-    read_input, sign_action_submission, sign_revoke_submission, sign_typed_action,
+    read_input, sign_revoke_submission, sign_typed_action,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -541,30 +541,10 @@ fn run(args: &[String]) -> CliResult<()> {
             let op = CallOperation::from_tool_name(tool)
                 .ok_or_else(|| format!("unknown tool: {tool}"))?;
             let resource = ResourceScope::parse_fs_cli(MatchMode::Exact, p.req("--path")?)?;
-            let content = match op {
-                CallOperation::WriteFile => p
-                    .opt("--content")
-                    .ok_or(
-                        "write_file requires explicit --content (pass --content \"\" for empty)",
-                    )?
-                    .as_bytes()
-                    .to_vec(),
-                CallOperation::ReadFile | CallOperation::ListDirectory => {
-                    if p.opt("--content").is_some() {
-                        return Err(
-                            "--content is forbidden for read_file and list_directory".into()
-                        );
-                    }
-                    Vec::new()
-                }
-            };
-            let call = capgate_protocol::ToolCallRecord {
-                schema: SCHEMA_VERSION,
-                operation: op,
-                resource,
-                content,
-            };
-            let bytes = sign_action_submission(&chain_bytes, &leaf, &policy, seq, issued_at, call)?;
+            let content = p.opt("--content").map(str::to_owned);
+            let call = TypedToolCall::new(op, resource, content)?;
+            let chain = capgate_protocol::DelegationChain::decode_exact(&chain_bytes)?;
+            let bytes = sign_typed_action(&chain, &leaf, &policy, seq, issued_at, call)?;
 
             p.write(
                 Artifact::Submission(&bytes),

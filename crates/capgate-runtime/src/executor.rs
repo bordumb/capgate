@@ -6,7 +6,7 @@
 
 use crate::RuntimeError;
 use capgate_crypto::encode_directory_output;
-use capgate_protocol::{CallOperation, EnforcementMode, ObjectId, ToolCallRecord};
+use capgate_protocol::{CallOperation, EnforcementMode, ObjectId, TypedToolCall};
 use std::io::Read;
 use std::path::Path;
 
@@ -23,14 +23,14 @@ pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_
 pub struct AuthorizedInvocation {
     auth_receipt_id: ObjectId,
     attempt_id: ObjectId,
-    call: ToolCallRecord,
+    call: TypedToolCall,
 }
 
 impl AuthorizedInvocation {
     pub(crate) fn new(
         auth_receipt_id: ObjectId,
         attempt_id: ObjectId,
-        call: ToolCallRecord,
+        call: TypedToolCall,
     ) -> Self {
         Self {
             auth_receipt_id,
@@ -270,7 +270,7 @@ impl WorkspaceExecutor {
         }
     }
 
-    fn run_call(&self, call: &ToolCallRecord) -> Result<Vec<u8>, RuntimeError> {
+    fn run_call(&self, call: &TypedToolCall) -> Result<Vec<u8>, RuntimeError> {
         #[cfg(target_os = "linux")]
         {
             self.run_call_linux_openat2(call)
@@ -282,13 +282,13 @@ impl WorkspaceExecutor {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn run_call_cooperative(&self, call: &ToolCallRecord) -> Result<Vec<u8>, RuntimeError> {
+    fn run_call_cooperative(&self, call: &TypedToolCall) -> Result<Vec<u8>, RuntimeError> {
         let mut current = self.root.clone();
-        let components: Vec<&str> = call.resource.path_str().split('/').collect();
+        let components: Vec<&str> = call.resource().path_str().split('/').collect();
         for (i, comp) in components.iter().enumerate() {
             current.push(comp);
             let is_last = i + 1 == components.len();
-            if is_last && call.operation == CallOperation::WriteFile && !current.exists() {
+            if is_last && call.operation() == CallOperation::WriteFile && !current.exists() {
                 break;
             }
             let meta = std::fs::symlink_metadata(&current)
@@ -302,7 +302,7 @@ impl WorkspaceExecutor {
                 ));
             }
         }
-        match call.operation {
+        match call.operation() {
             CallOperation::ReadFile => {
                 let meta = std::fs::symlink_metadata(&current)
                     .map_err(|e| RuntimeError::Executor(format!("stat: {e}")))?;
@@ -356,7 +356,7 @@ impl WorkspaceExecutor {
                         .truncate(true)
                         .open(&current)
                         .map_err(|e| RuntimeError::Executor(format!("open write: {e}")))?;
-                    f.write_all(&call.content)
+                    f.write_all(call.content().as_bytes())
                         .and_then(|_| f.sync_all())
                         .map_err(|e| RuntimeError::Executor(format!("write: {e}")))?;
                 } else {
@@ -365,7 +365,7 @@ impl WorkspaceExecutor {
                         .create_new(true)
                         .open(&current)
                         .map_err(|e| RuntimeError::Executor(format!("create_new: {e}")))?;
-                    f.write_all(&call.content)
+                    f.write_all(call.content().as_bytes())
                         .and_then(|_| f.sync_all())
                         .map_err(|e| RuntimeError::Executor(format!("write: {e}")))?;
                 }
@@ -375,7 +375,7 @@ impl WorkspaceExecutor {
     }
 
     #[cfg(target_os = "linux")]
-    fn run_call_linux_openat2(&self, call: &ToolCallRecord) -> Result<Vec<u8>, RuntimeError> {
+    fn run_call_linux_openat2(&self, call: &TypedToolCall) -> Result<Vec<u8>, RuntimeError> {
         use std::io::Write;
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
@@ -390,7 +390,7 @@ impl WorkspaceExecutor {
         const RESOLVE_BENEATH: u64 = 0x08;
         const RESOLVE_MASK: u64 = RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH;
 
-        let c_rel = std::ffi::CString::new(call.resource.path_bytes())
+        let c_rel = std::ffi::CString::new(call.resource().path_bytes())
             .map_err(|_| RuntimeError::Executor("path contains NUL".into()))?;
         let open_one = |flags: u64, mode: u64| -> std::io::Result<OwnedFd> {
             let how = OpenHow {
@@ -424,7 +424,7 @@ impl WorkspaceExecutor {
             Ok((st.st_mode & libc::S_IFMT) == libc::S_IFREG)
         };
 
-        match call.operation {
+        match call.operation() {
             CallOperation::ReadFile => {
                 let fd = open_one(libc::O_RDONLY as u64, 0)
                     .map_err(|e| RuntimeError::Executor(format!("openat2 read: {e}")))?;
@@ -505,7 +505,7 @@ impl WorkspaceExecutor {
                     Err(e) => return Err(RuntimeError::Executor(format!("openat2 create: {e}"))),
                 };
                 let mut f = std::fs::File::from(fd);
-                f.write_all(&call.content)
+                f.write_all(call.content().as_bytes())
                     .and_then(|_| f.sync_all())
                     .map_err(|e| RuntimeError::Executor(format!("write: {e}")))?;
                 Ok(Vec::new())

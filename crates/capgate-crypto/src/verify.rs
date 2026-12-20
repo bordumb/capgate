@@ -395,8 +395,8 @@ impl VerifiedAction {
             state_seq,
             state_revoked,
             action_seq: self.submission.action().seq(),
-            requested_caps: self.submission.action().call().operation.required_mask(),
-            req_resource: self.submission.action().call().resource,
+            requested_caps: self.submission.action().call().operation().required_mask(),
+            req_resource: *self.submission.action().call().resource(),
             hop_caps,
             hop_not_before,
             hop_exp_s,
@@ -1351,7 +1351,7 @@ fn verify_log_inner(
                             )));
                         }
                         if outcome == ExecOutcome::Succeeded {
-                            match entry.sub.action().call().operation {
+                            match entry.sub.action().call().operation() {
                                 CallOperation::WriteFile => {
                                     let empty_hash = compute_output_digest(signer_suite, &[]);
                                     if e.output_digest != *empty_hash.as_bytes() {

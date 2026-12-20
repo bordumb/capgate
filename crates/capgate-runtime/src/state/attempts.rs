@@ -23,6 +23,38 @@ fn storage(e: rusqlite::Error) -> RuntimeError {
     RuntimeError::State(format!("attempt row: {e}"))
 }
 
+/// SQLite maintains this partial index with each attempt transition. On
+/// upgrade, compare against the table independently reconciled during replay.
+pub(super) fn prepare_index(conn: &Connection) -> Result<(), RuntimeError> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS capgate_incomplete_attempts ON attempts(auth_receipt_id)
+         WHERE status IN ('PENDING','CLAIMED')",
+    )
+    .map_err(storage)?;
+    let receipts = |sql: &str| -> Result<Vec<[u8; 16]>, RuntimeError> {
+        conn.prepare(sql)
+            .map_err(storage)?
+            .query_map([], |row| row.get(0))
+            .map_err(storage)?
+            .collect::<Result<_, _>>()
+            .map_err(storage)
+    };
+    let expected = receipts(
+        "SELECT auth_receipt_id FROM attempts NOT INDEXED
+         WHERE status IN ('PENDING','CLAIMED') ORDER BY auth_receipt_id",
+    )?;
+    let indexed = receipts(
+        "SELECT auth_receipt_id FROM attempts INDEXED BY capgate_incomplete_attempts
+         WHERE status IN ('PENDING','CLAIMED') ORDER BY auth_receipt_id",
+    )?;
+    if expected != indexed {
+        return Err(RuntimeError::State(
+            "incomplete attempt index disagrees with replay".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn decode(row: &Row<'_>) -> Result<Attempt, RuntimeError> {
     let status: String = row.get("status").map_err(storage)?;
     let executor: Option<String> = row.get("executor_id").map_err(storage)?;
@@ -93,6 +125,17 @@ pub(crate) fn pending_id(
 }
 
 impl StateStore {
+    pub fn has_incomplete_attempts(&self) -> Result<bool, RuntimeError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM attempts INDEXED BY capgate_incomplete_attempts
+             WHERE status IN ('PENDING','CLAIMED'))",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage)
+    }
+
     pub(crate) fn incomplete_attempts(&self) -> Result<Vec<Attempt>, RuntimeError> {
         let mut stmt = self
             .conn

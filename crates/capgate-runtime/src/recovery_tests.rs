@@ -354,3 +354,37 @@ fn invalid_attempt_shapes_stop_recovery_before_it_appends_evidence() {
     drop(gw);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn upgrade_indexes_pending_attempts_before_admission() {
+    let _guard = SPAWN_OR_REOPEN.lock().unwrap();
+    let dir = private_dir();
+    let (_, bytes) = setup(&dir, 300);
+    let mut gw = open(&dir);
+    gw.authorize_action_tx(&bytes).unwrap();
+    gw.store
+        .conn_mut()
+        .execute_batch("DROP INDEX IF EXISTS capgate_incomplete_attempts")
+        .unwrap();
+    drop(gw);
+
+    let mut gw = open(&dir);
+    assert!(gw.store().has_incomplete_attempts().unwrap());
+    assert!(gw.submit_action(&bytes).is_err());
+    let count: i64 = gw
+        .store
+        .conn_mut()
+        .query_row(
+            "SELECT COUNT(*) FROM attempts INDEXED BY capgate_incomplete_attempts
+         WHERE status IN ('PENDING','CLAIMED')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(gw.recover_incomplete().unwrap(), (1, 0));
+    assert!(!gw.store().has_incomplete_attempts().unwrap());
+    assert!(!dir.join("ws/output").exists());
+    drop(gw);
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -226,6 +226,7 @@ impl StateStore {
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         ownership::rebuild(&conn)?;
+        attempts::prepare_index(&conn)?;
         Ok(Self {
             conn,
             db_path: canon_db,
@@ -314,6 +315,7 @@ impl StateStore {
             configure_and_verify_pragmas(&conn)?;
         }
         ownership::rebuild(&conn)?;
+        attempts::prepare_index(&conn)?;
         Ok(Self {
             conn,
             db_path: canon_db,
@@ -1192,18 +1194,6 @@ impl StateStore {
             w.write_blob(&t);
         }
         Ok(w.into_bytes())
-    }
-
-    pub fn has_incomplete_attempts(&self) -> Result<bool, RuntimeError> {
-        let count: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM attempts WHERE status IN ('PENDING', 'CLAIMED')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        Ok(count > 0)
     }
 
     pub fn non_checkpoint_since_last(&self) -> Result<u64, RuntimeError> {

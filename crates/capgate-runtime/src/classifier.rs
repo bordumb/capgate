@@ -235,12 +235,16 @@ impl<'a> Parser<'a> {
                     _ => return Err(JsonError::InvalidEscape),
                 }
             } else {
-                // Copy UTF-8 character safely.
-                let rest = core::str::from_utf8(&self.src[self.pos..])
-                    .map_err(|_| JsonError::InvalidUtf8)?;
-                let ch = rest.chars().next().ok_or(JsonError::InvalidSyntax("EOF"))?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                // `parse_strict_json` already validated `self.src` as UTF-8 once up front.
+                let width = utf8_char_width(b);
+                let end = self
+                    .pos
+                    .checked_add(width)
+                    .ok_or(JsonError::InvalidSyntax("EOF"))?;
+                let ch_bytes = self.src.get(self.pos..end).ok_or(JsonError::InvalidUtf8)?;
+                let ch_str = core::str::from_utf8(ch_bytes).map_err(|_| JsonError::InvalidUtf8)?;
+                out.push_str(ch_str);
+                self.pos = end;
             }
         }
         Err(JsonError::InvalidSyntax("unterminated string"))
@@ -393,6 +397,16 @@ pub fn classify_mcp_message(raw: &[u8]) -> Result<McpMessage, JsonError> {
     match id_opt {
         None => {
             if method == "notifications/initialized" {
+                if let Some(p) = params_opt {
+                    let po = p.as_object().ok_or(JsonError::InvalidRequest(
+                        "initialized params must be object",
+                    ))?;
+                    if !po.is_empty() {
+                        return Err(JsonError::InvalidRequest(
+                            "initialized params must be empty",
+                        ));
+                    }
+                }
                 Ok(McpMessage::InitializedNotification)
             } else {
                 Ok(McpMessage::IgnoredNotification)
@@ -401,9 +415,37 @@ pub fn classify_mcp_message(raw: &[u8]) -> Result<McpMessage, JsonError> {
         Some(id_val) => {
             let id = parse_rpc_id(id_val)?;
             match method {
-                "initialize" => Ok(McpMessage::Initialize { id }),
-                "ping" => Ok(McpMessage::Ping { id }),
-                "tools/list" => Ok(McpMessage::ToolsList { id }),
+                "initialize" => {
+                    let p = params_opt.and_then(JsonValue::as_object).ok_or(
+                        JsonError::InvalidRequest("initialize requires params object"),
+                    )?;
+                    let _ = p;
+                    Ok(McpMessage::Initialize { id })
+                }
+                "ping" => {
+                    if let Some(p) = params_opt {
+                        let po = p
+                            .as_object()
+                            .ok_or(JsonError::InvalidRequest("ping params must be object"))?;
+                        if !po.is_empty() {
+                            return Err(JsonError::InvalidRequest("ping params must be empty"));
+                        }
+                    }
+                    Ok(McpMessage::Ping { id })
+                }
+                "tools/list" => {
+                    if let Some(p) = params_opt {
+                        let po = p.as_object().ok_or(JsonError::InvalidRequest(
+                            "tools/list params must be object",
+                        ))?;
+                        if !po.is_empty() {
+                            return Err(JsonError::InvalidRequest(
+                                "tools/list params must be empty",
+                            ));
+                        }
+                    }
+                    Ok(McpMessage::ToolsList { id })
+                }
                 "tools/call" => {
                     let params = params_opt.and_then(JsonValue::as_object).ok_or(
                         JsonError::InvalidRequest("tools/call requires params object"),
@@ -501,6 +543,18 @@ pub fn reconstruct_tools_call_json(id: &RpcId, call: &ToolCallRecord) -> String 
         "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"method\":\"tools/call\",\"params\":{{\"name\":\"{}\",\"arguments\":{args_json}}}}}",
         call.operation.tool_name()
     )
+}
+
+const fn utf8_char_width(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first < 0xE0 {
+        2
+    } else if first < 0xF0 {
+        3
+    } else {
+        4
+    }
 }
 
 fn json_escape(s: &str) -> String {

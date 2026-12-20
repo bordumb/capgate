@@ -1,13 +1,17 @@
 //! Immutable invocation binding and built-in filesystem executor (Spec 0001 §4.D.1).
 //!
 //! Enforced mode uses Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV)`
-//! on a pinned workspace root descriptor and refuses non-Linux hosts unless cooperative mode
-//! is explicitly selected in the policy.
+//! with `O_NONBLOCK` before `fstat`, bounded reads, and checked `readdir` errno.
+//! Non-Linux hosts must explicitly select cooperative mode.
 
 use crate::RuntimeError;
 use capgate_crypto::encode_directory_output;
 use capgate_protocol::{CallOperation, EnforcementMode, ObjectId, ToolCallRecord};
+use std::io::Read;
 use std::path::Path;
+
+/// Maximum bytes read from a single `read_file` execution (16 MiB).
+pub const MAX_EXEC_READ_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Private, non-cloneable invocation token owning validated call inputs and attempt binding.
 /// Consumed by value on execution.
@@ -40,7 +44,6 @@ impl AuthorizedInvocation {
     }
 
     /// Consume the invocation and perform the exact validated filesystem operation.
-    /// Returns canonical output bytes for `Exec` hashing (`D(suite, 13, output)`).
     pub fn execute(self, executor: &WorkspaceExecutor) -> Result<Vec<u8>, RuntimeError> {
         executor.run_call(&self.call)
     }
@@ -48,6 +51,7 @@ impl AuthorizedInvocation {
 
 /// Pinned workspace root executor.
 pub struct WorkspaceExecutor {
+    #[cfg(not(target_os = "linux"))]
     root: std::path::PathBuf,
     mode: EnforcementMode,
     executor_id: String,
@@ -103,7 +107,6 @@ impl WorkspaceExecutor {
             let root_fd =
                 unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw_fd) };
             Ok(Self {
-                root: root.to_path_buf(),
                 mode,
                 executor_id: executor_id.to_string(),
                 root_fd,
@@ -160,7 +163,9 @@ impl WorkspaceExecutor {
                         "target is not an ordinary file".into(),
                     ));
                 }
-                std::fs::read(&current).map_err(|e| RuntimeError::Executor(format!("read: {e}")))
+                let f = std::fs::File::open(&current)
+                    .map_err(|e| RuntimeError::Executor(format!("open read: {e}")))?;
+                read_bounded(f)
             }
             CallOperation::ListDirectory => {
                 let meta = std::fs::symlink_metadata(&current)
@@ -212,7 +217,7 @@ impl WorkspaceExecutor {
 
     #[cfg(target_os = "linux")]
     fn run_call_linux_openat2(&self, call: &ToolCallRecord) -> Result<Vec<u8>, RuntimeError> {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
         #[repr(C)]
@@ -230,7 +235,7 @@ impl WorkspaceExecutor {
             .map_err(|_| RuntimeError::Executor("path contains NUL".into()))?;
         let open_one = |flags: u64, mode: u64| -> std::io::Result<OwnedFd> {
             let how = OpenHow {
-                flags: flags | (libc::O_CLOEXEC as u64),
+                flags: flags | (libc::O_CLOEXEC as u64) | (libc::O_NONBLOCK as u64),
                 mode,
                 resolve: RESOLVE_MASK,
             };
@@ -269,11 +274,7 @@ impl WorkspaceExecutor {
                         "target is not an ordinary file".into(),
                     ));
                 }
-                let mut f = std::fs::File::from(fd);
-                let mut buf = Vec::new();
-                f.read_to_end(&mut buf)
-                    .map_err(|e| RuntimeError::Executor(format!("read: {e}")))?;
-                Ok(buf)
+                read_bounded(std::fs::File::from(fd))
             }
             CallOperation::ListDirectory => {
                 let fd = open_one((libc::O_RDONLY | libc::O_DIRECTORY) as u64, 0)
@@ -283,11 +284,16 @@ impl WorkspaceExecutor {
                 if dir_ptr.is_null() {
                     return Err(RuntimeError::Executor("fdopendir failed".into()));
                 }
-                // `fdopendir` takes ownership of the fd.
                 core::mem::forget(fd);
+                let mut read_err = None;
                 loop {
+                    unsafe { *libc::__errno_location() = 0 };
                     let ent = unsafe { libc::readdir(dir_ptr) };
                     if ent.is_null() {
+                        let errno = unsafe { *libc::__errno_location() };
+                        if errno != 0 {
+                            read_err = Some(std::io::Error::from_raw_os_error(errno));
+                        }
                         break;
                     }
                     let name =
@@ -298,10 +304,12 @@ impl WorkspaceExecutor {
                     names.push(name.to_vec());
                 }
                 unsafe { libc::closedir(dir_ptr) };
+                if let Some(e) = read_err {
+                    return Err(RuntimeError::Executor(format!("readdir failed: {e}")));
+                }
                 Ok(encode_directory_output(names)?)
             }
             CallOperation::WriteFile => {
-                // First try exclusive creation; if already exists, open without O_TRUNC and check fstat.
                 let fd = match open_one(
                     (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL) as u64,
                     0o600,
@@ -333,4 +341,17 @@ impl WorkspaceExecutor {
             }
         }
     }
+}
+
+fn read_bounded(file: std::fs::File) -> Result<Vec<u8>, RuntimeError> {
+    let mut buf = Vec::new();
+    file.take(MAX_EXEC_READ_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| RuntimeError::Executor(format!("read: {e}")))?;
+    if buf.len() as u64 > MAX_EXEC_READ_BYTES {
+        return Err(RuntimeError::Executor(
+            "read output exceeds MAX_EXEC_READ_BYTES".into(),
+        ));
+    }
+    Ok(buf)
 }

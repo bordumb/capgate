@@ -423,7 +423,7 @@ fn run(args: &[String]) -> Result<(), String> {
                         )?;
                     }
                     McpMessage::ToolsCall { id, call } => {
-                        let epoch = gw.store.current_epoch().map_err(|e| e.to_string())?;
+                        let epoch = gw.store().current_epoch().map_err(|e| e.to_string())?;
                         let now = now_unix_s()?;
                         let sub = sign_action_submission(
                             &chain_bytes,

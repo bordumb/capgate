@@ -72,9 +72,10 @@ pub struct AttemptRow {
     pub started_at: Option<u64>,
 }
 
-/// Durable SQLite WAL transactional state authority.
+/// Durable SQLite WAL transactional state authority holding an exclusive advisory lock file.
 pub struct StateStore {
     conn: Connection,
+    _lock_file: std::fs::File,
 }
 
 impl StateStore {
@@ -85,6 +86,7 @@ impl StateStore {
                 "store already exists; refusing reset".into(),
             ));
         }
+        let lock_file = acquire_exclusive_lock(path)?;
         let mut conn = Connection::open(path).map_err(|e| RuntimeError::State(e.to_string()))?;
         configure_and_verify_pragmas(&conn)?;
         conn.execute_batch(SCHEMA_SQL)
@@ -111,10 +113,13 @@ impl StateStore {
         .map_err(|e| RuntimeError::State(e.to_string()))?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            _lock_file: lock_file,
+        })
     }
 
-    /// Open an already-provisioned store; fails closed on missing, empty, or wrong-pragma DBs.
+    /// Open an already-provisioned store with sole-writer lock and state/log consistency check.
     pub fn open_existing(
         path: &Path,
         expected_deployment: &Deployment,
@@ -122,6 +127,7 @@ impl StateStore {
         if !path.exists() {
             return Err(RuntimeError::State("state store does not exist".into()));
         }
+        let lock_file = acquire_exclusive_lock(path)?;
         let conn = Connection::open(path).map_err(|e| RuntimeError::State(e.to_string()))?;
         configure_and_verify_pragmas(&conn)?;
         let row: Option<(Vec<u8>, i64)> = conn
@@ -139,10 +145,14 @@ impl StateStore {
                 "store deployment mismatch or unprovisioned".into(),
             ));
         }
-        Ok(Self { conn })
+        verify_log_consistency(&conn)?;
+        Ok(Self {
+            conn,
+            _lock_file: lock_file,
+        })
     }
 
-    pub fn conn_mut(&mut self) -> &mut Connection {
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }
 
@@ -155,36 +165,25 @@ impl StateStore {
     }
 
     pub fn current_epoch(&self) -> Result<ValidatedEpoch, RuntimeError> {
-        let (p_bytes, t_bytes): (Vec<u8>, Vec<u8>) = self
-            .conn
-            .query_row(
-                "SELECT e.policy_bytes, e.trust_bytes FROM meta m JOIN epochs e ON e.epoch = m.current_epoch WHERE m.id = 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let p = PolicyRecord::decode_exact(&p_bytes)?;
-        let t = TrustBundle::decode_exact(&t_bytes)?;
-        Ok(ValidatedEpoch::validate(p, t)?)
+        load_current_epoch(&self.conn)
     }
 
-    /// Install a strictly newer policy/trust epoch without resetting counters or tombstones.
+    /// Install a strictly newer policy/trust epoch without resetting counters, tombstones, or mode.
     pub fn activate_epoch(&mut self, next: &ValidatedEpoch) -> Result<(), RuntimeError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let (dep_bytes, cur_epoch): (Vec<u8>, i64) = tx
-            .query_row(
-                "SELECT deployment, current_epoch FROM meta WHERE id = 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        if dep_bytes != next.policy().deployment.to_bytes() {
+        let current = load_current_epoch(&tx)?;
+        if current.policy().deployment != next.policy().deployment {
             return Err(RuntimeError::State("epoch deployment mismatch".into()));
         }
-        if next.policy().epoch <= cur_epoch as u64 {
+        if current.policy().mode != next.policy().mode {
+            return Err(RuntimeError::State(
+                "enforcement mode cannot change after provisioning".into(),
+            ));
+        }
+        if next.policy().epoch <= current.policy().epoch {
             return Err(RuntimeError::State(
                 "new policy epoch must strictly increase".into(),
             ));
@@ -225,8 +224,11 @@ impl StateStore {
         Ok(out)
     }
 
-    /// Export all records as canonical JSONL `{"record":"<hex>"}\n`, reconciling any torn final line.
+    /// Export all records as canonical JSONL `{"record":"<hex>"}\n`, repairing only a torn
+    /// final line via seek+append so the intact prefix is never truncated or rewritten.
     pub fn sync_jsonl_export(&mut self, export_path: &Path) -> Result<u64, RuntimeError> {
+        use std::io::{Seek, SeekFrom, Write};
+
         let records = self.load_log_records()?;
         let mut expected_lines: Vec<String> = Vec::with_capacity(records.len());
         for raw in &records {
@@ -243,7 +245,6 @@ impl StateStore {
             for (i, exp_line) in expected_lines.iter().enumerate() {
                 let rem = &existing_str[cursor..];
                 if rem.is_empty() {
-                    // Missing suffix — append remaining lines.
                     let mut append = String::new();
                     for line in &expected_lines[i..] {
                         append.push_str(line);
@@ -257,11 +258,18 @@ impl StateStore {
                 }
                 // Only repair a torn FINAL line without trailing LF that is a prefix of exp_line.
                 if !rem.contains('\n') && exp_line.starts_with(rem) {
-                    let mut repaired = existing_str[..cursor].to_string();
-                    for line in &expected_lines[i..] {
-                        repaired.push_str(line);
+                    let mut tail = exp_line[rem.len()..].to_string();
+                    for line in &expected_lines[i + 1..] {
+                        tail.push_str(line);
                     }
-                    write_and_fsync(export_path, repaired.as_bytes())?;
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(export_path)
+                        .map_err(|e| RuntimeError::State(format!("open export repair: {e}")))?;
+                    f.seek(SeekFrom::Start((cursor + rem.len()) as u64))
+                        .and_then(|_| f.write_all(tail.as_bytes()))
+                        .and_then(|_| f.sync_all())
+                        .map_err(|e| RuntimeError::State(format!("repair export tail: {e}")))?;
                     return Ok(records.len() as u64);
                 }
                 return Err(RuntimeError::State(format!(
@@ -354,6 +362,89 @@ impl StateStore {
         }
         Ok(out)
     }
+
+    pub fn non_checkpoint_since_last(&self) -> Result<u64, RuntimeError> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM log WHERE log_index > COALESCE((SELECT MAX(log_index) FROM log WHERE domain = 8), 0)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        Ok(count as u64)
+    }
+}
+
+pub(crate) fn load_current_epoch(conn: &Connection) -> Result<ValidatedEpoch, RuntimeError> {
+    let (p_bytes, t_bytes): (Vec<u8>, Vec<u8>) = conn
+        .query_row(
+            "SELECT e.policy_bytes, e.trust_bytes FROM meta m JOIN epochs e ON e.epoch = m.current_epoch WHERE m.id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let p = PolicyRecord::decode_exact(&p_bytes)?;
+    let t = TrustBundle::decode_exact(&t_bytes)?;
+    Ok(ValidatedEpoch::validate(p, t)?)
+}
+
+pub(crate) fn load_clock_hwm(conn: &Connection) -> Result<u64, RuntimeError> {
+    let v: i64 = conn
+        .query_row("SELECT clock_hwm FROM meta WHERE id = 1", [], |r| r.get(0))
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    Ok(v as u64)
+}
+
+fn verify_log_consistency(conn: &Connection) -> Result<(), RuntimeError> {
+    let (log_count, min_idx, max_idx): (i64, Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT COUNT(*), MIN(log_index), MAX(log_index) FROM log",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    if log_count > 0 && (min_idx != Some(1) || max_idx != Some(log_count)) {
+        return Err(RuntimeError::State(
+            "signed log indices are not contiguous 1..=N".into(),
+        ));
+    }
+    let state_rows: i64 = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM streams) + (SELECT COUNT(*) FROM action_ids) + \
+             (SELECT COUNT(*) FROM order_ids) + (SELECT COUNT(*) FROM tombstones) + \
+             (SELECT COUNT(*) FROM attempts)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    if state_rows > 0 && log_count == 0 {
+        return Err(RuntimeError::State(
+            "state rows exist but signed log is empty (possible log loss)".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn acquire_exclusive_lock(db_path: &Path) -> Result<std::fs::File, RuntimeError> {
+    use std::os::fd::AsRawFd;
+    let mut lock_os = db_path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = std::path::PathBuf::from(lock_os);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| RuntimeError::State(format!("open lock file: {e}")))?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return Err(RuntimeError::State(
+            "state store is already locked by another active gateway".into(),
+        ));
+    }
+    Ok(file)
 }
 
 pub(crate) fn stream_db_key(s: &StreamKey) -> Vec<u8> {
@@ -430,7 +521,6 @@ fn configure_and_verify_pragmas(conn: &Connection) -> Result<(), RuntimeError> {
     let sync: i64 = conn
         .query_row("PRAGMA synchronous;", [], |r| r.get(0))
         .map_err(|e| RuntimeError::State(e.to_string()))?;
-    // FULL == 2
     if sync != 2 {
         return Err(RuntimeError::State(format!(
             "failed to verify synchronous=FULL (got {sync})"

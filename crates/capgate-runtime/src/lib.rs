@@ -36,6 +36,7 @@ pub enum RuntimeError {
     Backend(String),
     Executor(String),
     Conflict(&'static str),
+    AuditHalted,
     RandomFailure,
 }
 
@@ -66,6 +67,10 @@ impl core::fmt::Display for RuntimeError {
             Self::Backend(m) => write!(f, "backend error: {m}"),
             Self::Executor(m) => write!(f, "executor error: {m}"),
             Self::Conflict(m) => write!(f, "conflict: {m}"),
+            Self::AuditHalted => write!(
+                f,
+                "admissions halted due to unrecoverable audit export failure"
+            ),
             Self::RandomFailure => write!(f, "CSPRNG failure"),
         }
     }
@@ -93,15 +98,14 @@ pub struct ActionResult {
     pub output: Option<Vec<u8>>,
 }
 
-/// Stateful single-writer Capgate gateway combining durable SQLite state, evaluator backend,
-/// receipt signing key, monotonic-anchored clock, and bound filesystem executor.
+/// Stateful single-writer Capgate gateway with private fields to enforce invariants.
 pub struct Gateway {
-    pub store: StateStore,
-    pub backend: EvaluatorBackend,
-    pub gateway_key: KeyPair,
-    pub executor: WorkspaceExecutor,
-    pub clock: AnchoredClock,
-    non_checkpoint_since_cp: u64,
+    store: StateStore,
+    backend: EvaluatorBackend,
+    gateway_key: KeyPair,
+    executor: WorkspaceExecutor,
+    clock: AnchoredClock,
+    export_failed: bool,
 }
 
 impl Gateway {
@@ -124,17 +128,41 @@ impl Gateway {
             gateway_key,
             executor,
             clock,
-            non_checkpoint_since_cp: 0,
+            export_failed: false,
         })
+    }
+
+    pub fn store(&self) -> &StateStore {
+        &self.store
+    }
+
+    pub fn sync_jsonl_export(&mut self, export_path: &Path) -> Result<u64, RuntimeError> {
+        match self.store.sync_jsonl_export(export_path) {
+            Ok(count) => {
+                self.export_failed = false;
+                Ok(count)
+            }
+            Err(e) => {
+                self.export_failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    fn ensure_admitting(&self) -> Result<(), RuntimeError> {
+        if self.export_failed {
+            return Err(RuntimeError::AuditHalted);
+        }
+        Ok(())
     }
 
     /// Transaction 1 + 2 + Execution + Transaction 3 for a signed `ActionSubmission`.
     pub fn submit_action(&mut self, submission_bytes: &[u8]) -> Result<ActionResult, RuntimeError> {
-        let sub = ActionSubmission::decode_exact(submission_bytes)?;
-        let (auth_receipt_id, decision, replayed, invocation_opt) =
-            self.authorize_action_tx(&sub, submission_bytes)?;
+        self.ensure_admitting()?;
+        let (auth_receipt_id, decision, replayed) = self.authorize_action_tx(submission_bytes)?;
 
         if replayed || decision.decision != DecisionKind::Allow {
+            self.maybe_auto_checkpoint()?;
             return Ok(ActionResult {
                 auth_receipt_id,
                 decision,
@@ -144,9 +172,10 @@ impl Gateway {
             });
         }
 
-        // Transaction 2: recheck and claim dispatch before any external effect.
+        let sub = ActionSubmission::decode_exact(submission_bytes)?;
         let claimed = self.claim_dispatch_tx(auth_receipt_id, &sub)?;
         let Some(invocation) = claimed else {
+            self.maybe_auto_checkpoint()?;
             return Ok(ActionResult {
                 auth_receipt_id,
                 decision,
@@ -156,10 +185,7 @@ impl Gateway {
             });
         };
 
-        // Execute outside DB lock using the immutable consumed handle.
         let exec_result = invocation.execute(&self.executor);
-
-        // Transaction 3: persist terminal outcome atomically.
         let (outcome, output) = match exec_result {
             Ok(bytes) => {
                 self.record_exec_outcome_tx(auth_receipt_id, ExecOutcome::Succeeded, Some(&bytes))?;
@@ -170,7 +196,6 @@ impl Gateway {
                 (ExecOutcome::Failed, None)
             }
         };
-        let _ = invocation_opt;
         self.maybe_auto_checkpoint()?;
 
         Ok(ActionResult {
@@ -182,25 +207,33 @@ impl Gateway {
         })
     }
 
-    /// Authorize an action inside a single `BEGIN IMMEDIATE` transaction (without executing yet).
+    /// Authorize an action solely from raw `submission_bytes` inside one `BEGIN IMMEDIATE` txn.
     pub fn authorize_action_tx(
         &mut self,
-        sub: &ActionSubmission,
         submission_bytes: &[u8],
-    ) -> Result<(ObjectId, DecisionFrameV1, bool, Option<ObjectId>), RuntimeError> {
-        let epoch = self.store.current_epoch()?;
-        let hwm = self.store.clock_high_water()?;
-        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
-
+    ) -> Result<(ObjectId, DecisionFrameV1, bool), RuntimeError> {
+        self.ensure_admitting()?;
+        let sub = ActionSubmission::decode_exact(submission_bytes)?;
         let gw_kid = self.gateway_key.kid();
-        epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
-        let verified: VerifiedAction = verify_action_submission(sub, &epoch, now)?;
+        let exec_mode = self.executor.mode();
 
         let tx = self
             .store
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| RuntimeError::State(e.to_string()))?;
+
+        // Load all mutable inputs strictly AFTER acquiring BEGIN IMMEDIATE.
+        let epoch = load_current_epoch(&tx)?;
+        if epoch.policy().mode != exec_mode {
+            return Err(RuntimeError::Conflict(
+                "executor mode does not match active policy mode",
+            ));
+        }
+        let hwm = load_clock_hwm(&tx)?;
+        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
+        epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
+        let verified: VerifiedAction = verify_action_submission(&sub, &epoch, now)?;
 
         // Check/bind root grant for (deployment, root_kid, chain_id).
         let root_key = root_binding_key(
@@ -251,7 +284,7 @@ impl Gateway {
             let auth = AuthRecordBody::decode_exact(&body)?;
             let (_, dp) = decode_envelope(&auth.decision)?;
             let dec = DecisionFrameV1::decode_exact(dp)?;
-            return Ok((auth.receipt_id, dec, true, None));
+            return Ok((auth.receipt_id, dec, true));
         }
 
         let state_seq: u64 = tx
@@ -321,7 +354,6 @@ impl Gateway {
             rec_hash.as_bytes(),
         )?;
 
-        // Persist clock high-water mark on every recorded event (including denials).
         tx.execute(
             "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
             params![now as i64],
@@ -339,7 +371,6 @@ impl Gateway {
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
 
-        let mut attempt_opt = None;
         if dec.decision == DecisionKind::Allow {
             tx.execute(
                 "INSERT INTO streams (stream_key, seq) VALUES (?1, ?2) \
@@ -359,54 +390,59 @@ impl Gateway {
                 ],
             )
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-            attempt_opt = Some(attempt_id);
         }
 
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        self.non_checkpoint_since_cp += 1;
-        Ok((auth_receipt_id, dec, false, attempt_opt))
+        Ok((auth_receipt_id, dec, false))
     }
 
-    /// Transaction 2: recheck eligibility and claim pending attempt (or emit `NotExecuted`).
+    /// Transaction 2: recheck eligibility under lock and bind persisted bytes before claiming.
     fn claim_dispatch_tx(
         &mut self,
         auth_receipt_id: ObjectId,
         sub: &ActionSubmission,
     ) -> Result<Option<AuthorizedInvocation>, RuntimeError> {
-        let epoch = self.store.current_epoch()?;
-        let hwm = self.store.clock_high_water()?;
-        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
         let gw_kid = self.gateway_key.kid();
-        let signer_ok = epoch
-            .lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)
-            .is_ok();
-        if !signer_ok {
-            return Err(RuntimeError::Crypto(CryptoError::KeyNotValidAt { at: now }));
-        }
+        let exec_mode = self.executor.mode();
+        let exec_id_str = self.executor.executor_id().to_string();
 
         let tx = self
             .store
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let row: (Vec<u8>, String, Vec<u8>) = tx
+
+        let epoch = load_current_epoch(&tx)?;
+        if epoch.policy().mode != exec_mode {
+            return Err(RuntimeError::Conflict(
+                "executor mode does not match active policy mode",
+            ));
+        }
+        let hwm = load_clock_hwm(&tx)?;
+        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
+        epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
+
+        let (att_b, status, stored_sub, stored_call): (Vec<u8>, String, Vec<u8>, Vec<u8>) = tx
             .query_row(
-                "SELECT attempt_id, status, call_bytes FROM attempts WHERE auth_receipt_id = ?1",
+                "SELECT attempt_id, status, submission_bytes, call_bytes FROM attempts WHERE auth_receipt_id = ?1",
                 params![auth_receipt_id.as_bytes().as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let attempt_arr: [u8; 16] = row
-            .0
+        let attempt_arr: [u8; 16] = att_b
             .try_into()
             .map_err(|_| RuntimeError::State("corrupt attempt_id".into()))?;
         let attempt_id = ObjectId::from_bytes(attempt_arr)?;
-        if row.1 != "PENDING" {
+        if status != "PENDING" {
             return Err(RuntimeError::Conflict("attempt is no longer pending"));
         }
+        if stored_sub != sub.encode() || stored_call.as_slice() != sub.action().call_bytes() {
+            return Err(RuntimeError::Conflict(
+                "persisted attempt bytes do not match verified submission",
+            ));
+        }
 
-        // Recheck action authority, policy, freshness, grant windows, and tombstones.
         let mut eligible = true;
         if let Ok(verified) = verify_action_submission(sub, &epoch, now) {
             for t in &verified.chain().tombstones {
@@ -440,7 +476,7 @@ impl Gateway {
         let log_index = prev_idx
             .checked_add(1)
             .ok_or_else(|| RuntimeError::State("log_index overflow".into()))?;
-        let exec_id = CanonicalName::parse(self.executor.executor_id())?;
+        let exec_id = CanonicalName::parse(&exec_id_str)?;
 
         if !eligible {
             let body = ExecRecordBody {
@@ -481,7 +517,6 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
             tx.commit()
                 .map_err(|e| RuntimeError::State(e.to_string()))?;
-            self.non_checkpoint_since_cp += 1;
             return Ok(None);
         }
 
@@ -510,11 +545,7 @@ impl Gateway {
         )?;
         tx.execute(
             "UPDATE attempts SET status = 'CLAIMED', executor_id = ?2, started_at = ?3 WHERE auth_receipt_id = ?1",
-            params![
-                auth_receipt_id.as_bytes().as_slice(),
-                self.executor.executor_id(),
-                now as i64,
-            ],
+            params![auth_receipt_id.as_bytes().as_slice(), exec_id_str, now as i64],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
         tx.execute(
@@ -524,9 +555,9 @@ impl Gateway {
         .map_err(|e| RuntimeError::State(e.to_string()))?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        self.non_checkpoint_since_cp += 1;
 
-        let call = ToolCallRecord::decode_exact(&row.2)?;
+        // Build invocation strictly from the verified submission's immutable call.
+        let call = ToolCallRecord::decode_exact(sub.action().call_bytes())?;
         Ok(Some(AuthorizedInvocation::new(
             auth_receipt_id,
             attempt_id,
@@ -534,29 +565,30 @@ impl Gateway {
         )))
     }
 
-    /// Transaction 3: persist terminal execution outcome.
+    /// Transaction 3: persist terminal execution outcome using stored `executor_id` and `started_at`.
     fn record_exec_outcome_tx(
         &mut self,
         auth_receipt_id: ObjectId,
         outcome: ExecOutcome,
         output_bytes: Option<&[u8]>,
     ) -> Result<(), RuntimeError> {
-        let epoch = self.store.current_epoch()?;
-        let hwm = self.store.clock_high_water()?;
-        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
         let gw_kid = self.gateway_key.kid();
-        epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
-
         let tx = self
             .store
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let (att_b, started_at): (Vec<u8>, i64) = tx
+
+        let epoch = load_current_epoch(&tx)?;
+        let hwm = load_clock_hwm(&tx)?;
+        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
+        epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
+
+        let (att_b, stored_exec_id, started_at): (Vec<u8>, String, i64) = tx
             .query_row(
-                "SELECT attempt_id, started_at FROM attempts WHERE auth_receipt_id = ?1 AND status = 'CLAIMED'",
+                "SELECT attempt_id, executor_id, started_at FROM attempts WHERE auth_receipt_id = ?1 AND status = 'CLAIMED'",
                 params![auth_receipt_id.as_bytes().as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         let attempt_arr: [u8; 16] = att_b
@@ -585,7 +617,7 @@ impl Gateway {
             },
             auth_receipt_id,
             attempt_id,
-            executor_id: CanonicalName::parse(self.executor.executor_id())?,
+            executor_id: CanonicalName::parse(&stored_exec_id)?,
             started_at: started_at as u64,
             outcome,
             output_digest,
@@ -611,18 +643,14 @@ impl Gateway {
         .map_err(|e| RuntimeError::State(e.to_string()))?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        self.non_checkpoint_since_cp += 1;
         Ok(())
     }
 
     /// Submit a signed `RevokeSubmission` in a single `BEGIN IMMEDIATE` transaction.
     pub fn submit_revoke(&mut self, revoke_bytes: &[u8]) -> Result<ActionResult, RuntimeError> {
+        self.ensure_admitting()?;
         let sub = RevokeSubmission::decode_exact(revoke_bytes)?;
-        let epoch = self.store.current_epoch()?;
-        let hwm = self.store.clock_high_water()?;
-        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
         let gw_kid = self.gateway_key.kid();
-        epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
 
         let tx = self
             .store
@@ -630,7 +658,11 @@ impl Gateway {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| RuntimeError::State(e.to_string()))?;
 
-        // Check exact order replay FIRST (even after freshness expires per §4.A.4!).
+        let epoch = load_current_epoch(&tx)?;
+        let hwm = load_clock_hwm(&tx)?;
+        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
+        epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
+
         let dep_bytes = epoch.policy().deployment.to_bytes();
         let existing_order: Option<(Vec<u8>, Vec<u8>)> = tx
             .query_row(
@@ -681,7 +713,6 @@ impl Gateway {
             }
         }
 
-        // Bind root grant for (deployment, root_kid, chain_id).
         let root_key = root_binding_key(
             &epoch.policy().deployment,
             verified.root_kid(),
@@ -783,7 +814,6 @@ impl Gateway {
         .map_err(|e| RuntimeError::State(e.to_string()))?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        self.non_checkpoint_since_cp += 1;
         self.maybe_auto_checkpoint()?;
 
         Ok(ActionResult {
@@ -795,81 +825,132 @@ impl Gateway {
         })
     }
 
-    /// Crash recovery (§4.D.2 item 5): cancel `PENDING` as `NotExecuted`, mark `CLAIMED` as `Unknown`.
+    /// Crash recovery (§4.D.2 item 5): cancel `PENDING` as `NotExecuted`, mark `CLAIMED` as `Unknown`
+    /// using the stored `executor_id` and `started_at`, validating signer and persisting clock HWM
+    /// under `BEGIN IMMEDIATE`.
     pub fn recover_incomplete(&mut self) -> Result<(u64, u64), RuntimeError> {
         let rows = self.store.list_incomplete_attempts()?;
+        let gw_kid = self.gateway_key.kid();
+        let exec_id_str = self.executor.executor_id().to_string();
         let mut canceled = 0u64;
         let mut unknown = 0u64;
+
         for row in rows {
-            if row.status == "PENDING" {
-                let epoch = self.store.current_epoch()?;
-                let hwm = self.store.clock_high_water()?;
-                let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
-                let gw_kid = self.gateway_key.kid();
-                let tx = self
-                    .store
-                    .conn_mut()
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|e| RuntimeError::State(e.to_string()))?;
-                let (prev_idx, prev_hash) = log_head(&tx)?;
-                let log_index = prev_idx
-                    .checked_add(1)
-                    .ok_or_else(|| RuntimeError::State("log_index overflow".into()))?;
-                let body = ExecRecordBody {
-                    common: RecordCommon {
-                        deployment: epoch.policy().deployment.clone(),
-                        log_index,
-                        recorded_at: now,
-                        policy_digest: *epoch.policy_digest().as_bytes(),
-                        signer_kid: gw_kid,
-                        previous_record_hash: prev_hash,
-                    },
-                    auth_receipt_id: row.auth_receipt_id,
-                    attempt_id: row.attempt_id,
-                    executor_id: CanonicalName::parse(self.executor.executor_id())?,
-                    started_at: 0,
-                    outcome: ExecOutcome::NotExecuted,
-                    output_digest: [0u8; 64],
-                }
-                .to_bytes();
-                let (rec_bytes, rec_hash) =
-                    sign_log_record(&self.gateway_key, RecordDomain::Exec, &body)?;
-                insert_log_row(
-                    &tx,
-                    log_index,
-                    RecordDomain::Exec,
-                    &rec_bytes,
-                    rec_hash.as_bytes(),
-                )?;
-                tx.execute(
-                    "UPDATE attempts SET status = 'TERMINAL' WHERE auth_receipt_id = ?1",
-                    params![row.auth_receipt_id.as_bytes().as_slice()],
-                )
+            let tx = self
+                .store
+                .conn_mut()
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| RuntimeError::State(e.to_string()))?;
-                tx.commit()
-                    .map_err(|e| RuntimeError::State(e.to_string()))?;
-                canceled += 1;
-            } else if row.status == "CLAIMED" {
-                self.record_exec_outcome_tx(row.auth_receipt_id, ExecOutcome::Unknown, None)?;
-                unknown += 1;
-            }
+            let epoch = load_current_epoch(&tx)?;
+            let hwm = load_clock_hwm(&tx)?;
+            let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
+            epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
+
+            let cur: Option<(String, Option<String>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT status, executor_id, started_at FROM attempts WHERE auth_receipt_id = ?1",
+                    params![row.auth_receipt_id.as_bytes().as_slice()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| RuntimeError::State(e.to_string()))?;
+            let Some((status, stored_exec, stored_start)) = cur else {
+                continue;
+            };
+            let (prev_idx, prev_hash) = log_head(&tx)?;
+            let log_index = prev_idx
+                .checked_add(1)
+                .ok_or_else(|| RuntimeError::State("log_index overflow".into()))?;
+
+            let body = match status.as_str() {
+                "PENDING" => {
+                    canceled += 1;
+                    ExecRecordBody {
+                        common: RecordCommon {
+                            deployment: epoch.policy().deployment.clone(),
+                            log_index,
+                            recorded_at: now,
+                            policy_digest: *epoch.policy_digest().as_bytes(),
+                            signer_kid: gw_kid,
+                            previous_record_hash: prev_hash,
+                        },
+                        auth_receipt_id: row.auth_receipt_id,
+                        attempt_id: row.attempt_id,
+                        executor_id: CanonicalName::parse(&exec_id_str)?,
+                        started_at: 0,
+                        outcome: ExecOutcome::NotExecuted,
+                        output_digest: [0u8; 64],
+                    }
+                    .to_bytes()
+                }
+                "CLAIMED" => {
+                    unknown += 1;
+                    let eid = stored_exec.ok_or_else(|| {
+                        RuntimeError::State("claimed attempt missing executor_id".into())
+                    })?;
+                    let sat = stored_start.ok_or_else(|| {
+                        RuntimeError::State("claimed attempt missing started_at".into())
+                    })?;
+                    ExecRecordBody {
+                        common: RecordCommon {
+                            deployment: epoch.policy().deployment.clone(),
+                            log_index,
+                            recorded_at: now,
+                            policy_digest: *epoch.policy_digest().as_bytes(),
+                            signer_kid: gw_kid,
+                            previous_record_hash: prev_hash,
+                        },
+                        auth_receipt_id: row.auth_receipt_id,
+                        attempt_id: row.attempt_id,
+                        executor_id: CanonicalName::parse(&eid)?,
+                        started_at: sat as u64,
+                        outcome: ExecOutcome::Unknown,
+                        output_digest: [0u8; 64],
+                    }
+                    .to_bytes()
+                }
+                _ => continue,
+            };
+            let (rec_bytes, rec_hash) =
+                sign_log_record(&self.gateway_key, RecordDomain::Exec, &body)?;
+            insert_log_row(
+                &tx,
+                log_index,
+                RecordDomain::Exec,
+                &rec_bytes,
+                rec_hash.as_bytes(),
+            )?;
+            tx.execute(
+                "UPDATE attempts SET status = 'TERMINAL' WHERE auth_receipt_id = ?1",
+                params![row.auth_receipt_id.as_bytes().as_slice()],
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+            tx.execute(
+                "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
+                params![now as i64],
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| RuntimeError::State(e.to_string()))?;
+            self.maybe_auto_checkpoint()?;
         }
         Ok((canceled, unknown))
     }
 
     /// Append a signed `AuditCheckpoint` committing the current log head.
     pub fn append_checkpoint(&mut self) -> Result<(u64, [u8; 64]), RuntimeError> {
-        let epoch = self.store.current_epoch()?;
-        let hwm = self.store.clock_high_water()?;
-        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
         let gw_kid = self.gateway_key.kid();
-        epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
-
         let tx = self
             .store
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| RuntimeError::State(e.to_string()))?;
+
+        let epoch = load_current_epoch(&tx)?;
+        let hwm = load_clock_hwm(&tx)?;
+        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
+        epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
+
         let (prev_idx, prev_hash) = log_head(&tx)?;
         let log_index = prev_idx
             .checked_add(1)
@@ -903,17 +984,16 @@ impl Gateway {
         .map_err(|e| RuntimeError::State(e.to_string()))?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        self.non_checkpoint_since_cp = 0;
         Ok((log_index, rec_hash.into_bytes()))
     }
 
-    /// Export audit JSONL and sidecar bundle.
+    /// Export audit JSONL and sidecar bundle (halting future admissions on unrecoverable failure).
     pub fn export_bundle(
         &mut self,
         jsonl_path: &Path,
         sidecar_path: &Path,
     ) -> Result<u64, RuntimeError> {
-        let count = self.store.sync_jsonl_export(jsonl_path)?;
+        let count = self.sync_jsonl_export(jsonl_path)?;
         let sidecar = self.store.load_sidecar_bytes()?;
         std::fs::write(sidecar_path, sidecar)
             .map_err(|e| RuntimeError::State(format!("write sidecar: {e}")))?;
@@ -921,7 +1001,7 @@ impl Gateway {
     }
 
     fn maybe_auto_checkpoint(&mut self) -> Result<(), RuntimeError> {
-        if self.non_checkpoint_since_cp >= AUTO_CHECKPOINT_INTERVAL {
+        if self.store.non_checkpoint_since_last()? >= AUTO_CHECKPOINT_INTERVAL {
             self.append_checkpoint()?;
         }
         Ok(())

@@ -147,6 +147,107 @@ fn strict_mcp_classifier_rejects_ambiguous_inputs() {
     // Nesting depth > 16 rejected
     let deep = format!("{}{}{}", "[".repeat(17), "0", "]".repeat(17));
     assert!(capgate_runtime::parse_strict_json(deep.as_bytes()).is_err());
+    // initialize with params=false rejected
+    assert!(
+        classify_mcp_message(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":false}"#)
+            .is_err()
+    );
+    // ping with non-empty params rejected
+    assert!(
+        classify_mcp_message(br#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":1}}"#)
+            .is_err()
+    );
+}
+
+#[test]
+fn codex_433b29b_runtime_regressions() {
+    let dir = temp_dir("reg");
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let root = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let gw_key = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let deployment = Deployment {
+        audience: CanonicalName::parse("rt-reg").unwrap(),
+        workspace: ObjectId::from_bytes([0x77; 16]).unwrap(),
+    };
+    let mut entries = vec![
+        TrustEntry {
+            role: TrustRole::Root,
+            key: root.public_key(),
+            valid_from: now - 3600,
+            valid_until: now + 86_400,
+            revoked_at: 0,
+        },
+        TrustEntry {
+            role: TrustRole::ReceiptSigner,
+            key: gw_key.public_key(),
+            valid_from: now - 3600,
+            valid_until: now + 86_400,
+            revoked_at: 0,
+        },
+    ];
+    entries.sort_by_key(|e| (e.role, key_id(&e.key)));
+    let trust1 = TrustBundle {
+        epoch: 1,
+        entries: entries.clone(),
+    };
+    let policy1 = PolicyRecord {
+        deployment: deployment.clone(),
+        profile: ProfileId::Ed25519Compat,
+        mode: EnforcementMode::Cooperative,
+        epoch: 1,
+        ttl_limit: 86_400,
+        skew: 30,
+        schema: SCHEMA_VERSION,
+        trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust1),
+    };
+    let epoch1 = ValidatedEpoch::validate(policy1, trust1).unwrap();
+    let db_path = dir.join("capgate.db");
+    let mut store = StateStore::provision(&db_path, &epoch1).unwrap();
+
+    // 1. Concurrent open must fail due to exclusive advisory lock.
+    assert!(StateStore::open_existing(&db_path, &deployment).is_err());
+
+    // 2. Mode switch Cooperative -> Enforced rejected on epoch activation.
+    let trust2 = TrustBundle { epoch: 2, entries };
+    let policy2 = PolicyRecord {
+        deployment: deployment.clone(),
+        profile: ProfileId::Ed25519Compat,
+        mode: EnforcementMode::Enforced,
+        epoch: 2,
+        ttl_limit: 86_400,
+        skew: 30,
+        schema: SCHEMA_VERSION,
+        trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust2),
+    };
+    let epoch2 = ValidatedEpoch::validate(policy2, trust2).unwrap();
+    assert!(store.activate_epoch(&epoch2).is_err());
+
+    // 3. VerifiedRattleElf backend fails closed without claiming host_flags.
+    let elf_backend = EvaluatorBackend::VerifiedRattleElf {
+        elf_path: dir.join("nonexistent"),
+        expected_sha256: [0; 32],
+        expected_sha512: [0; 64],
+        timeout: std::time::Duration::from_secs(1),
+    };
+    assert!(elf_backend.evaluate(b"anything").is_err());
+
+    // 4. Unrecoverable export conflict halts admissions.
+    let exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+    let clock = AnchoredClock::from_system_checked(0).unwrap();
+    let mut gw = Gateway::new(store, EvaluatorBackend::ReferenceRust, gw_key, exec, clock).unwrap();
+    gw.append_checkpoint().unwrap();
+    let bad_export = dir.join("conflict.jsonl");
+    std::fs::write(&bad_export, "{\"record\":\"deadbeef\"}\n").unwrap();
+    assert!(gw.sync_jsonl_export(&bad_export).is_err());
+    assert!(matches!(
+        gw.authorize_action_tx(b"anything"),
+        Err(capgate_runtime::RuntimeError::AuditHalted)
+    ));
 }
 
 #[test]
@@ -418,10 +519,10 @@ fn end_to_end_gateway_scenario_and_offline_replay() {
     gw.export_bundle(&jsonl, &sidecar).unwrap();
     let full = std::fs::read_to_string(&jsonl).unwrap();
     std::fs::write(&jsonl, &full[..full.len() - 10]).unwrap();
-    gw.store.sync_jsonl_export(&jsonl).unwrap();
+    gw.sync_jsonl_export(&jsonl).unwrap();
     assert_eq!(std::fs::read_to_string(&jsonl).unwrap(), full);
 
-    let records = gw.store.load_log_records().unwrap();
+    let records = gw.store().load_log_records().unwrap();
     let mut history = BTreeMap::new();
     history.insert(1, epoch);
     let mut outputs = BTreeMap::new();

@@ -354,9 +354,12 @@ fn full_cli_acceptance_workflow() {
             jsonl.to_str().unwrap(),
             "--sidecar",
             sidecar.to_str().unwrap(),
+            "--trusted-history",
+            sidecar.to_str().unwrap(),
             "--anchor",
             anchor.to_str().unwrap(),
             "--require-anchor",
+            "--require-final-anchor",
         ])
         .output()
         .unwrap();
@@ -372,4 +375,121 @@ fn full_cli_acceptance_workflow() {
         "got: {stdout}"
     );
     assert!(stdout.contains("anchored=true"), "got: {stdout}");
+    assert!(stdout.contains("unanchored_suffix=0"), "got: {stdout}");
+
+    // Negative CLI checks from Codex review:
+    // 1. revoke --index 256 must fail (no silent u64 -> u8 truncation to 0)
+    assert_eq!(
+        capgate()
+            .args([
+                "revoke",
+                "--issuer-key",
+                dir.join("issuer.key").to_str().unwrap(),
+                "--target-chain",
+                child.to_str().unwrap(),
+                "--index",
+                "256",
+                "--policy",
+                pol.to_str().unwrap(),
+                "--out",
+                dir.join("bad_rev.bin").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    // 2. --check-host-claim fails closed
+    assert_eq!(
+        capgate()
+            .args([
+                "verify-receipt",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--jsonl",
+                jsonl.to_str().unwrap(),
+                "--sidecar",
+                sidecar.to_str().unwrap(),
+                "--trusted-history",
+                sidecar.to_str().unwrap(),
+                "--check-host-claim",
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    // 3. Unknown flag and duplicate flag rejected
+    assert_eq!(
+        capgate()
+            .args([
+                "keygen",
+                "--suite",
+                "hybrid",
+                "--suite",
+                "hybrid",
+                "--out-key",
+                dir.join("x.key").to_str().unwrap(),
+                "--out-pub",
+                dir.join("x.pub").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    // 4. CRLF or uppercase hex in JSONL rejected
+    let crlf_jsonl = dir.join("crlf.jsonl");
+    let orig_jsonl = std::fs::read_to_string(&jsonl).unwrap();
+    std::fs::write(&crlf_jsonl, orig_jsonl.replace('\n', "\r\n")).unwrap();
+    assert_eq!(
+        capgate()
+            .args([
+                "verify-receipt",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--jsonl",
+                crlf_jsonl.to_str().unwrap(),
+                "--sidecar",
+                sidecar.to_str().unwrap(),
+                "--trusted-history",
+                sidecar.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    // 5. Secret key with group/world-readable mode 0644 rejected
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let loose_key = dir.join("loose.key");
+        std::fs::copy(dir.join("issuer.key"), &loose_key).unwrap();
+        std::fs::set_permissions(&loose_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            capgate()
+                .args([
+                    "revoke",
+                    "--issuer-key",
+                    loose_key.to_str().unwrap(),
+                    "--target-chain",
+                    child.to_str().unwrap(),
+                    "--index",
+                    "1",
+                    "--policy",
+                    pol.to_str().unwrap(),
+                    "--out",
+                    dir.join("loose_rev.bin").to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .code(),
+            Some(2)
+        );
+    }
 }

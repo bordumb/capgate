@@ -9,7 +9,7 @@
 | `capgate-protocol` | Canonical v1 codecs, `ResourceScope`, `CPGE` envelope, immutable parsed views, pure Rust evaluator matching all [v1 fixtures](docs/vectors/README.md) |
 | `capgate-crypto` | RFC 10073 `id-MLDSA65-Ed25519-SHA512` (default), pure FIPS 204 ML-DSA-87 (`cnsa2`), strict RFC 8032 Ed25519, retroactive cutoff replay, `strict_verdict` fails closed until Stage 1 |
 | `capgate-runtime` | Strict JSON-RPC 2.0 classifier (no duplicate keys, depth ≤ 16), SQLite WAL + `synchronous=FULL` store, `AuthorizedInvocation`, Linux `openat2` / explicit non-Linux cooperative mode |
-| `capgate-sdk`, `capgate-cli`, `@capgate/mcp` | `keygen`, `provision`, `grant`, `attenuate`, `revoke`, `sign-action`, `submit`, `submit-revoke`, `checkpoint`, `mcp-proxy`, `verify-receipt` |
+| `capgate-sdk`, `capgate-cli`, `@capgate/mcp` | `keygen`, `provision`, `grant`, `attenuate`, `revoke`, `sign-action`, `submit`, `submit-revoke`, `checkpoint`, `mcp-proxy` (combined cooperative demo), `verify-receipt` (requires `--trusted-history`; `--strict-verdict` and `--check-host-claim` fail closed until v0.2) |
 | `core/evaluator` | v0.2 target — see [0002](docs/specs/0002_rattle_migration.md) and [build notes](core/evaluator/README.md) |
 
 No NSS certification, CMVP validation, hardware attestation, or distributed consensus is claimed. Non-Linux hosts must select `--mode cooperative` explicitly (enforced mode requires Linux `openat2`).

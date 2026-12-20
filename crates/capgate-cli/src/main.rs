@@ -2,18 +2,19 @@ use capgate_crypto::{
     KeyPair, ValidatedEpoch, VerifyOptions, key_id, trust_digest, verify_log_from_genesis,
 };
 use capgate_protocol::{
-    CanonicalName, DecisionKind, Deployment, EnforcementMode, MatchMode, ObjectId, PolicyRecord,
-    ProfileId, Reader, ResourceScope, SCHEMA_VERSION, SuiteId, TrustBundle, TrustEntry, TrustRole,
+    CallOperation, CanonicalName, DecisionKind, Deployment, EnforcementMode, ExecOutcome,
+    MatchMode, ObjectId, PolicyRecord, ProfileId, Reader, ResourceScope, SCHEMA_VERSION, SuiteId,
+    TrustBundle, TrustEntry, TrustRole,
 };
 use capgate_runtime::{
-    AnchoredClock, EvaluatorBackend, Gateway, McpMessage, RpcId, StateStore, WorkspaceExecutor,
-    classify_mcp_message,
+    AnchoredClock, EvaluatorBackend, Gateway, MAX_MCP_MESSAGE_BYTES, McpMessage, RpcId, StateStore,
+    WorkspaceExecutor, classify_mcp_message,
 };
 use capgate_sdk::{
     GrantParams, attenuate_grant, load_public_key, load_secret_key, mint_root_grant,
     save_public_key, save_secret_key, sign_action_submission, sign_revoke_submission,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -26,40 +27,74 @@ fn now_unix_s() -> Result<u64, String> {
         .map_err(|_| "system clock before UNIX epoch".into())
 }
 
-fn parse_flag(args: &[String], name: &str) -> Result<String, String> {
-    for i in 0..args.len() {
-        if args[i] == name {
-            return args
-                .get(i + 1)
-                .cloned()
-                .ok_or_else(|| format!("missing value for {name}"));
+/// Strict CLI flag parser rejecting unknown flags, duplicate flags, missing values, and stray args.
+struct ParsedArgs {
+    values: BTreeMap<String, String>,
+    switches: BTreeSet<String>,
+}
+
+impl ParsedArgs {
+    fn parse(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Result<Self, String> {
+        let mut values = BTreeMap::new();
+        let mut switches = BTreeSet::new();
+        let mut i = 0;
+        while i < args.len() {
+            let flag = &args[i];
+            if value_flags.contains(&flag.as_str()) {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                if values.insert(flag.clone(), val.clone()).is_some() {
+                    return Err(format!("duplicate flag {flag}"));
+                }
+                i += 2;
+            } else if bool_flags.contains(&flag.as_str()) {
+                if !switches.insert(flag.clone()) {
+                    return Err(format!("duplicate flag {flag}"));
+                }
+                i += 1;
+            } else {
+                return Err(format!("unknown or unexpected argument: {flag}"));
+            }
         }
+        Ok(Self { values, switches })
     }
-    Err(format!("missing required flag {name}"))
-}
 
-fn opt_flag(args: &[String], name: &str) -> Option<String> {
-    for i in 0..args.len() {
-        if args[i] == name {
-            return args.get(i + 1).cloned();
-        }
+    fn req(&self, flag: &str) -> Result<&str, String> {
+        self.values
+            .get(flag)
+            .map(String::as_str)
+            .ok_or_else(|| format!("missing required flag {flag}"))
     }
-    None
+
+    fn opt(&self, flag: &str) -> Option<&str> {
+        self.values.get(flag).map(String::as_str)
+    }
+
+    fn has(&self, flag: &str) -> bool {
+        self.switches.contains(flag)
+    }
 }
 
-fn has_flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
-}
-
-fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
-    if !s.len().is_multiple_of(2) {
+/// Strict lowercase ASCII hex decoder (rejects uppercase, non-ASCII, odd lengths without panicking).
+fn parse_lower_hex(s: &str) -> Result<Vec<u8>, String> {
+    if !s.is_ascii() {
+        return Err("hex string must be ASCII".into());
+    }
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return Err("hex string must have even length".into());
     }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    for i in (0..s.len()).step_by(2) {
-        let b = u8::from_str_radix(&s[i..i + 2], 16)
-            .map_err(|_| format!("invalid hex byte at offset {i}"))?;
-        out.push(b);
+    let hex_val = |b: u8| -> Result<u8, String> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            _ => Err(format!("invalid lowercase hex byte: 0x{b:02x}")),
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((hex_val(pair[0])? << 4) | hex_val(pair[1])?);
     }
     Ok(out)
 }
@@ -69,10 +104,10 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 fn parse_id(s: &str) -> Result<ObjectId, String> {
-    let raw = parse_hex(s)?;
+    let raw = parse_lower_hex(s)?;
     let arr: [u8; 16] = raw
         .try_into()
-        .map_err(|_| "object id must be exactly 16 bytes (32 hex chars)".to_string())?;
+        .map_err(|_| "object id must be exactly 16 bytes (32 lowercase hex chars)".to_string())?;
     ObjectId::from_bytes(arr).map_err(|e| e.to_string())
 }
 
@@ -115,46 +150,149 @@ fn parse_u64(s: &str, label: &str) -> Result<u64, String> {
         .map_err(|_| format!("invalid integer for {label}: {s}"))
 }
 
+fn parse_sidecar(path: &Path) -> Result<(BTreeMap<u64, ValidatedEpoch>, Vec<u8>), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut r = Reader::new(&bytes);
+    let mut history = BTreeMap::new();
+    let mut last_epoch: Option<u64> = None;
+    while r.remaining() > 0 {
+        let p_bytes = r
+            .read_blob(4096, "sidecar.policy")
+            .map_err(|e| e.to_string())?;
+        let t_bytes = r
+            .read_blob(131_072, "sidecar.trust")
+            .map_err(|e| e.to_string())?;
+        let p = PolicyRecord::decode_exact(p_bytes).map_err(|e| e.to_string())?;
+        let t = TrustBundle::decode_exact(t_bytes).map_err(|e| e.to_string())?;
+        let ep = ValidatedEpoch::validate(p, t).map_err(|e| e.to_string())?;
+        let num = ep.policy().epoch;
+        if let Some(prev) = last_epoch
+            && num <= prev
+        {
+            return Err("sidecar epochs must be strictly increasing".into());
+        }
+        last_epoch = Some(num);
+        history.insert(num, ep);
+    }
+    if history.is_empty() {
+        return Err("sidecar bundle is empty".into());
+    }
+    Ok((history, bytes))
+}
+
+fn parse_canonical_jsonl(path: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.is_empty() {
+        return Err("audit JSONL is empty".into());
+    }
+    if bytes.contains(&b'\r') {
+        return Err("CRLF forbidden in canonical JSONL (LF only)".into());
+    }
+    if !bytes.ends_with(b"\n") {
+        return Err("canonical JSONL must end with LF".into());
+    }
+    let text = core::str::from_utf8(&bytes).map_err(|_| "audit JSONL is not valid UTF-8")?;
+    let mut records = Vec::new();
+    for line in text[..text.len() - 1].split('\n') {
+        let hex = line
+            .strip_prefix("{\"record\":\"")
+            .and_then(|s| s.strip_suffix("\"}"))
+            .ok_or("invalid canonical JSONL line")?;
+        records.push(parse_lower_hex(hex)?);
+    }
+    Ok(records)
+}
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader.fill_buf().map_err(|e| e.to_string())?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err("truncated MCP line missing LF".into());
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if buf.len() + pos > max_bytes {
+                return Err("MCP line exceeds 524288 bytes".into());
+            }
+            buf.extend_from_slice(&avail[..pos]);
+            reader.consume(pos + 1);
+            return Ok(Some(buf));
+        }
+        if buf.len() + avail.len() > max_bytes {
+            return Err("MCP line exceeds 524288 bytes".into());
+        }
+        let len = avail.len();
+        buf.extend_from_slice(avail);
+        reader.consume(len);
+    }
+}
+
 fn run(args: &[String]) -> Result<(), String> {
-    let cmd = args
-        .first()
-        .map(String::as_str)
-        .ok_or("usage: capgate <keygen|provision|grant|attenuate|revoke|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt> [flags]")?;
+    let cmd = args.first().map(String::as_str).ok_or(
+        "usage: capgate <keygen|provision|grant|attenuate|revoke|sign-action|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt> [flags]",
+    )?;
     let rest = &args[1..];
 
     match cmd {
         "keygen" => {
-            let suite = parse_suite(&parse_flag(rest, "--suite")?)?;
-            let out_key = PathBuf::from(parse_flag(rest, "--out-key")?);
-            let out_pub = PathBuf::from(parse_flag(rest, "--out-pub")?);
+            let p = ParsedArgs::parse(rest, &["--suite", "--out-key", "--out-pub"], &[])?;
+            let suite = parse_suite(p.req("--suite")?)?;
             let kp = KeyPair::generate(suite).map_err(|e| e.to_string())?;
-            save_secret_key(&out_key, &kp).map_err(|e| e.to_string())?;
-            save_public_key(&out_pub, &kp.public_key()).map_err(|e| e.to_string())?;
+            save_secret_key(Path::new(p.req("--out-key")?), &kp).map_err(|e| e.to_string())?;
+            save_public_key(Path::new(p.req("--out-pub")?), &kp.public_key())
+                .map_err(|e| e.to_string())?;
             println!("generated {:?} keypair kid={}", suite, to_hex(&kp.kid()));
             Ok(())
         }
         "provision" => {
-            let audience = CanonicalName::parse(&parse_flag(rest, "--audience")?)
-                .map_err(|e| e.to_string())?;
-            let workspace = parse_id(&parse_flag(rest, "--workspace")?)?;
-            let profile = parse_profile(&parse_flag(rest, "--profile")?)?;
-            let mode = parse_mode(&parse_flag(rest, "--mode")?)?;
-            let epoch_num = parse_u64(&parse_flag(rest, "--epoch")?, "--epoch")?;
-            let ttl_limit = opt_flag(rest, "--ttl-limit")
-                .map(|v| parse_u64(&v, "--ttl-limit"))
+            let p = ParsedArgs::parse(
+                rest,
+                &[
+                    "--audience",
+                    "--workspace",
+                    "--profile",
+                    "--mode",
+                    "--epoch",
+                    "--ttl-limit",
+                    "--skew",
+                    "--root-pub",
+                    "--gateway-pub",
+                    "--valid-from",
+                    "--valid-until",
+                    "--state",
+                    "--out-policy",
+                    "--out-trust",
+                ],
+                &[],
+            )?;
+            let audience = CanonicalName::parse(p.req("--audience")?).map_err(|e| e.to_string())?;
+            let workspace = parse_id(p.req("--workspace")?)?;
+            let profile = parse_profile(p.req("--profile")?)?;
+            let mode = parse_mode(p.req("--mode")?)?;
+            let epoch_num = parse_u64(p.req("--epoch")?, "--epoch")?;
+            let ttl_limit = p
+                .opt("--ttl-limit")
+                .map(|v| parse_u64(v, "--ttl-limit"))
                 .transpose()?
                 .unwrap_or(86_400);
-            let skew = opt_flag(rest, "--skew")
-                .map(|v| parse_u64(&v, "--skew"))
+            let skew = p
+                .opt("--skew")
+                .map(|v| parse_u64(v, "--skew"))
                 .transpose()?
                 .unwrap_or(30);
-            let root_pub = load_public_key(Path::new(&parse_flag(rest, "--root-pub")?))
-                .map_err(|e| e.to_string())?;
-            let gw_pub = load_public_key(Path::new(&parse_flag(rest, "--gateway-pub")?))
-                .map_err(|e| e.to_string())?;
-            let valid_from = parse_u64(&parse_flag(rest, "--valid-from")?, "--valid-from")?;
-            let valid_until = parse_u64(&parse_flag(rest, "--valid-until")?, "--valid-until")?;
-            let state_path = PathBuf::from(parse_flag(rest, "--state")?);
+            let root_pub =
+                load_public_key(Path::new(p.req("--root-pub")?)).map_err(|e| e.to_string())?;
+            let gw_pub =
+                load_public_key(Path::new(p.req("--gateway-pub")?)).map_err(|e| e.to_string())?;
+            let valid_from = parse_u64(p.req("--valid-from")?, "--valid-from")?;
+            let valid_until = parse_u64(p.req("--valid-until")?, "--valid-until")?;
+            let state_path = PathBuf::from(p.req("--state")?);
 
             let mut entries = vec![
                 TrustEntry {
@@ -192,10 +330,10 @@ fn run(args: &[String]) -> Result<(), String> {
             };
             let validated = ValidatedEpoch::validate(policy, trust).map_err(|e| e.to_string())?;
             let _ = StateStore::provision(&state_path, &validated).map_err(|e| e.to_string())?;
-            if let Some(p_out) = opt_flag(rest, "--out-policy") {
+            if let Some(p_out) = p.opt("--out-policy") {
                 std::fs::write(p_out, validated.policy_bytes()).map_err(|e| e.to_string())?;
             }
-            if let Some(t_out) = opt_flag(rest, "--out-trust") {
+            if let Some(t_out) = p.opt("--out-trust") {
                 std::fs::write(t_out, validated.trust_bytes()).map_err(|e| e.to_string())?;
             }
             println!(
@@ -205,21 +343,34 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "grant" => {
-            let root_key = load_secret_key(Path::new(&parse_flag(rest, "--root-key")?))
-                .map_err(|e| e.to_string())?;
-            let child_pub = load_public_key(Path::new(&parse_flag(rest, "--child-pub")?))
-                .map_err(|e| e.to_string())?;
-            let audience = CanonicalName::parse(&parse_flag(rest, "--audience")?)
-                .map_err(|e| e.to_string())?;
-            let workspace = parse_id(&parse_flag(rest, "--workspace")?)?;
-            let mode = parse_match_mode(&parse_flag(rest, "--match")?)?;
-            let scope = ResourceScope::parse_fs_cli(mode, &parse_flag(rest, "--scope")?)
-                .map_err(|e| e.to_string())?;
-            let mask = parse_u64(&parse_flag(rest, "--mask")?, "--mask")?;
-            let can_delegate = has_flag(rest, "--can-delegate");
-            let not_before = parse_u64(&parse_flag(rest, "--not-before")?, "--not-before")?;
-            let exp = parse_u64(&parse_flag(rest, "--exp")?, "--exp")?;
-            let out = PathBuf::from(parse_flag(rest, "--out")?);
+            let p = ParsedArgs::parse(
+                rest,
+                &[
+                    "--root-key",
+                    "--child-pub",
+                    "--audience",
+                    "--workspace",
+                    "--match",
+                    "--scope",
+                    "--mask",
+                    "--not-before",
+                    "--exp",
+                    "--out",
+                ],
+                &["--can-delegate"],
+            )?;
+            let root_key =
+                load_secret_key(Path::new(p.req("--root-key")?)).map_err(|e| e.to_string())?;
+            let child_pub =
+                load_public_key(Path::new(p.req("--child-pub")?)).map_err(|e| e.to_string())?;
+            let audience = CanonicalName::parse(p.req("--audience")?).map_err(|e| e.to_string())?;
+            let workspace = parse_id(p.req("--workspace")?)?;
+            let mode = parse_match_mode(p.req("--match")?)?;
+            let scope =
+                ResourceScope::parse_fs_cli(mode, p.req("--scope")?).map_err(|e| e.to_string())?;
+            let mask = parse_u64(p.req("--mask")?, "--mask")?;
+            let not_before = parse_u64(p.req("--not-before")?, "--not-before")?;
+            let exp = parse_u64(p.req("--exp")?, "--exp")?;
             let bytes = mint_root_grant(
                 &root_key,
                 &child_pub,
@@ -230,30 +381,43 @@ fn run(args: &[String]) -> Result<(), String> {
                 GrantParams {
                     scope,
                     mask,
-                    can_delegate,
+                    can_delegate: p.has("--can-delegate"),
                     not_before,
                     exp,
                 },
             )
             .map_err(|e| e.to_string())?;
-            std::fs::write(&out, bytes).map_err(|e| e.to_string())?;
+            std::fs::write(p.req("--out")?, bytes).map_err(|e| e.to_string())?;
             Ok(())
         }
         "attenuate" => {
-            let parent_key = load_secret_key(Path::new(&parse_flag(rest, "--parent-key")?))
-                .map_err(|e| e.to_string())?;
+            let p = ParsedArgs::parse(
+                rest,
+                &[
+                    "--parent-key",
+                    "--parent-chain",
+                    "--child-pub",
+                    "--match",
+                    "--scope",
+                    "--mask",
+                    "--not-before",
+                    "--exp",
+                    "--out",
+                ],
+                &["--can-delegate"],
+            )?;
+            let parent_key =
+                load_secret_key(Path::new(p.req("--parent-key")?)).map_err(|e| e.to_string())?;
             let parent_chain =
-                std::fs::read(parse_flag(rest, "--parent-chain")?).map_err(|e| e.to_string())?;
-            let child_pub = load_public_key(Path::new(&parse_flag(rest, "--child-pub")?))
-                .map_err(|e| e.to_string())?;
-            let mode = parse_match_mode(&parse_flag(rest, "--match")?)?;
-            let scope = ResourceScope::parse_fs_cli(mode, &parse_flag(rest, "--scope")?)
-                .map_err(|e| e.to_string())?;
-            let mask = parse_u64(&parse_flag(rest, "--mask")?, "--mask")?;
-            let can_delegate = has_flag(rest, "--can-delegate");
-            let not_before = parse_u64(&parse_flag(rest, "--not-before")?, "--not-before")?;
-            let exp = parse_u64(&parse_flag(rest, "--exp")?, "--exp")?;
-            let out = PathBuf::from(parse_flag(rest, "--out")?);
+                std::fs::read(p.req("--parent-chain")?).map_err(|e| e.to_string())?;
+            let child_pub =
+                load_public_key(Path::new(p.req("--child-pub")?)).map_err(|e| e.to_string())?;
+            let mode = parse_match_mode(p.req("--match")?)?;
+            let scope =
+                ResourceScope::parse_fs_cli(mode, p.req("--scope")?).map_err(|e| e.to_string())?;
+            let mask = parse_u64(p.req("--mask")?, "--mask")?;
+            let not_before = parse_u64(p.req("--not-before")?, "--not-before")?;
+            let exp = parse_u64(p.req("--exp")?, "--exp")?;
             let bytes = attenuate_grant(
                 &parent_key,
                 &parent_chain,
@@ -261,55 +425,84 @@ fn run(args: &[String]) -> Result<(), String> {
                 GrantParams {
                     scope,
                     mask,
-                    can_delegate,
+                    can_delegate: p.has("--can-delegate"),
                     not_before,
                     exp,
                 },
             )
             .map_err(|e| e.to_string())?;
-            std::fs::write(&out, bytes).map_err(|e| e.to_string())?;
+            std::fs::write(p.req("--out")?, bytes).map_err(|e| e.to_string())?;
             Ok(())
         }
         "revoke" => {
-            let issuer = load_secret_key(Path::new(&parse_flag(rest, "--issuer-key")?))
-                .map_err(|e| e.to_string())?;
-            let chain_bytes =
-                std::fs::read(parse_flag(rest, "--target-chain")?).map_err(|e| e.to_string())?;
-            let index = parse_u64(&parse_flag(rest, "--index")?, "--index")? as u8;
-            let policy_bytes =
-                std::fs::read(parse_flag(rest, "--policy")?).map_err(|e| e.to_string())?;
+            let p = ParsedArgs::parse(
+                rest,
+                &[
+                    "--issuer-key",
+                    "--target-chain",
+                    "--index",
+                    "--policy",
+                    "--issued-at",
+                    "--out",
+                ],
+                &[],
+            )?;
+            let issuer =
+                load_secret_key(Path::new(p.req("--issuer-key")?)).map_err(|e| e.to_string())?;
+            let chain_bytes = std::fs::read(p.req("--target-chain")?).map_err(|e| e.to_string())?;
+            let index_u64 = parse_u64(p.req("--index")?, "--index")?;
+            let index = u8::try_from(index_u64)
+                .map_err(|_| format!("--index out of range (0..=7): {index_u64}"))?;
+            if index as usize >= capgate_protocol::MAX_HOPS {
+                return Err(format!("--index out of range (0..=7): {index}"));
+            }
+            let policy_bytes = std::fs::read(p.req("--policy")?).map_err(|e| e.to_string())?;
             let policy = PolicyRecord::decode_exact(&policy_bytes).map_err(|e| e.to_string())?;
-            let issued_at = opt_flag(rest, "--issued-at")
-                .map(|v| parse_u64(&v, "--issued-at"))
+            let issued_at = p
+                .opt("--issued-at")
+                .map(|v| parse_u64(v, "--issued-at"))
                 .transpose()?
                 .unwrap_or(now_unix_s()?);
-            let out = PathBuf::from(parse_flag(rest, "--out")?);
             let bytes = sign_revoke_submission(&chain_bytes, index, &issuer, &policy, issued_at)
                 .map_err(|e| e.to_string())?;
-            std::fs::write(out, bytes).map_err(|e| e.to_string())?;
+            std::fs::write(p.req("--out")?, bytes).map_err(|e| e.to_string())?;
             Ok(())
         }
         "sign-action" => {
-            let chain_bytes =
-                std::fs::read(parse_flag(rest, "--chain")?).map_err(|e| e.to_string())?;
-            let leaf = load_secret_key(Path::new(&parse_flag(rest, "--leaf-key")?))
-                .map_err(|e| e.to_string())?;
-            let policy_bytes =
-                std::fs::read(parse_flag(rest, "--policy")?).map_err(|e| e.to_string())?;
+            let p = ParsedArgs::parse(
+                rest,
+                &[
+                    "--chain",
+                    "--leaf-key",
+                    "--policy",
+                    "--seq",
+                    "--issued-at",
+                    "--tool",
+                    "--path",
+                    "--content",
+                    "--out",
+                ],
+                &[],
+            )?;
+            let chain_bytes = std::fs::read(p.req("--chain")?).map_err(|e| e.to_string())?;
+            let leaf =
+                load_secret_key(Path::new(p.req("--leaf-key")?)).map_err(|e| e.to_string())?;
+            let policy_bytes = std::fs::read(p.req("--policy")?).map_err(|e| e.to_string())?;
             let policy = PolicyRecord::decode_exact(&policy_bytes).map_err(|e| e.to_string())?;
-            let seq = parse_u64(&parse_flag(rest, "--seq")?, "--seq")?;
-            let issued_at = opt_flag(rest, "--issued-at")
-                .map(|v| parse_u64(&v, "--issued-at"))
+            let seq = parse_u64(p.req("--seq")?, "--seq")?;
+            let issued_at = p
+                .opt("--issued-at")
+                .map(|v| parse_u64(v, "--issued-at"))
                 .transpose()?
                 .unwrap_or(now_unix_s()?);
-            let tool = parse_flag(rest, "--tool")?;
-            let op = capgate_protocol::CallOperation::from_tool_name(&tool)
+            let tool = p.req("--tool")?;
+            let op = CallOperation::from_tool_name(tool)
                 .ok_or_else(|| format!("unknown tool: {tool}"))?;
-            let resource =
-                ResourceScope::parse_fs_cli(MatchMode::Exact, &parse_flag(rest, "--path")?)
-                    .map_err(|e| e.to_string())?;
-            let content = opt_flag(rest, "--content")
-                .map(|s| s.into_bytes())
+            let resource = ResourceScope::parse_fs_cli(MatchMode::Exact, p.req("--path")?)
+                .map_err(|e| e.to_string())?;
+            let content = p
+                .opt("--content")
+                .map(|s| s.as_bytes().to_vec())
                 .unwrap_or_default();
             let call = capgate_protocol::ToolCallRecord {
                 schema: SCHEMA_VERSION,
@@ -317,86 +510,156 @@ fn run(args: &[String]) -> Result<(), String> {
                 resource,
                 content,
             };
-            let out = PathBuf::from(parse_flag(rest, "--out")?);
             let bytes = sign_action_submission(&chain_bytes, &leaf, &policy, seq, issued_at, call)
                 .map_err(|e| e.to_string())?;
-            std::fs::write(out, bytes).map_err(|e| e.to_string())?;
+            std::fs::write(p.req("--out")?, bytes).map_err(|e| e.to_string())?;
             Ok(())
         }
-        "submit" | "submit-revoke" | "checkpoint" => {
-            let mut gw = open_gateway(rest)?;
-            match cmd {
-                "submit" => {
-                    let sub_bytes = std::fs::read(parse_flag(rest, "--submission")?)
-                        .map_err(|e| e.to_string())?;
-                    let res = gw.submit_action(&sub_bytes).map_err(|e| e.to_string())?;
-                    maybe_export(&mut gw, rest)?;
-                    println!(
-                        "decision={:?} reason={:?} replayed={} outcome={:?} receipt_id={}",
-                        res.decision.decision,
-                        res.decision.reason,
-                        res.replayed,
-                        res.outcome,
-                        to_hex(res.auth_receipt_id.as_bytes())
-                    );
-                    if res.decision.decision != DecisionKind::Allow {
-                        return Err(format!("denied: {:?}", res.decision.reason));
-                    }
-                    Ok(())
-                }
-                "submit-revoke" => {
-                    let rev_bytes = std::fs::read(parse_flag(rest, "--revocation")?)
-                        .map_err(|e| e.to_string())?;
-                    let res = gw.submit_revoke(&rev_bytes).map_err(|e| e.to_string())?;
-                    maybe_export(&mut gw, rest)?;
-                    println!(
-                        "decision={:?} reason={:?} replayed={} receipt_id={}",
-                        res.decision.decision,
-                        res.decision.reason,
-                        res.replayed,
-                        to_hex(res.auth_receipt_id.as_bytes())
-                    );
-                    Ok(())
-                }
-                "checkpoint" => {
-                    let (idx, hash) = gw.append_checkpoint().map_err(|e| e.to_string())?;
-                    maybe_export(&mut gw, rest)?;
-                    let anchor_str = format!("{idx} {}\n", to_hex(&hash));
-                    if let Some(out) = opt_flag(rest, "--out-anchor") {
-                        std::fs::write(out, &anchor_str).map_err(|e| e.to_string())?;
-                    }
-                    print!("{anchor_str}");
-                    Ok(())
-                }
-                _ => unreachable!(),
+        "submit" => {
+            let p = ParsedArgs::parse(
+                rest,
+                &[
+                    "--audience",
+                    "--workspace",
+                    "--state",
+                    "--gateway-key",
+                    "--workspace-dir",
+                    "--submission",
+                    "--export-jsonl",
+                    "--export-sidecar",
+                ],
+                &[],
+            )?;
+            let mut gw = open_gateway(&p)?;
+            let sub_bytes = std::fs::read(p.req("--submission")?).map_err(|e| e.to_string())?;
+            let res = gw.submit_action(&sub_bytes).map_err(|e| e.to_string())?;
+            maybe_export(&mut gw, &p)?;
+            println!(
+                "decision={:?} reason={:?} replayed={} outcome={:?} receipt_id={}",
+                res.decision.decision,
+                res.decision.reason,
+                res.replayed,
+                res.outcome,
+                to_hex(res.auth_receipt_id.as_bytes())
+            );
+            if res.decision.decision != DecisionKind::Allow {
+                return Err(format!("denied: {:?}", res.decision.reason));
             }
+            if !res.replayed && res.outcome != Some(ExecOutcome::Succeeded) {
+                return Err(format!("execution failed: {:?}", res.outcome));
+            }
+            Ok(())
+        }
+        "submit-revoke" => {
+            let p = ParsedArgs::parse(
+                rest,
+                &[
+                    "--audience",
+                    "--workspace",
+                    "--state",
+                    "--gateway-key",
+                    "--workspace-dir",
+                    "--revocation",
+                    "--export-jsonl",
+                    "--export-sidecar",
+                ],
+                &[],
+            )?;
+            let mut gw = open_gateway(&p)?;
+            let rev_bytes = std::fs::read(p.req("--revocation")?).map_err(|e| e.to_string())?;
+            let res = gw.submit_revoke(&rev_bytes).map_err(|e| e.to_string())?;
+            maybe_export(&mut gw, &p)?;
+            println!(
+                "decision={:?} reason={:?} replayed={} receipt_id={}",
+                res.decision.decision,
+                res.decision.reason,
+                res.replayed,
+                to_hex(res.auth_receipt_id.as_bytes())
+            );
+            Ok(())
+        }
+        "checkpoint" => {
+            let p = ParsedArgs::parse(
+                rest,
+                &[
+                    "--audience",
+                    "--workspace",
+                    "--state",
+                    "--gateway-key",
+                    "--workspace-dir",
+                    "--export-jsonl",
+                    "--export-sidecar",
+                    "--out-anchor",
+                ],
+                &[],
+            )?;
+            let mut gw = open_gateway(&p)?;
+            let (idx, hash) = gw.append_checkpoint().map_err(|e| e.to_string())?;
+            maybe_export(&mut gw, &p)?;
+            let anchor_str = format!("{idx} {}\n", to_hex(&hash));
+            if let Some(out) = p.opt("--out-anchor") {
+                std::fs::write(out, &anchor_str).map_err(|e| e.to_string())?;
+            }
+            print!("{anchor_str}");
+            Ok(())
         }
         "mcp-proxy" => {
-            let mut gw = open_gateway(rest)?;
-            let chain_bytes =
-                std::fs::read(parse_flag(rest, "--chain")?).map_err(|e| e.to_string())?;
-            let leaf = load_secret_key(Path::new(&parse_flag(rest, "--leaf-key")?))
-                .map_err(|e| e.to_string())?;
-            let mut seq = opt_flag(rest, "--start-seq")
-                .map(|v| parse_u64(&v, "--start-seq"))
+            // Combined single-process caller+gateway adapter: explicitly cooperative-only per §1.
+            let p = ParsedArgs::parse(
+                rest,
+                &[
+                    "--audience",
+                    "--workspace",
+                    "--state",
+                    "--gateway-key",
+                    "--workspace-dir",
+                    "--chain",
+                    "--leaf-key",
+                    "--start-seq",
+                    "--export-jsonl",
+                    "--export-sidecar",
+                ],
+                &[],
+            )?;
+            let mut gw = open_gateway(&p)?;
+            if gw
+                .store()
+                .current_epoch()
+                .map_err(|e| e.to_string())?
+                .policy()
+                .mode
+                != EnforcementMode::Cooperative
+            {
+                return Err(
+                    "combined mcp-proxy holds leaf and gateway keys; enforced mode requires separate principals"
+                        .into(),
+                );
+            }
+            let chain_bytes = std::fs::read(p.req("--chain")?).map_err(|e| e.to_string())?;
+            let leaf =
+                load_secret_key(Path::new(p.req("--leaf-key")?)).map_err(|e| e.to_string())?;
+            let mut seq = p
+                .opt("--start-seq")
+                .map(|v| parse_u64(v, "--start-seq"))
                 .transpose()?
                 .unwrap_or(1);
+            let mut initialized = false;
 
             let stdin = std::io::stdin();
+            let mut reader = stdin.lock();
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
-            for line in stdin.lock().lines() {
-                let line = line.map_err(|e| e.to_string())?;
-                if line.trim().is_empty() {
+            while let Some(raw_line) = read_bounded_line(&mut reader, MAX_MCP_MESSAGE_BYTES)? {
+                if raw_line.iter().all(|b| b.is_ascii_whitespace()) {
                     continue;
                 }
-                let msg = match classify_mcp_message(line.as_bytes()) {
+                let msg = match classify_mcp_message(&raw_line) {
                     Ok(m) => m,
                     Err(e) => {
                         writeln!(
                             out,
-                            "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32600,\"message\":\"{}\"}}}}",
-                            e
+                            "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32600,\"message\":{}}}}}",
+                            json_str(&e.to_string())
                         )
                         .map_err(|io| io.to_string())?;
                         out.flush().map_err(|io| io.to_string())?;
@@ -406,6 +669,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 match msg {
                     McpMessage::InitializedNotification | McpMessage::IgnoredNotification => {}
                     McpMessage::Initialize { id } => {
+                        initialized = true;
                         write_rpc_result(
                             &mut out,
                             &id,
@@ -416,15 +680,28 @@ fn run(args: &[String]) -> Result<(), String> {
                         write_rpc_result(&mut out, &id, "{}")?;
                     }
                     McpMessage::ToolsList { id } => {
+                        if !initialized {
+                            write_rpc_error(&mut out, &id, -32002, "server not initialized")?;
+                            continue;
+                        }
                         write_rpc_result(
                             &mut out,
                             &id,
-                            "{\"tools\":[{\"name\":\"read_file\"},{\"name\":\"list_directory\"},{\"name\":\"write_file\"}]}",
+                            "{\"tools\":[\
+                                {\"name\":\"read_file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}},\
+                                {\"name\":\"list_directory\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}},\
+                                {\"name\":\"write_file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}}\
+                            ]}",
                         )?;
                     }
                     McpMessage::ToolsCall { id, call } => {
+                        if !initialized {
+                            write_rpc_error(&mut out, &id, -32002, "server not initialized")?;
+                            continue;
+                        }
                         let epoch = gw.store().current_epoch().map_err(|e| e.to_string())?;
                         let now = now_unix_s()?;
+                        let op = call.operation;
                         let sub = sign_action_submission(
                             &chain_bytes,
                             &leaf,
@@ -437,20 +714,29 @@ fn run(args: &[String]) -> Result<(), String> {
                         match gw.submit_action(&sub) {
                             Ok(res) if res.decision.decision == DecisionKind::Allow => {
                                 seq += 1;
-                                maybe_export(&mut gw, rest)?;
-                                let text =
-                                    String::from_utf8_lossy(res.output.as_deref().unwrap_or(&[]));
-                                let escaped = json_str(&text);
+                                maybe_export(&mut gw, &p)?;
+                                if res.outcome != Some(ExecOutcome::Succeeded) {
+                                    write_rpc_error(
+                                        &mut out,
+                                        &id,
+                                        -32003,
+                                        &format!("execution failed: {:?}", res.outcome),
+                                    )?;
+                                    continue;
+                                }
+                                let out_bytes = res.output.as_deref().unwrap_or(&[]);
+                                let text = format_tool_output(op, out_bytes)?;
                                 write_rpc_result(
                                     &mut out,
                                     &id,
                                     &format!(
-                                        "{{\"content\":[{{\"type\":\"text\",\"text\":{escaped}}}]}}"
+                                        "{{\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}",
+                                        json_str(&text)
                                     ),
                                 )?;
                             }
                             Ok(res) => {
-                                maybe_export(&mut gw, rest)?;
+                                maybe_export(&mut gw, &p)?;
                                 write_rpc_error(
                                     &mut out,
                                     &id,
@@ -468,62 +754,77 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "verify-receipt" => {
-            let jsonl_path = PathBuf::from(parse_flag(rest, "--jsonl")?);
-            let sidecar_path = PathBuf::from(parse_flag(rest, "--sidecar")?);
-            let audience = CanonicalName::parse(&parse_flag(rest, "--audience")?)
-                .map_err(|e| e.to_string())?;
-            let workspace = parse_id(&parse_flag(rest, "--workspace")?)?;
+            let p = ParsedArgs::parse(
+                rest,
+                &[
+                    "--jsonl",
+                    "--sidecar",
+                    "--trusted-history",
+                    "--audience",
+                    "--workspace",
+                    "--anchor",
+                ],
+                &[
+                    "--strict-verdict",
+                    "--require-anchor",
+                    "--require-final-anchor",
+                    "--check-host-claim",
+                ],
+            )?;
+            if p.has("--check-host-claim") {
+                return Err(
+                    "--check-host-claim is not yet supported without authenticated deployment host markers (failing closed)"
+                        .into(),
+                );
+            }
+            let audience = CanonicalName::parse(p.req("--audience")?).map_err(|e| e.to_string())?;
+            let workspace = parse_id(p.req("--workspace")?)?;
             let deployment = Deployment {
                 audience,
                 workspace,
             };
-            let jsonl = std::fs::read_to_string(&jsonl_path).map_err(|e| e.to_string())?;
-            let mut records = Vec::new();
-            for line in jsonl.lines() {
-                let hex = line
-                    .strip_prefix("{\"record\":\"")
-                    .and_then(|s| s.strip_suffix("\"}"))
-                    .ok_or("invalid canonical JSONL line")?;
-                records.push(parse_hex(hex)?);
-            }
-            let sidecar = std::fs::read(&sidecar_path).map_err(|e| e.to_string())?;
-            let mut r = Reader::new(&sidecar);
-            let mut history = BTreeMap::new();
-            while r.remaining() > 0 {
-                let p_bytes = r
-                    .read_blob(4096, "sidecar.policy")
-                    .map_err(|e| e.to_string())?;
-                let t_bytes = r
-                    .read_blob(131_072, "sidecar.trust")
-                    .map_err(|e| e.to_string())?;
-                let p = PolicyRecord::decode_exact(p_bytes).map_err(|e| e.to_string())?;
-                let t = TrustBundle::decode_exact(t_bytes).map_err(|e| e.to_string())?;
-                let ep = ValidatedEpoch::validate(p, t).map_err(|e| e.to_string())?;
-                if history.insert(ep.policy().epoch, ep).is_some() {
-                    return Err("duplicate epoch in sidecar".into());
+            let records = parse_canonical_jsonl(Path::new(p.req("--jsonl")?))?;
+            let (sidecar_hist, _) = parse_sidecar(Path::new(p.req("--sidecar")?))?;
+            let (trusted_hist, _) = parse_sidecar(Path::new(p.req("--trusted-history")?))?;
+
+            // Ensure every sidecar epoch matches the independently pinned trusted history byte-for-byte.
+            for (ep_num, sc_ep) in &sidecar_hist {
+                let tr_ep = trusted_hist.get(ep_num).ok_or_else(|| {
+                    format!("sidecar epoch {ep_num} missing from trusted history")
+                })?;
+                if sc_ep.policy_bytes() != tr_ep.policy_bytes()
+                    || sc_ep.trust_bytes() != tr_ep.trust_bytes()
+                {
+                    return Err(format!(
+                        "sidecar epoch {ep_num} differs from independently trusted history"
+                    ));
                 }
             }
+
             let mut opts = VerifyOptions {
-                strict_verdict: has_flag(rest, "--strict-verdict"),
-                require_anchor: has_flag(rest, "--require-anchor"),
-                require_final_anchor: has_flag(rest, "--require-final-anchor"),
+                strict_verdict: p.has("--strict-verdict"),
+                require_anchor: p.has("--require-anchor"),
+                require_final_anchor: p.has("--require-final-anchor"),
                 ..Default::default()
             };
-            if let Some(anchor_path) = opt_flag(rest, "--anchor") {
+            if let Some(anchor_path) = p.opt("--anchor") {
                 let text = std::fs::read_to_string(anchor_path).map_err(|e| e.to_string())?;
                 let mut parts = text.split_whitespace();
                 let idx = parse_u64(parts.next().ok_or("empty anchor")?, "anchor index")?;
-                let hash_raw = parse_hex(parts.next().ok_or("missing anchor hash")?)?;
+                let hash_raw = parse_lower_hex(parts.next().ok_or("missing anchor hash")?)?;
                 let hash: [u8; 64] = hash_raw
                     .try_into()
                     .map_err(|_| "anchor hash must be 64 bytes".to_string())?;
+                if parts.next().is_some() {
+                    return Err("trailing data in anchor file".into());
+                }
                 opts.expected_checkpoint_index = Some(idx);
                 opts.expected_checkpoint_hash = Some(hash);
             }
-            let report = verify_log_from_genesis(&records, &deployment, &history, &opts)
+            let report = verify_log_from_genesis(&records, &deployment, &trusted_hist, &opts)
                 .map_err(|e| e.to_string())?;
             println!(
-                "VERIFIED records={} allowed={} denied={} revoked={} succeeded={} failed={} not_executed={} unknown={} checkpoints={} anchored={} unanchored_suffix={} head={}",
+                "VERIFIED records={} allowed={} denied={} revoked={} succeeded={} failed={} not_executed={} unknown={} pending={} verified_outputs={} checkpoints={} anchored={} unanchored_suffix={} backends={:?} head={}",
                 report.record_count,
                 report.allowed_count,
                 report.denied_count,
@@ -532,9 +833,12 @@ fn run(args: &[String]) -> Result<(), String> {
                 report.failed_count,
                 report.not_executed_count,
                 report.unknown_count,
+                report.pending_auth_ids.len(),
+                report.verified_output_ids.len(),
                 report.checkpoints_verified,
                 report.anchored,
                 report.unanchored_suffix_records,
+                report.backends_seen,
                 to_hex(&report.head_hash)
             );
             Ok(())
@@ -543,14 +847,36 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn open_gateway(args: &[String]) -> Result<Gateway, String> {
-    let audience =
-        CanonicalName::parse(&parse_flag(args, "--audience")?).map_err(|e| e.to_string())?;
-    let workspace = parse_id(&parse_flag(args, "--workspace")?)?;
-    let state_path = PathBuf::from(parse_flag(args, "--state")?);
-    let gw_key = load_secret_key(Path::new(&parse_flag(args, "--gateway-key")?))
-        .map_err(|e| e.to_string())?;
-    let ws_dir = PathBuf::from(parse_flag(args, "--workspace-dir")?);
+fn format_tool_output(op: CallOperation, bytes: &[u8]) -> Result<String, String> {
+    match op {
+        CallOperation::WriteFile => Ok("ok".into()),
+        CallOperation::ReadFile => core::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|_| "read_file output is non-UTF-8 binary data".into()),
+        CallOperation::ListDirectory => {
+            let mut r = Reader::new(bytes);
+            let count = r.read_u32().map_err(|e| e.to_string())? as usize;
+            let mut names = Vec::with_capacity(count);
+            for _ in 0..count {
+                let raw = r
+                    .read_blob(bytes.len(), "dirent.name")
+                    .map_err(|e| e.to_string())?;
+                let s =
+                    core::str::from_utf8(raw).map_err(|_| "directory entry is not valid UTF-8")?;
+                names.push(json_str(s));
+            }
+            r.finish().map_err(|e| e.to_string())?;
+            Ok(format!("[{}]", names.join(",")))
+        }
+    }
+}
+
+fn open_gateway(p: &ParsedArgs) -> Result<Gateway, String> {
+    let audience = CanonicalName::parse(p.req("--audience")?).map_err(|e| e.to_string())?;
+    let workspace = parse_id(p.req("--workspace")?)?;
+    let state_path = PathBuf::from(p.req("--state")?);
+    let gw_key = load_secret_key(Path::new(p.req("--gateway-key")?)).map_err(|e| e.to_string())?;
+    let ws_dir = PathBuf::from(p.req("--workspace-dir")?);
     let store = StateStore::open_existing(
         &state_path,
         &Deployment {
@@ -574,12 +900,9 @@ fn open_gateway(args: &[String]) -> Result<Gateway, String> {
     .map_err(|e| e.to_string())
 }
 
-fn maybe_export(gw: &mut Gateway, args: &[String]) -> Result<(), String> {
-    if let (Some(jsonl), Some(sidecar)) = (
-        opt_flag(args, "--export-jsonl"),
-        opt_flag(args, "--export-sidecar"),
-    ) {
-        gw.export_bundle(Path::new(&jsonl), Path::new(&sidecar))
+fn maybe_export(gw: &mut Gateway, p: &ParsedArgs) -> Result<(), String> {
+    if let (Some(jsonl), Some(sidecar)) = (p.opt("--export-jsonl"), p.opt("--export-sidecar")) {
+        gw.export_bundle(Path::new(jsonl), Path::new(sidecar))
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -620,6 +943,8 @@ fn json_str(s: &str) -> String {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),

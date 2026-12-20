@@ -1,0 +1,265 @@
+use super::CliResult;
+use super::args::ParsedArgs;
+use capgate_protocol::{
+    CallOperation, DecisionKind, ExecOutcome, MatchMode, PolicyRecord, RequestKind, ResourceScope,
+    TypedToolCall, to_hex,
+};
+use capgate_runtime::{ActionResult, Artifact, McpSession, PublishedSubmission, RuntimeError};
+use capgate_sdk::{load_public_key, load_secret_key, read_input, sign_typed_action};
+use std::io::Write;
+
+fn print_receipt(kind: RequestKind, res: &ActionResult) -> CliResult<()> {
+    let line = match kind {
+        RequestKind::Action => format!(
+            "decision={:?} reason={:?} replayed={} outcome={:?} receipt_id={}",
+            res.decision.decision,
+            res.decision.reason,
+            res.replayed,
+            res.outcome,
+            to_hex(res.auth_receipt_id.as_bytes())
+        ),
+
+        RequestKind::Revoke => format!(
+            "decision={:?} reason={:?} replayed={} receipt_id={}",
+            res.decision.decision,
+            res.decision.reason,
+            res.replayed,
+            to_hex(res.auth_receipt_id.as_bytes())
+        ),
+    };
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}")
+        .and_then(|()| stdout.flush())
+        .map_err(|e| format!("stdout write failed: {e}"))?;
+    Ok(())
+}
+
+pub(super) fn submit(rest: &[String], kind: RequestKind) -> CliResult<()> {
+    let (input, principal) = match kind {
+        RequestKind::Action => ("--submission", "--leaf-key"),
+        RequestKind::Revoke => ("--revocation", "--issuer-key"),
+    };
+    let p = ParsedArgs::parse(
+        rest,
+        &[
+            "--audience",
+            "--workspace",
+            "--state",
+            "--gateway-key",
+            "--workspace-dir",
+            input,
+            "--export-jsonl",
+            "--export-sidecar",
+            "--socket",
+            "--gateway-pub",
+            principal,
+        ],
+        &[],
+    )?;
+    let (report, checkpoint, printed) = if p.opt("--socket").is_some() {
+        #[cfg(not(unix))]
+        return Err("remote --socket submission requires Unix".into());
+        #[cfg(unix)]
+        {
+            p.remote()?;
+            let bytes = read_input(p.path(input)?)?;
+            let gateway = load_public_key(p.path("--gateway-pub")?)?;
+            let key = load_secret_key(p.path(principal)?)?;
+            let mut client =
+                capgate_runtime::GatewayClient::connect(p.path("--socket")?, &gateway, &key)?;
+            let report = match kind {
+                RequestKind::Action => client.submit_action_report(&bytes)?,
+                RequestKind::Revoke => client.submit_revoke_report(&bytes)?,
+            };
+            let printed = print_receipt(kind, &report.receipt);
+            (report, Ok(()), printed)
+        }
+    } else {
+        for flag in ["--gateway-pub", principal] {
+            if p.opt(flag).is_some() {
+                return Err(format!("{flag} requires --socket").into());
+            }
+        }
+        let mut printed = Ok(());
+        let report =
+            p.gateway()?
+                .submit_file(kind, p.path(input)?, load_secret_key, |receipt| {
+                    printed = print_receipt(kind, receipt)
+                })?;
+        (
+            PublishedSubmission {
+                receipt: report.receipt,
+                export: report.export,
+            },
+            report.checkpoint,
+            printed,
+        )
+    };
+    finish_submission(kind, report, checkpoint, printed)
+}
+
+// The one-shot observer prints before publication. A remote caller receives the
+// same receipt after publication. Preserve all independent post-commit failures.
+fn finish_submission(
+    kind: RequestKind,
+    report: PublishedSubmission,
+    checkpoint: Result<(), RuntimeError>,
+    printed: CliResult<()>,
+) -> CliResult<()> {
+    let res = report.receipt;
+    let mut errors = Vec::new();
+    if let Err(e) = report.export {
+        errors.push(format!("export failed: {e}"));
+    }
+    if let Err(e) = checkpoint {
+        errors.push(format!("checkpoint failed: {e}"));
+    }
+    if let Err(e) = printed {
+        errors.push(e.to_string());
+    }
+    if !errors.is_empty() {
+        return Err(format!(
+            "committed receipt_id={} but {}",
+            to_hex(res.auth_receipt_id.as_bytes()),
+            errors.join(", ")
+        )
+        .into());
+    }
+    if kind == RequestKind::Action {
+        if res.decision.decision != DecisionKind::Allow {
+            return Err(format!("denied: {:?}", res.decision.reason).into());
+        }
+        if res.replayed {
+            return Err("replayed exact ALLOW receipt without re-executing".into());
+        }
+        if res.outcome != Some(ExecOutcome::Succeeded) {
+            return Err(format!("execution failed: {:?}", res.outcome).into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn sign_action(rest: &[String]) -> CliResult<()> {
+    let p = ParsedArgs::parse(
+        rest,
+        &[
+            "--chain",
+            "--leaf-key",
+            "--policy",
+            "--seq",
+            "--issued-at",
+            "--tool",
+            "--path",
+            "--content",
+            "--out",
+        ],
+        &[],
+    )?;
+
+    let seq = p.number("--seq")?;
+    let issued_at = p.issued_at()?;
+    let tool = p.req("--tool")?;
+    let op = CallOperation::from_tool_name(tool).ok_or_else(|| format!("unknown tool: {tool}"))?;
+    let resource = ResourceScope::parse_fs_cli(MatchMode::Exact, p.req("--path")?)?;
+    let content = p.opt("--content").map(str::to_owned);
+    let call = TypedToolCall::new(op, resource, content)?;
+    let chain_bytes = read_input(p.path("--chain")?)?;
+    let leaf = load_secret_key(p.path("--leaf-key")?)?;
+    let policy = PolicyRecord::decode_exact(&read_input(p.path("--policy")?)?)?;
+    let chain = capgate_protocol::DelegationChain::decode_exact(&chain_bytes)?;
+    let bytes = sign_typed_action(&chain, &leaf, &policy, seq, issued_at, call)?;
+
+    p.write(
+        Artifact::Submission(&bytes),
+        &["--chain", "--leaf-key", "--policy"],
+    )
+}
+
+pub(super) fn mcp_proxy(rest: &[String]) -> CliResult<()> {
+    // Supports BOTH:
+    // 1. Leaf-only remote mode (`--socket` + `--gateway-pub` + `--chain` + `--leaf-key`),
+    //    holding zero gateway secrets and compatible with enforced & cooperative modes.
+    // 2. Combined single-process local mode (explicitly cooperative-only per §1).
+    let p = ParsedArgs::parse(
+        rest,
+        &[
+            "--audience",
+            "--workspace",
+            "--state",
+            "--gateway-key",
+            "--workspace-dir",
+            "--chain",
+            "--leaf-key",
+            "--start-seq",
+            "--export-jsonl",
+            "--export-sidecar",
+            "--socket",
+            "--gateway-pub",
+        ],
+        &[],
+    )?;
+
+    let start = p.opt_number("--start-seq")?;
+    let chain = p.path("--chain")?;
+    let leaf_path = p.path("--leaf-key")?;
+    #[cfg(unix)]
+    let leaf;
+    let session = if p.opt("--socket").is_some() {
+        #[cfg(not(unix))]
+        return Err("remote --socket mcp-proxy requires Unix".into());
+        #[cfg(unix)]
+        {
+            p.remote()?;
+            let chain = capgate_protocol::DelegationChain::decode_exact(&read_input(chain)?)?;
+            leaf = load_secret_key(leaf_path)?;
+            let gw_pub = load_public_key(p.path("--gateway-pub")?)?;
+            McpSession::remote(p.path("--socket")?, &gw_pub, &leaf, chain, start)?
+        }
+    } else {
+        if p.opt("--gateway-pub").is_some() {
+            return Err("--gateway-pub requires --socket".into());
+        }
+        McpSession::local(&p.gateway()?, chain, leaf_path, start, load_secret_key)?
+    };
+    Ok(session.run(
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+        sign_typed_action,
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capgate_protocol::{DecisionFrameV1, ObjectId};
+
+    #[test]
+    fn committed_receipt_reports_every_publication_and_output_failure() {
+        let report = PublishedSubmission {
+            receipt: ActionResult {
+                auth_receipt_id: ObjectId::from_bytes([1; 16]).unwrap(),
+                decision: DecisionFrameV1::malformed(),
+                replayed: false,
+                outcome: None,
+                output: None,
+            },
+            export: Err(RuntimeError::AuditHalted),
+        };
+        let msg = finish_submission(
+            RequestKind::Action,
+            report,
+            Err(RuntimeError::CheckpointRequired),
+            Err("stdout write failed".into()),
+        )
+        .unwrap_err()
+        .to_string();
+        for field in [
+            "receipt_id=01010101010101010101010101010101",
+            "export failed",
+            "checkpoint failed",
+            "stdout write failed",
+        ] {
+            assert!(msg.contains(field), "{msg}");
+        }
+    }
+}

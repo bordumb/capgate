@@ -8,40 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
-const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+use capgate_files::{MAX_INPUT_BYTES, open_regular, read_bounded};
 
 /// Read a bounded chain, policy or signed submission without following symlinks or blocking on FIFOs.
 pub fn read_input(path: &Path) -> Result<Vec<u8>, SdkError> {
-    read_bounded_regular_file(path, MAX_INPUT_BYTES)
-}
-
-fn open_regular(path: &Path) -> Result<std::fs::File, SdkError> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-
-    let f = opts.open(path)?;
-    if !f.metadata()?.file_type().is_file() {
-        return Err(SdkError::InvalidInput(
-            "input must be an ordinary non-symlink regular file",
-        ));
-    }
-    Ok(f)
-}
-
-fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SdkError> {
-    let mut buf = Vec::new();
-    open_regular(path)?
-        .take(max_bytes + 1)
-        .read_to_end(&mut buf)?;
-    if buf.len() as u64 > max_bytes {
-        return Err(SdkError::InvalidInput("input exceeds size limit"));
-    }
-    Ok(buf)
+    Ok(read_bounded(open_regular(path)?, MAX_INPUT_BYTES)?)
 }
 
 /// Parse independently pinned activation windows for migration or offline replay.
@@ -255,8 +226,8 @@ impl ReceiptBundle<'_> {
             ..Default::default()
         };
         if let Some(path) = self.anchor {
-            let (idx, hash) =
-                parse_anchor(&read_bounded_regular_file(path, 256)?).map_err(SdkError::Evidence)?;
+            let (idx, hash) = parse_anchor(&read_bounded(open_regular(path)?, 256)?)
+                .map_err(SdkError::Evidence)?;
             opts.expected_checkpoint_index = Some(idx);
             opts.expected_checkpoint_hash = Some(hash);
         }

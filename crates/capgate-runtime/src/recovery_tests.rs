@@ -1,10 +1,11 @@
 //! Process-level recovery tests. No fault injection is compiled into gateway binaries.
+pub(crate) mod publication;
 use super::*;
 use crate::common::{build_action_submission, build_signed_hop};
 use capgate_crypto::{ValidatedEpoch, VerifyOptions, trust_digest, verify_log_from_genesis};
 use capgate_protocol::{
     CallOperation, DelegationChain, DomainId, EnforcementMode, HopBody, MatchMode, PolicyRecord,
-    ProfileId, ResourceScope, SCHEMA_VERSION, SuiteId, TrustBundle, TrustEntry,
+    ProfileId, ResourceScope, SCHEMA_VERSION, SuiteId, ToolCallRecord, TrustBundle, TrustEntry,
 };
 use std::{
     cell::Cell,
@@ -17,7 +18,7 @@ use std::{
 // A concurrently spawned child can hold another test's flock until exec,
 // even with CLOEXEC. Keep child creation out of the expiry test's two
 // close/reopen transitions. The production lock must still fail immediately.
-static SPAWN_OR_REOPEN: Mutex<()> = Mutex::new(());
+pub(super) static SPAWN_OR_REOPEN: Mutex<()> = Mutex::new(());
 
 thread_local! {
     static EVENT: Cell<usize> = const { Cell::new(0) };
@@ -44,7 +45,7 @@ fn deployment() -> Deployment {
     }
 }
 
-fn setup(dir: &Path, lifetime: u64) -> (ValidatedEpoch, Vec<u8>) {
+pub(super) fn setup(dir: &Path, lifetime: u64) -> (ValidatedEpoch, Vec<u8>) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -119,6 +120,9 @@ fn setup(dir: &Path, lifetime: u64) -> (ValidatedEpoch, Vec<u8>) {
         },
     );
     fs::create_dir(dir.join("ws")).unwrap();
+    fs::write(dir.join("issuer"), root.to_secret_bytes()).unwrap();
+    fs::write(dir.join("leaf"), leaf.to_secret_bytes()).unwrap();
+    fs::write(dir.join("chain"), &raw).unwrap();
     fs::write(dir.join("key"), signer.to_secret_bytes()).unwrap();
     fs::write(dir.join("request"), &sub).unwrap();
     let revoke = crate::common::build_revoke_submission(
@@ -137,7 +141,7 @@ fn setup(dir: &Path, lifetime: u64) -> (ValidatedEpoch, Vec<u8>) {
     (epoch, sub)
 }
 
-fn open(dir: &Path) -> Gateway {
+pub(super) fn open(dir: &Path) -> Gateway {
     let store = StateStore::open_existing(&dir.join("db"), &deployment()).unwrap();
     let clock = AnchoredClock::from_system_checked(store.clock_high_water().unwrap()).unwrap();
     Gateway::new(
@@ -211,11 +215,34 @@ fn process_exit_at_commit_and_export_boundaries() {
             count,
             "{stop}"
         );
+        let parsed = ActionSubmission::decode_exact(&sub).unwrap();
+        let owners = ownership::for_hops(gw.store.conn_mut(), parsed.chain().hops()).unwrap();
+        assert_eq!(owners.is_empty(), count == 0, "{stop}");
+        let active = gw.store().incomplete_attempts().unwrap();
+        match recovered {
+            (1, 0) => assert!(matches!(
+                active.as_slice(),
+                [IncompleteAttempt {
+                    phase: AttemptPhase::Pending,
+                    ..
+                }]
+            )),
+            (0, 1) => assert!(
+                matches!(active.as_slice(),[IncompleteAttempt{phase:AttemptPhase::Claimed{executor,started_at},..}] if executor.as_str()=="local" && *started_at>0)
+            ),
+            _ => assert!(active.is_empty()),
+        }
         assert_eq!(gw.recover_incomplete().unwrap(), recovered, "{stop}");
         assert_eq!(gw.recover_incomplete().unwrap(), (0, 0));
         gw.finalize_checkpoint_or_halt().unwrap();
         let retry = gw.submit_action(&sub).unwrap();
         assert_eq!(retry.replayed, count != 0);
+        let expected = match recovered {
+            (1, 0) => ExecOutcome::NotExecuted,
+            (0, 1) => ExecOutcome::Unknown,
+            _ => ExecOutcome::Succeeded,
+        };
+        assert_eq!(retry.outcome, Some(expected), "{stop}");
         assert_eq!(
             fs::read(&path).unwrap(),
             if count == 0 {
@@ -264,7 +291,7 @@ fn process_exit_at_commit_and_export_boundaries() {
     }
 }
 
-fn private_dir() -> std::path::PathBuf {
+pub(super) fn private_dir() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "cg-{}",
         capgate_protocol::to_hex(random_object_id().unwrap().as_bytes())
@@ -283,9 +310,9 @@ fn grant_expires_between_authorization_and_claim() {
     let (receipt, decision, replayed) = gw.authorize_action_tx(&sub).unwrap();
     assert_eq!(decision.decision, DecisionKind::Allow);
     assert!(!replayed);
-    let parsed = ActionSubmission::decode_exact(&sub).unwrap();
+    let parsed = ParsedAction::parse(&sub).unwrap();
     // Move only the test clock to the exclusive expiry, within allowed skew.
-    gw.clock = AnchoredClock::fixed_for_test(parsed.chain().hops()[0].body().exp);
+    gw.clock = AnchoredClock::fixed_for_test(parsed.submission.chain().hops()[0].body().exp);
     assert!(gw.claim_dispatch_tx(receipt, &parsed).unwrap().is_none());
     assert!(!dir.join("ws/output").exists());
     assert!(!gw.store().has_incomplete_attempts().unwrap());
@@ -315,5 +342,93 @@ fn grant_expires_between_authorization_and_claim() {
         Err(RuntimeError::Clock(_))
     ));
     drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn invalid_attempt_shapes_stop_recovery_before_it_appends_evidence() {
+    let _guard = SPAWN_OR_REOPEN.lock().unwrap();
+    let dir = private_dir();
+    let (_, bytes) = setup(&dir, 300);
+    let mut gw = open(&dir);
+    gw.authorize_action_tx(&bytes).unwrap();
+    for (status, executor, started) in [
+        ("PENDING", Some("local"), None),
+        ("PENDING", None, Some(1)),
+        ("CLAIMED", None, Some(1)),
+        ("CLAIMED", Some("local"), None),
+        ("CLAIMED", Some("local"), Some(-1)),
+        ("CLAIMED", Some("Invalid"), Some(1)),
+    ] {
+        gw.store
+            .conn_mut()
+            .execute(
+                "UPDATE attempts SET status=?1, executor_id=?2, started_at=?3",
+                params![status, executor, started],
+            )
+            .unwrap();
+        assert!(gw.store().list_incomplete_attempts().is_err());
+        assert!(gw.recover_incomplete().is_err());
+        assert_eq!(gw.store().load_log_records().unwrap().len(), 1);
+        assert!(!dir.join("ws/output").exists());
+    }
+    drop(gw);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn upgrade_indexes_pending_attempts_before_admission() {
+    let _guard = SPAWN_OR_REOPEN.lock().unwrap();
+    let dir = private_dir();
+    let (_, bytes) = setup(&dir, 300);
+    let mut gw = open(&dir);
+    gw.authorize_action_tx(&bytes).unwrap();
+    gw.store
+        .conn_mut()
+        .execute_batch("DROP INDEX IF EXISTS capgate_incomplete_attempts")
+        .unwrap();
+    drop(gw);
+
+    let mut gw = open(&dir);
+    assert!(gw.store().has_incomplete_attempts().unwrap());
+    assert!(gw.submit_action(&bytes).is_err());
+    let count: i64 = gw
+        .store
+        .conn_mut()
+        .query_row(
+            "SELECT COUNT(*) FROM attempts INDEXED BY capgate_incomplete_attempts
+         WHERE status IN ('PENDING','CLAIMED')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(gw.recover_incomplete().unwrap(), (1, 0));
+    assert!(!gw.store().has_incomplete_attempts().unwrap());
+    assert!(!dir.join("ws/output").exists());
+    drop(gw);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn checkpoint_debt_failure_keeps_both_causes() {
+    let _guard = SPAWN_OR_REOPEN.lock().unwrap();
+    let dir = private_dir();
+    let (_, sub) = setup(&dir, 300);
+    let mut gw = open(&dir);
+    gw.submit_action(&sub).unwrap();
+    gw.store
+        .conn_mut()
+        .execute_batch("DROP TABLE checkpoint_debt")
+        .unwrap();
+    gw.clock = AnchoredClock::fixed_for_test(0);
+    let err = gw.finalize_checkpoint_or_halt().unwrap_err();
+    assert!(std::error::Error::source(&err).is_some());
+    let RuntimeError::CheckpointDebt { source, debt } = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(source.code(), ErrorCode::Clock);
+    assert_eq!(debt.code(), ErrorCode::State);
+    drop(gw);
     fs::remove_dir_all(dir).unwrap();
 }

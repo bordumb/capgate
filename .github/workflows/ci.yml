@@ -45,6 +45,17 @@ jobs:
       - run: python3 scripts/cli/test_client_model.py
       - run: cargo build --locked -p capgate-cli && python3 scripts/cli/demo.py
 
+  history:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python3 scripts/verification/benchmark_epochs.py HEAD --require-bounded
+      - run: python3 scripts/verification/benchmark_history.py HEAD --require-bounded
+
   packaged-cli:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20

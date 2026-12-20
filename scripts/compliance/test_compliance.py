@@ -87,7 +87,7 @@ class LicenseTest(unittest.TestCase):
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         local = "".join(
             f'[[package]]\nname = "capgate-{n}"\n'
-            for n in ("cli", "crypto", "protocol", "runtime", "sdk")
+            for n in ("cli", "crypto", "files", "protocol", "runtime", "sdk")
         )
         (self.root / "Cargo.lock").write_text(
             local + '[[package]]\nname = "example"\nversion = "1.0.0"\n'

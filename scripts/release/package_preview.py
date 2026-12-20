@@ -161,6 +161,9 @@ def smoke(work, release, packed, adapter):
 def package(work, target, native):
     out = work / "artifacts"
     out.mkdir()
+    metadata = json.loads(
+        output("cargo", "metadata", *LOCKED, "--no-deps", "--format-version", "1")
+    )
     # Cargo may otherwise reuse same-version artifacts in target/package.
     if native:
         cargo_dir = work / "cargo"
@@ -171,8 +174,10 @@ def package(work, target, native):
             check=True,
         )
         crates = list((cargo_dir / "package").glob("*.crate"))
-        if len(crates) != 5:
-            raise ValueError("expected all five workspace packages")
+        expected = {f"{p['name']}-{p['version']}.crate" for p in metadata["packages"]}
+        actual = {path.name for path in crates}
+        if actual != expected:
+            raise ValueError(f"workspace package mismatch: {sorted(expected ^ actual)}")
         for path in crates:
             check_license(path, path.stem)
             shutil.copy(path, out)
@@ -198,11 +203,7 @@ def package(work, target, native):
     if not native:
         build += ["--target", target]
     subprocess.run(build, check=True, cwd=ROOT)
-    cargo_target = Path(
-        json.loads(
-            output("cargo", "metadata", *LOCKED, "--no-deps", "--format-version", "1")
-        )["target_directory"]
-    )
+    cargo_target = Path(metadata["target_directory"])
     binary = cargo_target / ("" if native else target) / "release/capgate"
     bundle = work / f"capgate-{VERSION}-{target}"
     bundle.mkdir()

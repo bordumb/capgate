@@ -1,3 +1,4 @@
+use capgate_crypto::CryptoError;
 use capgate_crypto::{
     KeyPair, ValidatedEpoch, VerifyOptions, digest_slot, is_canonical_edwards_y, key_id,
     policy_digest, trust_digest, verify_chain, verify_domain, verify_log_from_genesis,
@@ -9,15 +10,10 @@ use capgate_protocol::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-fn from_hex(s: &str) -> Vec<u8> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-        .collect()
-}
+use capgate_protocol::{parse_lower_hex, to_hex};
 
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+fn from_hex(s: &str) -> Vec<u8> {
+    parse_lower_hex(s).unwrap()
 }
 
 fn load_vectors() -> Value {
@@ -99,7 +95,7 @@ fn full_v1_audit_log_replays_and_rejects_substituted_auth() {
         },
     )
     .unwrap_err();
-    assert!(err.to_string().contains("missing or truncated"));
+    assert!(matches!(err, CryptoError::MissingAnchor));
 
     // Exact anchor check succeeds.
     let anchored = verify_log_from_genesis(
@@ -130,7 +126,10 @@ fn full_v1_audit_log_replays_and_rejects_substituted_auth() {
         },
     )
     .unwrap_err();
-    assert!(sub_err.to_string().contains("reconstructed CPGE request"));
+    assert!(matches!(
+        sub_err,
+        CryptoError::ReconstructedRequestMismatch { .. }
+    ));
 
     // Strict verdict rejects reference-rust backend.
     let strict_err = verify_log_from_genesis(
@@ -143,7 +142,7 @@ fn full_v1_audit_log_replays_and_rejects_substituted_auth() {
         },
     )
     .unwrap_err();
-    assert!(strict_err.to_string().contains("strict_verdict requires"));
+    assert!(matches!(strict_err, CryptoError::StrictVerdictUnavailable));
 }
 
 #[test]
@@ -347,12 +346,10 @@ fn codex_b8bd602_security_regressions() {
         valid_until: u64::MAX,
     }];
     // Missing effective_intervals must fail closed on external verify_log_from_genesis (P1-3b).
-    assert!(
-        verify_log_from_genesis(&records, &deployment, &history, &VerifyOptions::default())
-            .unwrap_err()
-            .to_string()
-            .contains("effective_intervals")
-    );
+    assert!(matches!(
+        verify_log_from_genesis(&records, &deployment, &history, &VerifyOptions::default()),
+        Err(CryptoError::MissingIntervals)
+    ));
     let err = verify_log_from_genesis(
         &records,
         &deployment,
@@ -363,7 +360,7 @@ fn codex_b8bd602_security_regressions() {
         },
     )
     .unwrap_err();
-    assert!(err.to_string().contains("revoked"));
+    assert!(matches!(err, CryptoError::KeyRevoked { .. }));
 
     // 2. Unmatched supplied output (for a denied or non-existent receipt ID) must fail.
     let mut single_history = BTreeMap::new();
@@ -381,7 +378,7 @@ fn codex_b8bd602_security_regressions() {
         },
     )
     .unwrap_err();
-    assert!(err.to_string().contains("did not match"));
+    assert!(matches!(err, CryptoError::UnmatchedOutput(_)));
 
     // 3. Directory encoding rejects slashes, empty, `.`, `..`, and NUL.
     for bad in [
@@ -405,7 +402,7 @@ fn codex_b8bd602_security_regressions() {
         },
     )
     .unwrap_err();
-    assert!(strict_err.to_string().contains("strict_verdict"));
+    assert!(matches!(strict_err, CryptoError::StrictVerdictUnavailable));
 
     // 5. ValidatedEpoch::validate enforces canonical policy bounds (e.g. skew <= 30).
     let mut bad_policy = policy.clone();

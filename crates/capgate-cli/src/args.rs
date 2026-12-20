@@ -1,0 +1,197 @@
+use super::CliResult;
+use capgate_protocol::{
+    CanonicalName, Deployment, EnforcementMode, MatchMode, ObjectId, ProfileId, ResourceScope,
+    SuiteId, parse_lower_hex,
+};
+use capgate_runtime::{Artifact, ExportPaths, GatewayConfig, write_artifact};
+use capgate_sdk::GrantParams;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Strict CLI flag parser rejecting unknown flags, duplicate flags, missing values, and stray args.
+pub(super) struct ParsedArgs {
+    values: BTreeMap<String, String>,
+    switches: BTreeSet<String>,
+}
+
+impl ParsedArgs {
+    pub(super) fn parse(
+        args: &[String],
+        value_flags: &[&str],
+        bool_flags: &[&str],
+    ) -> Result<Self, String> {
+        let mut values = BTreeMap::new();
+        let mut switches = BTreeSet::new();
+        let mut i = 0;
+        while i < args.len() {
+            let flag = &args[i];
+            if value_flags.contains(&flag.as_str()) {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                if values.insert(flag.clone(), val.clone()).is_some() {
+                    return Err(format!("duplicate flag {flag}"));
+                }
+                i += 2;
+            } else if bool_flags.contains(&flag.as_str()) {
+                if !switches.insert(flag.clone()) {
+                    return Err(format!("duplicate flag {flag}"));
+                }
+                i += 1;
+            } else {
+                return Err(format!("unknown or unexpected argument: {flag}"));
+            }
+        }
+        Ok(Self { values, switches })
+    }
+
+    pub(super) fn req(&self, flag: &str) -> Result<&str, String> {
+        self.values
+            .get(flag)
+            .map(String::as_str)
+            .ok_or_else(|| format!("missing required flag {flag}"))
+    }
+
+    pub(super) fn opt(&self, flag: &str) -> Option<&str> {
+        self.values.get(flag).map(String::as_str)
+    }
+
+    pub(super) fn has(&self, flag: &str) -> bool {
+        self.switches.contains(flag)
+    }
+
+    pub(super) fn path(&self, flag: &str) -> CliResult<&Path> {
+        Ok(Path::new(self.req(flag)?))
+    }
+    pub(super) fn opt_path(&self, flag: &str) -> Option<&Path> {
+        self.opt(flag).map(Path::new)
+    }
+    pub(super) fn number(&self, flag: &str) -> CliResult<u64> {
+        Ok(parse_u64(self.req(flag)?, flag)?)
+    }
+    pub(super) fn opt_number(&self, flag: &str) -> CliResult<Option<u64>> {
+        Ok(self.opt(flag).map(|v| parse_u64(v, flag)).transpose()?)
+    }
+
+    pub(super) fn issued_at(&self) -> CliResult<u64> {
+        if let Some(value) = self.opt_number("--issued-at")? {
+            return Ok(value);
+        }
+        Ok(SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "system clock before UNIX epoch")?
+            .as_secs())
+    }
+
+    pub(super) fn deployment(&self) -> CliResult<Deployment> {
+        Ok(Deployment {
+            audience: CanonicalName::parse(self.req("--audience")?)?,
+            workspace: parse_id(self.req("--workspace")?)?,
+        })
+    }
+
+    pub(super) fn grant(&self) -> CliResult<GrantParams> {
+        let mode = parse_match_mode(self.req("--match")?)?;
+        Ok(GrantParams {
+            scope: ResourceScope::parse_fs_cli(mode, self.req("--scope")?)?,
+            mask: self.number("--mask")?,
+            can_delegate: self.has("--can-delegate"),
+            not_before: self.number("--not-before")?,
+            exp: self.number("--exp")?,
+        })
+    }
+
+    pub(super) fn write(&self, artifact: Artifact<'_>, inputs: &[&str]) -> CliResult<()> {
+        let paths = inputs
+            .iter()
+            .map(|&flag| Ok((flag, self.path(flag)?)))
+            .collect::<CliResult<Vec<_>>>()?;
+        Ok(write_artifact(self.path("--out")?, artifact, &paths)?)
+    }
+
+    pub(super) fn gateway(&self) -> CliResult<GatewayConfig<'_>> {
+        let exports = match (
+            self.opt_path("--export-jsonl"),
+            self.opt_path("--export-sidecar"),
+        ) {
+            (Some(jsonl), Some(sidecar)) => Some(ExportPaths { jsonl, sidecar }),
+            (None, None) => None,
+            _ => {
+                return Err("--export-jsonl and --export-sidecar must be supplied together".into());
+            }
+        };
+        Ok(GatewayConfig {
+            deployment: self.deployment()?,
+            state: self.path("--state")?,
+            gateway_key: self.path("--gateway-key")?,
+            workspace: self.path("--workspace-dir")?,
+            exports,
+        })
+    }
+
+    #[cfg(unix)]
+    pub(super) fn remote(&self) -> CliResult<()> {
+        for flag in [
+            "--audience",
+            "--workspace",
+            "--state",
+            "--gateway-key",
+            "--workspace-dir",
+            "--export-jsonl",
+            "--export-sidecar",
+        ] {
+            if self.opt(flag).is_some() {
+                return Err(format!("{flag} is forbidden with --socket").into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_id(s: &str) -> Result<ObjectId, String> {
+    let raw = parse_lower_hex(s).map_err(|e| e.to_string())?;
+    let arr: [u8; 16] = raw
+        .try_into()
+        .map_err(|_| "object id must be exactly 16 bytes (32 lowercase hex chars)".to_string())?;
+    ObjectId::from_bytes(arr).map_err(|e| e.to_string())
+}
+
+pub(super) fn parse_suite(s: &str) -> Result<SuiteId, String> {
+    match s {
+        "hybrid" | "hybrid-ed25519-mldsa65" => Ok(SuiteId::HybridEd25519MlDsa65),
+        "cnsa2" | "cnsa2-mldsa87" => Ok(SuiteId::Cnsa2MlDsa87),
+        "ed25519" | "ed25519-compat" => Ok(SuiteId::Ed25519Compat),
+        other => Err(format!("unknown suite: {other}")),
+    }
+}
+
+pub(super) fn parse_profile(s: &str) -> Result<ProfileId, String> {
+    match s {
+        "default" => Ok(ProfileId::Default),
+        "cnsa2" => Ok(ProfileId::Cnsa2),
+        "ed25519" | "ed25519-compat" => Ok(ProfileId::Ed25519Compat),
+        other => Err(format!("unknown profile: {other}")),
+    }
+}
+
+pub(super) fn parse_mode(s: &str) -> Result<EnforcementMode, String> {
+    match s {
+        "enforced" => Ok(EnforcementMode::Enforced),
+        "cooperative" => Ok(EnforcementMode::Cooperative),
+        other => Err(format!("unknown mode: {other}")),
+    }
+}
+
+fn parse_match_mode(s: &str) -> Result<MatchMode, String> {
+    match s {
+        "exact" => Ok(MatchMode::Exact),
+        "prefix" | "subtree" => Ok(MatchMode::PrefixSubtree),
+        other => Err(format!("unknown match mode: {other}")),
+    }
+}
+
+fn parse_u64(s: &str, label: &str) -> Result<u64, String> {
+    s.parse::<u64>()
+        .map_err(|_| format!("invalid integer for {label}: {s}"))
+}

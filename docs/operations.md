@@ -109,6 +109,13 @@ unknown attempts. A verified log can include denials and failed executions.
 The gateway asserts execution outcomes. A final anchor bounds truncation only
 if it is trusted and current. Strict Rattle verdicts remain unavailable.
 
+## Upgrading a split gateway
+
+Upgrade the gateway before the clients and roll back clients first. Existing
+clients can still use the original submission methods. New clients require
+signed publication reports. An older gateway rejects these methods without
+executing the request. Clients never resubmit automatically.
+
 ## Recovery
 
 - Stop dispatch and retain the original store, WAL and evidence together.
@@ -119,10 +126,27 @@ if it is trusted and current. Strict Rattle verdicts remain unavailable.
   cancels unclaimed work. A claimed operation without a durable outcome becomes
   Unknown. Reconcile the external effect manually before any new request.
   An identical retry can return the original receipt without re-execution.
+  File submissions, the local MCP proxy and the socket listener settle
+  outstanding checkpoint debt and reconcile configured halted exports
+  before admitting requests. A failure blocks admission. The low-level
+  Rust `GatewayConfig::open` leaves checkpoint finalization to the caller.
+- On session exit the gateway attempts checkpointing and publication
+  independently. A failed request export retains its receipt and waits
+  for recovery. Rust callers can inspect simultaneous failures in the
+  `operation`, `checkpoint` and `export` fields of `RuntimeError::Session`.
 - An export or checkpoint failure can occur after a successful write. Preserve
   the receipt, restore the configured destinations, reconcile conflicts against
   retained evidence and rerun checkpoint. Never retry with a new ID to fix an
   export. Preserve all prior anchors.
+- MCP error `-32005` with `error.data.export` set to `failed` carries
+  `receipt_id`, `decision`, `reason`, `outcome` and `replayed`. Keep these
+  with the recovery record. An export status of `preflight_failed` means
+  the submission was rejected before authorization. Error `-32006` means
+  either the reply was lost or unusable, or execution outcome could not be
+  confirmed after authorization (in which case `error.data` includes the
+  authorized `receipt_id` with `outcome: null` and `export: "not_attempted"`).
+  Check the log and the workspace before deciding whether to issue another
+  request.
 - For a lost leaf key, revoke its grant and issue a fresh leaf. Revocation
   prevents new claims. Work already claimed can finish. For signer replacement,
   stop admissions, retain the old history, provision a separately trusted

@@ -395,8 +395,8 @@ impl VerifiedAction {
             state_seq,
             state_revoked,
             action_seq: self.submission.action().seq(),
-            requested_caps: self.submission.action().call().operation.required_mask(),
-            req_resource: self.submission.action().call().resource,
+            requested_caps: self.submission.action().call().operation().required_mask(),
+            req_resource: *self.submission.action().call().resource(),
             hop_caps,
             hop_not_before,
             hop_exp_s,
@@ -843,14 +843,10 @@ pub fn verify_log_from_genesis(
     options: &VerifyOptions,
 ) -> Result<AuditVerificationReport, CryptoError> {
     if options.strict_verdict {
-        return Err(CryptoError::LogVerificationFailed(
-            "strict_verdict requires Stage 1 verified Rattle release manifest evidence (not yet supported in v0.1)".into(),
-        ));
+        return Err(CryptoError::StrictVerdictUnavailable);
     }
     if options.effective_intervals.is_none() {
-        return Err(CryptoError::PolicyMismatch(
-            "effective_intervals schedule is required for offline log verification",
-        ));
+        return Err(CryptoError::MissingIntervals);
     }
     verify_log_inner(records, deployment, history, options)
 }
@@ -889,9 +885,7 @@ fn verify_log_inner(
     options: &VerifyOptions,
 ) -> Result<AuditVerificationReport, CryptoError> {
     if options.strict_verdict {
-        return Err(CryptoError::LogVerificationFailed(
-            "strict_verdict requires Stage 1 verified Rattle release manifest evidence (not yet supported in v0.1)".into(),
-        ));
+        return Err(CryptoError::StrictVerdictUnavailable);
     }
     if records.is_empty() {
         return Err(CryptoError::LogVerificationFailed("empty log".into()));
@@ -1068,10 +1062,12 @@ fn verify_log_inner(
             // Reject advancing policy epoch at the exact same recorded_at second (P1-3c/3d):
             // uses Option so epoch 0 is never confused with the no-previous-record sentinel.
             if epoch.policy().epoch > prev_ep && common.recorded_at <= prev_recorded_at {
-                return Err(CryptoError::LogVerificationFailed(format!(
-                    "record {expected_index}: epoch advanced from {prev_ep} to {} at same recorded_at {prev_recorded_at}",
-                    epoch.policy().epoch
-                )));
+                return Err(CryptoError::SameSecondEpoch {
+                    record: expected_index,
+                    previous: prev_ep,
+                    next: epoch.policy().epoch,
+                    recorded_at: prev_recorded_at,
+                });
             }
         }
         if let Some(ref intervals) = options.effective_intervals {
@@ -1174,9 +1170,9 @@ fn verify_log_inner(
                         let expected_req =
                             verified.build_eval_envelope(state_seq, state_revoked)?;
                         if auth.eval_request != expected_req {
-                            return Err(CryptoError::LogVerificationFailed(format!(
-                                "record {expected_index}: reconstructed CPGE request bytes mismatch"
-                            )));
+                            return Err(CryptoError::ReconstructedRequestMismatch {
+                                record: expected_index,
+                            });
                         }
                         let dec = verify_decision_response(&auth.eval_request, &auth.decision)?;
                         action_ids.insert(aid_key, raw.clone());
@@ -1351,7 +1347,7 @@ fn verify_log_inner(
                             )));
                         }
                         if outcome == ExecOutcome::Succeeded {
-                            match entry.sub.action().call().operation {
+                            match entry.sub.action().call().operation() {
                                 CallOperation::WriteFile => {
                                     let empty_hash = compute_output_digest(signer_suite, &[]);
                                     if e.output_digest != *empty_hash.as_bytes() {
@@ -1421,9 +1417,7 @@ fn verify_log_inner(
     // Reject any supplied output that did not match a Succeeded Exec record.
     for id in options.supplied_outputs.keys() {
         if !verified_output_ids.contains(id) {
-            return Err(CryptoError::LogVerificationFailed(format!(
-                "supplied output for {id:?} did not match any Succeeded Exec record"
-            )));
+            return Err(CryptoError::UnmatchedOutput(*id));
         }
     }
 
@@ -1433,9 +1427,7 @@ fn verify_log_inner(
     ) {
         (Some(_), Some(_)) => {
             if anchor_seen_at.is_none() {
-                return Err(CryptoError::LogVerificationFailed(
-                    "trusted anchor checkpoint missing or truncated".into(),
-                ));
+                return Err(CryptoError::MissingAnchor);
             }
             true
         }

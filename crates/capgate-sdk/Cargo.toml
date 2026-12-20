@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Capgate SDK for issuing grants and signing typed actions and revocations"
 
 [dependencies]
+capgate-files = { version = "0.1.0", path = "../capgate-files" }
 capgate-protocol = { version = "0.1.0", path = "../capgate-protocol" }
 capgate-crypto = { version = "0.1.0", path = "../capgate-crypto" }
 

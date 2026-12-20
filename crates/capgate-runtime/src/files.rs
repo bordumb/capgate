@@ -164,18 +164,10 @@ impl ReservedOutputs {
                 }
                 let f = open_opts.open(path).map_err(|oe| oe.to_string())?;
                 let m = f.metadata().map_err(|oe| oe.to_string())?;
-                if !m.file_type().is_file() {
-                    return Err(format!("{label} must be a regular file"));
-                }
+                check_regular(&m, label, require_private_0600)?;
                 #[cfg(unix)]
                 let expected_id = {
-                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                    if m.nlink() != 1 {
-                        return Err(format!("{label} must not have multiple hard links"));
-                    }
-                    if require_private_0600 && (m.permissions().mode() & 0o777) != 0o600 {
-                        return Err(format!("{label} must have exact mode 0600"));
-                    }
+                    use std::os::unix::fs::MetadataExt;
                     let id = (m.dev(), m.ino());
                     for (prev_label, prev_id) in &self.seen_ids {
                         if *prev_id == id {
@@ -238,41 +230,17 @@ impl ReservedOutputs {
             .get(label)
             .ok_or_else(|| format!("missing reserved entry for {label}"))?;
         let fm = entry.file.metadata().map_err(|e| e.to_string())?;
-        if !fm.file_type().is_file() {
-            return Err(format!("{label} descriptor is no longer a regular file"));
-        }
+        check_regular(&fm, label, entry.require_private_0600)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if fm.nlink() != 1 {
-                return Err(format!(
-                    "{label} gained extra hard link(s) during publication"
-                ));
-            }
-            if entry.require_private_0600 && (fm.permissions().mode() & 0o777) != 0o600 {
-                return Err(format!(
-                    "{label} permissions changed from exact mode 0600 during publication"
-                ));
-            }
+            use std::os::unix::fs::MetadataExt;
             let pm = std::fs::symlink_metadata(&entry.path)
                 .map_err(|_| format!("{label} was removed or replaced during publication"))?;
-            if pm.file_type().is_symlink() || !pm.file_type().is_file() {
-                return Err(format!("{label} is no longer a regular non-symlink file"));
-            }
+            check_regular(&pm, label, entry.require_private_0600)?;
             if let Some(expected_id) = entry.expected_id
                 && ((pm.dev(), pm.ino()) != expected_id || (fm.dev(), fm.ino()) != expected_id)
             {
                 return Err(format!("{label} inode changed during publication"));
-            }
-            if pm.nlink() != 1 {
-                return Err(format!(
-                    "{label} gained extra hard link(s) during publication"
-                ));
-            }
-            if entry.require_private_0600 && (pm.permissions().mode() & 0o777) != 0o600 {
-                return Err(format!(
-                    "{label} permissions changed from exact mode 0600 during publication"
-                ));
             }
         }
         Ok(())
@@ -412,40 +380,16 @@ fn ensure_distinct_paths(entries: &[(&str, &Path)]) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) use capgate_files::MAX_INPUT_BYTES;
 
-/// Read a bounded regular non-symlink file without blocking on FIFOs/devices (`O_NONBLOCK`).
 pub(crate) fn read_bounded_regular_file(
     path: &Path,
     max_bytes: u64,
     label: &str,
 ) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let f = opts.open(path).map_err(|e| format!("open {label}: {e}"))?;
-    let meta = f.metadata().map_err(|e| format!("stat {label}: {e}"))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "{label} must be an ordinary non-symlink regular file"
-        ));
-    }
-    if meta.len() > max_bytes {
-        return Err(format!("{label} exceeds {max_bytes}-byte limit"));
-    }
-    let mut buf = Vec::new();
-    f.take(max_bytes + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("read {label}: {e}"))?;
-    if buf.len() as u64 > max_bytes {
-        return Err(format!("{label} exceeds {max_bytes}-byte limit"));
-    }
-    Ok(buf)
+    capgate_files::open_regular(path)
+        .and_then(|file| capgate_files::read_bounded(file, max_bytes))
+        .map_err(|error| format!("read {label}: {error}"))
 }
 
 /// Reject overwriting an existing non-empty anchor file unless it already matches the canonical
@@ -505,25 +449,13 @@ pub(crate) fn check_state_paths(state: &Path, paths: &[(&str, &Path)]) -> Result
     for &(label, path) in paths {
         ensure_not_dir_target(label, path)?;
         let canon = canonical_path_no_follow(path)?;
-        let cp = canon.parent();
-        let cn_low = canon
-            .file_name()
-            .map(|n| n.to_string_lossy().to_ascii_lowercase());
         for r in &reserved {
             if &canon == r {
                 return Err(format!(
                     "{label} must not target database, WAL, SHM, journal, or lock file"
                 ));
             }
-            if let (Some(p1), Some(p2), Some(n1), Some(n2)) = (
-                cp,
-                r.parent(),
-                cn_low.as_deref(),
-                r.file_name()
-                    .map(|n| n.to_string_lossy().to_ascii_lowercase()),
-            ) && p1 == p2
-                && n1 == n2
-            {
+            if crate::state::same_folded_name(&canon, r) {
                 return Err(format!(
                     "{label} collides (case-insensitively) with database, WAL, SHM, journal, or lock file"
                 ));
@@ -550,19 +482,76 @@ pub(crate) fn check_state_paths(state: &Path, paths: &[(&str, &Path)]) -> Result
 
 fn state_paths(state: &Path) -> Result<Vec<PathBuf>, String> {
     let canon_db = canonical_path_no_follow(state)?;
-    let db_os = canon_db.as_os_str().to_string_lossy();
-    let mut reserved = vec![
-        canon_db.clone(),
-        PathBuf::from(format!("{db_os}-wal")),
-        PathBuf::from(format!("{db_os}-shm")),
-        PathBuf::from(format!("{db_os}-journal")),
-    ];
+    let mut reserved = crate::state::database_paths(&canon_db);
     #[cfg(unix)]
     if let Ok(m) = std::fs::symlink_metadata(&canon_db) {
-        use std::os::unix::fs::MetadataExt;
         let parent = canon_db.parent().unwrap_or_else(|| Path::new("."));
-        reserved.push(parent.join(format!(".capgate-lock-{}-{}", m.dev(), m.ino())));
+        reserved.push(crate::state::database_lock_path(parent, &m));
     }
 
     Ok(reserved)
+}
+
+fn create_temp(
+    label: &str,
+    parent: &Path,
+) -> Result<(std::path::PathBuf, std::fs::File), RuntimeError> {
+    for _ in 0..16 {
+        let id_hex = capgate_protocol::to_hex(crate::random_object_id()?.as_bytes());
+        let tmp_path = parent.join(format!(
+            ".capgate-{label}-{}-{id_hex}.tmp",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&tmp_path) {
+            Ok(f) => return Ok((tmp_path, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(RuntimeError::State(format!("create {label} temp: {e}"))),
+        }
+    }
+    Err(RuntimeError::State(
+        "exhausted retries creating unique sidecar temp file".into(),
+    ))
+}
+
+pub(crate) fn publish_atomic(
+    label: &str,
+    path: &Path,
+    bytes: &[u8],
+    before_rename: impl FnOnce() -> Result<(), RuntimeError>,
+) -> Result<(), RuntimeError> {
+    let parent = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (tmp, mut file) = create_temp(label, parent)?;
+    let io = |e| RuntimeError::Filesystem(format!("publish {label} atomically: {e}"));
+    let result = (|| {
+        file.write_all(bytes).map_err(io)?;
+        file.sync_all().map_err(io)?;
+        drop(file);
+        before_rename()?;
+        std::fs::rename(&tmp, path).map_err(io)
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    crate::state::sync_dir_fsync(parent).map_err(io)
+}
+
+/// Apply the same type, link and mode rules to paths and opened descriptors.
+/// Callers that reserve a destination must additionally check inode identity.
+pub(crate) fn check_regular(
+    meta: &std::fs::Metadata,
+    label: &str,
+    private: bool,
+) -> Result<(), String> {
+    capgate_files::check_single_link(meta, private).map_err(|reason| format!("{label} {reason}"))
 }

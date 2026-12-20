@@ -67,11 +67,14 @@ jobs:
           python-version: '3.12'
       - run: cargo fetch --locked
       - run: python3 scripts/package-preview.py
-      - name: Exercise Linux gateway with distinct caller and gateway accounts
-        if: runner.os == 'Linux'
+      - name: Check session policy and scoped access with the packaged CLI
         run: |
           mkdir -p target/unpacked
           tar -xzf target/preview/*/capgate-*.tar.gz -C target/unpacked
+          CAPGATE_BIN=$(realpath target/unpacked/capgate-*/capgate) python3 scripts/test-client-session.py
+      - name: Exercise Linux gateway with distinct caller and gateway accounts
+        if: runner.os == 'Linux'
+        run: |
           binary=$(realpath target/unpacked/capgate-*/capgate)
           timeout 120 docker run --rm --network none \
             -v "$binary:/capgate:ro" -e CAPGATE_BIN=/capgate \

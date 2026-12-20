@@ -1,8 +1,11 @@
 """Exercise model selection without starting Codex or reading account settings."""
 
 import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from client_session import ClientSession
 from codex_session import select_model
-from demo import client_command
 
 
 class SelectionTest(unittest.TestCase):
@@ -28,10 +31,17 @@ class SelectionTest(unittest.TestCase):
 
     def test_model_override_is_session_only(self):
         model = select_model(self.models, "obsolete")
-        args = client_command("codex", {}, model)
-        self.assertEqual(args[1:3], ["-c", 'model="fallback"'])
-        self.assertEqual(client_command("claude", {}, model)[-2:], ["--model", model])
-        self.assertNotIn("--model", client_command("claude", {}))
+        session = ClientSession(Path("/tmp/example/gateway"), {})
+        args = session.command("codex", model)
+        self.assertIn('model="fallback"', args)
+        self.assertIn("--no-daemon", args)
+        self.assertIn('default_permissions="capgate_demo"', args)
+        self.assertTrue(any('"/tmp/example/gateway"="deny"' in flag for flag in args))
+        with patch.object(ClientSession, "claude_boundary", return_value=["sandbox"]):
+            cmd = session.command("claude", model)
+            self.assertEqual(cmd[-2:], ["--model", model])
+            self.assertNotIn("--tools", cmd)
+            self.assertNotIn("--model", session.command("claude"))
 
 
 if __name__ == "__main__":

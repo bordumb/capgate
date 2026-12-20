@@ -28,6 +28,9 @@ The last line starts with `VERIFIED` and includes `pending=0`, `anchored=true` a
 After building, choose [Codex](integrations/codex/README.md) or
 [Claude Code](integrations/claude-code/README.md). The launcher prints a
 session-only command for a second terminal. Use your normal account there.
+Keep native tools enabled. The launcher checks that `cat control.txt` succeeds
+and native reads of the protected files return permission errors. Paste its
+prompt into the client to compare native reads with the gateway decisions.
 Return to the first terminal to revoke the grant while the client stays open.
 
 ```sh
@@ -35,6 +38,13 @@ python3 scripts/try-client.py codex
 # Or
 python3 scripts/try-client.py claude
 ```
+
+The [example policy](integrations/demo-policy.toml) delegates from company
+to engineering to the auth team. Add `--subject reviewer` for read-only access
+to one file instead of the developer's subtree. The [operator guide](docs/operations.md#client-grant-hierarchies)
+explains how to supply another policy. The checks apply to the launched
+client's native tools. The same-account demo still uses cooperative gateway
+mode. Run the full printed command, and use synthetic files only.
 
 For a deterministic check with the installed clients and no model calls,
 run `python3 scripts/client-acceptance.py codex claude`. You can also pass one

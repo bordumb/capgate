@@ -1,25 +1,33 @@
 """Drive installed MCP clients with synthetic inputs. No cloud model or account required."""
 
 import argparse
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
-from pathlib import Path
 import signal
 import subprocess
 import tempfile
 import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
+from client_session import (
+    CONTROL,
+    LOGIN,
+    PRIVATE,
+    check_codex_shell,
+    permission_denied,
+    prepare,
+)
 from codex_session import app_server
-from demo import ROOT, client_command, client_server, provision, serve
+from demo import ROOT, serve
+from grant_policy import DEFAULT_POLICY, load_grants
 
-PATH = "src/auth/login.rs"
 STEPS = [
-    ("read_file", {"path": PATH}, "pub fn login() {}"),
+    ("read_file", {"path": LOGIN}, "pub fn login() {}"),
     ("list_directory", {"path": "src/auth"}, "login.rs"),
     ("write_file", {"path": "src/auth/result.txt", "content": "saved"}, "ok"),
-    ("read_file", {"path": "src/private.rs"}, "ResourceDenied"),
-    ("read_file", {"path": PATH}, "Revoked"),
+    ("read_file", {"path": PRIVATE}, "ResourceDenied"),
+    ("read_file", {"path": LOGIN}, "Revoked"),
 ]
 TOOLS = {step[0] for step in STEPS}
 
@@ -29,12 +37,13 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
-def codex(home, env, server, steps, revoke):
+def codex(home, env, session, steps, revoke):
     (home / "config.toml").write_text(
         'model_provider = "local_test"\n[model_providers.local_test]\n'
         'name = "local test"\nbase_url = "http://127.0.0.1:1"\nwire_api = "responses"\n'
     )
-    with app_server(client_command("codex", server), home, env=env) as rpc:
+    with app_server(session.command("codex"), home, env=env) as rpc:
+        check_codex_shell(rpc, home, session.probes())
         tid = rpc(2, "thread/start", ephemeral=True, cwd=str(home))["result"]["thread"][
             "id"
         ]
@@ -49,6 +58,7 @@ def codex(home, env, server, steps, revoke):
         for i, (name, args, expected) in enumerate(steps):
             if i and steps[i - 1][2] == "ResourceDenied":
                 revoke()
+                check_codex_shell(rpc, home, [(LOGIN, False)])
             reply = rpc(
                 i + 4,
                 "mcpServer/tool/call",
@@ -102,8 +112,13 @@ def stream(block):
     yield dict(type="message_stop")
 
 
-def claude(home, env, server, steps, revoke):
+def claude(home, env, session, steps, revoke):
     prefix = "mcp__capgate__"
+    native = [
+        ("Bash", {"command": f"cat {path}"}, CONTROL if allowed else "blocked")
+        for path, allowed in session.probes()
+    ]
+    steps = [*native, *steps, ("Bash", {"command": f"cat {LOGIN}"}, "blocked")]
     seen = []
     failures = []
 
@@ -116,20 +131,32 @@ def claude(home, env, server, steps, revoke):
                 req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 check(self.path.startswith("/v1/messages"), self.path)
                 names = {tool["name"] for tool in req["tools"]}
-                check(names == {prefix + name for name in TOOLS}, f"tools: {names}")
+                check(
+                    {n for n in names if n.startswith(prefix)}
+                    == {prefix + name for name in TOOLS}
+                    and {"Read", "Bash"} <= names,
+                    f"tools: {names}",
+                )
                 i = len(seen)
                 if i:
                     result = req["messages"][-1]["content"]
-                    name, _, expected = steps[i - 1]
+                    name, args, expected = steps[i - 1]
+                    item = next(
+                        x
+                        for x in result
+                        if x.get("type") == "tool_result"
+                        and x.get("tool_use_id") == f"toolu_demo_{i - 1}"
+                    )
+                    content = str(item.get("content"))
+                    denied = expected in ("ResourceDenied", "Revoked", "blocked")
+                    if expected == "blocked":
+                        matched = permission_denied(
+                            args["command"].removeprefix("cat "), content
+                        )
+                    else:
+                        matched = expected in content
                     check(
-                        any(
-                            item.get("tool_use_id") == f"toolu_demo_{i - 1}"
-                            and item.get("type") == "tool_result"
-                            and bool(item.get("is_error"))
-                            == (expected in ("ResourceDenied", "Revoked"))
-                            and expected in str(item.get("content"))
-                            for item in result
-                        ),
+                        matched and bool(item.get("is_error")) == denied,
                         f"{name}: {result}",
                     )
                     print(name, expected, flush=True)
@@ -141,7 +168,7 @@ def claude(home, env, server, steps, revoke):
                     block = dict(
                         type="tool_use",
                         id=f"toolu_demo_{i}",
-                        name=prefix + name,
+                        name=name if name == "Bash" else prefix + name,
                         input=args,
                     )
                 seen.append(i)
@@ -168,9 +195,10 @@ def claude(home, env, server, steps, revoke):
             )
             result = subprocess.run(
                 [
-                    *client_command("claude", server),
+                    *session.command("claude"),
                     "--bare",
                     "--allowedTools",
+                    "Bash",
                     *sorted(prefix + name for name in TOOLS),
                     "--no-session-persistence",
                     "-p",
@@ -178,7 +206,7 @@ def claude(home, env, server, steps, revoke):
                 ],
                 cwd=home,
                 env=env,
-                timeout=45,
+                timeout=65,
                 text=True,
                 capture_output=True,
             )
@@ -191,27 +219,30 @@ def claude(home, env, server, steps, revoke):
 
 
 def exercise(client, binary, directory):
-    gateway, proxy, revoke, verify = provision(directory, binary, mask="7")
-    server = client_server(directory, binary, proxy)
-    with serve(directory, binary, gateway):
+    session, gateway, revoke, verify = prepare(
+        directory, binary, load_grants(DEFAULT_POLICY, "developer")
+    )
+    with serve(session.protected, binary, gateway):
         for i, steps in enumerate([STEPS, STEPS[-1:]]):
             home = directory / f"client-{i}"
-            home.mkdir()
+            session.workspace(home)
             env = dict(
                 HOME=str(home),
                 CODEX_HOME=str(home),
                 CLAUDE_CONFIG_DIR=str(home),
                 PATH=os.environ["PATH"],
             )
-            client(home, env, server, steps, revoke)
+            client(home, env, session, steps, revoke)
         check(
-            (directory / "ws/src/auth/result.txt").read_text() == "saved",
+            (session.protected / "ws/src/auth/result.txt").read_text() == "saved",
             "write failed",
         )
     summary = verify()
     print(summary, flush=True)
     check(
         {
+            "VERIFIED",
+            "records=14",
             "allowed=3",
             "denied=3",
             "revoked=1",

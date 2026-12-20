@@ -50,6 +50,39 @@ The complete provisioning and revocation sequence is in
 `scripts/test-linux-isolation.sh`. It uses disposable users inside an isolated
 Linux test environment. Never run that script against a production deployment.
 
+## Client grant hierarchies
+
+The demo operator chooses an already-authorized leaf. From the source checkout,
+run either client with the same policy.
+
+```sh
+python3 scripts/try-client.py codex --policy integrations/demo-policy.toml --subject reviewer
+python3 scripts/try-client.py claude --policy integrations/demo-policy.toml --subject developer
+```
+
+In [demo-policy.toml](../integrations/demo-policy.toml), each
+`[grants.<name>]` entry specifies `scope`, `match` (`prefix` or `exact`) and
+a nonempty `operations` array drawn from `read_file`, `list_directory` and
+`write_file`. A non-root entry also names its `parent`. Labels can represent
+departments, teams or individuals without changing either launcher. The
+example's developer can use all three operations under `src/auth`. The
+reviewer can only read `src/auth/login.rs`.
+
+The [loader](../scripts/grant_policy.py) follows a single selected chain.
+The operator mints a fresh key per hop and the SDK signs one grant per
+level, up to eight. Children explicitly state their full permissions. Every
+operation must already be permitted by the parent, and paths must stay within
+its scope. An invalid selected chain stops issuance. The launcher does not
+merge unrelated branches. There are no command-name rules. The OS restricts
+native access to the entire gateway directory, independent of grants.
+
+This is an issuance example. Production provisioning must authenticate the
+employee and select their authorized leaf on the trusted side. Keep policy
+files and issuer keys outside the client's control. A policy edit affects
+future issuance only. Revoke existing grants when access changes. Each demo
+run uses fresh keys and state, so it models one chain rather than managing
+a persistent company directory.
+
 ## Checkpoint and verify
 
 Stop the writer before opening the same store with the checkpoint command.

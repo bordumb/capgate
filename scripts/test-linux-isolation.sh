@@ -54,6 +54,16 @@ for item in gw/ws/src/hello gw/ws/private gw/db gw/signer witness/root witness/h
     as_caller "test ! -r '$item' && test ! -w '$item'"
 done
 as_caller 'test ! -x gw && test ! -w ipc && test -w ipc/sock'
+as_caller 'echo readable > caller/control'
+test "$(as_caller 'cat caller/control')" = readable
+for item in gw/ws/src/hello gw/ws/private; do
+    if as_caller "LC_ALL=C cat '$item'" >witness/native.out 2>witness/native.err; then
+        echo "Unexpected native read of $item" >&2
+        exit 1
+    fi
+    test ! -s witness/native.out
+    grep -q 'Permission denied' witness/native.err
+done
 echo 'Separate principals confirmed. Caller can reach the socket only.'
 read_via_proxy() {
     as_caller './capgate mcp-proxy --socket ipc/sock --gateway-pub caller/gateway.pub --chain caller/chain --leaf-key caller/leaf' <<MESSAGES

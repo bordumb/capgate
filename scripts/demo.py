@@ -1,5 +1,6 @@
 """Run a disposable, cooperative Capgate demo with the actual Node MCP adapter."""
 from contextlib import contextmanager
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,18 @@ ROOT = Path(__file__).resolve().parents[1]
 ADAPTER = Path(os.environ.get("CAPGATE_ADAPTER", ROOT / "packages/mcp-proxy/src/cli.mjs")).resolve()
 
 
-def provision(directory, binary, mask="1", lifetime=120):
+@dataclass(frozen=True)
+class Grant:
+    scope: str
+    match: str = "prefix"
+    mask: int = 1
+
+
+def provision(directory, binary, *, grants=(Grant("src"), Grant("src/auth")),
+              lifetime=120, socket_path="gateway.sock"):
+    if not 1 <= len(grants) <= 8:
+        raise ValueError("Expected 1 to 8 grants")
+
     def run(*args):
         return subprocess.run(
             [binary, *args], cwd=directory, text=True, stdout=subprocess.PIPE,
@@ -23,12 +35,14 @@ def provision(directory, binary, mask="1", lifetime=120):
     (directory / "ws/src/auth").mkdir(parents=True)
     (directory / "ws/src/auth/login.rs").write_text("pub fn login() {}\n")
     (directory / "ws/src/private.rs").write_text("outside the child grant")
-    for name in ("root", "issuer", "leaf", "gateway"):
+    # Use generated filenames only. Policy labels never become paths.
+    issuers = ["root", *(f"issuer-{i}" for i in range(1, len(grants)))]
+    for name in [*issuers, "leaf", "gateway"]:
         run("keygen", "--suite", "hybrid", "--out-key", name + ".key", "--out-pub", name + ".pub")
 
     deployment = ["--audience", "demo", "--workspace", secrets.token_hex(16)]
     gateway = [*deployment, "--state", "gateway.db", "--gateway-key", "gateway.key", "--workspace-dir", "ws"]
-    socket = ["--socket", "gateway.sock"]
+    socket = ["--socket", str(socket_path)]
     caller = [*socket, "--gateway-pub", "gateway.pub"]
     now = int(time.time())
     start, end = str(now - 60), str(now + 3600)
@@ -46,17 +60,25 @@ def provision(directory, binary, mask="1", lifetime=120):
             data = (directory / name).read_bytes()
             history.write(struct.pack("<I", len(data)) + data)
 
-    run("grant", *deployment, "--root-key", "root.key", "--child-pub", "issuer.pub",
-        "--scope", "src", "--match", "prefix", "--mask", mask, "--can-delegate",
-        "--not-before", start, "--exp", str(now + 600), "--out", "parent.cap")
-    run("attenuate", "--parent-key", "issuer.key", "--parent-chain", "parent.cap",
-        "--child-pub", "leaf.pub", "--scope", "src/auth", "--match", "prefix", "--mask", mask,
-        "--not-before", str(now - 30), "--exp", str(now + lifetime), "--out", "leaf.cap")
+    for i, grant in enumerate(grants):
+        last = i == len(grants) - 1
+        child = "leaf" if last else issuers[i + 1]
+        if i == 0:
+            issue = ["grant", *deployment, "--root-key", "root.key"]
+        else:
+            issue = ["attenuate", "--parent-key", issuers[i] + ".key",
+                     "--parent-chain", issuers[i] + ".cap"]
+        # The SDK checks path syntax and attenuation at each hop.
+        run(*issue, "--child-pub", child + ".pub", "--scope", grant.scope,
+            "--match", grant.match, "--mask", str(grant.mask),
+            *([] if last else ["--can-delegate"]),
+            "--not-before", start, "--exp", str(now + lifetime), "--out", child + ".cap")
 
     def revoke():
-        run("revoke", "--issuer-key", "issuer.key", "--target-chain", "leaf.cap",
-            "--index", "1", "--policy", "policy", "--out", "revoke.bin")
-        run("submit-revoke", *caller, "--issuer-key", "issuer.key", "--revocation", "revoke.bin")
+        issuer = issuers[-1] + ".key"
+        run("revoke", "--issuer-key", issuer, "--target-chain", "leaf.cap",
+            "--index", str(len(grants) - 1), "--policy", "policy", "--out", "revoke.bin")
+        run("submit-revoke", *caller, "--issuer-key", issuer, "--revocation", "revoke.bin")
 
     def verify():
         run("checkpoint", *gateway, "--out-anchor", "anchor", "--export-jsonl", "audit.jsonl",
@@ -70,10 +92,11 @@ def provision(directory, binary, mask="1", lifetime=120):
 
 @contextmanager
 def serve(directory, binary, server_args):
+    socket_path = directory / server_args[server_args.index("--socket") + 1]
     server = subprocess.Popen([binary, "serve", *server_args], cwd=directory)
     try:
         for _ in range(250):
-            if (directory / "gateway.sock").is_socket():
+            if socket_path.is_socket():
                 break
             if server.poll() is not None:
                 raise RuntimeError("gateway exited during startup")
@@ -86,28 +109,6 @@ def serve(directory, binary, server_args):
         if server.poll() is None:
             server.terminate()
             server.wait(timeout=10)
-
-
-def client_server(directory, binary, proxy_args):
-    return dict(command=str(binary), args=["mcp-proxy"] + [
-        arg if arg.startswith("--") else str(directory / arg) for arg in proxy_args])
-
-
-def client_command(client, server, model=None):
-    if client == "codex":
-        flags = [
-            arg
-            for k, v in server.items()
-            for arg in ("-c", f"mcp_servers.capgate.{k}={json.dumps(v)}")
-        ]
-        if model:
-            flags.extend(["-c", f"model={json.dumps(model)}"])
-        return [client, *flags, "--sandbox", "read-only"]
-    config = json.dumps({"mcpServers": {"capgate": server}})
-    command = [client, "--strict-mcp-config", "--mcp-config", config, "--tools", ""]
-    if model:
-        command.extend(["--model", model])
-    return command
 
 
 def demo(directory, binary):

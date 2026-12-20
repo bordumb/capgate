@@ -241,12 +241,7 @@ fn identical_write_matches_local_legacy_and_report_methods() {
     let (epoch, sub) = setup(&dir, 300);
     let local = open(&dir).submit_action(&sub).unwrap();
     for version in 0..=2 {
-        let other = private_dir();
-        fs::create_dir(other.join("ws")).unwrap();
-        for name in ["key", "leaf", "request"] {
-            fs::copy(dir.join(name), other.join(name)).unwrap();
-        }
-        StateStore::provision_with_root(&other.join("db"), &epoch, &other.join("ws")).unwrap();
+        let other = second_store(&dir, &epoch);
         let remote = socket_request(&other, Fault::None, |s, g, l| {
             let mut client = GatewayClient::connect(s, g, l).unwrap();
             if version == 0 {
@@ -432,5 +427,80 @@ fn socket_and_library_preserve_same_malformed_submission_category() {
         assert_eq!(remote.code(), local.code());
         assert_eq!(remote.code(), ErrorCode::Protocol);
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+fn second_store(dir: &Path, epoch: &ValidatedEpoch) -> std::path::PathBuf {
+    let other = private_dir();
+    fs::create_dir(other.join("ws")).unwrap();
+    for name in ["key", "leaf", "request", "issuer"] {
+        fs::copy(dir.join(name), other.join(name)).unwrap();
+    }
+    StateStore::provision_with_root(&other.join("db"), epoch, &other.join("ws")).unwrap();
+
+    other
+}
+
+#[test]
+fn revocation_denial_and_exact_retries_match_across_transports() {
+    let _guard = SPAWN_OR_REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = private_dir();
+    let (epoch, action) = setup(&dir, 300);
+    let other = second_store(&dir, &epoch);
+    let order = fs::read(dir.join("revoke")).unwrap();
+    let issuer = key(&dir.join("issuer")).unwrap();
+    let mut remote = open(&other);
+    let socket = other.join("s");
+    let server = GatewayServer::bind(&remote, &socket, 0o600, None).unwrap();
+    let gateway = key(&dir.join("key")).unwrap().public_key();
+    let leaf = key(&dir.join("leaf")).unwrap();
+    let mut local = open(&dir);
+    for kind in [RequestKind::Revoke, RequestKind::Action] {
+        let mut first = None;
+        for retry in [false, true] {
+            let expected = match kind {
+                RequestKind::Revoke => local.submit_revoke(&order),
+                RequestKind::Action => local.submit_action(&action),
+            }
+            .unwrap();
+            let actual = std::thread::scope(|scope| {
+                scope.spawn(|| assert_eq!(server.serve(&mut remote, Some(1)).unwrap(), 1));
+                match kind {
+                    RequestKind::Revoke => GatewayClient::connect(&socket, &gateway, &issuer)
+                        .unwrap()
+                        .submit_revoke(&order),
+                    RequestKind::Action => GatewayClient::connect(&socket, &gateway, &leaf)
+                        .unwrap()
+                        .submit_action(&action),
+                }
+            })
+            .unwrap();
+            assert_eq!(
+                expected.decision.encode_payload(),
+                actual.decision.encode_payload()
+            );
+            assert_eq!(expected.outcome, actual.outcome);
+            assert_eq!(expected.output, actual.output);
+            assert_eq!(actual.replayed, retry);
+            assert_eq!(expected.replayed, retry);
+            let ids = (expected.auth_receipt_id, actual.auth_receipt_id);
+            assert_eq!(*first.get_or_insert(ids), ids);
+            if kind == RequestKind::Action {
+                assert_eq!(actual.decision.decision, DecisionKind::Deny);
+                assert_eq!(
+                    actual.decision.reason,
+                    capgate_protocol::ReasonCode::Revoked
+                );
+            } else {
+                assert_eq!(actual.decision.decision, DecisionKind::RevokedAck);
+            }
+        }
+    }
+    drop(local);
+    drop(server);
+    drop(remote);
+    for d in [dir, other] {
+        assert!(!d.join("ws/output").exists());
+        fs::remove_dir_all(d).unwrap();
     }
 }

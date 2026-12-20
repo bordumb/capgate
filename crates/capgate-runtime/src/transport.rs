@@ -968,6 +968,46 @@ mod tests {
     }
 
     #[test]
+    fn report_rejects_bad_flags_and_inconsistent_output() {
+        let receipt = ActionResult {
+            auth_receipt_id: ObjectId::from_bytes([9; 16]).unwrap(),
+            decision: DecisionFrameV1::malformed(),
+            replayed: false,
+            outcome: None,
+            output: None,
+        };
+        let mut w = Writer::new();
+        w.write_u8(REPORT_VERSION);
+        w.write_u8(0);
+        write_receipt(&mut w, &receipt);
+        let body = w.into_bytes();
+        assert!(decode_report(&body).is_ok());
+        // replayed, outcome, output presence and an empty length-prefixed blob
+        let flags = body.len() - 7;
+        for offset in 0..3 {
+            let mut bad = body.clone();
+            bad[flags + offset] = 255;
+            assert!(matches!(
+                decode_report(&bad),
+                Err(RuntimeError::SubmissionUncertain(_))
+            ));
+        }
+        let mut bad = body.clone();
+        bad[flags + 3] = 1;
+        bad.push(42);
+        assert!(matches!(
+            decode_report(&bad),
+            Err(RuntimeError::SubmissionUncertain(_))
+        ));
+        let mut trailing = body;
+        trailing.push(0);
+        assert!(matches!(
+            decode_report(&trailing),
+            Err(RuntimeError::SubmissionUncertain(_))
+        ));
+    }
+
+    #[test]
     fn report_rejects_invalid_versions_statuses_and_trailing_bytes() {
         for bytes in [
             &[2, 0][..],

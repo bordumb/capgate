@@ -1480,29 +1480,7 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         cu2_gw.export_bundle(&mj, &ms_good).unwrap();
         assert!(!cu2_gw.store().is_export_halted().unwrap());
 
-        // 14. Codex f4b663e regression: rename between WorkspaceExecutor::open and Gateway::new
-        // fails closed during construction (before recover_incomplete can run).
-        let rn_ws = dir.join("rn_ws");
-        let rn_ws_new = dir.join("rn_ws_new");
-        std::fs::create_dir_all(&rn_ws).unwrap();
-        let rn_db = dir.join("rn.db");
-        let rn_store = StateStore::provision_with_root(&rn_db, &epoch1, &rn_ws).unwrap();
-        let rn_exec =
-            WorkspaceExecutor::open(&rn_ws, EnforcementMode::Cooperative, "local").unwrap();
-        std::fs::rename(&rn_ws, &rn_ws_new).unwrap();
-        std::fs::create_dir_all(&rn_ws).unwrap();
-        assert!(
-            Gateway::new(
-                rn_store,
-                EvaluatorBackend::ReferenceRust,
-                KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
-                rn_exec,
-                AnchoredClock::from_system_checked(0).unwrap(),
-            )
-            .is_err()
-        );
-
-        // 15. Codex c0e522e regressions:
+        // 15. Codex c0e522e regressions (Unicode case-insensitive APFS):
         // 15a. ENOTDIR (regular_file/sub/log) and 360-char basename under missing parent do NOT pin!
         let e15_db = dir.join("e15.db");
         let e15_store = StateStore::provision_with_root(&e15_db, &epoch1, &ws).unwrap();
@@ -1568,5 +1546,88 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         );
         e15_gw2.export_bundle(&m15_j, &m15_s_good).unwrap();
         assert!(!e15_gw2.store().is_export_halted().unwrap());
+    }
+
+    // 14. Independent Unix test (runs on case-sensitive Linux CI too!):
+    // rename between WorkspaceExecutor::open and Gateway::new fails closed with a workspace
+    // conflict, leaving an existing PENDING attempt untouched until the bound root returns.
+    #[cfg(unix)]
+    {
+        let rn_ws = dir.join("rn_ws");
+        let rn_ws_new = dir.join("rn_ws_new");
+        let rn_ws_fake = dir.join("rn_ws_fake");
+        std::fs::create_dir_all(rn_ws.join("src")).unwrap();
+        std::fs::write(rn_ws.join("src/a.txt"), "orig").unwrap();
+        let rn_db = dir.join("rn.db");
+        let rn_store = StateStore::provision_with_root(&rn_db, &epoch1, &rn_ws).unwrap();
+        let rn_exec =
+            WorkspaceExecutor::open(&rn_ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut rn_gw = Gateway::new(
+            rn_store,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            rn_exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        let pending_sub = build_action_submission(
+            &chain_bytes,
+            &chain,
+            &leaf,
+            &deployment,
+            pol1_digest,
+            chain_id,
+            1,
+            ObjectId::from_bytes([0x25; 16]).unwrap(),
+            now,
+            ToolCallRecord {
+                schema: SCHEMA_VERSION,
+                operation: CallOperation::ReadFile,
+                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                content: Vec::new(),
+            },
+        );
+        let (_, dec, _) = rn_gw.authorize_action_tx(&pending_sub).unwrap();
+        assert_eq!(dec.decision, DecisionKind::Allow);
+        let log_len_before = rn_gw.store().load_log_records().unwrap().len();
+        drop(rn_gw);
+
+        let rn_store2 = StateStore::open_existing(&rn_db, &deployment).unwrap();
+        let rn_exec2 =
+            WorkspaceExecutor::open(&rn_ws, EnforcementMode::Cooperative, "local").unwrap();
+        std::fs::rename(&rn_ws, &rn_ws_new).unwrap();
+        std::fs::create_dir_all(&rn_ws).unwrap();
+        let err = match Gateway::new(
+            rn_store2,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            rn_exec2,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        ) {
+            Ok(_) => panic!("expected workspace conflict on Gateway::new"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, capgate_runtime::RuntimeError::Conflict(m) if m.contains("workspace")),
+            "expected workspace conflict, got: {err:?}"
+        );
+        // Restore original bound root: log is untouched and pending attempt recovers cleanly.
+        std::fs::rename(&rn_ws, &rn_ws_fake).unwrap();
+        std::fs::rename(&rn_ws_new, &rn_ws).unwrap();
+        let rn_store3 = StateStore::open_existing(&rn_db, &deployment).unwrap();
+        assert_eq!(rn_store3.load_log_records().unwrap().len(), log_len_before);
+        assert!(rn_store3.has_incomplete_attempts().unwrap());
+        let rn_exec3 =
+            WorkspaceExecutor::open(&rn_ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut rn_gw3 = Gateway::new(
+            rn_store3,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            rn_exec3,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        let (canceled, unknown) = rn_gw3.recover_incomplete().unwrap();
+        assert_eq!((canceled, unknown), (1, 0));
     }
 }

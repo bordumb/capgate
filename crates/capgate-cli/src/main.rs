@@ -1800,3 +1800,57 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_outputs_preserves_released_exports_and_cleans_unpublished() {
+        let dir =
+            std::env::temp_dir().join(format!("capgate-cli-reserved-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let j = dir.join("audit.jsonl");
+        let s = dir.join("sidecar.bin");
+        let a = dir.join("anchor.txt");
+        let unpub = dir.join("unpublished.txt");
+
+        let mut reserved = ReservedOutputs::new(&[]).unwrap();
+        reserved.reserve("--export-jsonl", &j, true, true).unwrap();
+        reserved
+            .reserve("--export-sidecar", &s, true, true)
+            .unwrap();
+        reserved.reserve("--out-anchor", &a, true, true).unwrap();
+        reserved
+            .reserve("--unpublished", &unpub, true, true)
+            .unwrap();
+
+        // Simulate successful export publication: release cleanup for JSONL and sidecar only.
+        reserved.write_to("--export-jsonl", b"jsonl-bytes").unwrap();
+        reserved
+            .write_to("--export-sidecar", b"sidecar-bytes")
+            .unwrap();
+        reserved.release_cleanup("--export-jsonl");
+        reserved.release_cleanup("--export-sidecar");
+
+        // Simulate post-reservation anchor mode drift -> write_to must fail.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(reserved.write_to("--out-anchor", b"1 abc").is_err());
+        }
+
+        // Drop without commit: published exports stay intact; unpublished files are cleaned up.
+        drop(reserved);
+        assert_eq!(std::fs::read(&j).unwrap(), b"jsonl-bytes");
+        assert_eq!(std::fs::read(&s).unwrap(), b"sidecar-bytes");
+        #[cfg(unix)]
+        assert!(!a.exists());
+        assert!(!unpub.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

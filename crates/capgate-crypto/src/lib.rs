@@ -1,3 +1,82 @@
-//! Signature and delegation protocol scaffold. See spec 0001 for planned behavior.
+//! Key-bound PQC-hybrid (RFC 10073), pure FIPS 204 ML-DSA-87, and strict RFC 8032 Ed25519
+//! cryptography, delegation chain verification, signed evidence records, and offline log replay.
 
-pub use capgate_protocol::{CanonicalDigest64, SuiteId};
+pub mod digest;
+pub mod suite;
+pub mod verify;
+
+pub use digest::*;
+pub use suite::*;
+pub use verify::*;
+
+/// Cryptographic and authority verification errors (fail closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CryptoError {
+    Protocol(capgate_protocol::ProtocolError),
+    RandomFailure,
+    InvalidKeyEncoding(&'static str),
+    InvalidSignatureEncoding(&'static str),
+    SignatureVerificationFailed,
+    SuiteRejectedByProfile(capgate_protocol::SuiteId),
+    EdgeRejectedByProfile {
+        parent: capgate_protocol::SuiteId,
+        child: capgate_protocol::SuiteId,
+    },
+    UntrustedKey,
+    KeyRoleMismatch,
+    KeyNotValidAt {
+        at: u64,
+    },
+    KeyRevoked {
+        at: u64,
+    },
+    AmbiguousKeyId,
+    InvalidDelegation(&'static str),
+    BindingMismatch(&'static str),
+    FreshnessFailed,
+    PolicyMismatch(&'static str),
+    MissingTrustHistory {
+        epoch: u64,
+    },
+    LogVerificationFailed(String),
+}
+
+impl From<capgate_protocol::ProtocolError> for CryptoError {
+    fn from(e: capgate_protocol::ProtocolError) -> Self {
+        Self::Protocol(e)
+    }
+}
+
+impl core::fmt::Display for CryptoError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Protocol(e) => write!(f, "protocol error: {e}"),
+            Self::RandomFailure => write!(f, "CSPRNG failure"),
+            Self::InvalidKeyEncoding(m) => write!(f, "invalid key encoding: {m}"),
+            Self::InvalidSignatureEncoding(m) => write!(f, "invalid signature encoding: {m}"),
+            Self::SignatureVerificationFailed => write!(f, "signature verification failed"),
+            Self::SuiteRejectedByProfile(s) => write!(f, "suite {s:?} rejected by profile"),
+            Self::EdgeRejectedByProfile { parent, child } => {
+                write!(
+                    f,
+                    "suite edge ({parent:?} -> {child:?}) rejected by profile"
+                )
+            }
+            Self::UntrustedKey => write!(f, "key is not trusted"),
+            Self::KeyRoleMismatch => write!(f, "key role does not permit this operation"),
+            Self::KeyNotValidAt { at } => write!(f, "key not valid at unix time {at}"),
+            Self::KeyRevoked { at } => write!(f, "key revoked at or before unix time {at}"),
+            Self::AmbiguousKeyId => write!(f, "ambiguous key ID collision"),
+            Self::InvalidDelegation(m) => write!(f, "invalid delegation chain: {m}"),
+            Self::BindingMismatch(m) => write!(f, "binding mismatch: {m}"),
+            Self::FreshnessFailed => write!(f, "submission issued_at outside policy skew"),
+            Self::PolicyMismatch(m) => write!(f, "policy mismatch: {m}"),
+            Self::MissingTrustHistory { epoch } => {
+                write!(f, "missing trusted policy/bundle history for epoch {epoch}")
+            }
+            Self::LogVerificationFailed(m) => write!(f, "log verification failed: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for CryptoError {}

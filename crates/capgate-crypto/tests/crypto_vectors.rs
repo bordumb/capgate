@@ -1,0 +1,300 @@
+use capgate_crypto::{
+    KeyPair, ValidatedEpoch, VerifyOptions, digest_slot, is_canonical_edwards_y, key_id,
+    policy_digest, trust_digest, verify_chain, verify_domain, verify_log_from_genesis,
+};
+use capgate_protocol::{
+    CanonicalName, DelegationChain, Deployment, DomainId, EnforcementMode, HopBody, MatchMode,
+    ObjectId, PolicyRecord, ProfileId, ResourceScope, SuiteId, TrustBundle, TrustEntry, TrustRole,
+};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+fn from_hex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn load_vectors() -> Value {
+    let raw = std::fs::read_to_string("../../docs/vectors/v1.json").unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+#[test]
+fn framing_digest_slots_match_v1_vectors() {
+    let v = load_vectors();
+    for case in v["framing"].as_array().unwrap() {
+        let suite = SuiteId::from_u8(case["suite"].as_u64().unwrap() as u8).unwrap();
+        let expected_slot = from_hex(case["slot"].as_str().unwrap());
+        let got = digest_slot(suite, DomainId::Output, b"hello");
+        assert_eq!(got.as_bytes().as_slice(), expected_slot.as_slice());
+    }
+}
+
+#[test]
+fn full_v1_audit_log_replays_and_rejects_substituted_auth() {
+    let v = load_vectors();
+    let trust = TrustBundle::decode_exact(&from_hex(v["trust"].as_str().unwrap())).unwrap();
+    let policy = PolicyRecord::decode_exact(&from_hex(v["policy"].as_str().unwrap())).unwrap();
+    let deployment = policy.deployment.clone();
+    let epoch = ValidatedEpoch::validate(policy, trust).unwrap();
+
+    let mut history = BTreeMap::new();
+    history.insert(1, epoch);
+
+    let records: Vec<Vec<u8>> = v["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| from_hex(x.as_str().unwrap()))
+        .collect();
+    let expected_head = from_hex(v["head"].as_str().unwrap());
+
+    let mut outputs = BTreeMap::new();
+    outputs.insert(ObjectId::from_bytes([16; 16]).unwrap(), b"hello".to_vec());
+
+    let report = verify_log_from_genesis(
+        &records,
+        &deployment,
+        &history,
+        &VerifyOptions {
+            supplied_outputs: outputs,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(to_hex(&report.head_hash), to_hex(&expected_head));
+    assert_eq!(report.record_count, 6);
+    assert_eq!(report.allowed_count, 1);
+    assert_eq!(report.denied_count, 1);
+    assert_eq!(report.revoked_count, 1);
+    assert_eq!(report.succeeded_count, 1);
+    assert_eq!(report.checkpoints_verified, 1);
+    assert!(report.pending_auth_ids.is_empty());
+    assert!(!report.anchored);
+
+    // Anchor truncation / mismatch must fail.
+    let err = verify_log_from_genesis(
+        &records[..5],
+        &deployment,
+        &history,
+        &VerifyOptions {
+            expected_checkpoint_index: Some(6),
+            expected_checkpoint_hash: Some(report.head_hash),
+            require_anchor: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("missing or truncated"));
+
+    // Exact anchor check succeeds.
+    let anchored = verify_log_from_genesis(
+        &records,
+        &deployment,
+        &history,
+        &VerifyOptions {
+            expected_checkpoint_index: Some(6),
+            expected_checkpoint_hash: Some(report.head_hash),
+            require_anchor: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(anchored.anchored);
+    assert_eq!(anchored.unanchored_suffix_records, 0);
+
+    // Substituted auth record (valid gateway sig, altered path `login.rS`) MUST fail!
+    let sub_auth = vec![from_hex(v["substitutedAuth"].as_str().unwrap())];
+    let sub_err =
+        verify_log_from_genesis(&sub_auth, &deployment, &history, &VerifyOptions::default())
+            .unwrap_err();
+    assert!(sub_err.to_string().contains("reconstructed CPGE request"));
+
+    // Strict verdict rejects reference-rust backend.
+    let strict_err = verify_log_from_genesis(
+        &records,
+        &deployment,
+        &history,
+        &VerifyOptions {
+            strict_verdict: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(strict_err.to_string().contains("strict verdict rejects"));
+}
+
+#[test]
+fn all_three_suites_sign_verify_and_fail_both_branches() {
+    for suite in [
+        SuiteId::HybridEd25519MlDsa65,
+        SuiteId::Cnsa2MlDsa87,
+        SuiteId::Ed25519Compat,
+    ] {
+        let kp = KeyPair::generate(suite).unwrap();
+        let secret = kp.to_secret_bytes();
+        let reloaded = KeyPair::from_secret_bytes(&secret).unwrap();
+        assert_eq!(kp.public_key(), reloaded.public_key());
+
+        let sig = kp
+            .sign_domain(DomainId::ActionPoP, b"test-payload")
+            .unwrap();
+        assert_eq!(sig.len(), suite.signature_len());
+        verify_domain(&kp.public_key(), DomainId::ActionPoP, b"test-payload", &sig).unwrap();
+
+        // Wrong domain fails.
+        assert!(
+            verify_domain(
+                &kp.public_key(),
+                DomainId::Revocation,
+                b"test-payload",
+                &sig
+            )
+            .is_err()
+        );
+
+        // Corrupt first byte (ML-DSA branch for hybrid/cnsa2; R for ed25519).
+        let mut bad_first = sig.clone();
+        bad_first[0] ^= 0x01;
+        assert!(
+            verify_domain(
+                &kp.public_key(),
+                DomainId::ActionPoP,
+                b"test-payload",
+                &bad_first
+            )
+            .is_err()
+        );
+
+        // Corrupt last byte (Ed25519 branch for hybrid!).
+        let mut bad_last = sig.clone();
+        let last = bad_last.len() - 1;
+        bad_last[last] ^= 0x01;
+        assert!(
+            verify_domain(
+                &kp.public_key(),
+                DomainId::ActionPoP,
+                b"test-payload",
+                &bad_last
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn mixed_suite_cnsa2_to_hybrid_allowed_in_default_only() {
+    let root = KeyPair::generate(SuiteId::Cnsa2MlDsa87).unwrap();
+    let gw = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let leaf = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+
+    let deployment = Deployment {
+        audience: CanonicalName::parse("mixed-test").unwrap(),
+        workspace: ObjectId::from_bytes([7; 16]).unwrap(),
+    };
+    let mut entries = vec![
+        TrustEntry {
+            role: TrustRole::Root,
+            key: root.public_key(),
+            valid_from: 1,
+            valid_until: 5000,
+            revoked_at: 0,
+        },
+        TrustEntry {
+            role: TrustRole::ReceiptSigner,
+            key: gw.public_key(),
+            valid_from: 1,
+            valid_until: 5000,
+            revoked_at: 0,
+        },
+    ];
+    entries.sort_by_key(|e| (e.role, key_id(&e.key)));
+    let trust = TrustBundle { epoch: 1, entries };
+    let policy = PolicyRecord {
+        deployment: deployment.clone(),
+        profile: ProfileId::Default,
+        mode: EnforcementMode::Enforced,
+        epoch: 1,
+        ttl_limit: 86_400,
+        skew: 30,
+        schema: 1,
+        trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &trust),
+    };
+    let epoch = ValidatedEpoch::validate(policy, trust).unwrap();
+    let _ = policy_digest(&epoch.policy);
+
+    let hop0_body = HopBody {
+        chain_id: ObjectId::from_bytes([8; 16]).unwrap(),
+        index: 0,
+        revocation_id: ObjectId::from_bytes([9; 16]).unwrap(),
+        parent_kid: root.kid(),
+        parent_suite: SuiteId::Cnsa2MlDsa87,
+        child: leaf.public_key(),
+        deployment,
+        scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src").unwrap(),
+        mask: 1,
+        can_delegate: false,
+        not_before: 100,
+        exp: 2000,
+        previous: [0u8; 64],
+    };
+    let body_bytes = hop0_body.to_bytes();
+    let sig = root.sign_domain(DomainId::RootGrant, &body_bytes).unwrap();
+    let mut w = capgate_protocol::Writer::new();
+    w.write_blob(&body_bytes);
+    w.write_bytes(&sig);
+    let chain_bytes = DelegationChain::encode_from_signed(&[w.into_bytes()]).unwrap();
+    let chain = DelegationChain::decode_exact(&chain_bytes).unwrap();
+
+    // Allowed under ProfileId::Default (edge 2 -> 1).
+    let verified = verify_chain(&chain, &epoch, 1000).unwrap();
+    assert_eq!(verified.root_suite, SuiteId::Cnsa2MlDsa87);
+    assert_eq!(verified.leaf_key.suite, SuiteId::HybridEd25519MlDsa65);
+
+    // Rejected under ProfileId::Cnsa2.
+    let cnsa_trust = TrustBundle {
+        epoch: 1,
+        entries: vec![TrustEntry {
+            role: TrustRole::Root,
+            key: root.public_key(),
+            valid_from: 1,
+            valid_until: 5000,
+            revoked_at: 0,
+        }],
+    };
+    let cnsa_policy = PolicyRecord {
+        deployment: epoch.policy.deployment.clone(),
+        profile: ProfileId::Cnsa2,
+        mode: EnforcementMode::Enforced,
+        epoch: 1,
+        ttl_limit: 86_400,
+        skew: 30,
+        schema: 1,
+        trust_digest: trust_digest(ProfileId::Cnsa2.commitment_suite(), &cnsa_trust),
+    };
+    let cnsa_epoch = ValidatedEpoch::validate(cnsa_policy, cnsa_trust).unwrap();
+    assert!(verify_chain(&chain, &cnsa_epoch, 1000).is_err());
+}
+
+#[test]
+fn non_canonical_edwards_y_is_rejected() {
+    // y = p = 2^255 - 19 (non-canonical)
+    let p = [
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ];
+    assert!(!is_canonical_edwards_y(&p));
+    // y = 0 with sign bit 1 (-0)
+    let mut neg_zero = [0u8; 32];
+    neg_zero[31] = 0x80;
+    assert!(!is_canonical_edwards_y(&neg_zero));
+    // y = 0 with sign bit 0 (+0) is canonical (though rejected as small-order by verify_strict)
+    assert!(is_canonical_edwards_y(&[0u8; 32]));
+}

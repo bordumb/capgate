@@ -3,12 +3,16 @@
 
 use crate::RuntimeError;
 use capgate_crypto::{
-    StreamKey, TombstoneKey, ValidatedEpoch, VerifyOptions, verify_log_from_genesis,
+    StreamKey, TombstoneKey, ValidatedEpoch, VerifyOptions, digest_slot, verify_log_from_genesis,
 };
-use capgate_protocol::{Deployment, ObjectId, PolicyRecord, RecordDomain, TrustBundle};
+use capgate_protocol::{
+    ActionSubmission, AuthRecordBody, DecisionFrameV1, DecisionKind, Deployment,
+    DispatchRecordBody, ExecRecordBody, ObjectId, PolicyRecord, RecordDomain, RequestKind,
+    RevokeSubmission, TrustBundle, TrustRole, decode_envelope,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Monotonic-anchored wall clock rejecting backward jumps and excessive drift (§4.D.2 item 1).
@@ -171,6 +175,7 @@ impl StateStore {
         // Acquire exclusive flock on the database inode BEFORE opening SQLite so aliases fail immediately.
         let lock_file = acquire_db_inode_lock(path)?;
         let conn = Connection::open(path).map_err(|e| RuntimeError::State(e.to_string()))?;
+        verify_db_file_unchanged(path, &lock_file)?;
         configure_and_verify_pragmas(&conn)?;
         let row: Option<(Vec<u8>, i64)> = conn
             .query_row(
@@ -222,14 +227,29 @@ impl StateStore {
         Ok(v != 0)
     }
 
-    pub fn set_export_halted(&mut self, halted: bool) -> Result<(), RuntimeError> {
+    pub(crate) fn set_export_halted(
+        &mut self,
+        halted: bool,
+        jsonl_pin: Option<&str>,
+        sidecar_pin: Option<&str>,
+    ) -> Result<(), RuntimeError> {
         self.conn
             .execute(
-                "UPDATE meta SET export_halted = ?1 WHERE id = 1",
-                params![i64::from(halted)],
+                "UPDATE meta SET export_halted = ?1, export_jsonl_path = ?2, export_sidecar_path = ?3 WHERE id = 1",
+                params![i64::from(halted), jsonl_pin, sidecar_pin],
             )
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         Ok(())
+    }
+
+    pub fn pinned_export_paths(&self) -> Result<(Option<String>, Option<String>), RuntimeError> {
+        self.conn
+            .query_row(
+                "SELECT export_jsonl_path, export_sidecar_path FROM meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))
     }
 
     pub fn clock_high_water(&self) -> Result<u64, RuntimeError> {
@@ -296,7 +316,12 @@ impl StateStore {
             expected_lines.push(format!("{{\"record\":\"{hex}\"}}\n"));
         }
 
-        if export_path.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(export_path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(RuntimeError::State(
+                    "export path must be an ordinary non-symlink file".into(),
+                ));
+            }
             let existing = std::fs::read(export_path)
                 .map_err(|e| RuntimeError::State(format!("read export: {e}")))?;
             let existing_str = core::str::from_utf8(&existing)
@@ -505,11 +530,33 @@ fn load_all_epochs(conn: &Connection) -> Result<BTreeMap<u64, ValidatedEpoch>, R
     Ok(map)
 }
 
-/// Replay the signed log against stored epochs and verify durable state tables match.
+/// Full genesis-to-head replay reconciliation checking metadata (`current_epoch`, `clock_hwm`),
+/// every cached `(log.domain, log.record_hash)`, and exact row-by-row equality for `root_bindings`,
+/// `streams`, `tombstones`, `action_ids`, `order_ids`, and `attempts`.
 fn verify_log_consistency(
     conn: &Connection,
     expected_deployment: &Deployment,
 ) -> Result<(), RuntimeError> {
+    let history = load_all_epochs(conn)?;
+    let (meta_epoch, clock_hwm): (i64, i64) = conn
+        .query_row(
+            "SELECT current_epoch, clock_hwm FROM meta WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let max_epoch: Option<i64> = conn
+        .query_row("SELECT MAX(epoch) FROM epochs", [], |r| r.get(0))
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let Some(max_epoch_num) = max_epoch else {
+        return Err(RuntimeError::State("store has no policy epochs".into()));
+    };
+    if meta_epoch != max_epoch_num || !history.contains_key(&(meta_epoch as u64)) {
+        return Err(RuntimeError::State(
+            "meta.current_epoch disagrees with latest epoch in epochs table".into(),
+        ));
+    }
+
     let (log_count, min_idx, max_idx): (i64, Option<i64>, Option<i64>) = conn
         .query_row(
             "SELECT COUNT(*), MIN(log_index), MAX(log_index) FROM log",
@@ -523,6 +570,9 @@ fn verify_log_consistency(
         ));
     }
 
+    let roots_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM root_bindings", [], |r| r.get(0))
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
     let streams_cnt: i64 = conn
         .query_row("SELECT COUNT(*) FROM streams", [], |r| r.get(0))
         .map_err(|e| RuntimeError::State(e.to_string()))?;
@@ -540,7 +590,7 @@ fn verify_log_consistency(
         .map_err(|e| RuntimeError::State(e.to_string()))?;
 
     if log_count == 0 {
-        if streams_cnt + actions_cnt + orders_cnt + tomb_cnt + attempts_cnt > 0 {
+        if roots_cnt + streams_cnt + actions_cnt + orders_cnt + tomb_cnt + attempts_cnt > 0 {
             return Err(RuntimeError::State(
                 "state rows exist but signed log is empty (possible log loss)".into(),
             ));
@@ -548,8 +598,26 @@ fn verify_log_consistency(
         return Ok(());
     }
 
-    let records = load_log_records_conn(conn)?;
-    let history = load_all_epochs(conn)?;
+    let mut log_rows: Vec<(i64, i64, Vec<u8>, Vec<u8>)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT log_index, domain, record_bytes, record_hash FROM log ORDER BY log_index ASC")
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        for r in rows {
+            log_rows.push(r.map_err(|e| RuntimeError::State(e.to_string()))?);
+        }
+    }
+    let records: Vec<Vec<u8>> = log_rows.iter().map(|(_, _, b, _)| b.clone()).collect();
     let report = verify_log_from_genesis(
         &records,
         expected_deployment,
@@ -558,80 +626,434 @@ fn verify_log_consistency(
     )
     .map_err(|e| RuntimeError::State(format!("startup log replay failed: {e}")))?;
 
-    // Check durable tables match replayed totals and exact per-stream counters.
-    if actions_cnt as u64 != report.allowed_count + report.denied_count {
+    let policy_by_digest: BTreeMap<[u8; 64], &ValidatedEpoch> = history
+        .values()
+        .map(|ep| (*ep.policy_digest().as_bytes(), ep))
+        .collect();
+    let dep_bytes = expected_deployment.to_bytes();
+
+    #[derive(Debug)]
+    struct ExpectedAttempt {
+        status: &'static str,
+        attempt_id: Option<Vec<u8>>,
+        submission_bytes: Vec<u8>,
+        call_bytes: Vec<u8>,
+        executor_id: Option<String>,
+        started_at: Option<u64>,
+    }
+
+    type ActionMap = BTreeMap<(Vec<u8>, Vec<u8>), (Vec<u8>, Vec<u8>)>;
+    type OrderMap = BTreeMap<(Vec<u8>, Vec<u8>, Vec<u8>), (Vec<u8>, Vec<u8>)>;
+
+    let mut expected_roots: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut expected_streams: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+    let mut expected_tombstones: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut expected_actions: ActionMap = BTreeMap::new();
+    let mut expected_orders: OrderMap = BTreeMap::new();
+    let mut expected_attempts: BTreeMap<Vec<u8>, ExpectedAttempt> = BTreeMap::new();
+    let mut max_recorded_at = 0u64;
+    let mut last_log_epoch = 0u64;
+
+    for (db_idx, db_domain, raw, db_hash) in &log_rows {
+        let (domain, body, _) = capgate_protocol::ParsedRecord::peek_header(raw)?;
+        let common = capgate_protocol::ParsedRecord::peek_common(&body)?;
+        if *db_domain != domain as u8 as i64 {
+            return Err(RuntimeError::State(format!(
+                "cached log.domain disagrees with signed record at index {db_idx}"
+            )));
+        }
+        let epoch = policy_by_digest
+            .get(&common.policy_digest)
+            .copied()
+            .ok_or_else(|| {
+                RuntimeError::State("signed record references unknown policy digest".into())
+            })?;
+        let signer = epoch.lookup_key(
+            &common.signer_kid,
+            TrustRole::ReceiptSigner,
+            common.recorded_at,
+        )?;
+        let exp_hash = digest_slot(
+            signer.key.suite,
+            capgate_protocol::DomainId::RecordDigest,
+            raw,
+        )
+        .into_bytes();
+        if db_hash.as_slice() != exp_hash.as_slice() {
+            return Err(RuntimeError::State(format!(
+                "cached log.record_hash disagrees with signed record at index {db_idx}"
+            )));
+        }
+        max_recorded_at = max_recorded_at.max(common.recorded_at);
+        last_log_epoch = last_log_epoch.max(epoch.policy().epoch);
+
+        match domain {
+            RecordDomain::Auth => {
+                let auth = AuthRecordBody::decode_exact(&body)?;
+                let (_, dp) = decode_envelope(&auth.decision)?;
+                let dec = DecisionFrameV1::decode_exact(dp)?;
+                match auth.request_kind {
+                    capgate_protocol::RequestKind::Action => {
+                        let sub = ActionSubmission::decode_exact(&auth.evidence)?;
+                        let hop0 = &sub.chain().hops()[0];
+                        let rk = crate::root_binding_key(
+                            expected_deployment,
+                            &hop0.body().parent_kid,
+                            sub.action().chain_id(),
+                        );
+                        expected_roots.insert(rk, hop0.raw_signed().to_vec());
+                        let sk = stream_db_key(&StreamKey {
+                            deployment_bytes: dep_bytes.clone(),
+                            root_kid: hop0.body().parent_kid,
+                            chain_id: sub.action().chain_id(),
+                            leaf_kid: *sub.action().leaf_kid(),
+                        });
+                        expected_actions.insert(
+                            (sk.clone(), sub.action().action_id().as_bytes().to_vec()),
+                            (auth.evidence.clone(), raw.clone()),
+                        );
+                        if dec.decision == DecisionKind::Allow {
+                            expected_streams.insert(sk, dec.next_seq);
+                            expected_attempts.insert(
+                                auth.receipt_id.as_bytes().to_vec(),
+                                ExpectedAttempt {
+                                    status: "PENDING",
+                                    attempt_id: None,
+                                    submission_bytes: auth.evidence,
+                                    call_bytes: sub.action().call_bytes().to_vec(),
+                                    executor_id: None,
+                                    started_at: None,
+                                },
+                            );
+                        }
+                    }
+                    RequestKind::Revoke => {
+                        let sub = RevokeSubmission::decode_exact(&auth.evidence)?;
+                        let hop0 = &sub.target_chain().hops()[0];
+                        let rk = crate::root_binding_key(
+                            expected_deployment,
+                            &hop0.body().parent_kid,
+                            sub.order().chain_id,
+                        );
+                        expected_roots.insert(rk, hop0.raw_signed().to_vec());
+                        expected_orders.insert(
+                            (
+                                dep_bytes.clone(),
+                                sub.order().issuer_kid.to_vec(),
+                                sub.order().order_id.as_bytes().to_vec(),
+                            ),
+                            (auth.evidence.clone(), raw.clone()),
+                        );
+                        if dec.decision == DecisionKind::RevokedAck {
+                            let target_idx = sub.order().index as usize;
+                            let target_hop =
+                                sub.target_chain().hops().get(target_idx).ok_or_else(|| {
+                                    RuntimeError::State(
+                                        "revocation target index out of bounds during replay"
+                                            .into(),
+                                    )
+                                })?;
+                            let tk = tombstone_db_key(&TombstoneKey {
+                                deployment_bytes: dep_bytes.clone(),
+                                root_kid: hop0.body().parent_kid,
+                                chain_id: sub.order().chain_id,
+                                parent_kid: target_hop.body().parent_kid,
+                                previous: target_hop.body().previous,
+                                revocation_id: target_hop.body().revocation_id,
+                            });
+                            expected_tombstones.insert(tk);
+                        }
+                    }
+                }
+            }
+            RecordDomain::Dispatch => {
+                let disp = DispatchRecordBody::decode_exact(&body)?;
+                let att = expected_attempts
+                    .get_mut(disp.auth_receipt_id.as_bytes().as_slice())
+                    .ok_or_else(|| {
+                        RuntimeError::State("dispatch references unknown ALLOW receipt".into())
+                    })?;
+                if att.status != "PENDING" {
+                    return Err(RuntimeError::State(
+                        "duplicate or invalid dispatch transition in log".into(),
+                    ));
+                }
+                att.status = "CLAIMED";
+                att.attempt_id = Some(disp.attempt_id.as_bytes().to_vec());
+                att.executor_id = Some(disp.executor_id.as_str().to_string());
+                att.started_at = Some(common.recorded_at);
+            }
+            RecordDomain::Exec => {
+                let exec = ExecRecordBody::decode_exact(&body)?;
+                let att = expected_attempts
+                    .get_mut(exec.auth_receipt_id.as_bytes().as_slice())
+                    .ok_or_else(|| {
+                        RuntimeError::State("exec references unknown ALLOW receipt".into())
+                    })?;
+                match att.status {
+                    "PENDING" => {
+                        att.status = "TERMINAL";
+                        att.attempt_id = Some(exec.attempt_id.as_bytes().to_vec());
+                        att.executor_id = None;
+                        att.started_at = None;
+                    }
+                    "CLAIMED" => {
+                        if att.attempt_id.as_deref() != Some(exec.attempt_id.as_bytes().as_slice())
+                            || att.executor_id.as_deref() != Some(exec.executor_id.as_str())
+                            || att.started_at != Some(exec.started_at)
+                        {
+                            return Err(RuntimeError::State(
+                                "exec record disagrees with claimed dispatch metadata".into(),
+                            ));
+                        }
+                        att.status = "TERMINAL";
+                    }
+                    _ => {
+                        return Err(RuntimeError::State(
+                            "duplicate terminal exec record in log".into(),
+                        ));
+                    }
+                }
+            }
+            RecordDomain::Checkpoint => {}
+        }
+    }
+
+    if (meta_epoch as u64) < last_log_epoch {
+        return Err(RuntimeError::State(
+            "meta.current_epoch is behind signed log epoch".into(),
+        ));
+    }
+    if (clock_hwm as u64) < max_recorded_at {
+        return Err(RuntimeError::State(
+            "meta.clock_hwm is behind signed log recorded_at".into(),
+        ));
+    }
+
+    // Reconcile root_bindings.
+    if roots_cnt as usize != expected_roots.len() {
+        return Err(RuntimeError::State(
+            "root_bindings count disagrees with signed log".into(),
+        ));
+    }
+    {
+        let mut stmt = conn
+            .prepare("SELECT root_key, hop0_bytes FROM root_bindings")
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        for r in rows {
+            let (rk, hop0) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
+            let Some(exp_hop0) = expected_roots.get(&rk) else {
+                return Err(RuntimeError::State(
+                    "unexpected root_bindings row missing from signed log".into(),
+                ));
+            };
+            if exp_hop0 != &hop0 {
+                return Err(RuntimeError::State(
+                    "root_bindings hop0_bytes disagrees with signed log".into(),
+                ));
+            }
+        }
+    }
+
+    // Reconcile action_ids.
+    if actions_cnt as u64 != report.allowed_count + report.denied_count
+        || actions_cnt as usize != expected_actions.len()
+    {
         return Err(RuntimeError::State(
             "action_ids count disagrees with signed log".into(),
         ));
     }
-    if orders_cnt as u64 != report.revoked_count {
+    {
+        let mut stmt = conn
+            .prepare("SELECT stream_key, action_id, submission_bytes, auth_record FROM action_ids")
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        for r in rows {
+            let (sk, aid, sub_b, rec_b) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
+            let Some((exp_sub, exp_rec)) = expected_actions.get(&(sk, aid)) else {
+                return Err(RuntimeError::State(
+                    "unexpected action_ids row missing from signed log".into(),
+                ));
+            };
+            if exp_sub != &sub_b || exp_rec != &rec_b {
+                return Err(RuntimeError::State(
+                    "action_ids bytes disagree with signed log".into(),
+                ));
+            }
+        }
+    }
+
+    // Reconcile order_ids.
+    if orders_cnt as u64 != report.revoked_count || orders_cnt as usize != expected_orders.len() {
         return Err(RuntimeError::State(
             "order_ids count disagrees with signed log".into(),
         ));
     }
-    if attempts_cnt as u64 != report.allowed_count {
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT deployment, issuer_kid, order_id, submission_bytes, auth_record FROM order_ids",
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                ))
+            })
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        for r in rows {
+            let (dep, ikid, oid, sub_b, rec_b) =
+                r.map_err(|e| RuntimeError::State(e.to_string()))?;
+            let Some((exp_sub, exp_rec)) = expected_orders.get(&(dep, ikid, oid)) else {
+                return Err(RuntimeError::State(
+                    "unexpected order_ids row missing from signed log".into(),
+                ));
+            };
+            if exp_sub != &sub_b || exp_rec != &rec_b {
+                return Err(RuntimeError::State(
+                    "order_ids bytes disagree with signed log".into(),
+                ));
+            }
+        }
+    }
+
+    // Reconcile tombstones (exact set equality; repeated ACKs may share one tombstone).
+    if tomb_cnt as usize != expected_tombstones.len() {
         return Err(RuntimeError::State(
-            "attempts count disagrees with signed log ALLOW records".into(),
+            "tombstones count disagrees with signed log".into(),
         ));
     }
-    // Reconstruct exact expected stream seq map and compare row-by-row.
-    let mut expected_streams: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
-    for raw in &records {
-        let (domain, body, _) = capgate_protocol::ParsedRecord::peek_header(raw)?;
-        if domain != RecordDomain::Auth {
-            continue;
+    {
+        let mut stmt = conn
+            .prepare("SELECT tombstone_key FROM tombstones")
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        for r in rows {
+            let tk = r.map_err(|e| RuntimeError::State(e.to_string()))?;
+            if !expected_tombstones.contains(&tk) {
+                return Err(RuntimeError::State(
+                    "unexpected tombstone row missing from signed log".into(),
+                ));
+            }
         }
-        let auth = capgate_protocol::AuthRecordBody::decode_exact(&body)?;
-        if auth.request_kind != capgate_protocol::RequestKind::Action {
-            continue;
-        }
-        let (_, dp) = capgate_protocol::decode_envelope(&auth.decision)?;
-        let dec = capgate_protocol::DecisionFrameV1::decode_exact(dp)?;
-        if dec.decision != capgate_protocol::DecisionKind::Allow {
-            continue;
-        }
-        let sub = capgate_protocol::ActionSubmission::decode_exact(&auth.evidence)?;
-        let sk = stream_db_key(&StreamKey {
-            deployment_bytes: expected_deployment.to_bytes(),
-            root_kid: sub.chain().hops()[0].body().parent_kid,
-            chain_id: sub.action().chain_id(),
-            leaf_kid: *sub.action().leaf_kid(),
-        });
-        expected_streams.insert(sk, dec.next_seq);
     }
+
+    // Reconcile streams.
     if streams_cnt as usize != expected_streams.len() {
         return Err(RuntimeError::State(
             "streams count disagrees with signed log".into(),
         ));
     }
-    let mut stmt = conn
-        .prepare("SELECT stream_key, seq FROM streams")
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
-    for r in rows {
-        let (sk, seq) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
-        let Some(&exp_seq) = expected_streams.get(&sk) else {
-            return Err(RuntimeError::State(
-                "unexpected stream row missing from signed log".into(),
-            ));
-        };
-        if seq as u64 != exp_seq {
-            return Err(RuntimeError::State(
-                "stream sequence disagrees with signed log".into(),
-            ));
+    {
+        let mut stmt = conn
+            .prepare("SELECT stream_key, seq FROM streams")
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        for r in rows {
+            let (sk, seq) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
+            let Some(&exp_seq) = expected_streams.get(&sk) else {
+                return Err(RuntimeError::State(
+                    "unexpected stream row missing from signed log".into(),
+                ));
+            };
+            if seq as u64 != exp_seq {
+                return Err(RuntimeError::State(
+                    "stream sequence disagrees with signed log".into(),
+                ));
+            }
+        }
+    }
+
+    // Reconcile attempts row-by-row (status, attempt_id, bytes, executor_id, started_at).
+    if attempts_cnt as u64 != report.allowed_count
+        || attempts_cnt as usize != expected_attempts.len()
+    {
+        return Err(RuntimeError::State(
+            "attempts count disagrees with signed log ALLOW records".into(),
+        ));
+    }
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT auth_receipt_id, attempt_id, status, submission_bytes, call_bytes, executor_id, started_at FROM attempts",
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                ))
+            })
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        for r in rows {
+            let (rid, att_id, status, sub_b, call_b, exec_id, started_at) =
+                r.map_err(|e| RuntimeError::State(e.to_string()))?;
+            let Some(exp) = expected_attempts.get(&rid) else {
+                return Err(RuntimeError::State(
+                    "unexpected attempts row missing from signed log".into(),
+                ));
+            };
+            if status != exp.status
+                || sub_b != exp.submission_bytes
+                || call_b != exp.call_bytes
+                || exec_id != exp.executor_id
+                || started_at.map(|v| v as u64) != exp.started_at
+            {
+                return Err(RuntimeError::State(
+                    "attempts row disagrees with signed log replay".into(),
+                ));
+            }
+            if let Some(ref exp_att_id) = exp.attempt_id {
+                if &att_id != exp_att_id {
+                    return Err(RuntimeError::State(
+                        "attempts attempt_id disagrees with signed log".into(),
+                    ));
+                }
+            } else {
+                let arr: [u8; 16] = att_id
+                    .try_into()
+                    .map_err(|_| RuntimeError::State("corrupt pending attempt_id".into()))?;
+                let _ = ObjectId::from_bytes(arr)?;
+            }
         }
     }
     Ok(())
 }
 
-/// Lock a companion lockfile keyed by the database file's `(st_dev, st_ino)` identity via
-/// `flock(LOCK_EX | LOCK_NB)`. Immune to symlink and hardlink path aliases while never colliding
-/// with SQLite's own internal file locks.
+/// Reject symlinks, non-regular files, and multiply-linked (hard-linked) DB files, and lock a
+/// companion lockfile in the canonical parent directory keyed by `(st_dev, st_ino)`.
 fn acquire_db_inode_lock(db_path: &Path) -> Result<std::fs::File, RuntimeError> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let meta = std::fs::symlink_metadata(db_path)
         .map_err(|e| RuntimeError::State(format!("stat db for lock: {e}")))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -639,16 +1061,26 @@ fn acquire_db_inode_lock(db_path: &Path) -> Result<std::fs::File, RuntimeError> 
             "database path must be an ordinary non-symlink file".into(),
         ));
     }
+    if meta.nlink() != 1 {
+        return Err(RuntimeError::State(format!(
+            "database file must not have multiple hard links (nlink={})",
+            meta.nlink()
+        )));
+    }
     let parent = db_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let lock_path = parent.join(format!(".capgate-lock-{}-{}", meta.dev(), meta.ino()));
+    let canon_parent = std::fs::canonicalize(parent)
+        .map_err(|e| RuntimeError::State(format!("canonicalize db parent: {e}")))?;
+    let lock_path = canon_parent.join(format!(".capgate-lock-{}-{}", meta.dev(), meta.ino()));
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)
         .map_err(|e| RuntimeError::State(format!("open inode lock file: {e}")))?;
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -658,6 +1090,57 @@ fn acquire_db_inode_lock(db_path: &Path) -> Result<std::fs::File, RuntimeError> 
         ));
     }
     Ok(file)
+}
+
+fn verify_db_file_unchanged(db_path: &Path, lock_file: &std::fs::File) -> Result<(), RuntimeError> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(db_path)
+        .map_err(|e| RuntimeError::State(format!("re-stat db: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.nlink() != 1 {
+        return Err(RuntimeError::State(
+            "database file changed or gained hard links during open".into(),
+        ));
+    }
+    let _ = lock_file;
+    Ok(())
+}
+
+pub(crate) fn canonical_export_path(path: &Path) -> Result<PathBuf, RuntimeError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(RuntimeError::State(
+            "export path must be an ordinary non-symlink file".into(),
+        ));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_parent = std::fs::canonicalize(parent)
+        .map_err(|e| RuntimeError::State(format!("canonicalize export parent: {e}")))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| RuntimeError::State("export path missing file name".into()))?;
+    Ok(canon_parent.join(file_name))
+}
+
+pub(crate) fn ensure_distinct_export_files(a: &Path, b: &Path) -> Result<(), RuntimeError> {
+    if a == b {
+        return Err(RuntimeError::State(
+            "JSONL and sidecar export paths must be distinct".into(),
+        ));
+    }
+    #[cfg(unix)]
+    if let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+        use std::os::unix::fs::MetadataExt;
+        if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+            return Err(RuntimeError::State(
+                "JSONL and sidecar export paths resolve to the same file inode".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -701,23 +1184,70 @@ pub(crate) fn tombstone_db_key(t: &TombstoneKey) -> Vec<u8> {
 }
 
 pub(crate) fn log_head(tx: &rusqlite::Transaction<'_>) -> Result<(u64, [u8; 64]), RuntimeError> {
-    let row: Option<(i64, Vec<u8>)> = tx
+    let row: Option<(i64, i64, Vec<u8>, Vec<u8>)> = tx
         .query_row(
-            "SELECT log_index, record_hash FROM log ORDER BY log_index DESC LIMIT 1",
+            "SELECT log_index, domain, record_bytes, record_hash FROM log ORDER BY log_index DESC LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(|e| RuntimeError::State(e.to_string()))?;
     match row {
         None => Ok((0, [0u8; 64])),
-        Some((idx, h)) => {
+        Some((idx, db_domain, raw, h)) => {
             let hash: [u8; 64] = h
                 .try_into()
                 .map_err(|_| RuntimeError::State("corrupt log head hash".into()))?;
+            let (domain, body, _) = capgate_protocol::ParsedRecord::peek_header(&raw)?;
+            if db_domain != domain as u8 as i64 {
+                return Err(RuntimeError::State(
+                    "cached log head domain disagrees with signed record".into(),
+                ));
+            }
+            let common = capgate_protocol::ParsedRecord::peek_common(&body)?;
+            let (p_bytes, t_bytes): (Vec<u8>, Vec<u8>) = tx
+                .query_row(
+                    "SELECT policy_bytes, trust_bytes FROM epochs WHERE policy_digest = ?1",
+                    params![common.policy_digest.as_slice()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| RuntimeError::State(format!("lookup log head epoch: {e}")))?;
+            let ep = ValidatedEpoch::validate(
+                PolicyRecord::decode_exact(&p_bytes)?,
+                TrustBundle::decode_exact(&t_bytes)?,
+            )?;
+            let signer = ep.lookup_key(
+                &common.signer_kid,
+                TrustRole::ReceiptSigner,
+                common.recorded_at,
+            )?;
+            let expected = digest_slot(
+                signer.key.suite,
+                capgate_protocol::DomainId::RecordDigest,
+                &raw,
+            )
+            .into_bytes();
+            if hash != expected {
+                return Err(RuntimeError::State(
+                    "cached log head hash disagrees with signed record".into(),
+                ));
+            }
             Ok((idx as u64, hash))
         }
     }
+}
+
+pub(crate) fn non_checkpoint_since_last_tx(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<u64, RuntimeError> {
+    let count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM log WHERE log_index > COALESCE((SELECT MAX(log_index) FROM log WHERE domain = 8), 0)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    Ok(count as u64)
 }
 
 pub(crate) fn insert_log_row(
@@ -798,6 +1328,8 @@ CREATE TABLE meta (
     clock_hwm INTEGER NOT NULL,
     provisioned INTEGER NOT NULL,
     export_halted INTEGER NOT NULL DEFAULT 0,
+    export_jsonl_path TEXT,
+    export_sidecar_path TEXT,
     ws_dev INTEGER,
     ws_ino INTEGER
 );

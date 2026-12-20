@@ -207,7 +207,7 @@ fn codex_433b29b_runtime_regressions() {
     };
     let epoch1 = ValidatedEpoch::validate(policy1, trust1).unwrap();
     let db_path = dir.join("capgate.db");
-    let mut store = StateStore::provision(&db_path, &epoch1).unwrap();
+    let mut store = StateStore::provision_with_root(&db_path, &epoch1, &ws).unwrap();
 
     // 1. Concurrent open must fail due to exclusive advisory lock.
     assert!(StateStore::open_existing(&db_path, &deployment).is_err());
@@ -351,7 +351,7 @@ fn end_to_end_gateway_scenario_and_offline_replay() {
     let pol_digest = policy_digest(epoch.policy()).into_bytes();
 
     let db_path = dir.join("capgate.db");
-    let store = StateStore::provision(&db_path, &epoch).unwrap();
+    let store = StateStore::provision_with_root(&db_path, &epoch, &workspace).unwrap();
     let exec = WorkspaceExecutor::open(&workspace, mode, "local").unwrap();
     let clock = AnchoredClock::from_system_checked(0).unwrap();
     let mut gw = Gateway::new(
@@ -587,4 +587,265 @@ fn end_to_end_gateway_scenario_and_offline_replay() {
     assert_eq!(report.succeeded_count, 2);
     assert!(report.anchored);
     assert!(report.pending_auth_ids.is_empty());
+}
+
+#[test]
+fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
+    let dir = temp_dir("d26");
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/a.txt"), "hello").unwrap();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let root = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let leaf = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let gw_key = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let deployment = Deployment {
+        audience: CanonicalName::parse("rt-d26").unwrap(),
+        workspace: ObjectId::from_bytes([0x88; 16]).unwrap(),
+    };
+    let make_epoch = |ep: u64| {
+        let mut entries = vec![
+            TrustEntry {
+                role: TrustRole::Root,
+                key: root.public_key(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+            TrustEntry {
+                role: TrustRole::ReceiptSigner,
+                key: gw_key.public_key(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+        ];
+        entries.sort_by_key(|e| (e.role, key_id(&e.key)));
+        let trust = TrustBundle { epoch: ep, entries };
+        let policy = PolicyRecord {
+            deployment: deployment.clone(),
+            profile: ProfileId::Ed25519Compat,
+            mode: EnforcementMode::Cooperative,
+            epoch: ep,
+            ttl_limit: 86_400,
+            skew: 30,
+            schema: SCHEMA_VERSION,
+            trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust),
+        };
+        ValidatedEpoch::validate(policy, trust).unwrap()
+    };
+
+    let epoch1 = make_epoch(1);
+    let epoch2 = make_epoch(2);
+    let pol1_digest = policy_digest(epoch1.policy()).into_bytes();
+
+    // 1. Unbound StateStore::provision() MUST be rejected by Gateway::new().
+    let unbound_db = dir.join("unbound.db");
+    let unbound_store = StateStore::provision(&unbound_db, &epoch1).unwrap();
+    let exec_unbound = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+    assert!(
+        Gateway::new(
+            unbound_store,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+            exec_unbound,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .is_err()
+    );
+
+    // 2. Provision bound store, execute an action, revoke the grant, activate epoch 2.
+    let db_path = dir.join("main.db");
+    let store = StateStore::provision_with_root(&db_path, &epoch1, &ws).unwrap();
+    let exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+    let mut gw = Gateway::new(
+        store,
+        EvaluatorBackend::ReferenceRust,
+        gw_key,
+        exec,
+        AnchoredClock::from_system_checked(0).unwrap(),
+    )
+    .unwrap();
+
+    let chain_id = ObjectId::from_bytes([0x11; 16]).unwrap();
+    let hop0_body = HopBody {
+        chain_id,
+        index: 0,
+        revocation_id: ObjectId::from_bytes([0x12; 16]).unwrap(),
+        parent_kid: root.kid(),
+        parent_suite: root.suite(),
+        child: leaf.public_key(),
+        deployment: deployment.clone(),
+        scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src").unwrap(),
+        mask: 0x01,
+        can_delegate: false,
+        not_before: now - 60,
+        exp: now + 600,
+        previous: [0u8; 64],
+    };
+    let hop0 = build_signed_hop(&root, DomainId::RootGrant, &hop0_body);
+    let chain_bytes = DelegationChain::encode_from_signed(&[hop0]).unwrap();
+    let chain = DelegationChain::decode_exact(&chain_bytes).unwrap();
+    let read_call = ToolCallRecord {
+        schema: SCHEMA_VERSION,
+        operation: CallOperation::ReadFile,
+        resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+        content: Vec::new(),
+    };
+    let sub = build_action_submission(
+        &chain_bytes,
+        &chain,
+        &leaf,
+        &deployment,
+        pol1_digest,
+        chain_id,
+        1,
+        ObjectId::from_bytes([0x13; 16]).unwrap(),
+        now,
+        read_call,
+    );
+    assert_eq!(
+        gw.submit_action(&sub).unwrap().decision.decision,
+        DecisionKind::Allow
+    );
+    let rev = build_revoke_submission(
+        &chain_bytes,
+        &root,
+        &deployment,
+        pol1_digest,
+        chain_id,
+        0,
+        ObjectId::from_bytes([0x12; 16]).unwrap(),
+        ObjectId::from_bytes([0x14; 16]).unwrap(),
+        now,
+    );
+    assert_eq!(
+        gw.submit_revoke(&rev).unwrap().decision.decision,
+        DecisionKind::RevokedAck
+    );
+
+    // 3. export_bundle rejects identical path and hard-linked alias before writing.
+    let same = dir.join("same.bin");
+    assert!(gw.export_bundle(&same, &same).is_err());
+    let jsonl = dir.join("ok.jsonl");
+    let sidecar = dir.join("ok.sidecar");
+    gw.export_bundle(&jsonl, &sidecar).unwrap();
+    #[cfg(unix)]
+    {
+        let hard_sc = dir.join("hard_sc.bin");
+        std::fs::hard_link(&jsonl, &hard_sc).unwrap();
+        assert!(gw.export_bundle(&jsonl, &hard_sc).is_err());
+        // JSONL content was NOT overwritten by sidecar!
+        let text = std::fs::read_to_string(&jsonl).unwrap();
+        assert!(text.starts_with("{\"record\":\""));
+    }
+
+    // 4. Halted conflict cannot be bypassed by exporting to a different JSONL path.
+    let bad_jsonl = dir.join("bad.jsonl");
+    std::fs::write(&bad_jsonl, "{\"record\":\"deadbeef\"}\n").unwrap();
+    assert!(gw.sync_jsonl_export(&bad_jsonl).is_err());
+    let dodge_jsonl = dir.join("dodge.jsonl");
+    assert!(gw.export_bundle(&dodge_jsonl, &sidecar).is_err());
+    assert!(gw.store().is_export_halted().unwrap());
+
+    // 5. Clean shutdown appends a final checkpoint.
+    gw.shutdown().unwrap();
+
+    // 6. Hard-linked DB across different directories fails open_existing.
+    #[cfg(unix)]
+    {
+        let other_dir = dir.join("other");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let hl_db = other_dir.join("hl.db");
+        std::fs::hard_link(&db_path, &hl_db).unwrap();
+        assert!(StateStore::open_existing(&hl_db, &deployment).is_err());
+        assert!(StateStore::open_existing(&db_path, &deployment).is_err());
+        std::fs::remove_file(&hl_db).unwrap();
+    }
+
+    // Sanity check: unmodified DB reopens cleanly.
+    drop(StateStore::open_existing(&db_path, &deployment).unwrap());
+
+    // 7. Tampering tests on isolated copies.
+    let copy_db = |name: &str| {
+        let p = dir.join(format!("{name}.db"));
+        std::fs::copy(&db_path, &p).unwrap();
+        p
+    };
+
+    // 7a. Lost tombstone after signed revocation ACK fails open_existing.
+    let p_tomb = copy_db("tomb");
+    {
+        let c = rusqlite::Connection::open(&p_tomb).unwrap();
+        c.execute("DELETE FROM tombstones", []).unwrap();
+    }
+    assert!(StateStore::open_existing(&p_tomb, &deployment).is_err());
+
+    // 7b. Stale meta.current_epoch when epoch 2 exists fails open_existing.
+    let p_ep = copy_db("ep");
+    {
+        let c = rusqlite::Connection::open(&p_ep).unwrap();
+        c.execute(
+            "INSERT INTO epochs (epoch, policy_bytes, trust_bytes, policy_digest) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                2i64,
+                epoch2.policy_bytes(),
+                epoch2.trust_bytes(),
+                epoch2.policy_digest().as_bytes().as_slice(),
+            ],
+        )
+        .unwrap();
+    }
+    assert!(StateStore::open_existing(&p_ep, &deployment).is_err());
+
+    // 7c. Stale meta.clock_hwm behind recorded_at fails open_existing.
+    let p_hwm = copy_db("hwm");
+    {
+        let c = rusqlite::Connection::open(&p_hwm).unwrap();
+        c.execute("UPDATE meta SET clock_hwm = 0 WHERE id = 1", [])
+            .unwrap();
+    }
+    assert!(StateStore::open_existing(&p_hwm, &deployment).is_err());
+
+    // 7d. Stale cached log.record_hash fails open_existing.
+    let p_hash = copy_db("hash");
+    {
+        let c = rusqlite::Connection::open(&p_hash).unwrap();
+        c.execute(
+            "UPDATE log SET record_hash = ?1 WHERE log_index = (SELECT MAX(log_index) FROM log)",
+            rusqlite::params![vec![0xAAu8; 64]],
+        )
+        .unwrap();
+    }
+    assert!(StateStore::open_existing(&p_hash, &deployment).is_err());
+
+    // 7e. Tampered cached log.domain fails open_existing.
+    let p_dom = copy_db("dom");
+    {
+        let c = rusqlite::Connection::open(&p_dom).unwrap();
+        c.execute("UPDATE log SET domain = 9 WHERE log_index = 1", [])
+            .unwrap();
+    }
+    assert!(StateStore::open_existing(&p_dom, &deployment).is_err());
+
+    // 7f. Completed attempt reverted to CLAIMED (unchanged row count!) fails open_existing.
+    let p_att = copy_db("att");
+    {
+        let c = rusqlite::Connection::open(&p_att).unwrap();
+        c.execute("UPDATE attempts SET status = 'CLAIMED'", [])
+            .unwrap();
+    }
+    assert!(StateStore::open_existing(&p_att, &deployment).is_err());
+
+    // 7g. Missing root_bindings row fails open_existing.
+    let p_rb = copy_db("rb");
+    {
+        let c = rusqlite::Connection::open(&p_rb).unwrap();
+        c.execute("DELETE FROM root_bindings", []).unwrap();
+    }
+    assert!(StateStore::open_existing(&p_rb, &deployment).is_err());
 }

@@ -123,7 +123,10 @@ impl Gateway {
             ));
         }
         #[cfg(unix)]
-        if let Some(expected_ws) = store.workspace_binding()? {
+        {
+            let expected_ws = store.workspace_binding()?.ok_or(RuntimeError::Conflict(
+                "state store is missing provisioned workspace root binding",
+            ))?;
             let actual_ws = executor.root_identity()?;
             if actual_ws != expected_ws {
                 return Err(RuntimeError::Conflict(
@@ -147,14 +150,33 @@ impl Gateway {
     }
 
     pub fn sync_jsonl_export(&mut self, export_path: &Path) -> Result<u64, RuntimeError> {
-        match self.store.sync_jsonl_export(export_path) {
+        let canon = match canonical_export_path(export_path) {
+            Ok(p) => p,
+            Err(e) => {
+                self.halt_with_error(None, None)?;
+                return Err(e);
+            }
+        };
+        let canon_str = canon.to_string_lossy().into_owned();
+        match self.store.sync_jsonl_export(&canon) {
             Ok(count) => Ok(count),
             Err(e) => {
-                self.export_failed = true;
-                let _ = self.store.set_export_halted(true);
+                self.halt_with_error(Some(&canon_str), None)?;
                 Err(e)
             }
         }
+    }
+
+    fn halt_with_error(
+        &mut self,
+        jsonl_pin: Option<&str>,
+        sidecar_pin: Option<&str>,
+    ) -> Result<(), RuntimeError> {
+        self.export_failed = true;
+        let (existing_j, existing_s) = self.store.pinned_export_paths()?;
+        let jp = jsonl_pin.or(existing_j.as_deref());
+        let sp = sidecar_pin.or(existing_s.as_deref());
+        self.store.set_export_halted(true, jp, sp)
     }
 
     fn ensure_admitting(&self) -> Result<(), RuntimeError> {
@@ -169,13 +191,26 @@ impl Gateway {
         Ok(())
     }
 
+    fn ensure_admitting_and_catchup(&mut self) -> Result<(), RuntimeError> {
+        self.ensure_admitting()?;
+        self.maybe_auto_checkpoint()
+    }
+
+    /// Clean shutdown helper: append a final checkpoint if any non-checkpoint records exist
+    /// since the last checkpoint.
+    pub fn shutdown(mut self) -> Result<(), RuntimeError> {
+        if self.store.non_checkpoint_since_last()? > 0 {
+            self.append_checkpoint()?;
+        }
+        Ok(())
+    }
+
     /// Transaction 1 + 2 + Execution + Transaction 3 for a signed `ActionSubmission`.
     pub fn submit_action(&mut self, submission_bytes: &[u8]) -> Result<ActionResult, RuntimeError> {
-        self.ensure_admitting()?;
+        self.ensure_admitting_and_catchup()?;
         let (auth_receipt_id, decision, replayed) = self.authorize_action_tx(submission_bytes)?;
 
         if replayed || decision.decision != DecisionKind::Allow {
-            self.maybe_auto_checkpoint()?;
             return Ok(ActionResult {
                 auth_receipt_id,
                 decision,
@@ -188,7 +223,6 @@ impl Gateway {
         let sub = ActionSubmission::decode_exact(submission_bytes)?;
         let claimed = self.claim_dispatch_tx(auth_receipt_id, &sub)?;
         let Some(invocation) = claimed else {
-            self.maybe_auto_checkpoint()?;
             return Ok(ActionResult {
                 auth_receipt_id,
                 decision,
@@ -198,18 +232,21 @@ impl Gateway {
             });
         };
 
-        let exec_result = invocation.execute(&self.executor);
+        let exec_result = invocation.execute_with_timeout(&self.executor, DEFAULT_EXEC_TIMEOUT);
         let (outcome, output) = match exec_result {
             Ok(bytes) => {
                 self.record_exec_outcome_tx(auth_receipt_id, ExecOutcome::Succeeded, Some(&bytes))?;
                 (ExecOutcome::Succeeded, Some(bytes))
             }
-            Err(_) => {
+            Err(ExecutionTimeoutError::Failed(_)) => {
                 self.record_exec_outcome_tx(auth_receipt_id, ExecOutcome::Failed, None)?;
                 (ExecOutcome::Failed, None)
             }
+            Err(ExecutionTimeoutError::TimedOut) => {
+                self.record_exec_outcome_tx(auth_receipt_id, ExecOutcome::Unknown, None)?;
+                (ExecOutcome::Unknown, None)
+            }
         };
-        self.maybe_auto_checkpoint()?;
 
         Ok(ActionResult {
             auth_receipt_id,
@@ -225,7 +262,7 @@ impl Gateway {
         &mut self,
         submission_bytes: &[u8],
     ) -> Result<(ObjectId, DecisionFrameV1, bool), RuntimeError> {
-        self.ensure_admitting()?;
+        self.ensure_admitting_and_catchup()?;
         let sub = ActionSubmission::decode_exact(submission_bytes)?;
         let gw_kid = self.gateway_key.kid();
         let exec_mode = self.executor.mode();
@@ -405,9 +442,9 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         }
 
+        maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        self.maybe_auto_checkpoint()?;
         Ok((auth_receipt_id, dec, false))
     }
 
@@ -529,9 +566,9 @@ impl Gateway {
                 params![now as i64],
             )
             .map_err(|e| RuntimeError::State(e.to_string()))?;
+            maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
             tx.commit()
                 .map_err(|e| RuntimeError::State(e.to_string()))?;
-            self.maybe_auto_checkpoint()?;
             return Ok(None);
         }
 
@@ -568,9 +605,9 @@ impl Gateway {
             params![now as i64],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
+        maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        self.maybe_auto_checkpoint()?;
 
         // Build invocation strictly from the verified submission's immutable call.
         let call = ToolCallRecord::decode_exact(sub.action().call_bytes())?;
@@ -657,6 +694,7 @@ impl Gateway {
             params![now as i64],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
+        maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         Ok(())
@@ -664,7 +702,7 @@ impl Gateway {
 
     /// Submit a signed `RevokeSubmission` in a single `BEGIN IMMEDIATE` transaction.
     pub fn submit_revoke(&mut self, revoke_bytes: &[u8]) -> Result<ActionResult, RuntimeError> {
-        self.ensure_admitting()?;
+        self.ensure_admitting_and_catchup()?;
         let sub = RevokeSubmission::decode_exact(revoke_bytes)?;
         let gw_kid = self.gateway_key.kid();
 
@@ -828,9 +866,9 @@ impl Gateway {
             params![now as i64],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
+        maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        self.maybe_auto_checkpoint()?;
 
         Ok(ActionResult {
             auth_receipt_id,
@@ -850,6 +888,7 @@ impl Gateway {
         let exec_id_str = self.executor.executor_id().to_string();
         let mut canceled = 0u64;
         let mut unknown = 0u64;
+        self.maybe_auto_checkpoint()?;
 
         for row in rows {
             let tx = self
@@ -871,8 +910,15 @@ impl Gateway {
                 .optional()
                 .map_err(|e| RuntimeError::State(e.to_string()))?;
             let Some((status, stored_exec, stored_start)) = cur else {
-                continue;
+                return Err(RuntimeError::State(
+                    "incomplete attempt row vanished during recovery".into(),
+                ));
             };
+            if status != row.status {
+                return Err(RuntimeError::State(
+                    "attempt status changed unexpectedly during recovery".into(),
+                ));
+            }
             let (prev_idx, prev_hash) = log_head(&tx)?;
             let log_index = prev_idx
                 .checked_add(1)
@@ -925,7 +971,11 @@ impl Gateway {
                     }
                     .to_bytes()
                 }
-                _ => continue,
+                other => {
+                    return Err(RuntimeError::State(format!(
+                        "unexpected attempt status '{other}' during recovery"
+                    )));
+                }
             };
             let (rec_bytes, rec_hash) =
                 sign_log_record(&self.gateway_key, RecordDomain::Exec, &body)?;
@@ -946,9 +996,9 @@ impl Gateway {
                 params![now as i64],
             )
             .map_err(|e| RuntimeError::State(e.to_string()))?;
+            maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
             tx.commit()
                 .map_err(|e| RuntimeError::State(e.to_string()))?;
-            self.maybe_auto_checkpoint()?;
         }
         Ok((canceled, unknown))
     }
@@ -1003,33 +1053,80 @@ impl Gateway {
         Ok((log_index, rec_hash.into_bytes()))
     }
 
-    /// Export audit JSONL and sidecar bundle; persists halt flag on any failure and clears it
-    /// ONLY once both JSONL and sidecar succeed durably.
+    /// Export audit JSONL and sidecar bundle; rejects symlinks/aliases before writing,
+    /// requires halted recovery to reconcile pinned destination(s), persists halt errors without
+    /// swallowing them, writes sidecar atomically (`0600`), and clears halt ONLY once both succeed.
     pub fn export_bundle(
         &mut self,
         jsonl_path: &Path,
         sidecar_path: &Path,
     ) -> Result<u64, RuntimeError> {
         use std::io::Write;
-        let count = self.sync_jsonl_export(jsonl_path)?;
-        let sidecar = self.store.load_sidecar_bytes()?;
+        let canon_jsonl = canonical_export_path(jsonl_path)?;
+        let canon_sidecar = canonical_export_path(sidecar_path)?;
+        ensure_distinct_export_files(&canon_jsonl, &canon_sidecar)?;
+        let cj_str = canon_jsonl.to_string_lossy().into_owned();
+        let cs_str = canon_sidecar.to_string_lossy().into_owned();
+
+        if self.export_failed || self.store.is_export_halted()? {
+            let (pin_j, pin_s) = self.store.pinned_export_paths()?;
+            if let Some(ref pj) = pin_j
+                && pj != &cj_str
+            {
+                return Err(RuntimeError::State(
+                    "halted export recovery must reconcile the original pinned JSONL path".into(),
+                ));
+            }
+            if let Some(ref ps) = pin_s
+                && ps != &cs_str
+            {
+                return Err(RuntimeError::State(
+                    "halted export recovery must reconcile the original pinned sidecar path".into(),
+                ));
+            }
+        }
+
+        let count = match self.store.sync_jsonl_export(&canon_jsonl) {
+            Ok(c) => c,
+            Err(e) => {
+                self.halt_with_error(Some(&cj_str), Some(&cs_str))?;
+                return Err(e);
+            }
+        };
+        let sidecar = match self.store.load_sidecar_bytes() {
+            Ok(b) => b,
+            Err(e) => {
+                self.halt_with_error(Some(&cj_str), Some(&cs_str))?;
+                return Err(e);
+            }
+        };
+
+        let parent = canon_sidecar.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_name = format!(
+            ".capgate-sidecar-{}-{}.tmp",
+            std::process::id(),
+            random_object_id()?.as_bytes()[0]
+        );
+        let tmp_path = parent.join(tmp_name);
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
         let res = opts
-            .open(sidecar_path)
-            .and_then(|mut f| f.write_all(&sidecar).and_then(|_| f.sync_all()));
+            .open(&tmp_path)
+            .and_then(|mut f| f.write_all(&sidecar).and_then(|_| f.sync_all()))
+            .and_then(|()| std::fs::rename(&tmp_path, &canon_sidecar));
         if let Err(e) = res {
-            self.export_failed = true;
-            let _ = self.store.set_export_halted(true);
+            let _ = std::fs::remove_file(&tmp_path);
+            self.halt_with_error(Some(&cj_str), Some(&cs_str))?;
             return Err(RuntimeError::State(format!("write sidecar: {e}")));
         }
+        ensure_distinct_export_files(&canon_jsonl, &canon_sidecar)?;
+        self.store.set_export_halted(false, None, None)?;
         self.export_failed = false;
-        self.store.set_export_halted(false)?;
         Ok(count)
     }
 
@@ -1041,7 +1138,54 @@ impl Gateway {
     }
 }
 
-fn root_binding_key(deployment: &Deployment, root_kid: &[u8; 32], chain_id: ObjectId) -> Vec<u8> {
+fn maybe_checkpoint_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    gateway_key: &KeyPair,
+    epoch: &capgate_crypto::ValidatedEpoch,
+    now: u64,
+) -> Result<(), RuntimeError> {
+    if non_checkpoint_since_last_tx(tx)? < AUTO_CHECKPOINT_INTERVAL {
+        return Ok(());
+    }
+    let gw_kid = gateway_key.kid();
+    let (prev_idx, prev_hash) = log_head(tx)?;
+    let log_index = prev_idx
+        .checked_add(1)
+        .ok_or_else(|| RuntimeError::State("log_index overflow".into()))?;
+    let body = CheckpointRecordBody {
+        common: RecordCommon {
+            deployment: epoch.policy().deployment.clone(),
+            log_index,
+            recorded_at: now,
+            policy_digest: *epoch.policy_digest().as_bytes(),
+            signer_kid: gw_kid,
+            previous_record_hash: prev_hash,
+        },
+        record_count: prev_idx,
+        head_record_hash: prev_hash,
+    }
+    .to_bytes();
+    let (rec_bytes, rec_hash) = sign_log_record(gateway_key, RecordDomain::Checkpoint, &body)?;
+    insert_log_row(
+        tx,
+        log_index,
+        RecordDomain::Checkpoint,
+        &rec_bytes,
+        rec_hash.as_bytes(),
+    )?;
+    tx.execute(
+        "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
+        params![now as i64],
+    )
+    .map_err(|e| RuntimeError::State(e.to_string()))?;
+    Ok(())
+}
+
+pub(crate) fn root_binding_key(
+    deployment: &Deployment,
+    root_kid: &[u8; 32],
+    chain_id: ObjectId,
+) -> Vec<u8> {
     let mut w = capgate_protocol::Writer::new();
     w.write_blob(&deployment.to_bytes());
     w.write_bytes(root_kid);

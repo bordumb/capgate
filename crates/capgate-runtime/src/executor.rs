@@ -14,6 +14,8 @@ use std::path::Path;
 pub const MAX_EXEC_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum directory entries returned by a single `list_directory` execution.
 pub const MAX_EXEC_DIR_ENTRIES: usize = 10_000;
+/// Default wall-clock execution deadline for a single filesystem tool call.
+pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Private, non-cloneable invocation token owning validated call inputs and attempt binding.
 /// Consumed by value on execution.
@@ -49,6 +51,36 @@ impl AuthorizedInvocation {
     pub fn execute(self, executor: &WorkspaceExecutor) -> Result<Vec<u8>, RuntimeError> {
         executor.run_call(&self.call)
     }
+
+    /// Consume the invocation and run it with a wall-clock deadline.
+    /// Returns `Ok(Err(RuntimeError::Executor("execution timed out")))` on timeout so callers
+    /// can conservatively record `ExecOutcome::Unknown` (since background I/O may still finish).
+    pub fn execute_with_timeout(
+        self,
+        executor: &WorkspaceExecutor,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<u8>, ExecutionTimeoutError> {
+        let exec_clone = executor
+            .try_clone_handle()
+            .map_err(ExecutionTimeoutError::Failed)?;
+        let call = self.call;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(exec_clone.run_call(&call));
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(e)) => Err(ExecutionTimeoutError::Failed(e)),
+            Err(_) => Err(ExecutionTimeoutError::TimedOut),
+        }
+    }
+}
+
+/// Outcome distinguishing a confirmed execution error from an uncertain deadline timeout.
+#[derive(Debug)]
+pub enum ExecutionTimeoutError {
+    Failed(RuntimeError),
+    TimedOut,
 }
 
 /// Pinned workspace root executor.
@@ -127,12 +159,15 @@ impl WorkspaceExecutor {
     /// Return `(dev, ino)` identity of the pinned workspace root directory.
     #[cfg(unix)]
     pub fn root_identity(&self) -> Result<(u64, u64), RuntimeError> {
-        use std::os::unix::fs::MetadataExt;
         #[cfg(not(target_os = "linux"))]
-        let meta = std::fs::symlink_metadata(&self.root)
-            .map_err(|e| RuntimeError::Executor(format!("stat root: {e}")))?;
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(&self.root)
+                .map_err(|e| RuntimeError::Executor(format!("stat root: {e}")))?;
+            Ok((meta.dev(), meta.ino()))
+        }
         #[cfg(target_os = "linux")]
-        let meta = {
+        {
             use std::os::fd::AsRawFd;
             let mut st: libc::stat = unsafe { core::mem::zeroed() };
             if unsafe { libc::fstat(self.root_fd.as_raw_fd(), &mut st) } < 0 {
@@ -141,10 +176,31 @@ impl WorkspaceExecutor {
                     std::io::Error::last_os_error()
                 )));
             }
-            return Ok((st.st_dev as u64, st.st_ino));
-        };
+            Ok((st.st_dev as u64, st.st_ino))
+        }
+    }
+
+    fn try_clone_handle(&self) -> Result<Self, RuntimeError> {
         #[cfg(not(target_os = "linux"))]
-        Ok((meta.dev(), meta.ino()))
+        {
+            Ok(Self {
+                root: self.root.clone(),
+                mode: self.mode,
+                executor_id: self.executor_id.clone(),
+            })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let cloned = self
+                .root_fd
+                .try_clone()
+                .map_err(|e| RuntimeError::Executor(format!("clone root fd: {e}")))?;
+            Ok(Self {
+                mode: self.mode,
+                executor_id: self.executor_id.clone(),
+                root_fd: cloned,
+            })
+        }
     }
 
     fn run_call(&self, call: &ToolCallRecord) -> Result<Vec<u8>, RuntimeError> {

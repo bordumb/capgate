@@ -354,11 +354,10 @@ fn run(args: &[String]) -> Result<(), String> {
                 trust_digest: trust_digest(profile.commitment_suite(), &trust),
             };
             let validated = ValidatedEpoch::validate(policy, trust).map_err(|e| e.to_string())?;
-            let _ = match p.opt("--workspace-dir") {
-                Some(ws) => StateStore::provision_with_root(&state_path, &validated, Path::new(ws)),
-                None => StateStore::provision(&state_path, &validated),
-            }
-            .map_err(|e| e.to_string())?;
+            let workspace_dir = p.req("--workspace-dir")?;
+            let _ =
+                StateStore::provision_with_root(&state_path, &validated, Path::new(workspace_dir))
+                    .map_err(|e| e.to_string())?;
             if let Some(p_out) = p.opt("--out-policy") {
                 std::fs::write(p_out, validated.policy_bytes()).map_err(|e| e.to_string())?;
             }
@@ -819,6 +818,15 @@ fn run(args: &[String]) -> Result<(), String> {
                         }
                     }
                 }
+            }
+            if gw
+                .store()
+                .non_checkpoint_since_last()
+                .map_err(|e| e.to_string())?
+                > 0
+            {
+                gw.append_checkpoint().map_err(|e| e.to_string())?;
+                maybe_export(&mut gw, &p)?;
             }
             Ok(())
         }

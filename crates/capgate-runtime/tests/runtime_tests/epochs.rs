@@ -407,6 +407,61 @@ fn retired_key_cannot_return_after_cutoff() {
 }
 
 #[cfg(unix)]
+fn assert_inactive_window(bounds: impl FnOnce(u64) -> (u64, u64, u64)) {
+    let Scenario {
+        base:
+            Workspace {
+                dir,
+                ws,
+                epoch1,
+                gw_key,
+                now,
+                ..
+            },
+        epoch2,
+        sub,
+        ..
+    } = scenario();
+    let (start, boundary, end) = bounds(now);
+    let mut store =
+        StateStore::provision_with_window(&dir.join("inactive.db"), &epoch1, &ws, start, boundary)
+            .unwrap();
+    // A contiguous window keeps a gap from masking the clock check.
+    assert!(matches!(
+        store.activate_epoch(&epoch2, epoch2.policy_digest().as_bytes(), boundary, end),
+        Err(RuntimeError::Epoch(EpochError::InactiveNext))
+    ));
+    let mut gateway = Gateway::new(
+        store,
+        EvaluatorBackend::ReferenceRust,
+        gw_key,
+        WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap(),
+        AnchoredClock::fixed_for_test(now),
+    )
+    .unwrap();
+    assert!(matches!(
+        gateway.submit_action(&sub),
+        Err(RuntimeError::Epoch(EpochError::InactiveCurrent))
+    ));
+    assert!(matches!(
+        gateway.append_checkpoint(),
+        Err(RuntimeError::Epoch(EpochError::InactiveCurrent))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn future_window_blocks_activation_action_and_checkpoint() {
+    assert_inactive_window(|now| (now + 60, now + 120, now + 240));
+}
+
+#[cfg(unix)]
+#[test]
+fn expired_window_blocks_activation_action_and_checkpoint() {
+    assert_inactive_window(|now| (now - 120, now - 1, now));
+}
+
+#[cfg(unix)]
 #[test]
 fn epoch_windows_cover_activation_reopen_and_replay() {
     let Scenario {
@@ -463,62 +518,9 @@ fn epoch_windows_cover_activation_reopen_and_replay() {
             },
         )
     };
-    // 29. P1-3d: live effective-window enforcement across provisioning,
-    // activation, live actions/checkpoints, reopen, and offline replay.
+    let t0 = cur_now();
+    let ep2_dig = *epoch2.policy_digest().as_bytes();
     {
-        let t0 = cur_now();
-        // 29a. Future-window provisioned epoch rejects live actions and checkpoints until valid_from.
-        let db_fut = dir.join("p29_fut.db");
-        let mut s_fut =
-            StateStore::provision_with_window(&db_fut, &epoch1, &ws, t0 + 60, t0 + 120).unwrap();
-        let ep2_dig = *epoch2.policy_digest().as_bytes();
-        // Use a contiguous boundary so a gap cannot mask the clock check.
-        assert!(matches!(
-            s_fut.activate_epoch(&epoch2, &ep2_dig, t0 + 120, t0 + 240),
-            Err(RuntimeError::Epoch(EpochError::InactiveNext))
-        ));
-        let mut gw_fut = new_gateway(s_fut);
-        assert!(
-            matches!(
-                gw_fut.submit_action(&signed_read(1, 0xE1)),
-                Err(RuntimeError::Epoch(EpochError::InactiveCurrent))
-            ),
-            "P1-3d: action before epoch valid_from must fail closed"
-        );
-        assert!(
-            matches!(
-                gw_fut.append_checkpoint(),
-                Err(RuntimeError::Epoch(EpochError::InactiveCurrent))
-            ),
-            "P1-3d: checkpoint before epoch valid_from must fail closed"
-        );
-        drop(gw_fut);
-
-        // 29b. Expired-window provisioned epoch rejects live actions and checkpoints at/after valid_until.
-        let db_exp = dir.join("p29_exp.db");
-        let mut s_exp =
-            StateStore::provision_with_window(&db_exp, &epoch1, &ws, t0 - 120, t0 - 1).unwrap();
-        assert!(matches!(
-            s_exp.activate_epoch(&epoch2, &ep2_dig, t0 - 1, t0),
-            Err(RuntimeError::Epoch(EpochError::InactiveNext))
-        ));
-        let mut gw_exp = new_gateway(s_exp);
-        assert!(
-            matches!(
-                gw_exp.submit_action(&signed_read(1, 0xE2)),
-                Err(RuntimeError::Epoch(EpochError::InactiveCurrent))
-            ),
-            "P1-3d: action after epoch valid_until must fail closed"
-        );
-        assert!(
-            matches!(
-                gw_exp.append_checkpoint(),
-                Err(RuntimeError::Epoch(EpochError::InactiveCurrent))
-            ),
-            "P1-3d: checkpoint after epoch valid_until must fail closed"
-        );
-        drop(gw_exp);
-
         // 29c. Rotate at a contiguous boundary and replay both epochs.
         // Keep the first clock inside the old window without racing a two-second deadline.
         let db_rot = dir.join("p29_rot.db");

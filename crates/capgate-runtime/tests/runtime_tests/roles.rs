@@ -132,41 +132,44 @@ fn recorded_leaf_cannot_be_promoted() {
             ),
             "expected delegated/leaf error, got: {promote_err}"
         );
-        // 24b (P1-D): swapping root and receipt signer roles across epochs must fail.
-        let ep2_swap_roles = make_ep2(vec![
-            TrustEntry {
-                role: TrustRole::Root,
-                key: gw_pub.clone(),
-                valid_from: now - 3600,
-                valid_until: now + 86_400,
-                revoked_at: 0,
-            },
-            TrustEntry {
-                role: TrustRole::ReceiptSigner,
-                key: root_pub.clone(),
-                valid_from: now - 3600,
-                valid_until: now + 86_400,
-                revoked_at: 0,
-            },
-        ]);
-        let swap_err = s24_rot
-            .activate_epoch(
-                &ep2_swap_roles,
-                ep2_swap_roles.policy_digest().as_bytes(),
-                now,
-                now + 86_400,
-            )
-            .expect_err("P1-D: swapping trust roles for existing kids must fail");
-        assert!(
-            matches!(swap_err, RuntimeError::Epoch(EpochError::RoleChange)),
-            "expected trust role error, got: {swap_err}"
-        );
         assert_eq!(s24_rot.current_epoch().unwrap().policy().epoch, 1);
         assert_eq!(s24_rot.load_log_records().unwrap().len(), log_len24);
         drop(s24_rot);
         let s24_reopen = StateStore::open_existing(&db24, &deployment).unwrap();
         assert_eq!(s24_reopen.current_epoch().unwrap().policy().epoch, 1);
     }
+}
+
+#[test]
+fn existing_trust_keys_cannot_swap_roles() {
+    let Workspace {
+        dir,
+        ws,
+        now,
+        deployment,
+        root_pub,
+        gw_pub,
+        epoch1,
+        ..
+    } = workspace();
+    let db = dir.join("roles.db");
+    let mut store = StateStore::provision_with_root(&db, &epoch1, &ws).unwrap();
+    let swapped = make_epoch(2, &gw_pub, &root_pub, &deployment, now);
+    let result = store.activate_epoch(
+        &swapped,
+        swapped.policy_digest().as_bytes(),
+        now,
+        now + 86_400,
+    );
+    assert!(matches!(
+        result,
+        Err(RuntimeError::Epoch(EpochError::RoleChange))
+    ));
+    assert_eq!(store.current_epoch().unwrap().policy().epoch, 1);
+    assert!(store.load_log_records().unwrap().is_empty());
+    drop(store);
+    let reopened = StateStore::open_existing(&db, &deployment).unwrap();
+    assert_eq!(reopened.current_epoch().unwrap().policy().epoch, 1);
 }
 
 #[test]

@@ -3795,7 +3795,9 @@ fn principal_bound_ipc_separates_principals_and_blocks_captured_replay() {
     let dir = temp_dir("ipc");
     let ws = dir.join("ws");
     std::fs::create_dir_all(ws.join("src/auth")).unwrap();
-    std::fs::write(ws.join("src/auth/login.rs"), "pub fn login() {}\n").unwrap();
+    // A successful read may exceed the request frame limit, up to the executor bound.
+    let contents = vec![0xa5; capgate_runtime::MAX_EXEC_READ_BYTES as usize];
+    std::fs::write(ws.join("src/auth/login.rs"), &contents).unwrap();
     std::fs::write(ws.join(".env"), "SECRET=nope\n").unwrap();
 
     let now = std::time::SystemTime::now()
@@ -3862,6 +3864,10 @@ fn principal_bound_ipc_separates_principals_and_blocks_captured_replay() {
     assert!(GatewayServer::bind(&gw, &ws.join("inside.sock"), 0o600, None).is_err());
     assert!(GatewayServer::bind(&gw, &dir.join("gw.db-wal"), 0o600, None).is_err());
 
+    let shared = dir.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(GatewayServer::bind(&gw, &shared.join("s"), 0o600, None).is_err());
     let server = GatewayServer::bind(&gw, &sock, 0o600, None).unwrap();
     let smode = std::fs::symlink_metadata(&sock)
         .unwrap()
@@ -3936,11 +3942,8 @@ fn principal_bound_ipc_separates_principals_and_blocks_captured_replay() {
         res_a.outcome,
         Some(capgate_protocol::ExecOutcome::Succeeded)
     );
-    assert_eq!(
-        res_a.output.as_deref(),
-        Some(b"pub fn login() {}\n".as_slice())
-    );
-    drop(client_a);
+    assert!(res_a.output.as_deref() == Some(contents.as_slice()));
+    // Keep this caller alive while other principals make requests, including revocation.
 
     // 3. Principal B (distinct leaf) connects and attempts to query A's seq (req #3) or replay
     //    A's captured signed ActionSubmission (req #4) — BOTH MUST FAIL CLOSED with zero output!
@@ -3988,7 +3991,7 @@ fn principal_bound_ipc_separates_principals_and_blocks_captured_replay() {
     drop(client_b2);
 
     // 6. Principal A submits a fresh signed action after revocation -> DENY Revoked (req #8).
-    let mut client_a2 = GatewayClient::connect(&sock, &gw_pub, &leaf_a).unwrap();
+
     let sub_after_rev = build_action_submission(
         &chain_bytes,
         &chain,
@@ -4006,10 +4009,10 @@ fn principal_bound_ipc_separates_principals_and_blocks_captured_replay() {
             content: Vec::new(),
         },
     );
-    let after_res = client_a2.submit_action(&sub_after_rev).unwrap();
+    let after_res = client_a.submit_action(&sub_after_rev).unwrap();
     assert_eq!(after_res.decision.decision, DecisionKind::Deny);
     assert_eq!(after_res.decision.reason, ReasonCode::Revoked);
-    drop(client_a2);
+    drop(client_a);
 
     let (recs, ivs) = server_thread.join().unwrap();
     assert!(

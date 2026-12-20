@@ -418,3 +418,65 @@ fn codex_b8bd602_security_regressions() {
     bad_secret.extend_from_slice(&[0x42; 32]);
     assert!(KeyPair::from_secret_bytes(&bad_secret).is_err());
 }
+
+#[test]
+fn openssl_3_5_bidirectional_interop_vectors() {
+    let raw = std::fs::read_to_string("../../docs/vectors/crypto-interop-v1.json").unwrap();
+    let doc: Value = serde_json::from_str(&raw).unwrap();
+    let vecs = doc["vectors"].as_array().unwrap();
+    let mut expected = std::collections::BTreeSet::from([
+        ("openssl", 1),
+        ("openssl", 2),
+        ("openssl", 3),
+        ("capgate-crypto", 1),
+        ("capgate-crypto", 2),
+        ("capgate-crypto", 3),
+    ]);
+    for v in vecs {
+        let name = v["name"].as_str().unwrap();
+        let signer = v["signer"].as_str().unwrap();
+        let suite_id = u8::try_from(v["suite"].as_u64().unwrap()).unwrap();
+        assert!(
+            expected.remove(&(signer, suite_id)),
+            "{name}: duplicate or unexpected vector"
+        );
+        assert_eq!(v["seed_hex"].is_string(), signer == "capgate-crypto");
+        let suite = SuiteId::from_u8(suite_id).unwrap();
+        let domain =
+            DomainId::from_u8(u8::try_from(v["domain"].as_u64().unwrap()).unwrap()).unwrap();
+        let payload = from_hex(v["payload_hex"].as_str().unwrap());
+        let pk_raw = from_hex(v["public_key_hex"].as_str().unwrap());
+        let sig = from_hex(v["signature_hex"].as_str().unwrap());
+        let key = capgate_protocol::EncodedKey::new(suite, pk_raw).unwrap();
+
+        verify_domain(&key, domain, &payload, &sig)
+            .unwrap_or_else(|e| panic!("interop vector {name} failed verify_domain: {e}"));
+
+        // If seed_hex is present, verify deterministic re-signing matches byte for byte.
+        if let Some(seed_hex) = v.get("seed_hex").and_then(|s| s.as_str()) {
+            let kp = KeyPair::from_secret_bytes(&from_hex(seed_hex)).unwrap();
+            assert_eq!(kp.public_key(), key, "{name}: derived public key mismatch");
+            let resigned = kp.sign_domain(domain, &payload).unwrap();
+            assert_eq!(resigned, sig, "{name}: deterministic signature mismatch");
+        }
+
+        // Negative checks: flipping signature bytes (including BOTH hybrid components) must fail.
+        let mut bad_sig = sig.clone();
+        let last = bad_sig.len() - 1;
+        bad_sig[last] ^= 0x01;
+        assert!(verify_domain(&key, domain, &payload, &bad_sig).is_err());
+        if suite == SuiteId::HybridEd25519MlDsa65 {
+            let mut bad_ml = sig.clone();
+            bad_ml[0] ^= 0x01;
+            assert!(verify_domain(&key, domain, &payload, &bad_ml).is_err());
+        }
+        // Wrong domain context must fail.
+        let wrong_domain = if domain == DomainId::ActionPoP {
+            DomainId::RootGrant
+        } else {
+            DomainId::ActionPoP
+        };
+        assert!(verify_domain(&key, wrong_domain, &payload, &sig).is_err());
+    }
+    assert!(expected.is_empty(), "missing interop cases: {expected:?}");
+}

@@ -1737,9 +1737,20 @@ fn split_gateway_and_leaf_adapter_end_to_end() {
     );
 
     // 2. Run leaf-only mcp-proxy holding ONLY --socket, --gateway-pub, --chain, --leaf-key!
-    let mut proxy = capgate()
+    // CI exercises the shipped Node entry point. Rust-only local builds can
+    // run the identical acceptance workflow without installing Node.
+    let mut adapter = if std::env::var_os("CAPGATE_TEST_NODE_PROXY").is_some() {
+        let mut node = Command::new("node");
+        node.arg("../../packages/mcp-proxy/src/cli.mjs")
+            .env("CAPGATE_BIN", env!("CARGO_BIN_EXE_capgate"));
+        node
+    } else {
+        let mut cli = capgate();
+        cli.arg("mcp-proxy");
+        cli
+    };
+    let mut proxy = adapter
         .args([
-            "mcp-proxy",
             "--socket",
             sock.to_str().unwrap(),
             "--gateway-pub",

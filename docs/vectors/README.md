@@ -13,4 +13,13 @@ Run `node scripts/check-vectors.mjs` with Node 22 or newer to regenerate the dat
 - For each `failures` case start with a fresh `request`. Set the byte at `12 + offset` to `value`. For `combined` apply each `[offset, value]` pair to the same fresh request. Offsets are zero-based within the payload. Compare the full response against `reply`. These are isolated policy cases without a corresponding signed submission.
 - `framing` covers context, transcript and digest slots for the three assigned suites over domain 13 and ASCII `hello`. It exercises SHA-384 padding and suite separation.
 
-The generator checks framing, lengths, deterministic signatures and a wrong-domain rejection. It does not run a gateway, policy implementation, verifier or Rattle proof. Before enabling a profile, add independent signature interoperability and rejection tests for each enabled suite, including RFC 10073 component ordering, contexts and both failure branches, pure ML-DSA-87 and mixed-suite delegation where applicable.
+The generator checks framing, lengths, deterministic signatures and a wrong-domain rejection. It does not run a gateway, policy implementation, verifier or Rattle proof.
+
+## OpenSSL 3.5+ bidirectional crypto interoperability
+
+[crypto-interop-v1.json](crypto-interop-v1.json) pins six bidirectional vectors across all three assigned suites (RFC 10073 `id-MLDSA65-Ed25519-SHA512`, pure FIPS 204 ML-DSA-87 with binary context `C(d)`, and strict RFC 8032 Ed25519 over `SHA-512(T)`): three signed by independent OpenSSL 3.6.3 and three deterministically signed by `capgate-crypto`.
+
+The `seed_hex` values are public test data. Never reuse them for a deployment. The OpenSSL check reconstructs the hybrid message and verifies its two components independently. It does not require native composite key support in OpenSSL.
+
+- `cargo test -p capgate-crypto --locked` verifies all six vectors (plus deterministic re-signing and tamper/wrong-domain rejections) in Rust.
+- `node scripts/verify-openssl-interop.mjs --require-openssl35` verifies all six vectors (plus component bit-flips and wrong-context rejections) using an external OpenSSL 3.5+ binary.

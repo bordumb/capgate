@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Capgate scaffold for typed invocation SDK"
+description = "Capgate SDK for issuing grants and signing typed actions and revocations"
 
 [dependencies]
 capgate-protocol = { version = "0.1.0", path = "../capgate-protocol" }

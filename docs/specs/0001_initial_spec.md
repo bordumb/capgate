@@ -1,6 +1,6 @@
 # Spec 0001 — Capgate authorization and evidence protocol
 
-Draft v0.3, pre-implementation. This is the candidate v1 contract. Requirements below describe acceptance criteria. Only the [workspace scaffold](../../README.md) exists. [0002](0002_rattle_migration.md) defines the cutover gates.
+Draft v0.3. This is the candidate v1 contract. Requirements below describe acceptance criteria. See the [Rust implementation and limitations](../../README.md) for current coverage. [0002](0002_rattle_migration.md) defines the cutover gates.
 
 ## 1. Threat boundary
 

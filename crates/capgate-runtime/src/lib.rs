@@ -27,6 +27,8 @@ use capgate_protocol::{
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 pub const AUTO_CHECKPOINT_INTERVAL: u64 = 1024;
 /// Bounded deadline covering evaluator execution + auth record signing inside `BEGIN IMMEDIATE` (§4.D.2 item 3).
@@ -104,11 +106,106 @@ pub struct ActionResult {
     pub output: Option<Vec<u8>>,
 }
 
+fn auth_record_common(
+    tx: &rusqlite::Transaction<'_>,
+    epoch: &capgate_crypto::ValidatedEpoch,
+    signer_kid: [u8; 32],
+    recorded_at: u64,
+) -> Result<RecordCommon, RuntimeError> {
+    let (prev_idx, previous_record_hash) = log_head(tx)?;
+    let log_index = prev_idx
+        .checked_add(1)
+        .ok_or_else(|| RuntimeError::State("log_index overflow".into()))?;
+    Ok(RecordCommon {
+        deployment: epoch.policy().deployment.clone(),
+        log_index,
+        recorded_at,
+        policy_digest: *epoch.policy_digest().as_bytes(),
+        signer_kid,
+        previous_record_hash,
+    })
+}
+
+// No database or executor handles cross this boundary. A late result can only
+// be discarded, never committed or dispatched by the worker.
+struct AuthJob {
+    backend: EvaluatorBackend,
+    signer: Arc<KeyPair>,
+    common: RecordCommon,
+    receipt_id: ObjectId,
+    request_kind: RequestKind,
+    evidence: Vec<u8>,
+    eval_request: Vec<u8>,
+}
+
+impl AuthJob {
+    fn run(
+        self,
+    ) -> Result<
+        (
+            DecisionFrameV1,
+            Vec<u8>,
+            capgate_protocol::CanonicalDigest64,
+        ),
+        RuntimeError,
+    > {
+        let result = self.backend.evaluate(&self.eval_request)?;
+        let (_, dp) = decode_envelope(&result.response_env)?;
+        let decision = DecisionFrameV1::decode_exact(dp)?;
+        let body = AuthRecordBody {
+            common: self.common,
+            receipt_id: self.receipt_id,
+            request_kind: self.request_kind,
+            evidence: self.evidence,
+            eval_request: self.eval_request,
+            decision: result.response_env,
+            backend: result.backend_id,
+            elf_sha256: result.elf_sha256,
+            elf_sha512: result.elf_sha512,
+            host_flags: result.host_flags,
+        }
+        .to_bytes();
+        let (record, hash) = sign_log_record(&self.signer, RecordDomain::Auth, &body)?;
+        Ok((decision, record, hash))
+    }
+}
+
+fn run_auth_job<T: Send + 'static>(
+    inflight: &mut Option<std::thread::JoinHandle<()>>,
+    start: Instant,
+    budget: Duration,
+    job: impl FnOnce() -> Result<T, RuntimeError> + Send + 'static,
+) -> Result<T, RuntimeError> {
+    let timeout = || {
+        RuntimeError::Backend("authorization evaluation/signing exceeded bounded deadline".into())
+    };
+    if start.elapsed() >= budget {
+        return Err(timeout());
+    }
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let handle = std::thread::Builder::new()
+        .name("capgate-auth".into())
+        .spawn(move || {
+            let _ = sender.send(job());
+        })
+        .map_err(|e| RuntimeError::Backend(format!("start authorization worker: {e}")))?;
+    match receiver.recv_timeout(budget.saturating_sub(start.elapsed())) {
+        Ok(result) if start.elapsed() < budget => result,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(RuntimeError::Backend(
+            "authorization worker exited without a result".into(),
+        )),
+        _ => {
+            *inflight = Some(handle);
+            Err(timeout())
+        }
+    }
+}
+
 /// Stateful single-writer Capgate gateway with private fields to enforce invariants.
 pub struct Gateway {
     store: StateStore,
     backend: EvaluatorBackend,
-    gateway_key: KeyPair,
+    gateway_key: Arc<KeyPair>,
     executor: WorkspaceExecutor,
     clock: AnchoredClock,
     export_failed: bool,
@@ -156,7 +253,7 @@ impl Gateway {
         let mut gw = Self {
             store,
             backend,
-            gateway_key,
+            gateway_key: Arc::new(gateway_key),
             executor,
             clock,
             export_failed: halted,
@@ -308,13 +405,6 @@ impl Gateway {
         self.gateway_key.public_key()
     }
 
-    /// Sign a domain-separated local IPC handshake challenge (disjoint from Spec 0001 domains 1..=16).
-    pub fn sign_ipc_challenge(&self, payload: &[u8]) -> Result<Vec<u8>, RuntimeError> {
-        Ok(self
-            .gateway_key
-            .sign_channel_auth(b"server-hello", payload)?)
-    }
-
     /// Verify a candidate path (e.g. a Unix socket) is outside the active workspace and store files.
     pub(crate) fn validate_socket_path(&self, socket_path: &Path) -> Result<(), RuntimeError> {
         self.store.ensure_not_store_path(socket_path)?;
@@ -327,7 +417,7 @@ impl Gateway {
             if !handle.is_finished() {
                 self.inflight_worker = Some(handle);
                 return Err(RuntimeError::Conflict(
-                    "previous timed-out execution worker is still running; refusing overlapping effect",
+                    "previous timed-out worker is still running; refusing overlapping work",
                 ));
             }
             let _ = handle.join();
@@ -662,13 +752,21 @@ impl Gateway {
                 "authenticated peer does not match action leaf_kid",
             ));
         }
-        self.submit_action(submission_bytes)
+        self.ensure_admitting_and_catchup()?;
+        self.submit_parsed_action(&sub)
     }
 
     /// Transaction 1 + 2 + Execution + Transaction 3 for a signed `ActionSubmission`.
     pub fn submit_action(&mut self, submission_bytes: &[u8]) -> Result<ActionResult, RuntimeError> {
         self.ensure_admitting_and_catchup()?;
-        let (auth_receipt_id, decision, replayed) = self.authorize_action_tx(submission_bytes)?;
+        self.submit_parsed_action(&ActionSubmission::decode_exact(submission_bytes)?)
+    }
+
+    fn submit_parsed_action(
+        &mut self,
+        sub: &ActionSubmission,
+    ) -> Result<ActionResult, RuntimeError> {
+        let (auth_receipt_id, decision, replayed) = self.authorize_parsed_action_tx(sub)?;
 
         if replayed || decision.decision != DecisionKind::Allow {
             return Ok(ActionResult {
@@ -680,8 +778,7 @@ impl Gateway {
             });
         }
 
-        let sub = ActionSubmission::decode_exact(submission_bytes)?;
-        let claimed = self.claim_dispatch_tx(auth_receipt_id, &sub)?;
+        let claimed = self.claim_dispatch_tx(auth_receipt_id, sub)?;
         let Some(invocation) = claimed else {
             return Ok(ActionResult {
                 auth_receipt_id,
@@ -728,7 +825,14 @@ impl Gateway {
         submission_bytes: &[u8],
     ) -> Result<(ObjectId, DecisionFrameV1, bool), RuntimeError> {
         self.ensure_admitting_and_catchup()?;
-        let sub = ActionSubmission::decode_exact(submission_bytes)?;
+        self.authorize_parsed_action_tx(&ActionSubmission::decode_exact(submission_bytes)?)
+    }
+
+    fn authorize_parsed_action_tx(
+        &mut self,
+        sub: &ActionSubmission,
+    ) -> Result<(ObjectId, DecisionFrameV1, bool), RuntimeError> {
+        let submission_bytes = sub.encode();
         let gw_kid = self.gateway_key.kid();
         let exec_mode = self.executor.mode();
 
@@ -753,7 +857,7 @@ impl Gateway {
         ensure_epoch_active_at(&tx, epoch.policy().epoch, now)?;
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
         ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
-        let verified: VerifiedAction = verify_action_submission(&sub, &epoch, now)?;
+        let verified: VerifiedAction = verify_action_submission(sub, &epoch, now)?;
         ensure_not_retroactively_revoked(&revs, &verified.chain().root_kid, now)?;
         ensure_delegated_kids_valid(&revs, &trusted_kids, &verified.chain().hop_kids, now)?;
         ensure_delegated_components_valid(&comp_owners, sub.chain().hops())?;
@@ -838,43 +942,26 @@ impl Gateway {
             }
         }
 
-        let eval_sign_start = std::time::Instant::now();
-        let eval_req = verified.build_eval_envelope(state_seq, state_revoked)?;
-        let backend_res = self.backend.evaluate(&eval_req)?;
-        let (_, dp) = decode_envelope(&backend_res.response_env)?;
-        let dec = DecisionFrameV1::decode_exact(dp)?;
-
-        let (prev_idx, prev_hash) = log_head(&tx)?;
-        let log_index = prev_idx
-            .checked_add(1)
-            .ok_or_else(|| RuntimeError::State("log_index overflow".into()))?;
+        let common = auth_record_common(&tx, &epoch, gw_kid, now)?;
+        let log_index = common.log_index;
         let auth_receipt_id = random_object_id()?;
-        let body = AuthRecordBody {
-            common: RecordCommon {
-                deployment: epoch.policy().deployment.clone(),
-                log_index,
-                recorded_at: now,
-                policy_digest: *epoch.policy_digest().as_bytes(),
-                signer_kid: gw_kid,
-                previous_record_hash: prev_hash,
-            },
+        let start = Instant::now();
+        let eval_req = verified.build_eval_envelope(state_seq, state_revoked)?;
+        let job = AuthJob {
+            backend: self.backend.clone(),
+            signer: Arc::clone(&self.gateway_key),
+            common,
             receipt_id: auth_receipt_id,
             request_kind: RequestKind::Action,
             evidence: submission_bytes.to_vec(),
             eval_request: eval_req,
-            decision: backend_res.response_env,
-            backend: backend_res.backend_id,
-            elf_sha256: backend_res.elf_sha256,
-            elf_sha512: backend_res.elf_sha512,
-            host_flags: backend_res.host_flags,
-        }
-        .to_bytes();
-        let (rec_bytes, rec_hash) = sign_log_record(&self.gateway_key, RecordDomain::Auth, &body)?;
-        if eval_sign_start.elapsed() > DEFAULT_AUTH_SIGN_DEADLINE {
-            return Err(RuntimeError::Backend(
-                "authorization evaluation/signing exceeded bounded deadline".into(),
-            ));
-        }
+        };
+        let (dec, rec_bytes, rec_hash) = run_auth_job(
+            &mut self.inflight_worker,
+            start,
+            DEFAULT_AUTH_SIGN_DEADLINE,
+            move || job.run(),
+        )?;
         insert_log_row(
             &tx,
             log_index,
@@ -1206,13 +1293,21 @@ impl Gateway {
                 "authenticated peer does not match revocation issuer_kid",
             ));
         }
-        self.submit_revoke(revoke_bytes)
+        self.ensure_admitting_and_catchup()?;
+        self.submit_parsed_revoke(&sub)
     }
 
     /// Submit a signed `RevokeSubmission` in a single `BEGIN IMMEDIATE` transaction.
     pub fn submit_revoke(&mut self, revoke_bytes: &[u8]) -> Result<ActionResult, RuntimeError> {
         self.ensure_admitting_and_catchup()?;
-        let sub = RevokeSubmission::decode_exact(revoke_bytes)?;
+        self.submit_parsed_revoke(&RevokeSubmission::decode_exact(revoke_bytes)?)
+    }
+
+    fn submit_parsed_revoke(
+        &mut self,
+        sub: &RevokeSubmission,
+    ) -> Result<ActionResult, RuntimeError> {
+        let revoke_bytes = sub.encode();
         let gw_kid = self.gateway_key.kid();
 
         let tx = self
@@ -1262,7 +1357,7 @@ impl Gateway {
             });
         }
 
-        let verified = verify_revoke_submission(&sub, &epoch, now)?;
+        let verified = verify_revoke_submission(sub, &epoch, now)?;
         let rev_comp_owners = load_global_component_owners(&tx)?;
         ensure_delegated_components_valid(&rev_comp_owners, sub.target_chain().hops())?;
         // Check historical trust-role exclusion on ALL target hops before commit (P1-H2);
@@ -1346,43 +1441,26 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?
             .is_some();
 
-        let eval_sign_start = std::time::Instant::now();
-        let eval_req = verified.build_eval_envelope(already_rev)?;
-        let backend_res = self.backend.evaluate(&eval_req)?;
-        let (_, dp) = decode_envelope(&backend_res.response_env)?;
-        let dec = DecisionFrameV1::decode_exact(dp)?;
-
-        let (prev_idx, prev_hash) = log_head(&tx)?;
-        let log_index = prev_idx
-            .checked_add(1)
-            .ok_or_else(|| RuntimeError::State("log_index overflow".into()))?;
+        let common = auth_record_common(&tx, &epoch, gw_kid, now)?;
+        let log_index = common.log_index;
         let auth_receipt_id = random_object_id()?;
-        let body = AuthRecordBody {
-            common: RecordCommon {
-                deployment: epoch.policy().deployment.clone(),
-                log_index,
-                recorded_at: now,
-                policy_digest: *epoch.policy_digest().as_bytes(),
-                signer_kid: gw_kid,
-                previous_record_hash: prev_hash,
-            },
+        let start = Instant::now();
+        let eval_req = verified.build_eval_envelope(already_rev)?;
+        let job = AuthJob {
+            backend: self.backend.clone(),
+            signer: Arc::clone(&self.gateway_key),
+            common,
             receipt_id: auth_receipt_id,
             request_kind: RequestKind::Revoke,
             evidence: revoke_bytes.to_vec(),
             eval_request: eval_req,
-            decision: backend_res.response_env,
-            backend: backend_res.backend_id,
-            elf_sha256: backend_res.elf_sha256,
-            elf_sha512: backend_res.elf_sha512,
-            host_flags: backend_res.host_flags,
-        }
-        .to_bytes();
-        let (rec_bytes, rec_hash) = sign_log_record(&self.gateway_key, RecordDomain::Auth, &body)?;
-        if eval_sign_start.elapsed() > DEFAULT_AUTH_SIGN_DEADLINE {
-            return Err(RuntimeError::Backend(
-                "revocation evaluation/signing exceeded bounded deadline".into(),
-            ));
-        }
+        };
+        let (dec, rec_bytes, rec_hash) = run_auth_job(
+            &mut self.inflight_worker,
+            start,
+            DEFAULT_AUTH_SIGN_DEADLINE,
+            move || job.run(),
+        )?;
         insert_log_row(
             &tx,
             log_index,
@@ -1958,4 +2036,30 @@ pub(crate) fn root_binding_key(
     w.write_bytes(root_kid);
     w.write_bytes(chain_id.as_bytes());
     w.into_bytes()
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn late_auth_result_cannot_reach_the_transaction() {
+        let mut inflight = None;
+        let (release, blocked) = mpsc::channel();
+        let result = run_auth_job(
+            &mut inflight,
+            Instant::now(),
+            Duration::from_millis(50),
+            move || {
+                // A watchdog keeps a regression from hanging the test process.
+                blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(42)
+            },
+        );
+        assert!(matches!(result, Err(RuntimeError::Backend(ref s)) if s.contains("deadline")));
+        let worker = inflight.unwrap();
+        assert!(!worker.is_finished());
+        release.send(()).unwrap();
+        worker.join().unwrap();
+    }
 }

@@ -1730,10 +1730,10 @@ fn run(args: &[String]) -> Result<(), String> {
                     if client.policy().deployment != chain.hops()[0].body().deployment {
                         return Err("gateway deployment does not match --chain deployment".into());
                     }
-                    let mut seq = match p.opt("--start-seq") {
+                    let mut seq = Some(match p.opt("--start-seq") {
                         Some(v) => parse_u64(v, "--start-seq")?,
                         None => client.next_seq(&chain_bytes).map_err(|e| e.to_string())?,
-                    };
+                    });
                     #[derive(PartialEq, Eq)]
                     enum RemoteProxyState {
                         Uninitialized,
@@ -1843,14 +1843,14 @@ fn run(args: &[String]) -> Result<(), String> {
                                     &chain_bytes,
                                     &leaf,
                                     client.policy(),
-                                    seq,
+                                    seq.ok_or("stream sequence exhausted; use a fresh leaf key")?,
                                     now,
                                     call,
                                 )
                                 .map_err(|e| e.to_string())?;
                                 match client.submit_action(&sub) {
                                     Ok(res) if res.decision.decision == DecisionKind::Allow => {
-                                        seq += 1;
+                                        seq = res.decision.next_seq.checked_add(1);
                                         if res.outcome != Some(ExecOutcome::Succeeded) {
                                             write_rpc_error(
                                                 &mut out,
@@ -1946,13 +1946,13 @@ fn run(args: &[String]) -> Result<(), String> {
             )?;
             let leaf =
                 load_secret_key(Path::new(p.req("--leaf-key")?)).map_err(|e| e.to_string())?;
-            let mut seq = match p.opt("--start-seq") {
+            let mut seq = Some(match p.opt("--start-seq") {
                 Some(v) => parse_u64(v, "--start-seq")?,
                 None => gw
                     .store()
                     .next_seq_for_stream(&chain_bytes, &leaf.kid())
                     .map_err(|e| e.to_string())?,
-            };
+            });
             #[derive(PartialEq, Eq)]
             enum ProxyState {
                 Uninitialized,
@@ -2065,14 +2065,14 @@ fn run(args: &[String]) -> Result<(), String> {
                             &chain_bytes,
                             &leaf,
                             epoch.policy(),
-                            seq,
+                            seq.ok_or("stream sequence exhausted; use a fresh leaf key")?,
                             now,
                             call,
                         )
                         .map_err(|e| e.to_string())?;
                         match gw.submit_action(&sub) {
                             Ok(res) if res.decision.decision == DecisionKind::Allow => {
-                                seq += 1;
+                                seq = res.decision.next_seq.checked_add(1);
                                 if let Err(export_err) = maybe_export(&mut gw, &p) {
                                     let _ = write_rpc_error(
                                         &mut out,
@@ -2221,7 +2221,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 ..Default::default()
             };
             if let Some(anchor_path) = p.opt("--anchor") {
-                let text = std::fs::read_to_string(anchor_path).map_err(|e| e.to_string())?;
+                let raw = read_bounded_regular_file(Path::new(anchor_path), 256, "--anchor")?;
+                let text = std::str::from_utf8(&raw).map_err(|_| "invalid UTF-8 in --anchor")?;
                 let mut parts = text.split_whitespace();
                 let idx = parse_u64(parts.next().ok_or("empty anchor")?, "anchor index")?;
                 let hash_raw = parse_lower_hex(parts.next().ok_or("missing anchor hash")?)?;

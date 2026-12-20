@@ -783,6 +783,14 @@ impl StateStore {
         leaf_kid: &[u8; 32],
     ) -> Result<u64, RuntimeError> {
         let chain = capgate_protocol::DelegationChain::decode_exact(chain_bytes)?;
+        self.next_seq_for_chain(&chain, leaf_kid)
+    }
+
+    pub(crate) fn next_seq_for_chain(
+        &self,
+        chain: &capgate_protocol::DelegationChain,
+        leaf_kid: &[u8; 32],
+    ) -> Result<u64, RuntimeError> {
         let hop0 = chain
             .hops()
             .first()

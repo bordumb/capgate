@@ -43,8 +43,10 @@ interactive rebase on your topic branch, mark your affected commits for
 editing and amend each one. Recheck the range before updating the PR.
 Coordinate with collaborators before rewriting any published branch.
 
-CI checks all incoming non-merge commits on pull requests and merge groups.
-Branch pushes check the reachable history since adoption. Commits reachable
+The automated DCO job is temporarily paused. Keep signing your own commits
+and use the local check above. When enabled, the job checks incoming
+non-merge commits on pull requests and merge groups. Branch pushes check
+the reachable history since adoption. Commits reachable
 from `cb8ae7b7d15c15dce9f6f1bc83f5bf3c305a6e4a` predate this policy.
 Retain the original signed commits when merging. A new squash commit needs
 its own author sign-off.

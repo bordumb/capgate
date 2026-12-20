@@ -2,8 +2,11 @@
 
 ## Automated checks
 
-The [contribution workflow](../.github/workflows/compliance.yml) checks DCO
-trailers and verifies the [inventory](cargo-licenses.csv) against the root
+The DCO job is temporarily paused. Set the repository Actions variable
+`CAPGATE_ENFORCE_DCO` to `true` to resume it after reviewing outstanding sign-offs.
+Use the [local sign-off check](../CONTRIBUTING.md#sign-your-commits)
+before submitting changes. The [contribution workflow](../.github/workflows/compliance.yml)
+continues to verify the [inventory](cargo-licenses.csv) against the root
 `Cargo.lock`. Every registry entry includes the published license expression,
 the selected license terms and the archive SHA-256. This includes development
 and target-specific dependencies. An inventory entry does not establish that

@@ -1,4 +1,6 @@
-# Capgate — adversarial architecture review
+# Capgate — archived architecture review
+
+> This historical review covers an earlier draft. Its findings and line numbers describe that draft. See the [current implementation](../../README.md) and [candidate protocol](0001_initial_spec.md) for present behavior.
 
 **Verdict: Do not freeze the v1 protocol or publish v0.1 as a security product yet.**
 
@@ -22,7 +24,7 @@ I also checked the applicable NIST, NSA and IETF publications. I ran the Rust wo
 - **P1** — Likely to force substantial redesign or prevent release.
 - **P2** — Material engineering, adoption, or strategic risk.
 
-The two specifications are referred to as [0001](/Users/bordumb/workspace/repositories/capgate/docs/specs/0001_initial_spec.md) and [0002](/Users/bordumb/workspace/repositories/capgate/docs/specs/0002_rattle_migration.md).
+The two specifications are referred to as [0001](../../docs/specs/0001_initial_spec.md) and [0002](../../docs/specs/0002_rattle_migration.md).
 
 ---
 
@@ -30,17 +32,17 @@ The two specifications are referred to as [0001](/Users/bordumb/workspace/reposi
 
 ## 1.1 P0 — A total stdin/stdout evaluator is incompatible with current Rattle
 
-**References:** 0001 §§1–3, lines 20, 48, 115–119, 452. 0002 Stage 1, lines 70–78. [AGENTS.md:12](/Users/bordumb/workspace/repositories/capgate/AGENTS.md#L12).
+**References:** 0001 §§1–3, lines 20, 48, 115–119, 452. 0002 Stage 1, lines 70–78. [AGENTS.md:12](../../AGENTS.md#L12).
 
 Rattle explicitly disallows ordinary I/O in total functions because a syscall can block indefinitely.
 
-- [REFERENCE.md:134–147](/Users/bordumb/workspace/repositories/rattle/rattle/docs/REFERENCE.md#L134)
-- [REFERENCE.md:460](/Users/bordumb/workspace/repositories/rattle/rattle/docs/REFERENCE.md#L460)
-- [THREAT_MODEL_DETAILS.md:12–27](/Users/bordumb/workspace/repositories/rattle/rattle/docs/THREAT_MODEL_DETAILS.md#L12)
+- [REFERENCE.md:134–147](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/docs/REFERENCE.md#L134)
+- [REFERENCE.md:460](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/docs/REFERENCE.md#L460)
+- [THREAT_MODEL_DETAILS.md:12–27](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/docs/THREAT_MODEL_DETAILS.md#L12)
 
 The proposed `#[total]` framed stdin/stdout loop cannot receive the advertised verdict. An indefinitely running service also contradicts unconditional termination independently of blocking I/O.
 
-The correct architecture is already illustrated by Rattle's [verified cat example](/Users/bordumb/workspace/repositories/rattle/rattle/tests/programs/cat/src/main.rt#L13).
+The correct architecture is already illustrated by Rattle's [verified cat example](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/tests/programs/cat/src/main.rt#L13).
 
 | Component | Defensible contract |
 |---|---|
@@ -50,7 +52,7 @@ The correct architecture is already illustrated by Rattle's [verified cat exampl
 | IPC `main` | `#[never_panics]`, `always io`, `ensures io`, explicit effect limit |
 | Host supervisor | Deadlines, process termination, fail-closed handling |
 
-Your own [rattle-kit Guarantee.antt:14–22](/Users/bordumb/workspace/repositories/rattle-kit/core/attested_policy/proofs/Guarantee.antt#L14) already sets `total = none`.
+Your own [rattle-kit Guarantee.antt:14–22](https://github.com/bordumb/rattle-kit/blob/cdee31e5bc5db9cc7316ce747a515b2cce95e699/core/attested_policy/proofs/Guarantee.antt#L14) already sets `total = none`.
 
 Capgate's specification regresses from that precedent.
 
@@ -73,13 +75,13 @@ There are four problems.
 3. Named calls permit arbitrary operands. A permitted `write` is not restricted to stdout.
 4. Unlisted paths are unrestricted. New helpers can accidentally fall outside the intended boundary.
 
-See [statements/README.md:74–113](/Users/bordumb/workspace/repositories/rattle/rattle/compiler/proving/statements/README.md#L74).
+See [statements/README.md:74–113](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/compiler/proving/statements/README.md#L74).
 
-The snippet also omits the necessary imports and `pub mod Allows` registration. Compare the actual [Allows.antt example](/Users/bordumb/workspace/repositories/rattle/rattle/tests/programs/allowing/system/specs/Allows.antt#L4).
+The snippet also omits the necessary imports and `pub mod Allows` registration. Compare the actual [Allows.antt example](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/tests/programs/allowing/system/specs/Allows.antt#L4).
 
 Use a default-deny module allowance for pure code and an explicit `limited_to` specification on `main`, with descriptor-specific effects and an I/O trace invariant. Rattle already provides `call_on` for this purpose.
 
-See [Allowed.antt:37–48](/Users/bordumb/workspace/repositories/rattle/rattle/logic/generated/src/Prelude/Allowed.antt#L37).
+See [Allowed.antt:37–48](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/logic/generated/src/Prelude/Allowed.antt#L37).
 
 ## 1.3 P0 — The security theorems are weaker than their names
 
@@ -121,7 +123,7 @@ The remaining problems are concrete.
 - Neither the mathematical mask representation nor the definitions of `subset`, `intersect_hops` and `eval_spec` exist.
 - The mathematical complement of a capability mask must respect its 64-bit width.
 
-Relevant upstream references are [REFERENCE.md:44](/Users/bordumb/workspace/repositories/rattle/rattle/docs/REFERENCE.md#L44), [338–381](/Users/bordumb/workspace/repositories/rattle/rattle/docs/REFERENCE.md#L338) and [399–411](/Users/bordumb/workspace/repositories/rattle/rattle/docs/REFERENCE.md#L399).
+Relevant upstream references are [REFERENCE.md:44](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/docs/REFERENCE.md#L44), [338–381](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/docs/REFERENCE.md#L338) and [399–411](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/docs/REFERENCE.md#L399).
 
 These appear tractable for eight bounded hops. The present scaffold supplies no evidence that they have been discharged.
 
@@ -149,7 +151,7 @@ If decoding discards the unused entry, the proposed inverse theorem fails. If de
 
 A byte round-trip theorem alone cannot resolve that distinction.
 
-Rattle already has useful endian contracts in [num/bits.rt:68–114](/Users/bordumb/workspace/repositories/rattle/rattle/library/core/src/num/bits.rt#L68). The harder missing work is defining the canonical domain.
+Rattle already has useful endian contracts in [num/bits.rt:68–114](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/library/core/src/num/bits.rt#L68). The harder missing work is defining the canonical domain.
 
 ## 1.6 P0 — `Guarantee.antt` and the auditor are being overtrusted
 
@@ -167,13 +169,13 @@ Three concrete integration defects emerged.
 
 Sources:
 
-- [tcb-audit/io.rs:276–291](/Users/bordumb/workspace/repositories/rattle-kit/crates/tcb-audit/src/io.rs#L276)
-- [tcb-audit/hazards.rs:476–500](/Users/bordumb/workspace/repositories/rattle-kit/crates/tcb-audit/src/hazards.rs#L476)
-- [tcb-audit/policy.rs:50–65](/Users/bordumb/workspace/repositories/rattle-kit/crates/tcb-audit/src/policy.rs#L50)
+- [tcb-audit/io.rs:276–291](https://github.com/bordumb/rattle-kit/blob/cdee31e5bc5db9cc7316ce747a515b2cce95e699/crates/tcb-audit/src/io.rs#L276)
+- [tcb-audit/hazards.rs:476–500](https://github.com/bordumb/rattle-kit/blob/cdee31e5bc5db9cc7316ce747a515b2cce95e699/crates/tcb-audit/src/hazards.rs#L476)
+- [tcb-audit/policy.rs:50–65](https://github.com/bordumb/rattle-kit/blob/cdee31e5bc5db9cc7316ce747a515b2cce95e699/crates/tcb-audit/src/policy.rs#L50)
 
 The source scanner is a useful lint. It cannot establish what proposition AnTT checked.
 
-Rattle itself recommends independently stating the intended theorem and checking definitional equality against `main-guarantee`. See [THREAT_MODEL_DETAILS.md:101–108](/Users/bordumb/workspace/repositories/rattle/rattle/docs/THREAT_MODEL_DETAILS.md#L101).
+Rattle itself recommends independently stating the intended theorem and checking definitional equality against `main-guarantee`. See [THREAT_MODEL_DETAILS.md:101–108](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/docs/THREAT_MODEL_DETAILS.md#L101).
 
 Additionally, the current auditor collects live `antt report` evidence only under specific conditions involving an `antt-project.json` file. The evaluator scaffold has none. The default strict policy requires that evidence.
 
@@ -191,7 +193,7 @@ The threat model explicitly allows:
 - Compiler/bootstrap and specification interpretation errors.
 - Unmodeled machine behavior.
 
-See [THREAT_MODEL_DETAILS.md:3–27](/Users/bordumb/workspace/repositories/rattle/rattle/docs/THREAT_MODEL_DETAILS.md#L3) and [204–262](/Users/bordumb/workspace/repositories/rattle/rattle/docs/THREAT_MODEL_DETAILS.md#L204).
+See [THREAT_MODEL_DETAILS.md:3–27](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/docs/THREAT_MODEL_DETAILS.md#L3) and [204–262](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/docs/THREAT_MODEL_DETAILS.md#L204).
 
 The TCB table also omits Bazel, its caches, the proof pipeline, the link between checked MIR and emitted bytes, and the machine model's assumptions.
 
@@ -214,7 +216,7 @@ Zero declared axioms is valuable. It does not eliminate these dependencies.
 
 ### Stage 2 SHA-512/384
 
-Rattle provides [wrapping addition contracts](/Users/bordumb/workspace/repositories/rattle/rattle/library/core/src/num/unsigned/arithmetic.rt#L16) and [rotation contracts](/Users/bordumb/workspace/repositories/rattle/rattle/library/core/src/num/bits.rt#L44).
+Rattle provides [wrapping addition contracts](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/library/core/src/num/unsigned/arithmetic.rt#L16) and [rotation contracts](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/library/core/src/num/bits.rt#L44).
 
 I found no ready-made verified SHA-512/384 implementation in the inspected Rattle sources.
 
@@ -234,11 +236,11 @@ The optional SLH-DSA plan contains a separate factual error. `SlhDsaShake256f` d
 
 ### Stage 3 audit writer
 
-Rattle's [io.rt:80–116](/Users/bordumb/workspace/repositories/rattle/rattle/library/std/src/io.rt#L80) supports descriptor-specific reads and writes. A multi-descriptor trace invariant is credible.
+Rattle's [io.rt:80–116](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/library/std/src/io.rt#L80) supports descriptor-specific reads and writes. A multi-descriptor trace invariant is credible.
 
 The proposed guarantee overlooks short writes, writes that return errors, zero progress, interruption and termination between writes.
 
-More importantly, Rattle explicitly excludes guarantees about the final contents of a file. See [THREAT_MODEL_DETAILS.md:262](/Users/bordumb/workspace/repositories/rattle/rattle/docs/THREAT_MODEL_DETAILS.md#L262).
+More importantly, Rattle explicitly excludes guarantees about the final contents of a file. See [THREAT_MODEL_DETAILS.md:262](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/docs/THREAT_MODEL_DETAILS.md#L262).
 
 A program can establish that emitted bytes form a valid receipt prefix. Durability, completeness and successful delivery require additional host guarantees.
 
@@ -322,7 +324,7 @@ The specification must establish exactly which suite owns each transcript.
 
 ## 2.4 P1 — `Digest64` is viable, but its semantics are incomplete
 
-**References:** 0001 lines 172–179, 228–229, ADR-004. [capgate-protocol/src/lib.rs:6–20](/Users/bordumb/workspace/repositories/capgate/crates/capgate-protocol/src/lib.rs#L6).
+**References:** 0001 lines 172–179, 228–229, ADR-004. [capgate-protocol/src/lib.rs:6–20](../../crates/capgate-protocol/src/lib.rs#L6).
 
 The proposed SHA-384 padding is not itself a length-extension vulnerability. No signature forgery follows merely from placing an already-computed digest into a larger slot.
 
@@ -582,7 +584,7 @@ The specification also leaves unanswered:
 
 Make revocation a separate authenticated operation with its own authorization rules and receipt type.
 
-Your earlier [rattle-kit policy core:22–23](/Users/bordumb/workspace/repositories/rattle-kit/core/attested_policy/src/main.rt#L22) already separates action evaluation and revocation.
+Your earlier [rattle-kit policy core:22–23](https://github.com/bordumb/rattle-kit/blob/cdee31e5bc5db9cc7316ce747a515b2cce95e699/core/attested_policy/src/main.rt#L22) already separates action evaluation and revocation.
 
 ## 3.7 P0 — Expiry trusts an unauthenticated clock
 
@@ -657,15 +659,15 @@ The actual x86-user claim is a conditional, one-sided simulation tested against 
 
 See:
 
-- [CLAIM.md:3–27](/Users/bordumb/workspace/repositories/rattle/x86-model/x86-user/docs/CLAIM.md#L3)
-- [CLAIM.md:237–295](/Users/bordumb/workspace/repositories/rattle/x86-model/x86-user/docs/CLAIM.md#L237)
-- [CLAIM.md:325–331](/Users/bordumb/workspace/repositories/rattle/x86-model/x86-user/docs/CLAIM.md#L325)
+- [CLAIM.md:3–27](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/x86-model/x86-user/docs/CLAIM.md#L3)
+- [CLAIM.md:237–295](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/x86-model/x86-user/docs/CLAIM.md#L237)
+- [CLAIM.md:325–331](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/x86-model/x86-user/docs/CLAIM.md#L325)
 
 A kernel version string and x86-64-v3 feature check cannot establish assumptions concerning processor model, hypervisor behavior, kernel configuration, launch descriptors, signals, resource limits, tracing and fairness.
 
 Rattle also assumes descriptors 0, 1 and 2 are open, no tracer interferes, executable contents remain stable and needed runtime syscalls are permitted.
 
-[THREAT_MODEL_DETAILS.md:236–248](/Users/bordumb/workspace/repositories/rattle/rattle/docs/THREAT_MODEL_DETAILS.md#L236).
+[THREAT_MODEL_DETAILS.md:236–248](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/docs/THREAT_MODEL_DETAILS.md#L236).
 
 A `TracerPid` snapshot cannot guarantee continuing absence of tracing.
 
@@ -675,9 +677,9 @@ A `TracerPid` snapshot cannot guarantee continuing absence of tracing.
 
 A seccomp profile permitting only `read`, `write` and `exit_group` is insufficient evidence that a Rattle executable can run successfully.
 
-The runtime makes additional calls outside the application's declared effects. [THREAT_MODEL_DETAILS.md:242](/Users/bordumb/workspace/repositories/rattle/rattle/docs/THREAT_MODEL_DETAILS.md#L242) explicitly requires needed calls to remain available.
+The runtime makes additional calls outside the application's declared effects. [THREAT_MODEL_DETAILS.md:242](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/docs/THREAT_MODEL_DETAILS.md#L242) explicitly requires needed calls to remain available.
 
-Similarly, Rattle reserves 256 MiB of address space for generic tables by default. An aggressive `RLIMIT_AS` may prevent startup. [REFERENCE.md:446](/Users/bordumb/workspace/repositories/rattle/rattle/docs/REFERENCE.md#L446).
+Similarly, Rattle reserves 256 MiB of address space for generic tables by default. An aggressive `RLIMIT_AS` may prevent startup. [REFERENCE.md:446](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/docs/REFERENCE.md#L446).
 
 The ELF pin also needs an immutable execution path. Hashing a file by pathname and subsequently executing that pathname leaves a replacement window.
 
@@ -748,7 +750,7 @@ It also leaves the ML-DSA component outside the boundary, so Stage 3 provides li
 
 **References:** 0002 line 166.
 
-[REFERENCE.md:528](/Users/bordumb/workspace/repositories/rattle/rattle/docs/REFERENCE.md#L528) describes one generated crate of 3,000 functions consuming over half the step limit.
+[REFERENCE.md:528](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/docs/REFERENCE.md#L528) describes one generated crate of 3,000 functions consuming over half the step limit.
 
 That is an observation about one workload. It is not a safe function-count threshold.
 
@@ -760,7 +762,7 @@ Additionally:
 - A sliced crate cannot depend on an unsliced dependency.
 - The binary's own proof follows a different path from shared-library slicing.
 
-See [proofs.bzl:226–269](/Users/bordumb/workspace/repositories/rattle/rattle/bazel/proofs.bzl#L226).
+See [proofs.bzl:226–269](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/bazel/proofs.bzl#L226).
 
 Splitting crates is reasonable engineering. It provides no demonstrated upper bound on proof cost.
 
@@ -774,12 +776,12 @@ The local Rattle checkout already contains substantial functionality listed as m
 
 | Functionality | Existing implementation |
 |---|---|
-| Landlock creation | [linux.rt:1963](/Users/bordumb/workspace/repositories/rattle/rattle/library/std/src/os/linux.rt#L1963) |
-| Landlock restriction and rule addition | [linux.rt:3317–3389](/Users/bordumb/workspace/repositories/rattle/rattle/library/std/src/os/linux.rt#L3317) |
-| `prctl` operations | [linux.rt:5653–5744](/Users/bordumb/workspace/repositories/rattle/rattle/library/std/src/os/linux.rt#L5653) |
-| Socket I/O contracts | [linux.rt:2357–2367](/Users/bordumb/workspace/repositories/rattle/rattle/library/std/src/os/linux.rt#L2357) |
-| `waitid` model rows | [Rows.lean:554–555](/Users/bordumb/workspace/repositories/rattle/x86-model/x86-user/lean/X86User/Linux/External/Rows.lean#L554) |
-| Landlock and seccomp model rows | [Rows.lean:602–619](/Users/bordumb/workspace/repositories/rattle/x86-model/x86-user/lean/X86User/Linux/External/Rows.lean#L602) |
+| Landlock creation | [linux.rt:1963](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/library/std/src/os/linux.rt#L1963) |
+| Landlock restriction and rule addition | [linux.rt:3317–3389](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/library/std/src/os/linux.rt#L3317) |
+| `prctl` operations | [linux.rt:5653–5744](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/library/std/src/os/linux.rt#L5653) |
+| Socket I/O contracts | [linux.rt:2357–2367](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/library/std/src/os/linux.rt#L2357) |
+| `waitid` model rows | [Rows.lean:554–555](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/x86-model/x86-user/lean/X86User/Linux/External/Rows.lean#L554) |
+| Landlock and seccomp model rows | [Rows.lean:602–619](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/x86-model/x86-user/lean/X86User/Linux/External/Rows.lean#L602) |
 
 Rattle's standard library still cannot generally start a process. Full containment semantics and safe process management remain substantial gaps.
 
@@ -807,7 +809,7 @@ The release gate needs structured generation covering:
 
 The current Bazel scaffold also defines only an O3 binary. The automatically generated `.dev` target is an incremental proof checker that produces no verdict.
 
-See [REFERENCE.md:32–50](/Users/bordumb/workspace/repositories/rattle/rattle/docs/REFERENCE.md#L32).
+See [REFERENCE.md:32–50](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/docs/REFERENCE.md#L32).
 
 A separate executable target is needed for the proposed four-way harness.
 
@@ -815,7 +817,7 @@ A separate executable target is needed for the proposed four-way harness.
 
 **References:** 0002 §§3, 6–7.
 
-The existing [rattle-kit findings](/Users/bordumb/workspace/repositories/rattle-kit/findings/README.md#L5) demonstrate that downstream experimentation can produce useful upstream issues.
+The existing [rattle-kit findings](https://github.com/bordumb/rattle-kit/blob/cdee31e5bc5db9cc7316ce747a515b2cce95e699/findings/README.md#L5) demonstrate that downstream experimentation can produce useful upstream issues.
 
 The problem is the implied scheduling dependency.
 
@@ -825,7 +827,7 @@ The problem is the implied scheduling dependency.
 - An x86-run divergence may reflect permitted nondeterminism.
 - An upstream merge changes the TCB baseline and requires requalification.
 
-The current [MODULE.bazel:6–10](/Users/bordumb/workspace/repositories/capgate/MODULE.bazel#L6) points at a mutable sibling checkout. That checkout is currently on a feature branch, while `rattle-kit` documents a different baseline.
+The current [MODULE.bazel:6–10](../../MODULE.bazel#L6) points at a mutable sibling checkout. That checkout is currently on a feature branch, while `rattle-kit` documents a different baseline.
 
 Pin the validated Rattle, AnTT, machine-model and auditor revisions. Maintain a separate compatibility job against upstream development.
 
@@ -886,7 +888,7 @@ The [filesystem MCP server](https://raw.githubusercontent.com/modelcontextprotoc
 
 ## 5.2 P0 — The repository currently presents an unimplemented security product as operational
 
-**References:** [README.md:3–9](/Users/bordumb/workspace/repositories/capgate/README.md#L3), 0001 §7, 0002 §1.
+**References:** [README.md:3–9](../../README.md#L3), 0001 §7, 0002 §1.
 
 I reproduced the following locally.
 
@@ -902,9 +904,9 @@ I reproduced the following locally.
 
 The successful receipt-verification exit code is particularly serious. An integration relying on shell exit status would treat an absent receipt as successfully verified.
 
-The responsible code is [main.rs:1–3](/Users/bordumb/workspace/repositories/capgate/crates/capgate-cli/src/main.rs#L1).
+The responsible code is [main.rs:1–3](../../crates/capgate-cli/src/main.rs#L1).
 
-The Bazel scaffold also contains a predictable incompatibility. `proofs/.gitkeep` violates Rattle's [proof-directory restriction](/Users/bordumb/workspace/repositories/rattle/rattle/bazel/rules.bzl#L383), because [Bazel globs include hidden files](https://bazel.build/reference/be/functions#glob).
+The Bazel scaffold also contains a predictable incompatibility. `proofs/.gitkeep` violates Rattle's [proof-directory restriction](https://github.com/bordumb/rattle/blob/99d97f1bf81859f6591fd2cb9ed979887f2a332e/rattle/bazel/rules.bzl#L383), because [Bazel globs include hidden files](https://bazel.build/reference/be/functions#glob).
 
 Finally, 0002 §1 promises a verified core on day one, while 0001 §7 and 0002 §5 put it in v0.2.
 

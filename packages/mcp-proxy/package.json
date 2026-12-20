@@ -5,6 +5,7 @@
   "type": "module",
   "description": "Drop-in Node wrapper launching `capgate mcp-proxy` over stdio.",
   "private": true,
+  "files": ["src/cli.mjs"],
   "bin": {
     "capgate-mcp": "./src/cli.mjs"
   },

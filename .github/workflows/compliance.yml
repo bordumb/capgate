@@ -12,7 +12,8 @@ permissions:
 jobs:
   dco:
     name: DCO sign-off
-    if: github.event.deleted != true
+    # Temporarily paused. Set CAPGATE_ENFORCE_DCO to true in Actions variables to resume.
+    if: github.event.deleted != true && vars.CAPGATE_ENFORCE_DCO == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

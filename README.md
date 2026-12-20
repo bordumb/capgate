@@ -1,18 +1,46 @@
-# capgate
+# Capgate
 
-**v0.1 implementation (Rust reference evaluator, RFC 10073 hybrid + ML-DSA-87 + Ed25519Compat, SQLite WAL state, CLI, and offline verifier).** The formally verified Linux x86-64 Rattle evaluator (`core/evaluator`, Stage 1) and `--strict-verdict` release-manifest verification land in v0.2 per [0002](docs/specs/0002_rattle_migration.md).
+Capgate lets an agent read, list or write files under a delegated grant. A caller signs the exact operation and path. A local gateway checks the grant, records the decision, and records the outcome separately. An offline verifier can replay the decisions from the signed log.
 
-`capgate` lets an agent delegate narrower filesystem grants, authorize specific typed invocations with leaf Proof-of-Possession, serialize replay and revocation durably, and emit independently replayable genesis-to-head evidence bundles.
+**Experimental Rust implementation for macOS and Linux.** The Rattle evaluator and formal verification are planned for [Stage 1](docs/specs/0002_rattle_migration.md). The current backend uses Rust. Treat this as a development preview.
 
-| Boundary | Status in v0.1 |
-|---|---|
-| `capgate-protocol` | Canonical v1 codecs, `ResourceScope`, `CPGE` envelope, immutable parsed views, pure Rust evaluator matching all [v1 fixtures](docs/vectors/README.md) |
-| `capgate-crypto` | RFC 10073 `id-MLDSA65-Ed25519-SHA512` (default), pure FIPS 204 ML-DSA-87 (`cnsa2`), strict RFC 8032 Ed25519, retroactive cutoff replay, `strict_verdict` fails closed until Stage 1 |
-| `capgate-runtime` | Strict JSON-RPC 2.0 classifier (no duplicate keys, depth ≤ 16), SQLite WAL + `synchronous=FULL` store, `AuthorizedInvocation`, Linux `openat2` / explicit non-Linux cooperative mode |
-| `capgate-sdk`, `capgate-cli`, `@capgate/mcp` | `keygen`, `provision`, `grant`, `attenuate`, `revoke`, `sign-action`, `submit`, `submit-revoke`, `checkpoint`, `mcp-proxy` (combined cooperative demo), `verify-receipt` (requires `--trusted-history` and `--effective-intervals` with LF-only `<epoch> <128-lower-hex-policy-digest> <valid_from> <valid_until>\n` lines; `--strict-verdict` and `--check-host-claim` fail closed until v0.2) |
-| `core/evaluator` | v0.2 target — see [0002](docs/specs/0002_rattle_migration.md) and [build notes](core/evaluator/README.md) |
+## Try it locally
 
-No NSS certification, CMVP validation, hardware attestation, or distributed consensus is claimed. **Platform scope in v0.1:** `capgate-runtime`, `capgate-sdk`, and `capgate-cli` target **Unix platforms (macOS and Linux)** for `flock`-based single-owner state locking and descriptor-identity checks; Windows is not supported in v0.1. Non-Linux Unix hosts must select `--mode cooperative` explicitly (enforced mode requires Linux `openat2`). Legacy stores halted with `export_halted = 1` and no pins require `capgate checkpoint --export-jsonl <path> --export-sidecar <path>` to clear the ambiguous halt.
+From a checkout, use stable Rust, a C compiler for bundled SQLite, Node.js 22 or newer and Python 3.11 or newer. The demo installs no global packages.
+
+```sh
+cargo build --locked -p capgate-cli
+python3 scripts/demo.py
+```
+
+The [demo](scripts/demo.py) creates temporary keys, delegates read access from `src` to `src/auth`, starts a separate gateway, and sends reads through the Node MCP adapter. It revokes the child grant and repeats the first read.
+
+```text
+ALLOW  src/auth/login.rs  pub fn login() {}
+DENY   src/private.rs  ResourceDenied
+DENY   src/auth/login.rs  Revoked
+```
+
+The last line starts with `VERIFIED` and includes `pending=0`, `anchored=true` and `unanchored_suffix=0`. The demo checks the returned text, keeps the provisioned trust history separate from the log export, then removes its temporary directory. Its checkpoint lives on the same host. Protect checkpoints independently in a real deployment.
+
+## Deployment boundaries
+
+- **Cooperative mode** runs on macOS and Linux. The demo uses this mode. A caller with independent filesystem access can bypass the gateway.
+- **Enforced mode** requires Linux `openat2`, an isolated workspace, separate principals and no alternate path to the files. The operator supplies that isolation. See the [threat boundary](docs/specs/0001_initial_spec.md#1-threat-boundary).
+- **Socket transport** uses one authenticated Unix socket connection per call. Upgrade the daemon and clients together for IPC v2. Clients pin the gateway public key. Requests and replies are signed and include fresh challenges from both peers. Local filesystem permissions and OS isolation protect confidentiality. Keep the socket in a trusted directory outside the workspace, without group or other write access. Use mode `0600` by default or `0660` with a dedicated group.
+- **Evidence** separates authorization from execution. A signed outcome is a gateway assertion. Offline replay checks the signed history against independently supplied policy history and activation intervals. Only a trusted checkpoint bounds truncation. `--strict-verdict` and `--check-host-claim` fail closed until verified release evidence is available.
+
+## Components
+
+| Component | Responsibility |
+| --- | --- |
+| [Protocol](crates/capgate-protocol) | Canonical codecs, resource scopes and the pure Rust evaluator |
+| [Crypto](crates/capgate-crypto) | Hybrid ML-DSA-65 + Ed25519 by default, ML-DSA-87 and Ed25519 compatibility profiles, signed log replay and [interop fixtures](docs/vectors/README.md) |
+| [Runtime](crates/capgate-runtime) | Typed MCP calls, SQLite WAL state, revocation, dispatch and checkpoints |
+| [CLI](crates/capgate-cli) and [SDK](crates/capgate-sdk) | Provisioning, delegation, signed submissions, daemon and offline verification |
+| [Node adapter](packages/mcp-proxy) | Launches `capgate mcp-proxy` over standard input and output |
+
+`capgate serve` holds the receipt key, state and workspace. Give the caller-side `mcp-proxy` only `--socket`, `--gateway-pub`, `--chain` and `--leaf-key`. For direct submissions use `submit --socket` with the leaf key or `submit-revoke --socket` with the issuer key. Keep all keys, state and audit files outside the workspace.
 
 ## Upgrade stores created before epoch windows
 
@@ -27,14 +55,19 @@ Use the same LF-terminated file as `verify-receipt`, with one line per epoch in 
 
 Migration checks every digest, requires contiguous intervals and replays the signed log before committing. It preserves the existing log and counters and refuses to overwrite a populated or partial schedule. If you cannot establish the original schedule, keep the store offline until the deployment history is reconciled.
 
+Legacy stores halted with `export_halted = 1` and no pins require `capgate checkpoint --export-jsonl <path> --export-sidecar <path>` with the deployment and gateway arguments to reconcile the export.
+
 ## Specifications
 
 - [Spec 0001 — Protocol, authorization semantics, evidence and acceptance tests](docs/specs/0001_initial_spec.md)
 - [Spec 0002 — Rattle migration, proof obligations and release gates](docs/specs/0002_rattle_migration.md)
+- [Spec 0003 — Proposed CLI and SDK boundaries](docs/specs/0003_cli_sdk_boundaries.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)
 
 ## Verify
+
+The interoperability check requires OpenSSL 3.5 or newer with ML-DSA support. Set `OPENSSL_BIN` to select a particular installation.
 
 ```sh
 cargo fmt --all -- --check
@@ -42,12 +75,17 @@ cargo clippy --workspace --locked --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo test --release -p capgate-protocol --locked
 node scripts/check-vectors.mjs
+node scripts/verify-openssl-interop.mjs --require-openssl35
 node --check packages/mcp-proxy/src/cli.mjs
-python3 scripts/check-toolchain.py
+python3 scripts/test-compliance.py
+python3 scripts/check-licenses.py
 ```
+
+For Rattle development only, `python3 scripts/check-toolchain.py` checks the sibling repositories against [the pinned revisions](toolchain.lock.json). The demo and Rust tests run without those repositories.
 
 ## Contributing
 
+See [SECURITY.md](SECURITY.md) for private reporting guidance.
 Read [CONTRIBUTING.md](CONTRIBUTING.md) for DCO sign-off and license checks.
 The [release checklist](compliance/README.md) covers attribution and provenance.
 

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "CLI and MCP proxy binary (`capgate`) for post-quantum, formally verified agent authorization"
+description = "CLI, local gateway and MCP adapter for delegated filesystem authorization and signed receipts"
 
 [[bin]]
 name = "capgate"

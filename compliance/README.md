@@ -2,11 +2,7 @@
 
 ## Automated checks
 
-The DCO job is temporarily paused. Set the repository Actions variable
-`CAPGATE_ENFORCE_DCO` to `true` to resume it after reviewing outstanding sign-offs.
-Use the [local sign-off check](../CONTRIBUTING.md#sign-your-commits)
-before submitting changes. The [contribution workflow](../.github/workflows/compliance.yml)
-continues to verify the [inventory](cargo-licenses.csv) against the root
+The [contribution workflow](../.github/workflows/compliance.yml) verifies the [inventory](cargo-licenses.csv) against the root
 `Cargo.lock`. Every registry entry includes the published license expression,
 the selected license terms and the archive SHA-256. This includes development
 and target-specific dependencies. An inventory entry does not establish that
@@ -24,11 +20,10 @@ or contractual ownership. A passing check is only one input to release review.
 
 ## Maintainer checklist
 
-Use repository rules to require **DCO sign-off** and **Dependency licenses**
-on protected branches. Require independent review of changes to workflows,
-license policy, the historical DCO boundary and inventories. Keep signed
-contribution records when merging. Repository administrators configure these
-settings separately from the workflow.
+Require **Dependency licenses** on protected branches and independent review
+of workflow, license policy and inventory changes. Preserve the original
+contribution records when merging. Repository administrators configure
+branch rules separately from the workflow.
 
 Before publishing a release, retain the following evidence with the release.
 
@@ -54,9 +49,8 @@ Maintain a restricted ownership register outside this repository. For each
 asset, record its creator, source, dates, rights holder, applicable agreement,
 excluded materials, permissions and evidence location. Include historical work,
 designs, domains, package namespaces and release accounts. Review employment,
-contractor and customer agreements with counsel. DCO trailers alone cannot
-establish the chain of title. Keep access reviews, transfer documents and
-account recovery procedures private.
+contractor and customer agreements with counsel.
+Keep access reviews, transfer documents and account recovery procedures private.
 
 Use the Capgate name for accurate attribution and descriptions of compatibility.
 Give independent forks and modified distributions distinct branding and identify

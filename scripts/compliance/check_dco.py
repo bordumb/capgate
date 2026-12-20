@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check author sign-offs on commits introduced by a push or pull request."""
+"""Optional historical check for matching commit author trailers."""
 
 import argparse
 import subprocess
@@ -45,9 +45,7 @@ def check(base, head):
                 f"{sha}: missing Signed-off-by trailer matching the author",
                 file=sys.stderr,
             )
-        sys.exit(
-            "See CONTRIBUTING.md for DCO certification and correction instructions."
-        )
+        sys.exit("One or more commits lack matching author trailers.")
     print(f"DCO checked {len(fields) // 3} non-merge commits.")
 
 

@@ -42,7 +42,55 @@ jobs:
       - run: cargo test --release -p capgate-protocol --locked
       - run: node scripts/verification/check_vectors.mjs
       - run: node --check packages/mcp-proxy/src/cli.mjs
+      - run: python3 scripts/cli/test_client_model.py
       - run: cargo build --locked -p capgate-cli && python3 scripts/cli/demo.py
+
+  packaged-cli:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-docs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo fetch --locked
+      - run: python3 scripts/release/package_preview.py
+      - name: Run the release suite on Linux ARM64
+        if: matrix.os == 'ubuntu-24.04-arm'
+        env:
+          CAPGATE_TEST_NODE_PROXY: "1"
+        run: cargo test --workspace --release --locked
+      - name: Check session policy and scoped access with the packaged CLI
+        run: |
+          (cd target/preview/* && shasum -a 256 -c SHA256SUMS)
+          mkdir -p target/unpacked
+          tar -xzf target/preview/*/capgate-*.tar.gz -C target/unpacked
+          python3 - <<'PYTHON'
+          import json, pathlib, subprocess
+          info = json.loads(next(pathlib.Path("target/unpacked").glob("*/build.json")).read_text())
+          if info["modified"] or info["revision"] != subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip():
+              raise SystemExit("Preview must come from the checked-out revision with a clean tree")
+          PYTHON
+          CAPGATE_BIN=$(realpath target/unpacked/capgate-*/capgate) python3 scripts/cli/test_client_session.py
+      - name: Exercise Linux gateway with distinct caller and gateway accounts
+        if: runner.os == 'Linux'
+        run: |
+          binary=$(realpath target/unpacked/capgate-*/capgate)
+          timeout 120 docker run --rm --network none \
+            -v "$binary:/capgate:ro" -e CAPGATE_BIN=/capgate \
+            -v "$PWD/scripts/verification/test_linux_isolation.sh:/test.sh:ro" ubuntu:24.04 sh /test.sh
 
   openssl-interop:
     runs-on: ubuntu-latest

@@ -1,6 +1,12 @@
 //! Gateway runtime orchestrating strict ingress, durable WAL authorization/dispatch/outcome
 //! transactions, crash recovery, bound filesystem execution, and checkpoint export (Spec 0001 §4.D).
 
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+#[cfg(test)]
+mod recovery_tests;
+
 pub mod classifier;
 pub mod executor;
 mod files;
@@ -1676,8 +1682,12 @@ impl Gateway {
         ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
 
         let checkpoint = append_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
+        #[cfg(test)]
+        recovery_tests::boundary("checkpoint");
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
+        #[cfg(test)]
+        recovery_tests::boundary("checkpointed");
         self.checkpoint_required_for_admission = false;
         Ok(checkpoint)
     }
@@ -1912,6 +1922,8 @@ impl Gateway {
             self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
             return Err(e);
         }
+        #[cfg(test)]
+        recovery_tests::boundary("jsonl");
         let sidecar = match self.store.load_sidecar_bytes() {
             Ok(b) => b,
             Err(e) => {
@@ -1935,6 +1947,8 @@ impl Gateway {
             .and_then(|()| tmp_file.sync_all())
             .and_then(|()| {
                 drop(tmp_file);
+                #[cfg(test)]
+                recovery_tests::boundary("sidecar");
                 std::fs::rename(&tmp_path, &canon_sidecar)
             })
             .and_then(|()| sync_dir_fsync(sidecar_parent))
@@ -2010,8 +2024,12 @@ fn commit_log_event(
     if checkpointed {
         append_checkpoint_in_tx(&tx, gateway_key, epoch, now)?;
     }
+    #[cfg(test)]
+    recovery_tests::boundary("before");
     tx.commit()
         .map_err(|e| RuntimeError::State(e.to_string()))?;
+    #[cfg(test)]
+    recovery_tests::boundary("after");
     Ok(checkpointed)
 }
 

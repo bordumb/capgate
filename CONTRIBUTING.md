@@ -1,55 +1,9 @@
 # Contributing to Capgate
 
 Capgate accepts intentional contributions under the [Apache License 2.0](LICENSE).
-Contributors retain their copyrights. The project uses the [Developer Certificate
-of Origin 1.1](https://developercertificate.org/) (DCO) to record each author's
-right to contribute. Sign-off does not assign copyright or authenticate identity.
-
-## Sign your commits
-
-Read the DCO before signing. Confirm you have permission to submit the work,
-including any required employer approval. Your name, email address and
-certification become part of the public Git record. Choose a publishable address
-for both author and sign-off before committing.
-
-Use a [Conventional Commit](https://www.conventionalcommits.org/) subject and
-Git's sign-off option for each non-merge commit, including documentation changes.
-
-```sh
-git commit --signoff -m "docs: clarify the release checklist"
-```
-
-Git adds a trailer like this at the end of the commit message.
-
-```text
-Signed-off-by: Example Author <author@example.org>
-```
-
-The name and email must exactly match the commit author. A cryptographic
-signature alone does not supply this trailer. Never sign on someone else's
-behalf. Preserve existing attribution and ask the original author to correct
-their own unsigned commits.
-
-Check the incoming range from a full clone, substituting your actual target
-branch for `origin/main`.
-
-```sh
-python3 scripts/compliance/check_dco.py --base origin/main --head HEAD
-```
-
-For your own latest commit, after confirming you can make the certification,
-use `git commit --amend --no-edit --signoff`. For earlier commits, use an
-interactive rebase on your topic branch, mark your affected commits for
-editing and amend each one. Recheck the range before updating the PR.
-Coordinate with collaborators before rewriting any published branch.
-
-The automated DCO job is temporarily paused. Keep signing your own commits
-and use the local check above. When enabled, the job checks incoming
-non-merge commits on pull requests and merge groups. Branch pushes check
-the reachable history since adoption. Commits reachable
-from `cb8ae7b7d15c15dce9f6f1bc83f5bf3c305a6e4a` predate this policy.
-Retain the original signed commits when merging. A new squash commit needs
-its own author sign-off.
+Contributors retain their copyrights. Confirm that you have permission
+to submit the work. Use a [Conventional Commit](https://www.conventionalcommits.org/)
+subject and preserve existing attribution.
 
 ## Document provenance
 

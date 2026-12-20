@@ -249,7 +249,19 @@ Import `mod Guarantee` in `proofs/Lib.antt`. Independently spell the full expect
 
 The caller-side adapter accepts local MCP stdio with a pinned schema. Bound each newline-delimited message to 524288 bytes and JSON nesting to 16. Parse strict UTF-8 JSON-RPC 2.0, rejecting duplicate names at any depth, batches, invalid scalars, extra fields and unexpected parameters. Accept only nonempty string IDs up to 128 bytes or nonnegative exactly representable integers up to 2^53−1. Never use JSON-RPC IDs as authorization IDs. Metadata is local and cannot select the deployment, root, schema or profile.
 
-Serve only negotiated initialization, initialized notification, ping and a static tools/list locally. Only tools/call can produce a submission, with exactly name and arguments. Deny all other methods, including resources/read, prompts, tasks, roots changes, sampling, arbitrary extensions and downstream-initiated requests. Unsupported notifications have no effects and produce no reply. Never pass through arbitrary traffic. Serialize one outstanding call per adapter. An unrecognized schema or tool fails before evaluation.
+Serve only negotiated initialization, initialized notification, ping and a static tools/list locally. Accept initialization offers for 2025-03-26, 2025-06-18 and 2025-11-25. Reply with the implemented 2025-03-26 subset. Require clientInfo name and version strings and allow optional title, description and websiteUrl strings. Only tools/call can produce a submission, with exactly name and arguments after removing transport metadata. Discard transport metadata before signing. It has no authority, including any approval, sandbox or timing claims.
+
+On `tools/list` and `tools/call`, allow optional `params._meta` with `progressToken` bounded as a request ID. Only `tools/call` may also include these optional fields.
+
+| Metadata | Accepted values |
+|---|---|
+| `threadId`, `sessionId`, `windowId`, `itemId`, `callId`, `claudecode/toolUseId` | Nonempty strings up to 128 UTF-8 bytes |
+| `x-codex-turn-metadata` | Object restricted to the optional fields in the following three rows |
+| ↳ `session_id`, `thread_id`, `turn_id`, `model`, `reasoning_effort`, `thread_source`, `turn_trigger`, `sandbox`, `sandbox_mode`, `codex_version` | Nonempty strings up to 128 UTF-8 bytes |
+| ↳ `auto_review_enabled`, `node_repl_auto_review_required`, `node_repl_disabled`, `user_input_requested_during_turn` | Booleans |
+| ↳ `turn_started_at_unix_ms` | Integer from zero through 2^53−1 |
+
+Reject other fields. Deny all other methods, including resources/read, prompts, tasks, roots changes, sampling, arbitrary extensions and downstream-initiated requests. Unsupported notifications have no effects and produce no reply. Never pass through arbitrary traffic. Serialize one outstanding call per adapter. An unrecognized schema or tool fails before evaluation.
 
 | Exact tool | Exact arguments | Call operation | Requested mask |
 |---|---|---:|---:|
@@ -308,11 +320,11 @@ Given the trusted deployment, authorized historical policy/bundle digests, compr
 3. Run §C on this reconstructed input, compare the entire response envelope and apply only the specified transition. Recheck dispatch eligibility at its own event time. Check outcome links, times and status constraints. A NotExecuted cancellation closes the pending authorization without a Dispatch. Its attempt ID first appears in Exec. Report pending or uncertain work separately. Missing evidence, untrusted history, inconsistent host fields or invalid links are errors. Return a nonzero exit on verification failure. Never turn a valid denial into a successful tool outcome.
 4. Report authorization validity, claimed outcome, verified output if supplied, anchored coverage and host assertions separately. Strict checkpoint verification requires an externally pinned final checkpoint. `--strict-verdict` rejects reference backends, incomplete build evidence or an untrusted release manifest and requires the Stage 1 gates in 0002 for the exact ELF. `--check-host-claim` checks observable recorded compatibility markers from separately authenticated deployment evidence, reports unknown assumptions and fails on missing required evidence. It cannot prove the runtime matched the machine model.
 
-#### Planned CLI acceptance scenario
+#### CLI acceptance scenario
 
-These are command responsibilities for implementation. The current CLI exits 2.
+Exercise the following scenario with the split gateway and a separate offline verifier.
 
-- `keygen` and provisioning create a trusted deployment, a restricted Linux workspace, root and distinct receipt key. Keep keys and state outside that root. Use the default hybrid profile throughout. Pre-provision its trusted policy, bundle, epoch history and independent checkpoint location for the verifier. Run `gateway` with root public trust, receipt signer and private state. Do not supply any caller secret.
+- `keygen` and provisioning create a trusted deployment, a restricted Linux workspace, root and distinct receipt key. Keep keys and state outside that root. Use the default hybrid profile throughout. Pre-provision its trusted policy, bundle, epoch history and independent checkpoint location for the verifier. Run `capgate serve` with root public trust, receipt signer and private state. Do not supply any caller secret.
 - With `grant` the root issues a delegable 10-minute PrefixSubtree read grant for `src`. With `attenuate` its holder signs a non-delegable two-minute child grant for `src/auth`, bounded by the parent's expiration. Each recipient generates its own key and supplies only the public part to its issuer.
 - Use the leaf-side `mcp-proxy` adapter to submit signed reads for `src/auth/login.rs` (ALLOW), `src/payments/k.rs` and `.env` (RESOURCE_DENIED). Denials reuse the next unused sequence with fresh IDs. Verify the allowed dispatch and outcome. Have the issuer use `revoke` on the child, confirm a fresh signed request is REVOKED and a sibling still works. Close with a checkpoint and run `verify-receipt` separately against the audit log, sidecar, independent trust history and external checkpoint.
 

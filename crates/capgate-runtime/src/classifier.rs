@@ -513,12 +513,7 @@ pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<Rp
                             Some(id.clone()),
                             JsonError::InvalidParams("tools/list params must be object".into()),
                         ))?;
-                        if !po.is_empty() {
-                            return Err((
-                                Some(id.clone()),
-                                JsonError::InvalidParams("tools/list params must be empty".into()),
-                            ));
-                        }
+                        validate_tool_metadata(po, false).map_err(|e| (Some(id.clone()), e))?;
                     }
                     Ok(McpMessage::ToolsList { id })
                 }
@@ -527,14 +522,7 @@ pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<Rp
                         Some(id.clone()),
                         JsonError::InvalidParams("tools/call requires params object".into()),
                     ))?;
-                    if params.len() != 2 {
-                        return Err((
-                            Some(id.clone()),
-                            JsonError::InvalidParams(
-                                "tools/call params must contain exactly name and arguments".into(),
-                            ),
-                        ));
-                    }
+                    validate_tool_metadata(params, true).map_err(|e| (Some(id.clone()), e))?;
                     let tool_name = find_field(params, "name")
                         .and_then(JsonValue::as_str)
                         .ok_or((
@@ -570,6 +558,66 @@ fn contains_rejected_number(v: &JsonValue) -> bool {
     }
 }
 
+fn bounded_metadata_string(value: &JsonValue) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| !s.is_empty() && s.len() <= MAX_JSON_ID_BYTES)
+}
+
+// Model-initiated Codex calls carry a diagnostic object absent from direct RPCs.
+// Only accept the observed scalar fields. No client claims influence policy.
+fn valid_turn_metadata(value: &JsonValue) -> bool {
+    value.as_object().is_some_and(|fields| {
+        fields.iter().all(|(name, value)| match name.as_str() {
+            "session_id" | "thread_id" | "turn_id" | "model" | "reasoning_effort"
+            | "thread_source" | "turn_trigger" | "sandbox" | "sandbox_mode" | "codex_version" => {
+                bounded_metadata_string(value)
+            }
+            "auto_review_enabled"
+            | "node_repl_auto_review_required"
+            | "node_repl_disabled"
+            | "user_input_requested_during_turn" => {
+                matches!(value, JsonValue::Bool(_))
+            }
+            "turn_started_at_unix_ms" => matches!(value, JsonValue::UInt(_)),
+            _ => false,
+        })
+    })
+}
+
+// Transport metadata is consumed here. It never reaches ToolCallRecord or selects a key.
+fn validate_tool_metadata(params: &[(String, JsonValue)], call: bool) -> Result<(), JsonError> {
+    for (key, value) in params {
+        if call && matches!(key.as_str(), "name" | "arguments") {
+            continue;
+        }
+        let Some(fields) = value.as_object().filter(|_| key == "_meta") else {
+            return Err(JsonError::InvalidParams("unexpected tool parameter".into()));
+        };
+        for (name, value) in fields {
+            let valid = match name.as_str() {
+                "progressToken" => parse_rpc_id(value).is_ok(),
+                "threadId"
+                | "sessionId"
+                | "windowId"
+                | "itemId"
+                | "callId"
+                | "claudecode/toolUseId"
+                    if call =>
+                {
+                    bounded_metadata_string(value)
+                }
+                "x-codex-turn-metadata" if call => valid_turn_metadata(value),
+                _ => false,
+            };
+            if !valid {
+                return Err(JsonError::InvalidParams("unsupported tool metadata".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_initialize_params(p: &[(String, JsonValue)]) -> Result<(), JsonError> {
     if p.len() != 3 {
         return Err(JsonError::InvalidRequest(
@@ -581,10 +629,9 @@ fn validate_initialize_params(p: &[(String, JsonValue)]) -> Result<(), JsonError
         .ok_or(JsonError::InvalidRequest(
             "initialize protocolVersion must be string",
         ))?;
-    if proto != "2025-03-26" {
-        return Err(JsonError::InvalidRequest(
-            "unsupported MCP protocolVersion (expected 2025-03-26)",
-        ));
+    // Newer clients can negotiate down to the implemented 2025-03-26 subset.
+    if !matches!(proto, "2025-03-26" | "2025-06-18" | "2025-11-25") {
+        return Err(JsonError::InvalidRequest("unsupported MCP protocolVersion"));
     }
     let caps = find_field(p, "capabilities")
         .and_then(JsonValue::as_object)
@@ -601,9 +648,14 @@ fn validate_initialize_params(p: &[(String, JsonValue)]) -> Result<(), JsonError
         .ok_or(JsonError::InvalidRequest(
             "initialize clientInfo must be object",
         ))?;
-    if info.len() != 2 {
+    if info.iter().any(|(name, value)| {
+        !matches!(
+            name.as_str(),
+            "name" | "version" | "title" | "description" | "websiteUrl"
+        ) || value.as_str().is_none()
+    }) {
         return Err(JsonError::InvalidRequest(
-            "clientInfo must contain exactly name and version",
+            "unexpected clientInfo field or type",
         ));
     }
     if find_field(info, "name")

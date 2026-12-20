@@ -18,6 +18,22 @@ fn capgate() -> Command {
 
 #[test]
 fn cli_fails_closed_on_missing_or_invalid_inputs() {
+    for (flag, expected) in [
+        ("--help", "mcp-proxy"),
+        ("--version", env!("CARGO_PKG_VERSION")),
+    ] {
+        let out = capgate().arg(flag).output().unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8(out.stdout).unwrap().contains(expected));
+        assert!(
+            !capgate()
+                .args([flag, "--extra"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
     assert_eq!(capgate().status().unwrap().code(), Some(2));
     assert_eq!(
         capgate()

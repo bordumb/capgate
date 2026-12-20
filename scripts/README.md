@@ -13,6 +13,20 @@ cargo build --locked -p capgate-cli
 python3 scripts/cli/demo.py
 ```
 
+For an interactive session, follow the [Codex](../integrations/codex/README.md)
+or [Claude Code](../integrations/claude-code/README.md) instructions.
+The acceptance command uses both installed clients without model calls.
+
+```sh
+python3 scripts/cli/try_client.py codex
+python3 scripts/cli/try_client.py claude
+python3 scripts/cli/client_acceptance.py codex claude
+python3 scripts/cli/test_client_model.py
+python3 scripts/cli/test_client_session.py
+```
+
+Keep the session and grant helpers beside the commands that import them.
+
 ## Compliance
 
 ```sh
@@ -34,3 +48,20 @@ node scripts/verification/verify_openssl_interop.mjs --require-openssl35
 
 For Rattle development, run `python3 scripts/verification/check_toolchain.py`
 with the pinned sibling checkouts described in the [evaluator guide](../core/evaluator/README.md).
+
+Run [test_linux_isolation.sh](verification/test_linux_isolation.sh) only as
+root inside a disposable Linux environment. The [CI workflow](../.github/workflows/ci.yml)
+shows how to mount the packaged binary and run it in an isolated container.
+
+## Release previews
+
+Build and check a local preview under `target/preview/`. The native build
+includes a smoke test. Cross-built artifacts need a separate target run.
+
+```sh
+cargo fetch --locked
+python3 scripts/release/package_preview.py
+```
+
+See [release readiness](../docs/specs/0004_release_readiness.md) for the
+remaining evidence required before distribution.

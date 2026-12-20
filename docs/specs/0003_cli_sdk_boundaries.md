@@ -1,6 +1,6 @@
 # Spec 0003 — CLI and SDK boundaries
 
-Draft v0.1. This refactor preserves the [v1 contract](0001_initial_spec.md),
+Implemented for v0.1. This refactor preserves the [v1 contract](0001_initial_spec.md),
 [Rattle release gates](0002_rattle_migration.md) and [fixture bytes](../vectors/README.md).
 
 ## 1. Goal

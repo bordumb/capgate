@@ -23,6 +23,35 @@ DENY   src/auth/login.rs  Revoked
 
 The last line starts with `VERIFIED` and includes `pending=0`, `anchored=true` and `unanchored_suffix=0`. The demo checks the returned text, keeps the provisioned trust history separate from the log export, then removes its temporary directory. Its checkpoint lives on the same host. Protect checkpoints independently in a real deployment.
 
+## Try a real client
+
+After building, choose [Codex](integrations/codex/README.md) or
+[Claude Code](integrations/claude-code/README.md). The launcher prints a
+session-only command for a second terminal. Use your normal account there.
+Keep native tools enabled. The launcher checks that `cat control.txt` succeeds
+and native reads of the protected files return permission errors. Paste its
+prompt into the client to compare native reads with the gateway decisions.
+Return to the first terminal to revoke the grant while the client stays open.
+
+```sh
+python3 scripts/cli/try_client.py codex
+# Or
+python3 scripts/cli/try_client.py claude
+```
+
+The [example policy](integrations/demo-policy.toml) delegates from company
+to engineering to the auth team. Add `--subject reviewer` for read-only access
+to one file instead of the developer's subtree. The [operator guide](docs/operations.md#client-grant-hierarchies)
+explains how to supply another policy. The checks apply to the launched
+client's native tools. The same-account demo still uses cooperative gateway
+mode. Run the full printed command, and use synthetic files only.
+
+For a deterministic check with the installed clients and no model calls,
+run `python3 scripts/cli/client_acceptance.py codex claude`. You can also pass one
+client name. Each run exercises all three tools and verifies 14 records.
+The checks use synthetic files, a temporary gateway and local test inputs.
+See [operations](docs/operations.md) for recovery and Linux isolation.
+
 ## Deployment boundaries
 
 - **Cooperative mode** runs on macOS and Linux. The demo uses this mode. A caller with independent filesystem access can bypass the gateway.
@@ -62,9 +91,12 @@ Legacy stores halted with `export_halted = 1` and no pins require `capgate check
 
 ## Specifications
 
+- [Spec 0000 — Design philosophy](docs/specs/0000_design_philosophy.md)
 - [Spec 0001 — Protocol, authorization semantics, evidence and acceptance tests](docs/specs/0001_initial_spec.md)
 - [Spec 0002 — Rattle migration, proof obligations and release gates](docs/specs/0002_rattle_migration.md)
-- [Spec 0003 — Proposed CLI and SDK boundaries](docs/specs/0003_cli_sdk_boundaries.md)
+- [Spec 0003 — CLI and SDK boundaries](docs/specs/0003_cli_sdk_boundaries.md)
+- [Spec 0004 — Release readiness and test evidence](docs/specs/0004_release_readiness.md)
+- [Spec 0005 — Transparent filesystem access for isolated agent sessions (draft)](docs/specs/0005_transparent_filesystem.md)
 - [Spec 0006 — Dynamic access requests (draft)](docs/specs/0006_dynamic_access_requests.md)
 - [Spec 0007 — Reviewable workspace changes (draft)](docs/specs/0007_reviewable_workspace_changes.md)
 - [Spec 0008 — Policy discovery and simulation (draft)](docs/specs/0008_policy_discovery_and_simulation.md)
@@ -96,7 +128,7 @@ For Rattle development only, `python3 scripts/verification/check_toolchain.py` c
 ## Contributing
 
 See [SECURITY.md](SECURITY.md) for private reporting guidance.
-Read [CONTRIBUTING.md](CONTRIBUTING.md) for DCO sign-off and license checks.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and license checks.
 The [release checklist](compliance/README.md) covers attribution and provenance.
 
 [Apache-2.0](LICENSE)

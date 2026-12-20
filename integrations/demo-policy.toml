@@ -1,0 +1,30 @@
+# The operator selects one leaf. Every level is a separate signed grant.
+# A child may keep or narrow its parent's scope and operations.
+[grants.company]
+scope = "src"
+match = "prefix"
+operations = ["read_file", "list_directory", "write_file"]
+
+[grants.engineering]
+parent = "company"
+scope = "src"
+match = "prefix"
+operations = ["read_file", "list_directory", "write_file"]
+
+[grants.auth_team]
+parent = "engineering"
+scope = "src/auth"
+match = "prefix"
+operations = ["read_file", "list_directory", "write_file"]
+
+[grants.developer]
+parent = "auth_team"
+scope = "src/auth"
+match = "prefix"
+operations = ["read_file", "list_directory", "write_file"]
+
+[grants.reviewer]
+parent = "auth_team"
+scope = "src/auth/login.rs"
+match = "exact"
+operations = ["read_file"]

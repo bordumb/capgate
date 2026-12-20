@@ -1,0 +1,135 @@
+# Spec 0007 — Reviewable workspace changes
+
+**Draft.** This proposes a writable session view and a separate publication
+operation. The existing `write_file` tool changes its target directly.
+
+## 1. Let me see the result before I accept it
+
+> Fix the login bug and run the tests. Leave my checkout alone until
+> I have seen the changes. I should be able to walk away from the result.
+
+Alice gives a coding agent a writable session over revision `p42`. The
+agent uses its ordinary editor and test runner. It sees its own changes
+immediately. Alice's project and an independent review session still see
+`p42`. The agent can exit before Alice opens the review.
+
+```console
+$ capgate run --workspace payments --changes review -- codex
+[capgate] session=s17 base=p42 changes=private
+$ capgate session diff s17
+Review r31 · base p42 · frozen
+M  src/auth/login.rs
+A  src/auth/login_test.rs
+D  src/auth/obsolete.rs
+3 paths · 1 deletion · no changes published
+$ capgate session apply s17 --review r31
+Applied r31 · payments p42 → p43
+```
+
+The diff command also presents the complete content changes before asking
+for a decision. A successful apply publishes a **new managed workspace
+revision**. Alice's independent local checkout stays untouched. A new
+session can start on `p43`. Existing sessions remain pinned to their bases.
+
+Alternatively, `capgate session discard s17 --review r31` retires the private
+changes. Alice can still inspect the decision history. If she wants a
+different patch, the agent starts another editing generation and she
+reviews a new ID.
+
+## 2. Work backwards from a review someone can trust
+
+| What would surprise Alice? | Required behavior |
+|---|---|
+| The reviewed text changed between diff and apply. | Freeze an immutable candidate and bind approval to its exact bytes. Stop outstanding writers before freezing. |
+| Someone else already fixed the bug. | Refuse a stale base, show both revision IDs and offer a new review against the new base. Never auto-merge an approved change. |
+| The editor saved through a temporary file and lost work. | Support the ordinary save sequence inside the private view, including temporary creation, flush, close and same-directory replacement. Test a real editor. |
+| The diff omitted an ignored file, executable change or deletion. | Account for every changed path and supported attribute. Any unrepresentable change blocks the entire publication. |
+| Running tests sent email or deployed code. | Isolate test execution and disable external effects by default. A file discard cannot undo an external action. |
+| Apply timed out. | Show a durable operation ID and reconcile the workspace revision before offering any retry. |
+
+## 3. Bound the first release
+
+Start with one Linux session, one immutable base and one managed destination.
+Provide a writable view only inside the explicitly granted subtree. Scratch
+space for dependencies, caches and test output lives outside the candidate.
+Show where scratch lives and when it will disappear. Give the reviewing
+operator a separate authenticated channel. The agent cannot approve, publish
+or choose another destination.
+
+Support regular files and directories under the canonical path rules in
+[0001](0001_initial_spec.md#b2-resource-algebra). Refuse links, special files,
+cross-boundary renames and unmodeled metadata changes. Preserve base modes
+for existing files and use fixed, non-executable modes for new files.
+Represent renames as removal plus creation for review. Authorize both ends.
+Bound file size, file count, total private bytes and review size up front.
+On a limit error preserve the last consistent private state and explain how
+to recover or discard it.
+
+A writable session needs its own operation contract. Creating a file,
+removing a directory entry and replacing an existing object carry distinct
+authority. The v1 write bit alone cannot confer delete, rename or publication
+rights. Define and test versioned permissions for each supported change
+before enabling that operation. A read-only grant remains read-only.
+
+## 4. What the reviewer approves
+
+1. **Edit.** Maintain a private layer over the base. Resolve reads against
+   the newest private version or the permitted base. Track deletions
+   explicitly. Recheck authorization on mutations, including through handles
+   opened before revocation. Other sessions cannot read the private layer.
+2. **Freeze.** Stop new mutations, drain or reconcile pending work, flush
+   buffers and invalidate writable handles. Refuse a snapshot with uncertain
+   writes. Persist a canonical manifest sorted by path, containing the base
+   revision, session generation, operation, old and new object identities,
+   lengths and modes. Represent absent objects distinctly from empty files.
+3. **Review.** Render the diff from that immutable manifest. Escape control
+   characters and make truncation visible. Provide full bytes for authorized
+   inspection. Block unsupported binary changes in the first release.
+   Tie test results to the exact candidate they ran against and label
+   unverified agent reports. Reviewing a diff requires read authority.
+4. **Authorize.** Bind the authenticated reviewer's decision to the deployment,
+   destination, session, base, candidate digest and deadline. Recheck active
+   publication authority and the originating grant before committing.
+   Revocation before the commit blocks publication. Never publish from a
+   live overlay or infer approval from a successful test.
+5. **Publish.** Prepare all immutable objects first. Atomically compare the
+   current revision with the reviewed base and advance the managed head once.
+   Commit the publication identity and durable result with that transition.
+   Serialize competing apply and discard operations. Replay an identical
+   request by returning its result. Reject a changed request under the same ID.
+
+A filesystem that only supports copying files into an arbitrary checkout
+cannot satisfy this publication contract. Decline that destination. An
+exported patch is an optional artifact with no claim that it was applied.
+
+## 5. Recovery and evidence
+
+A crash before the head changes leaves the previous revision visible. A
+crash after the change recovers the published result, even if the terminal
+never saw it. An operator can inspect the review ID, base, candidate,
+approver and final revision independently of the agent. A discarded review
+cannot be applied. Undoing an applied revision is a new reviewed change.
+
+Keep private content under a stated retention policy. Report cleanup status
+separately from publication. Never promise that discarding a session erased
+copies already disclosed. Preserve evidence of editing, approval and
+publication as distinct events for [incident review](0010_incident_reconstruction.md).
+
+## 6. Acceptance from the developer's desk
+
+- [ ] Give the opening task to both supported clients. Compare the reviewed
+  files, test inputs and final published bytes without trusting the agent's
+  summary. Confirm another session sees no partial changes.
+- [ ] Exercise editor saves, delete and recreate, empty files, concurrent
+  writers, ignored files, an unsupported change and exhausted storage.
+  Show each resulting path exactly once in the final review.
+- [ ] Freeze with an open writer. Attempt another save, modify the base and
+  revoke the session in separate runs. No stale approval can publish.
+- [ ] Race apply against discard and against a second reviewer. Interrupt
+  every publication step and retry the exact request. Require one terminal
+  result and either the complete old or complete new revision.
+- [ ] Ask a new reviewer to identify a deletion and a failed test before
+  deciding. Record missed changes, review time, private-storage overhead
+  and the time from approval to visibility.
+- [ ] In a test build omit one changed file from the rendered diff. Require
+  an independent comparison against the candidate manifest to detect it.

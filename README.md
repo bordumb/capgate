@@ -65,6 +65,11 @@ Legacy stores halted with `export_halted = 1` and no pins require `capgate check
 - [Spec 0001 — Protocol, authorization semantics, evidence and acceptance tests](docs/specs/0001_initial_spec.md)
 - [Spec 0002 — Rattle migration, proof obligations and release gates](docs/specs/0002_rattle_migration.md)
 - [Spec 0003 — Proposed CLI and SDK boundaries](docs/specs/0003_cli_sdk_boundaries.md)
+- [Spec 0006 — Dynamic access requests (draft)](docs/specs/0006_dynamic_access_requests.md)
+- [Spec 0007 — Reviewable workspace changes (draft)](docs/specs/0007_reviewable_workspace_changes.md)
+- [Spec 0008 — Policy discovery and simulation (draft)](docs/specs/0008_policy_discovery_and_simulation.md)
+- [Spec 0009 — Credential and network mediation (draft)](docs/specs/0009_credential_and_network_mediation.md)
+- [Spec 0010 — Independent audit and incident reconstruction (draft)](docs/specs/0010_incident_reconstruction.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)
 

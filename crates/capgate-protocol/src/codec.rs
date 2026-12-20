@@ -1,0 +1,1543 @@
+//! Strict packed little-endian codecs and validated types for Spec 0001 §4.A and §4.D.3.
+
+use crate::{
+    BackendId, CallOperation, CanonicalDigest64, EnforcementMode, ExecOutcome, HashAlgId,
+    MAX_CALL_BYTES, MAX_CHAIN_BYTES, MAX_HOPS, MAX_NAME_BYTES, MAX_RECORD_BYTES, MAX_SCOPE_LEN,
+    MAX_SKEW_S, MAX_TRUST_ENTRIES, MAX_TTL_LIMIT_S, MIN_TTL_LIMIT_S, PROTOCOL_VERSION, ProfileId,
+    ProtocolError, RecordDomain, RequestKind, SCHEMA_VERSION, SCOPE_BYTES, SuiteId, TrustRole,
+};
+
+/// Checked little-endian byte reader that enforces exact lengths without overflow or panic.
+pub struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    pub const fn position(&self) -> usize {
+        self.pos
+    }
+
+    pub const fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    pub fn finish(self) -> Result<(), ProtocolError> {
+        if self.pos == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(ProtocolError::TrailingBytes)
+        }
+    }
+
+    pub fn read_exact(&mut self, len: usize) -> Result<&'a [u8], ProtocolError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or(ProtocolError::LengthOverflow)?;
+        if end > self.bytes.len() {
+            return Err(ProtocolError::Truncated);
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    pub fn read_array<const N: usize>(&mut self) -> Result<[u8; N], ProtocolError> {
+        let slice = self.read_exact(N)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(slice);
+        Ok(out)
+    }
+
+    pub fn read_u8(&mut self) -> Result<u8, ProtocolError> {
+        Ok(self.read_exact(1)?[0])
+    }
+
+    pub fn read_bool(&mut self) -> Result<bool, ProtocolError> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            b => Err(ProtocolError::InvalidBool(b)),
+        }
+    }
+
+    pub fn read_u16(&mut self) -> Result<u16, ProtocolError> {
+        Ok(u16::from_le_bytes(self.read_array::<2>()?))
+    }
+
+    pub fn read_u32(&mut self) -> Result<u32, ProtocolError> {
+        Ok(u32::from_le_bytes(self.read_array::<4>()?))
+    }
+
+    pub fn read_u64(&mut self) -> Result<u64, ProtocolError> {
+        Ok(u64::from_le_bytes(self.read_array::<8>()?))
+    }
+
+    pub fn read_blob(
+        &mut self,
+        max_len: usize,
+        field: &'static str,
+    ) -> Result<&'a [u8], ProtocolError> {
+        let len = self.read_u32()? as usize;
+        if len > max_len {
+            return Err(ProtocolError::LengthOutOfBounds { field, len });
+        }
+        self.read_exact(len)
+    }
+
+    pub fn read_zeros(&mut self, len: usize) -> Result<(), ProtocolError> {
+        if self.read_exact(len)?.iter().any(|&b| b != 0) {
+            return Err(ProtocolError::NonZeroReserved);
+        }
+        Ok(())
+    }
+
+    pub fn read_version(&mut self) -> Result<u16, ProtocolError> {
+        let v = self.read_u16()?;
+        if v != PROTOCOL_VERSION {
+            return Err(ProtocolError::UnsupportedVersion(v));
+        }
+        Ok(v)
+    }
+
+    pub fn read_schema(&mut self) -> Result<u16, ProtocolError> {
+        let s = self.read_u16()?;
+        if s != SCHEMA_VERSION {
+            return Err(ProtocolError::UnsupportedSchema(s));
+        }
+        Ok(s)
+    }
+}
+
+/// Checked little-endian byte writer.
+#[derive(Debug, Default)]
+pub struct Writer {
+    buf: Vec<u8>,
+}
+
+impl Writer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn write_zeros(&mut self, count: usize) {
+        self.buf.resize(self.buf.len() + count, 0);
+    }
+
+    pub fn write_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    pub fn write_bool(&mut self, v: bool) {
+        self.buf.push(u8::from(v));
+    }
+
+    pub fn write_u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn write_blob(&mut self, bytes: &[u8]) {
+        let len: u32 = bytes.len().try_into().expect("blob exceeds u32::MAX");
+        self.write_u32(len);
+        self.write_bytes(bytes);
+    }
+}
+
+/// Nonzero 16-byte opaque identifier (`id`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObjectId([u8; 16]);
+
+impl ObjectId {
+    pub fn from_bytes(bytes: [u8; 16]) -> Result<Self, ProtocolError> {
+        if bytes == [0u8; 16] {
+            return Err(ProtocolError::ZeroId);
+        }
+        Ok(Self(bytes))
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, ProtocolError> {
+        Self::from_bytes(r.read_array::<16>()?)
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.write_bytes(&self.0);
+    }
+}
+
+/// Canonical ASCII name: 1–128 bytes matching `[a-z0-9][a-z0-9._-]*`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CanonicalName(String);
+
+impl CanonicalName {
+    pub fn parse(raw: &str) -> Result<Self, ProtocolError> {
+        Self::from_bytes(raw.as_bytes())
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        if bytes.is_empty() || bytes.len() > MAX_NAME_BYTES {
+            return Err(ProtocolError::InvalidName);
+        }
+        let first = bytes[0];
+        if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+            return Err(ProtocolError::InvalidName);
+        }
+        if !bytes[1..].iter().all(|&b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        }) {
+            return Err(ProtocolError::InvalidName);
+        }
+        Ok(Self(
+            String::from_utf8(bytes.to_vec()).map_err(|_| ProtocolError::InvalidName)?,
+        ))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, ProtocolError> {
+        let bytes = r.read_blob(MAX_NAME_BYTES, "name")?;
+        Self::from_bytes(bytes)
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.write_blob(self.0.as_bytes());
+    }
+}
+
+/// Scope resource kind (only `FsPath = 1` is active in v1).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScopeKind {
+    FsPath = 1,
+}
+
+impl ScopeKind {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::FsPath),
+            _ => None,
+        }
+    }
+}
+
+/// Scope match mode.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MatchMode {
+    Exact = 1,
+    PrefixSubtree = 2,
+}
+
+impl MatchMode {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Exact),
+            2 => Some(Self::PrefixSubtree),
+            _ => None,
+        }
+    }
+}
+
+/// Bounded 132-byte canonical filesystem scope (`Spec 0001 §4.B.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ResourceScope {
+    kind: ScopeKind,
+    match_mode: MatchMode,
+    len: u16,
+    pattern: [u8; MAX_SCOPE_LEN],
+}
+
+impl ResourceScope {
+    /// Parse a canonical path string (no implicit normalization; rejects `./`, `/`, `..`, etc.).
+    pub fn parse_fs(match_mode: MatchMode, path: &str) -> Result<Self, ProtocolError> {
+        let bytes = path.as_bytes();
+        validate_fs_path(bytes)?;
+        let mut pattern = [0u8; MAX_SCOPE_LEN];
+        pattern[..bytes.len()].copy_from_slice(bytes);
+        Ok(Self {
+            kind: ScopeKind::FsPath,
+            match_mode,
+            len: bytes.len() as u16,
+            pattern,
+        })
+    }
+
+    /// CLI convenience: strip at most one leading `./` before parsing as canonical `FsPath`.
+    pub fn parse_fs_cli(match_mode: MatchMode, path: &str) -> Result<Self, ProtocolError> {
+        let stripped = path.strip_prefix("./").unwrap_or(path);
+        Self::parse_fs(match_mode, stripped)
+    }
+
+    pub const fn kind(&self) -> ScopeKind {
+        self.kind
+    }
+
+    pub const fn match_mode(&self) -> MatchMode {
+        self.match_mode
+    }
+
+    pub fn path_bytes(&self) -> &[u8] {
+        &self.pattern[..self.len as usize]
+    }
+
+    pub fn path_str(&self) -> &str {
+        core::str::from_utf8(self.path_bytes()).expect("ResourceScope validates ASCII")
+    }
+
+    /// Check whether `self` contains `child` per Spec 0001 §4.B.2.
+    pub fn contains(&self, child: &Self) -> bool {
+        if self.kind != child.kind {
+            return false;
+        }
+        let parent = self.path_bytes();
+        let target = child.path_bytes();
+        match self.match_mode {
+            MatchMode::Exact => child.match_mode == MatchMode::Exact && parent == target,
+            MatchMode::PrefixSubtree => {
+                if parent == target {
+                    return true;
+                }
+                target.len() > parent.len()
+                    && target.starts_with(parent)
+                    && target[parent.len()] == b'/'
+            }
+        }
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, ProtocolError> {
+        let kind_raw = r.read_u8()?;
+        let kind = ScopeKind::from_u8(kind_raw).ok_or(ProtocolError::InvalidEnum {
+            field: "scope.kind",
+            value: kind_raw,
+        })?;
+        let mode_raw = r.read_u8()?;
+        let match_mode = MatchMode::from_u8(mode_raw).ok_or(ProtocolError::InvalidEnum {
+            field: "scope.match_mode",
+            value: mode_raw,
+        })?;
+        let len = r.read_u16()?;
+        let pattern = r.read_array::<MAX_SCOPE_LEN>()?;
+        if len == 0 || (len as usize) > MAX_SCOPE_LEN {
+            return Err(ProtocolError::InvalidScope("length must be 1..=128"));
+        }
+        let len_usize = len as usize;
+        if pattern[len_usize..].iter().any(|&b| b != 0) {
+            return Err(ProtocolError::NonZeroReserved);
+        }
+        validate_fs_path(&pattern[..len_usize])?;
+        Ok(Self {
+            kind,
+            match_mode,
+            len,
+            pattern,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.write_u8(self.kind as u8);
+        w.write_u8(self.match_mode as u8);
+        w.write_u16(self.len);
+        w.write_bytes(&self.pattern);
+    }
+
+    pub fn to_fixed_bytes(&self) -> [u8; SCOPE_BYTES] {
+        let mut out = [0u8; SCOPE_BYTES];
+        out[0] = self.kind as u8;
+        out[1] = self.match_mode as u8;
+        out[2..4].copy_from_slice(&self.len.to_le_bytes());
+        out[4..].copy_from_slice(&self.pattern);
+        out
+    }
+}
+
+/// Validate root-relative slash-separated ASCII components `[A-Za-z0-9._-]+`,
+/// rejecting empty components, `.`, `..`, leading/trailing slashes, backslashes, NUL, and non-ASCII.
+pub fn validate_fs_path(bytes: &[u8]) -> Result<(), ProtocolError> {
+    if bytes.is_empty() || bytes.len() > MAX_SCOPE_LEN {
+        return Err(ProtocolError::InvalidScope("path length must be 1..=128"));
+    }
+    if bytes[0] == b'/' || bytes[bytes.len() - 1] == b'/' {
+        return Err(ProtocolError::InvalidScope(
+            "leading or trailing slash forbidden",
+        ));
+    }
+    for comp in bytes.split(|&b| b == b'/') {
+        if comp.is_empty() {
+            return Err(ProtocolError::InvalidScope(
+                "empty path component forbidden",
+            ));
+        }
+        if comp == b"." || comp == b".." {
+            return Err(ProtocolError::InvalidScope("dot segments forbidden"));
+        }
+        if !comp
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(ProtocolError::InvalidScope("disallowed character in path"));
+        }
+    }
+    Ok(())
+}
+
+/// `Deployment = audience:name | workspace:id`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Deployment {
+    pub audience: CanonicalName,
+    pub workspace: ObjectId,
+}
+
+impl Deployment {
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            audience: CanonicalName::decode(r)?,
+            workspace: ObjectId::decode(r)?,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        self.audience.encode(w);
+        self.workspace.encode(w);
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::with_capacity(self.audience.as_str().len() + 20);
+        self.encode(&mut w);
+        w.into_bytes()
+    }
+}
+
+/// `Key = suite:u8 | raw_public_key`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EncodedKey {
+    pub suite: SuiteId,
+    pub raw: Vec<u8>,
+}
+
+impl EncodedKey {
+    pub fn new(suite: SuiteId, raw: Vec<u8>) -> Result<Self, ProtocolError> {
+        if raw.len() != suite.public_key_len() {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "public_key",
+                len: raw.len(),
+            });
+        }
+        Ok(Self { suite, raw })
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, ProtocolError> {
+        let suite_raw = r.read_u8()?;
+        let suite = SuiteId::from_u8(suite_raw).ok_or(ProtocolError::InvalidEnum {
+            field: "suite",
+            value: suite_raw,
+        })?;
+        let raw = r.read_exact(suite.public_key_len())?.to_vec();
+        Ok(Self { suite, raw })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.write_u8(self.suite.as_u8());
+        w.write_bytes(&self.raw);
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::with_capacity(1 + self.raw.len());
+        self.encode(&mut w);
+        w.into_bytes()
+    }
+}
+
+/// `Signed(s, d, P) = blob(P) | signature`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedObject {
+    pub body: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+impl SignedObject {
+    pub fn decode_with_suite(
+        r: &mut Reader<'_>,
+        suite: SuiteId,
+        max_body: usize,
+        field: &'static str,
+    ) -> Result<Self, ProtocolError> {
+        let body = r.read_blob(max_body, field)?.to_vec();
+        let signature = r.read_exact(suite.signature_len())?.to_vec();
+        Ok(Self { body, signature })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.write_blob(&self.body);
+        w.write_bytes(&self.signature);
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::with_capacity(4 + self.body.len() + self.signature.len());
+        self.encode(&mut w);
+        w.into_bytes()
+    }
+}
+
+/// `TrustEntry = role:u8 | key:Key | valid_from:time | valid_until:time | revoked_at:time`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustEntry {
+    pub role: TrustRole,
+    pub key: EncodedKey,
+    pub valid_from: u64,
+    pub valid_until: u64,
+    pub revoked_at: u64,
+}
+
+impl TrustEntry {
+    pub fn is_valid_at(&self, at: u64) -> bool {
+        at >= self.valid_from
+            && at < self.valid_until
+            && (self.revoked_at == 0 || at < self.revoked_at)
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, ProtocolError> {
+        let role_raw = r.read_u8()?;
+        let role = TrustRole::from_u8(role_raw).ok_or(ProtocolError::InvalidEnum {
+            field: "trust.role",
+            value: role_raw,
+        })?;
+        let key = EncodedKey::decode(r)?;
+        let valid_from = r.read_u64()?;
+        let valid_until = r.read_u64()?;
+        let revoked_at = r.read_u64()?;
+        if valid_until <= valid_from {
+            return Err(ProtocolError::InvalidWindow);
+        }
+        Ok(Self {
+            role,
+            key,
+            valid_from,
+            valid_until,
+            revoked_at,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.write_u8(self.role as u8);
+        self.key.encode(w);
+        w.write_u64(self.valid_from);
+        w.write_u64(self.valid_until);
+        w.write_u64(self.revoked_at);
+    }
+}
+
+/// `Trust = version:u16 | epoch:u64 | count:u16 | entry[count]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustBundle {
+    pub epoch: u64,
+    pub entries: Vec<TrustEntry>,
+}
+
+impl TrustBundle {
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(bytes);
+        let bundle = Self::decode(&mut r)?;
+        r.finish()?;
+        Ok(bundle)
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, ProtocolError> {
+        r.read_version()?;
+        let epoch = r.read_u64()?;
+        let count = r.read_u16()? as usize;
+        if count == 0 || count > MAX_TRUST_ENTRIES {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "trust.count",
+                len: count,
+            });
+        }
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            entries.push(TrustEntry::decode(r)?);
+        }
+        Ok(Self { epoch, entries })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.write_u16(PROTOCOL_VERSION);
+        w.write_u64(self.epoch);
+        w.write_u16(self.entries.len() as u16);
+        for entry in &self.entries {
+            entry.encode(w);
+        }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        self.encode(&mut w);
+        w.into_bytes()
+    }
+}
+
+/// `Policy = version:u16 | deployment | profile:u8 | mode:u8 | epoch:u64 | ttl_limit:u64 | skew:u64 | schema:u16 | trust_digest:b64`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyRecord {
+    pub deployment: Deployment,
+    pub profile: ProfileId,
+    pub mode: EnforcementMode,
+    pub epoch: u64,
+    pub ttl_limit: u64,
+    pub skew: u64,
+    pub schema: u16,
+    pub trust_digest: CanonicalDigest64,
+}
+
+impl PolicyRecord {
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(bytes);
+        let p = Self::decode(&mut r)?;
+        r.finish()?;
+        Ok(p)
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, ProtocolError> {
+        r.read_version()?;
+        let deployment = Deployment::decode(r)?;
+        let profile_raw = r.read_u8()?;
+        let profile = ProfileId::from_u8(profile_raw).ok_or(ProtocolError::InvalidEnum {
+            field: "policy.profile",
+            value: profile_raw,
+        })?;
+        let mode_raw = r.read_u8()?;
+        let mode = EnforcementMode::from_u8(mode_raw).ok_or(ProtocolError::InvalidEnum {
+            field: "policy.mode",
+            value: mode_raw,
+        })?;
+        let epoch = r.read_u64()?;
+        let ttl_limit = r.read_u64()?;
+        if !(MIN_TTL_LIMIT_S..=MAX_TTL_LIMIT_S).contains(&ttl_limit) {
+            return Err(ProtocolError::InvalidPolicy("ttl_limit must be 1..=86400"));
+        }
+        let skew = r.read_u64()?;
+        if skew > MAX_SKEW_S {
+            return Err(ProtocolError::InvalidPolicy("skew must be 0..=30"));
+        }
+        let schema = r.read_schema()?;
+        let alg = profile.commitment_suite().hash_alg();
+        let trust_raw = r.read_array::<64>()?;
+        let trust_digest =
+            CanonicalDigest64::from_slot(alg, trust_raw).ok_or(ProtocolError::InvalidPadding)?;
+        Ok(Self {
+            deployment,
+            profile,
+            mode,
+            epoch,
+            ttl_limit,
+            skew,
+            schema,
+            trust_digest,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.write_u16(PROTOCOL_VERSION);
+        self.deployment.encode(w);
+        w.write_u8(self.profile as u8);
+        w.write_u8(self.mode as u8);
+        w.write_u64(self.epoch);
+        w.write_u64(self.ttl_limit);
+        w.write_u64(self.skew);
+        w.write_u16(self.schema);
+        w.write_bytes(self.trust_digest.as_bytes());
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::with_capacity(140);
+        self.encode(&mut w);
+        w.into_bytes()
+    }
+}
+
+/// `Hop = version:u16 | chain_id:id | index:u8 | revocation_id:id | parent_kid:b32 | parent_suite:u8 | child:Key | deployment | scope:Scope | mask:u64 | can_delegate:bool | not_before:time | exp:time | previous:b64`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HopBody {
+    pub chain_id: ObjectId,
+    pub index: u8,
+    pub revocation_id: ObjectId,
+    pub parent_kid: [u8; 32],
+    pub parent_suite: SuiteId,
+    pub child: EncodedKey,
+    pub deployment: Deployment,
+    pub scope: ResourceScope,
+    pub mask: u64,
+    pub can_delegate: bool,
+    pub not_before: u64,
+    pub exp: u64,
+    pub previous: [u8; 64],
+}
+
+impl HopBody {
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(bytes);
+        let h = Self::decode(&mut r)?;
+        r.finish()?;
+        Ok(h)
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, ProtocolError> {
+        r.read_version()?;
+        let chain_id = ObjectId::decode(r)?;
+        let index = r.read_u8()?;
+        if index as usize >= MAX_HOPS {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "hop.index",
+                len: index as usize,
+            });
+        }
+        let revocation_id = ObjectId::decode(r)?;
+        let parent_kid = r.read_array::<32>()?;
+        let parent_suite_raw = r.read_u8()?;
+        let parent_suite =
+            SuiteId::from_u8(parent_suite_raw).ok_or(ProtocolError::InvalidEnum {
+                field: "hop.parent_suite",
+                value: parent_suite_raw,
+            })?;
+        let child = EncodedKey::decode(r)?;
+        let deployment = Deployment::decode(r)?;
+        let scope = ResourceScope::decode(r)?;
+        let mask = r.read_u64()?;
+        if mask == 0 || (mask & !crate::KNOWN_CAPS_MASK) != 0 {
+            return Err(ProtocolError::InvalidMask);
+        }
+        let can_delegate = r.read_bool()?;
+        let not_before = r.read_u64()?;
+        let exp = r.read_u64()?;
+        if exp <= not_before {
+            return Err(ProtocolError::InvalidWindow);
+        }
+        let previous = r.read_array::<64>()?;
+        Ok(Self {
+            chain_id,
+            index,
+            revocation_id,
+            parent_kid,
+            parent_suite,
+            child,
+            deployment,
+            scope,
+            mask,
+            can_delegate,
+            not_before,
+            exp,
+            previous,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.write_u16(PROTOCOL_VERSION);
+        self.chain_id.encode(w);
+        w.write_u8(self.index);
+        self.revocation_id.encode(w);
+        w.write_bytes(&self.parent_kid);
+        w.write_u8(self.parent_suite.as_u8());
+        self.child.encode(w);
+        self.deployment.encode(w);
+        self.scope.encode(w);
+        w.write_u64(self.mask);
+        w.write_bool(self.can_delegate);
+        w.write_u64(self.not_before);
+        w.write_u64(self.exp);
+        w.write_bytes(&self.previous);
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::with_capacity(320);
+        self.encode(&mut w);
+        w.into_bytes()
+    }
+}
+
+/// Decoded hop paired with its exact signed representation for digest & signature checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSignedHop {
+    pub body: HopBody,
+    pub body_bytes: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub raw_signed: Vec<u8>,
+}
+
+/// `Chain = version:u16 | count:u8 | signed_hop[count]`.
+/// Because each hop's signature length depends on its parent's suite (known only after decoding
+/// the previous hop body's `parent_suite`), parsing peeks `parent_suite` safely inside the hop body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationChain {
+    pub hops: Vec<ParsedSignedHop>,
+    pub raw: Vec<u8>,
+}
+
+impl DelegationChain {
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        if bytes.len() > MAX_CHAIN_BYTES {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "chain",
+                len: bytes.len(),
+            });
+        }
+        let mut r = Reader::new(bytes);
+        r.read_version()?;
+        let count = r.read_u8()? as usize;
+        if count == 0 || count > MAX_HOPS {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "chain.count",
+                len: count,
+            });
+        }
+        let mut hops = Vec::with_capacity(count);
+        for _ in 0..count {
+            let start = r.position();
+            let body_slice = r.read_blob(MAX_CHAIN_BYTES, "hop.body")?;
+            let body = HopBody::decode_exact(body_slice)?;
+            let sig_len = body.parent_suite.signature_len();
+            let signature = r.read_exact(sig_len)?.to_vec();
+            let end = r.position();
+            hops.push(ParsedSignedHop {
+                body,
+                body_bytes: body_slice.to_vec(),
+                signature,
+                raw_signed: bytes[start..end].to_vec(),
+            });
+        }
+        r.finish()?;
+        Ok(Self {
+            hops,
+            raw: bytes.to_vec(),
+        })
+    }
+
+    pub fn encode_from_signed(raw_hops: &[Vec<u8>]) -> Result<Vec<u8>, ProtocolError> {
+        if raw_hops.is_empty() || raw_hops.len() > MAX_HOPS {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "chain.count",
+                len: raw_hops.len(),
+            });
+        }
+        let mut w = Writer::new();
+        w.write_u16(PROTOCOL_VERSION);
+        w.write_u8(raw_hops.len() as u8);
+        for h in raw_hops {
+            w.write_bytes(h);
+        }
+        let bytes = w.into_bytes();
+        if bytes.len() > MAX_CHAIN_BYTES {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "chain",
+                len: bytes.len(),
+            });
+        }
+        Ok(bytes)
+    }
+
+    pub fn leaf_suite(&self) -> SuiteId {
+        self.hops
+            .last()
+            .expect("chain has 1..=8 hops")
+            .body
+            .child
+            .suite
+    }
+}
+
+/// `Call = schema:u16 | operation:u8 | resource:Scope | content:blob(bytes)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallRecord {
+    pub schema: u16,
+    pub operation: CallOperation,
+    pub resource: ResourceScope,
+    pub content: Vec<u8>,
+}
+
+impl ToolCallRecord {
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        if bytes.len() > MAX_CALL_BYTES {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "call",
+                len: bytes.len(),
+            });
+        }
+        let mut r = Reader::new(bytes);
+        let schema = r.read_schema()?;
+        let op_raw = r.read_u8()?;
+        let operation = CallOperation::from_u8(op_raw).ok_or(ProtocolError::InvalidEnum {
+            field: "call.operation",
+            value: op_raw,
+        })?;
+        let resource = ResourceScope::decode(&mut r)?;
+        if resource.match_mode() != MatchMode::Exact {
+            return Err(ProtocolError::InvalidScope("call resource must be Exact"));
+        }
+        let content = r.read_blob(MAX_CALL_BYTES, "call.content")?.to_vec();
+        r.finish()?;
+        match operation {
+            CallOperation::ReadFile | CallOperation::ListDirectory => {
+                if !content.is_empty() {
+                    return Err(ProtocolError::InvalidScope(
+                        "read/list content must be empty",
+                    ));
+                }
+            }
+            CallOperation::WriteFile => {
+                if core::str::from_utf8(&content).is_err() {
+                    return Err(ProtocolError::InvalidScope(
+                        "write content must be valid UTF-8",
+                    ));
+                }
+            }
+        }
+        Ok(Self {
+            schema,
+            operation,
+            resource,
+            content,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.write_u16(self.schema);
+        w.write_u8(self.operation as u8);
+        self.resource.encode(w);
+        w.write_blob(&self.content);
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ProtocolError> {
+        let mut w = Writer::with_capacity(4 + SCOPE_BYTES + 4 + self.content.len());
+        self.encode(&mut w);
+        let bytes = w.into_bytes();
+        if bytes.len() > MAX_CALL_BYTES {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "call",
+                len: bytes.len(),
+            });
+        }
+        Ok(bytes)
+    }
+}
+
+/// `Action = version:u16 | deployment | policy_digest:b64 | chain_id:id | chain_digest:b64 | leaf_kid:b32 | seq:u64 | action_id:id | issued_at:time | call:blob(Call)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionBody {
+    pub deployment: Deployment,
+    pub policy_digest: [u8; 64],
+    pub chain_id: ObjectId,
+    pub chain_digest: CanonicalDigest64,
+    pub leaf_kid: [u8; 32],
+    pub seq: u64,
+    pub action_id: ObjectId,
+    pub issued_at: u64,
+    pub call: ToolCallRecord,
+    pub call_bytes: Vec<u8>,
+}
+
+impl ActionBody {
+    pub fn decode_exact(bytes: &[u8], leaf_suite: SuiteId) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(bytes);
+        r.read_version()?;
+        let deployment = Deployment::decode(&mut r)?;
+        let policy_digest = r.read_array::<64>()?;
+        let chain_id = ObjectId::decode(&mut r)?;
+        let chain_digest_raw = r.read_array::<64>()?;
+        let chain_digest = CanonicalDigest64::from_slot(leaf_suite.hash_alg(), chain_digest_raw)
+            .ok_or(ProtocolError::InvalidPadding)?;
+        let leaf_kid = r.read_array::<32>()?;
+        let seq = r.read_u64()?;
+        let action_id = ObjectId::decode(&mut r)?;
+        let issued_at = r.read_u64()?;
+        let call_bytes = r.read_blob(MAX_CALL_BYTES, "action.call")?.to_vec();
+        let call = ToolCallRecord::decode_exact(&call_bytes)?;
+        r.finish()?;
+        Ok(Self {
+            deployment,
+            policy_digest,
+            chain_id,
+            chain_digest,
+            leaf_kid,
+            seq,
+            action_id,
+            issued_at,
+            call,
+            call_bytes,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.write_u16(PROTOCOL_VERSION);
+        self.deployment.encode(w);
+        w.write_bytes(&self.policy_digest);
+        self.chain_id.encode(w);
+        w.write_bytes(self.chain_digest.as_bytes());
+        w.write_bytes(&self.leaf_kid);
+        w.write_u64(self.seq);
+        self.action_id.encode(w);
+        w.write_u64(self.issued_at);
+        w.write_blob(&self.call_bytes);
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::with_capacity(256 + self.call_bytes.len());
+        self.encode(&mut w);
+        w.into_bytes()
+    }
+}
+
+/// `Submission = blob(Chain) | Signed(leaf_suite, 4, Action)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionSubmission {
+    pub chain: DelegationChain,
+    pub action: ActionBody,
+    pub action_bytes: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub raw_signed_action: Vec<u8>,
+}
+
+impl ActionSubmission {
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(bytes);
+        let chain_bytes = r.read_blob(MAX_CHAIN_BYTES, "submission.chain")?;
+        let chain = DelegationChain::decode_exact(chain_bytes)?;
+        let leaf_suite = chain.leaf_suite();
+        let signed_start = r.position();
+        let signed = SignedObject::decode_with_suite(
+            &mut r,
+            leaf_suite,
+            MAX_CALL_BYTES + 1024,
+            "submission.action",
+        )?;
+        let signed_end = r.position();
+        r.finish()?;
+        let action = ActionBody::decode_exact(&signed.body, leaf_suite)?;
+        Ok(Self {
+            chain,
+            action,
+            action_bytes: signed.body,
+            signature: signed.signature,
+            raw_signed_action: bytes[signed_start..signed_end].to_vec(),
+        })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::with_capacity(4 + self.chain.raw.len() + self.raw_signed_action.len());
+        w.write_blob(&self.chain.raw);
+        w.write_bytes(&self.raw_signed_action);
+        w.into_bytes()
+    }
+}
+
+/// `Order = version:u16 | deployment | policy_digest:b64 | chain_id:id | index:u8 | revocation_id:id | target_chain_digest:b64 | issuer_kid:b32 | order_id:id | issued_at:time`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokeOrderBody {
+    pub deployment: Deployment,
+    pub policy_digest: [u8; 64],
+    pub chain_id: ObjectId,
+    pub index: u8,
+    pub revocation_id: ObjectId,
+    pub target_chain_digest: [u8; 64],
+    pub issuer_kid: [u8; 32],
+    pub order_id: ObjectId,
+    pub issued_at: u64,
+}
+
+impl RevokeOrderBody {
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(bytes);
+        r.read_version()?;
+        let deployment = Deployment::decode(&mut r)?;
+        let policy_digest = r.read_array::<64>()?;
+        let chain_id = ObjectId::decode(&mut r)?;
+        let index = r.read_u8()?;
+        if index as usize >= MAX_HOPS {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "order.index",
+                len: index as usize,
+            });
+        }
+        let revocation_id = ObjectId::decode(&mut r)?;
+        let target_chain_digest = r.read_array::<64>()?;
+        let issuer_kid = r.read_array::<32>()?;
+        let order_id = ObjectId::decode(&mut r)?;
+        let issued_at = r.read_u64()?;
+        r.finish()?;
+        Ok(Self {
+            deployment,
+            policy_digest,
+            chain_id,
+            index,
+            revocation_id,
+            target_chain_digest,
+            issuer_kid,
+            order_id,
+            issued_at,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.write_u16(PROTOCOL_VERSION);
+        self.deployment.encode(w);
+        w.write_bytes(&self.policy_digest);
+        self.chain_id.encode(w);
+        w.write_u8(self.index);
+        self.revocation_id.encode(w);
+        w.write_bytes(&self.target_chain_digest);
+        w.write_bytes(&self.issuer_kid);
+        self.order_id.encode(w);
+        w.write_u64(self.issued_at);
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::with_capacity(280);
+        self.encode(&mut w);
+        w.into_bytes()
+    }
+}
+
+/// `RevokeSubmission = blob(target_chain) | Signed(issuer_suite, 5, Order)`.
+/// `issuer_suite` is verified against the target hop's parent or the chain's root anchor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokeSubmission {
+    pub target_chain: DelegationChain,
+    pub order: RevokeOrderBody,
+    pub order_bytes: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub raw_signed_order: Vec<u8>,
+}
+
+impl RevokeSubmission {
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(bytes);
+        let chain_bytes = r.read_blob(MAX_CHAIN_BYTES, "revoke.target_chain")?;
+        let target_chain = DelegationChain::decode_exact(chain_bytes)?;
+        let signed_start = r.position();
+        let order_bytes = r.read_blob(1024, "revoke.order")?.to_vec();
+        let order = RevokeOrderBody::decode_exact(&order_bytes)?;
+        if order.index as usize + 1 != target_chain.hops.len() {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "revoke.target_chain.count",
+                len: target_chain.hops.len(),
+            });
+        }
+        let target_hop = &target_chain.hops[order.index as usize].body;
+        let root_hop = &target_chain.hops[0].body;
+        let issuer_suite = if order.issuer_kid == target_hop.parent_kid {
+            target_hop.parent_suite
+        } else if order.issuer_kid == root_hop.parent_kid {
+            root_hop.parent_suite
+        } else {
+            // Remaining signature/authority errors handled explicitly during crypto verification.
+            return Err(ProtocolError::InvalidPolicy(
+                "revoke order issuer_kid matches neither parent nor root",
+            ));
+        };
+        let signature = r.read_exact(issuer_suite.signature_len())?.to_vec();
+        let signed_end = r.position();
+        r.finish()?;
+        Ok(Self {
+            target_chain,
+            order,
+            order_bytes,
+            signature,
+            raw_signed_order: bytes[signed_start..signed_end].to_vec(),
+        })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w =
+            Writer::with_capacity(4 + self.target_chain.raw.len() + self.raw_signed_order.len());
+        w.write_blob(&self.target_chain.raw);
+        w.write_bytes(&self.raw_signed_order);
+        w.into_bytes()
+    }
+}
+
+/// `Common = version:u16 | deployment | log_index:u64 | recorded_at:time | policy_digest:b64 | signer_kid:b32 | previous_record_hash:b64`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordCommon {
+    pub deployment: Deployment,
+    pub log_index: u64,
+    pub recorded_at: u64,
+    pub policy_digest: [u8; 64],
+    pub signer_kid: [u8; 32],
+    pub previous_record_hash: [u8; 64],
+}
+
+impl RecordCommon {
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, ProtocolError> {
+        r.read_version()?;
+        let deployment = Deployment::decode(r)?;
+        let log_index = r.read_u64()?;
+        if log_index == 0 {
+            return Err(ProtocolError::InvalidPolicy("log_index must start at 1"));
+        }
+        let recorded_at = r.read_u64()?;
+        let policy_digest = r.read_array::<64>()?;
+        let signer_kid = r.read_array::<32>()?;
+        let previous_record_hash = r.read_array::<64>()?;
+        Ok(Self {
+            deployment,
+            log_index,
+            recorded_at,
+            policy_digest,
+            signer_kid,
+            previous_record_hash,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.write_u16(PROTOCOL_VERSION);
+        self.deployment.encode(w);
+        w.write_u64(self.log_index);
+        w.write_u64(self.recorded_at);
+        w.write_bytes(&self.policy_digest);
+        w.write_bytes(&self.signer_kid);
+        w.write_bytes(&self.previous_record_hash);
+    }
+}
+
+/// `Auth = Common | receipt_id:id | request_kind:u8 | evidence:blob | eval_request:blob | decision:blob | backend:u8 | elf_sha256:b32 | elf_sha512:b64 | host_flags:u8`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthRecordBody {
+    pub common: RecordCommon,
+    pub receipt_id: ObjectId,
+    pub request_kind: RequestKind,
+    pub evidence: Vec<u8>,
+    pub eval_request: Vec<u8>,
+    pub decision: Vec<u8>,
+    pub backend: BackendId,
+    pub elf_sha256: [u8; 32],
+    pub elf_sha512: [u8; 64],
+    pub host_flags: u8,
+}
+
+impl AuthRecordBody {
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(bytes);
+        let common = RecordCommon::decode(&mut r)?;
+        let receipt_id = ObjectId::decode(&mut r)?;
+        let kind_raw = r.read_u8()?;
+        let request_kind = RequestKind::from_u8(kind_raw).ok_or(ProtocolError::InvalidEnum {
+            field: "auth.request_kind",
+            value: kind_raw,
+        })?;
+        let evidence = r.read_blob(MAX_RECORD_BYTES, "auth.evidence")?.to_vec();
+        let eval_request = r.read_blob(2048, "auth.eval_request")?.to_vec();
+        let decision = r.read_blob(256, "auth.decision")?.to_vec();
+        let backend_raw = r.read_u8()?;
+        let backend = BackendId::from_u8(backend_raw).ok_or(ProtocolError::InvalidEnum {
+            field: "auth.backend",
+            value: backend_raw,
+        })?;
+        let elf_sha256 = r.read_array::<32>()?;
+        let elf_sha512 = r.read_array::<64>()?;
+        let host_flags = r.read_u8()?;
+        r.finish()?;
+        match backend {
+            BackendId::ReferenceRust => {
+                if elf_sha256 != [0; 32] || elf_sha512 != [0; 64] || host_flags != 0 {
+                    return Err(ProtocolError::NonZeroReserved);
+                }
+            }
+            BackendId::VerifiedRattleElf => {
+                if host_flags != crate::HOST_FLAGS_ENFORCED_ALL {
+                    return Err(ProtocolError::InvalidPolicy(
+                        "verified-rattle-elf requires host_flags == 0x07",
+                    ));
+                }
+            }
+        }
+        Ok(Self {
+            common,
+            receipt_id,
+            request_kind,
+            evidence,
+            eval_request,
+            decision,
+            backend,
+            elf_sha256,
+            elf_sha512,
+            host_flags,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        self.common.encode(w);
+        self.receipt_id.encode(w);
+        w.write_u8(self.request_kind as u8);
+        w.write_blob(&self.evidence);
+        w.write_blob(&self.eval_request);
+        w.write_blob(&self.decision);
+        w.write_u8(self.backend as u8);
+        w.write_bytes(&self.elf_sha256);
+        w.write_bytes(&self.elf_sha512);
+        w.write_u8(self.host_flags);
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        self.encode(&mut w);
+        w.into_bytes()
+    }
+}
+
+/// `Dispatch = Common | auth_receipt_id:id | attempt_id:id | executor_id:name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchRecordBody {
+    pub common: RecordCommon,
+    pub auth_receipt_id: ObjectId,
+    pub attempt_id: ObjectId,
+    pub executor_id: CanonicalName,
+}
+
+impl DispatchRecordBody {
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(bytes);
+        let common = RecordCommon::decode(&mut r)?;
+        let auth_receipt_id = ObjectId::decode(&mut r)?;
+        let attempt_id = ObjectId::decode(&mut r)?;
+        let executor_id = CanonicalName::decode(&mut r)?;
+        r.finish()?;
+        Ok(Self {
+            common,
+            auth_receipt_id,
+            attempt_id,
+            executor_id,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        self.common.encode(w);
+        self.auth_receipt_id.encode(w);
+        self.attempt_id.encode(w);
+        self.executor_id.encode(w);
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        self.encode(&mut w);
+        w.into_bytes()
+    }
+}
+
+/// `Exec = Common | auth_receipt_id:id | attempt_id:id | executor_id:name | started_at:time | outcome:u8 | output_digest:b64`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecRecordBody {
+    pub common: RecordCommon,
+    pub auth_receipt_id: ObjectId,
+    pub attempt_id: ObjectId,
+    pub executor_id: CanonicalName,
+    pub started_at: u64,
+    pub outcome: ExecOutcome,
+    pub output_digest: [u8; 64],
+}
+
+impl ExecRecordBody {
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(bytes);
+        let common = RecordCommon::decode(&mut r)?;
+        let auth_receipt_id = ObjectId::decode(&mut r)?;
+        let attempt_id = ObjectId::decode(&mut r)?;
+        let executor_id = CanonicalName::decode(&mut r)?;
+        let started_at = r.read_u64()?;
+        let outcome_raw = r.read_u8()?;
+        let outcome = ExecOutcome::from_u8(outcome_raw).ok_or(ProtocolError::InvalidEnum {
+            field: "exec.outcome",
+            value: outcome_raw,
+        })?;
+        let output_digest = r.read_array::<64>()?;
+        r.finish()?;
+        if outcome == ExecOutcome::NotExecuted && started_at != 0 {
+            return Err(ProtocolError::InvalidWindow);
+        }
+        if outcome != ExecOutcome::Succeeded && output_digest != [0; 64] {
+            return Err(ProtocolError::NonZeroReserved);
+        }
+        Ok(Self {
+            common,
+            auth_receipt_id,
+            attempt_id,
+            executor_id,
+            started_at,
+            outcome,
+            output_digest,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        self.common.encode(w);
+        self.auth_receipt_id.encode(w);
+        self.attempt_id.encode(w);
+        self.executor_id.encode(w);
+        w.write_u64(self.started_at);
+        w.write_u8(self.outcome as u8);
+        w.write_bytes(&self.output_digest);
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        self.encode(&mut w);
+        w.into_bytes()
+    }
+}
+
+/// `Checkpoint = Common | record_count:u64 | head_record_hash:b64`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointRecordBody {
+    pub common: RecordCommon,
+    pub record_count: u64,
+    pub head_record_hash: [u8; 64],
+}
+
+impl CheckpointRecordBody {
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(bytes);
+        let common = RecordCommon::decode(&mut r)?;
+        let record_count = r.read_u64()?;
+        let head_record_hash = r.read_array::<64>()?;
+        r.finish()?;
+        if record_count + 1 != common.log_index {
+            return Err(ProtocolError::InvalidPolicy(
+                "checkpoint record_count must equal log_index - 1",
+            ));
+        }
+        if head_record_hash != common.previous_record_hash {
+            return Err(ProtocolError::InvalidPolicy(
+                "checkpoint head_record_hash must equal previous_record_hash",
+            ));
+        }
+        Ok(Self {
+            common,
+            record_count,
+            head_record_hash,
+        })
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        self.common.encode(w);
+        w.write_u64(self.record_count);
+        w.write_bytes(&self.head_record_hash);
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        self.encode(&mut w);
+        w.into_bytes()
+    }
+}
+
+/// Parsed outer signed log record envelope (`Record = domain:u8 | Signed(gw_suite, domain, body)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRecord {
+    pub domain: RecordDomain,
+    pub body: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub raw: Vec<u8>,
+}
+
+impl ParsedRecord {
+    /// Parse header and body blob without yet knowing signer suite; validates exact trailing
+    /// signature length once the caller looks up the trusted receipt signer key.
+    pub fn peek_header(bytes: &[u8]) -> Result<(RecordDomain, Vec<u8>, &[u8]), ProtocolError> {
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "record",
+                len: bytes.len(),
+            });
+        }
+        let mut r = Reader::new(bytes);
+        let d_raw = r.read_u8()?;
+        let domain = RecordDomain::from_u8(d_raw).ok_or(ProtocolError::InvalidEnum {
+            field: "record.domain",
+            value: d_raw,
+        })?;
+        let body = r.read_blob(MAX_RECORD_BYTES, "record.body")?.to_vec();
+        let sig = &bytes[r.position()..];
+        Ok((domain, body, sig))
+    }
+
+    /// Extract `signer_kid` and `common` from the body (all four record kinds begin with `RecordCommon`).
+    pub fn peek_common(body: &[u8]) -> Result<RecordCommon, ProtocolError> {
+        let mut r = Reader::new(body);
+        RecordCommon::decode(&mut r)
+    }
+
+    pub fn encode_raw(
+        domain: RecordDomain,
+        body: &[u8],
+        signature: &[u8],
+    ) -> Result<Vec<u8>, ProtocolError> {
+        let mut w = Writer::with_capacity(1 + 4 + body.len() + signature.len());
+        w.write_u8(domain as u8);
+        w.write_blob(body);
+        w.write_bytes(signature);
+        let out = w.into_bytes();
+        if out.len() > MAX_RECORD_BYTES {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "record",
+                len: out.len(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Verify exact signature length for the resolved signer suite.
+    pub fn finish_with_suite(bytes: &[u8], suite: SuiteId) -> Result<Self, ProtocolError> {
+        let (domain, body, sig) = Self::peek_header(bytes)?;
+        if sig.len() != suite.signature_len() {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "record.signature",
+                len: sig.len(),
+            });
+        }
+        Ok(Self {
+            domain,
+            body,
+            signature: sig.to_vec(),
+            raw: bytes.to_vec(),
+        })
+    }
+}
+
+/// Canonical digest slot validation helper using an explicit `HashAlgId`.
+pub fn parse_digest_slot(
+    alg: HashAlgId,
+    raw: [u8; 64],
+) -> Result<CanonicalDigest64, ProtocolError> {
+    CanonicalDigest64::from_slot(alg, raw).ok_or(ProtocolError::InvalidPadding)
+}

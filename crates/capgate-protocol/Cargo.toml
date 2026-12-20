@@ -7,3 +7,6 @@ repository.workspace = true
 description = "Capgate scaffold for canonical wire types and evaluator contract"
 
 [dependencies]
+
+[dev-dependencies]
+serde_json = "1.0"

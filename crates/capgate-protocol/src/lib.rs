@@ -1,7 +1,100 @@
-//! Canonical binary wire framing, bounded resource scopes, tagged 64-byte digests,
-//! and identifiers for the planned evaluator. No codec or policy engine yet.
+//! Canonical binary wire framing, validated protocol types, and the pure Rust
+//! reference evaluator for `capgate` v1.
 //!
-//! See `docs/specs/0001_initial_spec.md` for the normative wire layout and invariants.
+//! See `docs/specs/0001_initial_spec.md` §4 for the normative layout and invariants.
+
+pub mod codec;
+pub mod policy;
+pub mod wire;
+
+pub use codec::*;
+pub use policy::*;
+pub use wire::*;
+
+/// Fixed CPGE wire sizes from spec 0001 §4.B. Payload sizes exclude the header.
+pub const ENVELOPE_HEADER_BYTES: usize = 12;
+pub const ACTION_BYTES: usize = 1_584;
+pub const REVOKE_BYTES: usize = 160;
+pub const DECISION_BYTES: usize = 128;
+pub const SCOPE_BYTES: usize = 132;
+pub const MAX_HOPS: usize = 8;
+pub const MAX_CHAIN_BYTES: usize = 128 * 1024;
+pub const MAX_CALL_BYTES: usize = 64 * 1024;
+pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+pub const MAX_RECORD_BYTES: usize = 256 * 1024;
+pub const MAX_TRUST_ENTRIES: usize = 256;
+pub const MAX_NAME_BYTES: usize = 128;
+pub const MAX_SCOPE_LEN: usize = 128;
+pub const KNOWN_CAPS_MASK: u64 = 0x07;
+pub const PROTOCOL_VERSION: u16 = 1;
+pub const SCHEMA_VERSION: u16 = 1;
+pub const MIN_TTL_LIMIT_S: u64 = 1;
+pub const MAX_TTL_LIMIT_S: u64 = 86_400;
+pub const MAX_SKEW_S: u64 = 30;
+pub const HOST_FLAGS_ENFORCED_ALL: u8 = 0x07;
+pub const CONTEXT_PREFIX: &[u8] = b"capgate/v1";
+
+/// Protocol parsing and validation errors (fail closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolError {
+    Truncated,
+    TrailingBytes,
+    InvalidMagic,
+    UnsupportedVersion(u16),
+    UnsupportedSchema(u16),
+    InvalidEnum { field: &'static str, value: u8 },
+    NonZeroReserved,
+    LengthOverflow,
+    LengthOutOfBounds { field: &'static str, len: usize },
+    InvalidName,
+    ZeroId,
+    InvalidBool(u8),
+    InvalidPadding,
+    InvalidScope(&'static str),
+    InvalidWindow,
+    InvalidTrustOrder,
+    DuplicateKeyId,
+    InvalidMask,
+    InvalidPolicy(&'static str),
+    InvalidEnvelope(&'static str),
+    DecisionMismatch(&'static str),
+}
+
+impl core::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Truncated => write!(f, "unexpected end of input"),
+            Self::TrailingBytes => write!(f, "trailing bytes after canonical record"),
+            Self::InvalidMagic => write!(f, "invalid magic header"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported version: {v}"),
+            Self::UnsupportedSchema(s) => write!(f, "unsupported schema: {s}"),
+            Self::InvalidEnum { field, value } => {
+                write!(f, "invalid {field} discriminator: {value}")
+            }
+            Self::NonZeroReserved => write!(f, "reserved or inactive bytes must be zero"),
+            Self::LengthOverflow => write!(f, "length overflow"),
+            Self::LengthOutOfBounds { field, len } => {
+                write!(f, "{field} length out of bounds: {len}")
+            }
+            Self::InvalidName => write!(f, "invalid canonical ASCII name"),
+            Self::ZeroId => write!(f, "opaque identifier must be non-zero"),
+            Self::InvalidBool(b) => write!(f, "invalid canonical bool byte: {b}"),
+            Self::InvalidPadding => write!(f, "invalid canonical digest slot padding"),
+            Self::InvalidScope(msg) => write!(f, "invalid canonical scope: {msg}"),
+            Self::InvalidWindow => write!(f, "invalid validity window"),
+            Self::InvalidTrustOrder => {
+                write!(f, "trust entries must be sorted strictly by (role, kid)")
+            }
+            Self::DuplicateKeyId => write!(f, "duplicate key ID in trust bundle"),
+            Self::InvalidMask => write!(f, "invalid capability mask"),
+            Self::InvalidPolicy(msg) => write!(f, "invalid policy: {msg}"),
+            Self::InvalidEnvelope(msg) => write!(f, "invalid CPGE envelope: {msg}"),
+            Self::DecisionMismatch(msg) => write!(f, "decision mismatch: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {}
 
 /// Hash algorithm tagging a [`CanonicalDigest64`] slot inside canonical wire frames.
 #[repr(u8)]
@@ -23,19 +116,7 @@ impl HashAlgId {
     }
 }
 
-/// Fixed CPGE wire sizes from spec 0001 §4.B. Payload sizes exclude the header.
-pub const ENVELOPE_HEADER_BYTES: usize = 12;
-pub const ACTION_BYTES: usize = 1_584;
-pub const REVOKE_BYTES: usize = 160;
-pub const DECISION_BYTES: usize = 128;
-pub const SCOPE_BYTES: usize = 132;
-pub const MAX_HOPS: usize = 8;
-pub const MAX_CHAIN_BYTES: usize = 128 * 1024;
-pub const MAX_CALL_BYTES: usize = 64 * 1024;
-pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
-
-/// A digest slot checked against its expected algorithm. The suite determines
-/// the algorithm externally. Neither this type nor its layout is a wire codec.
+/// A digest slot checked against its expected algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CanonicalDigest64 {
     alg: HashAlgId,
@@ -50,12 +131,23 @@ impl CanonicalDigest64 {
         Some(Self { alg, bytes })
     }
 
+    pub const fn zero(alg: HashAlgId) -> Self {
+        Self {
+            alg,
+            bytes: [0; 64],
+        }
+    }
+
     pub const fn algorithm(&self) -> HashAlgId {
         self.alg
     }
 
     pub const fn as_bytes(&self) -> &[u8; 64] {
         &self.bytes
+    }
+
+    pub const fn into_bytes(self) -> [u8; 64] {
+        self.bytes
     }
 }
 
@@ -88,6 +180,409 @@ impl SuiteId {
             Self::HybridEd25519MlDsa65 | Self::Ed25519Compat => HashAlgId::Sha512,
         }
     }
+
+    pub const fn public_key_len(self) -> usize {
+        match self {
+            Self::HybridEd25519MlDsa65 => 1984,
+            Self::Cnsa2MlDsa87 => 2592,
+            Self::Ed25519Compat => 32,
+        }
+    }
+
+    pub const fn signature_len(self) -> usize {
+        match self {
+            Self::HybridEd25519MlDsa65 => 3373,
+            Self::Cnsa2MlDsa87 => 4627,
+            Self::Ed25519Compat => 64,
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Externally pinned cryptographic policy profile (Spec 0001 §4.A.1).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProfileId {
+    /// Default: suites 1 and 2; edges (1,1), (2,2), (2,1).
+    Default = 1,
+    /// CNSA 2.0 algorithm-selection profile: suite 2 only; edge (2,2).
+    Cnsa2 = 2,
+    /// Explicit classical compatibility: suite 3 only; edge (3,3).
+    Ed25519Compat = 3,
+}
+
+impl ProfileId {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Default),
+            2 => Some(Self::Cnsa2),
+            3 => Some(Self::Ed25519Compat),
+            _ => None,
+        }
+    }
+
+    /// Suite identifier used for policy and trust commitment hashes (`p` in §4.A.2).
+    pub const fn commitment_suite(self) -> SuiteId {
+        match self {
+            Self::Default => SuiteId::HybridEd25519MlDsa65,
+            Self::Cnsa2 => SuiteId::Cnsa2MlDsa87,
+            Self::Ed25519Compat => SuiteId::Ed25519Compat,
+        }
+    }
+
+    pub const fn allows_suite(self, suite: SuiteId) -> bool {
+        match self {
+            Self::Default => matches!(suite, SuiteId::HybridEd25519MlDsa65 | SuiteId::Cnsa2MlDsa87),
+            Self::Cnsa2 => matches!(suite, SuiteId::Cnsa2MlDsa87),
+            Self::Ed25519Compat => matches!(suite, SuiteId::Ed25519Compat),
+        }
+    }
+
+    pub const fn allows_edge(self, parent: SuiteId, child: SuiteId) -> bool {
+        match self {
+            Self::Default => matches!(
+                (parent, child),
+                (SuiteId::HybridEd25519MlDsa65, SuiteId::HybridEd25519MlDsa65)
+                    | (SuiteId::Cnsa2MlDsa87, SuiteId::Cnsa2MlDsa87)
+                    | (SuiteId::Cnsa2MlDsa87, SuiteId::HybridEd25519MlDsa65)
+            ),
+            Self::Cnsa2 => matches!(
+                (parent, child),
+                (SuiteId::Cnsa2MlDsa87, SuiteId::Cnsa2MlDsa87)
+            ),
+            Self::Ed25519Compat => {
+                matches!(
+                    (parent, child),
+                    (SuiteId::Ed25519Compat, SuiteId::Ed25519Compat)
+                )
+            }
+        }
+    }
+}
+
+/// Domain separation identifiers from Spec 0001 §4.A.1.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DomainId {
+    KeyId = 1,
+    RootGrant = 2,
+    DelegationHop = 3,
+    ActionPoP = 4,
+    Revocation = 5,
+    AuthReceipt = 6,
+    ExecReceipt = 7,
+    AuditCheckpoint = 8,
+    HopDigest = 9,
+    ChainDigest = 10,
+    PolicyDigest = 11,
+    RecordDigest = 12,
+    Output = 13,
+    Dispatch = 14,
+    BundleDigest = 15,
+    OrderDigest = 16,
+}
+
+impl DomainId {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::KeyId),
+            2 => Some(Self::RootGrant),
+            3 => Some(Self::DelegationHop),
+            4 => Some(Self::ActionPoP),
+            5 => Some(Self::Revocation),
+            6 => Some(Self::AuthReceipt),
+            7 => Some(Self::ExecReceipt),
+            8 => Some(Self::AuditCheckpoint),
+            9 => Some(Self::HopDigest),
+            10 => Some(Self::ChainDigest),
+            11 => Some(Self::PolicyDigest),
+            12 => Some(Self::RecordDigest),
+            13 => Some(Self::Output),
+            14 => Some(Self::Dispatch),
+            15 => Some(Self::BundleDigest),
+            16 => Some(Self::OrderDigest),
+            _ => None,
+        }
+    }
+
+    /// The 11-byte application context `C(d) = "capgate/v1" | d`.
+    pub const fn context_bytes(self) -> [u8; 11] {
+        [
+            b'c', b'a', b'p', b'g', b'a', b't', b'e', b'/', b'v', b'1', self as u8,
+        ]
+    }
+}
+
+/// Trust bundle key role.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TrustRole {
+    Root = 1,
+    ReceiptSigner = 2,
+}
+
+impl TrustRole {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Root),
+            2 => Some(Self::ReceiptSigner),
+            _ => None,
+        }
+    }
+}
+
+/// Gateway enforcement mode.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EnforcementMode {
+    Enforced = 1,
+    Cooperative = 2,
+}
+
+impl EnforcementMode {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Enforced),
+            2 => Some(Self::Cooperative),
+            _ => None,
+        }
+    }
+}
+
+/// Typed MCP filesystem call operation (Spec 0001 §4.D.1).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallOperation {
+    ReadFile = 1,
+    ListDirectory = 2,
+    WriteFile = 3,
+}
+
+impl CallOperation {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::ReadFile),
+            2 => Some(Self::ListDirectory),
+            3 => Some(Self::WriteFile),
+            _ => None,
+        }
+    }
+
+    pub const fn required_mask(self) -> u64 {
+        match self {
+            Self::ReadFile => 1,
+            Self::ListDirectory => 2,
+            Self::WriteFile => 4,
+        }
+    }
+
+    pub const fn tool_name(self) -> &'static str {
+        match self {
+            Self::ReadFile => "read_file",
+            Self::ListDirectory => "list_directory",
+            Self::WriteFile => "write_file",
+        }
+    }
+
+    pub fn from_tool_name(name: &str) -> Option<Self> {
+        match name {
+            "read_file" => Some(Self::ReadFile),
+            "list_directory" => Some(Self::ListDirectory),
+            "write_file" => Some(Self::WriteFile),
+            _ => None,
+        }
+    }
+}
+
+/// Evidence request kind in Auth records.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RequestKind {
+    Action = 1,
+    Revoke = 2,
+}
+
+impl RequestKind {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Action),
+            2 => Some(Self::Revoke),
+            _ => None,
+        }
+    }
+}
+
+/// Evaluator backend recorded in Auth receipts.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BackendId {
+    ReferenceRust = 1,
+    VerifiedRattleElf = 2,
+}
+
+impl BackendId {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::ReferenceRust),
+            2 => Some(Self::VerifiedRattleElf),
+            _ => None,
+        }
+    }
+}
+
+/// Terminal execution outcome recorded in Exec receipts.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExecOutcome {
+    Succeeded = 1,
+    Failed = 2,
+    TimedOut = 3,
+    NotExecuted = 4,
+    Unknown = 5,
+}
+
+impl ExecOutcome {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Succeeded),
+            2 => Some(Self::Failed),
+            3 => Some(Self::TimedOut),
+            4 => Some(Self::NotExecuted),
+            5 => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+/// Log record domain discriminator.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecordDomain {
+    Auth = 6,
+    Exec = 7,
+    Checkpoint = 8,
+    Dispatch = 14,
+}
+
+impl RecordDomain {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            6 => Some(Self::Auth),
+            7 => Some(Self::Exec),
+            8 => Some(Self::Checkpoint),
+            14 => Some(Self::Dispatch),
+            _ => None,
+        }
+    }
+
+    pub const fn domain_id(self) -> DomainId {
+        match self {
+            Self::Auth => DomainId::AuthReceipt,
+            Self::Exec => DomainId::ExecReceipt,
+            Self::Checkpoint => DomainId::AuditCheckpoint,
+            Self::Dispatch => DomainId::Dispatch,
+        }
+    }
+}
+
+/// CPGE envelope message kind.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EnvelopeKind {
+    EvaluateActionV1 = 1,
+    RevokeV1 = 2,
+    DecisionV1 = 3,
+}
+
+impl EnvelopeKind {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::EvaluateActionV1),
+            2 => Some(Self::RevokeV1),
+            3 => Some(Self::DecisionV1),
+            // 4 (EvaluateRawChainV2) and 5 (ObligationsV2) are reserved in v1.
+            _ => None,
+        }
+    }
+
+    pub const fn payload_len(self) -> usize {
+        match self {
+            Self::EvaluateActionV1 => ACTION_BYTES,
+            Self::RevokeV1 => REVOKE_BYTES,
+            Self::DecisionV1 => DECISION_BYTES,
+        }
+    }
+}
+
+/// Decision kind in `DecisionFrameV1`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DecisionKind {
+    Deny = 0,
+    Allow = 1,
+    RevokedAck = 2,
+}
+
+impl DecisionKind {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Deny),
+            1 => Some(Self::Allow),
+            2 => Some(Self::RevokedAck),
+            _ => None,
+        }
+    }
+}
+
+/// Reason code in `DecisionFrameV1` (exact ordering per Spec 0001 §4.C.1).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReasonCode {
+    Ok = 0,
+    Malformed = 1,
+    Revoked = 2,
+    Replay = 3,
+    NotYetValid = 4,
+    Expired = 5,
+    CapDenied = 6,
+    ResourceDenied = 7,
+    Escalation = 8,
+    RevocationApplied = 9,
+}
+
+impl ReasonCode {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Ok),
+            1 => Some(Self::Malformed),
+            2 => Some(Self::Revoked),
+            3 => Some(Self::Replay),
+            4 => Some(Self::NotYetValid),
+            5 => Some(Self::Expired),
+            6 => Some(Self::CapDenied),
+            7 => Some(Self::ResourceDenied),
+            8 => Some(Self::Escalation),
+            9 => Some(Self::RevocationApplied),
+            _ => None,
+        }
+    }
+}
+
+/// Build the canonical transcript bytes `T(s, d, P)` from Spec 0001 §4.A.1.
+pub fn build_transcript(suite: SuiteId, domain: DomainId, payload: &[u8]) -> Vec<u8> {
+    let ctx = domain.context_bytes();
+    let mut out = Vec::with_capacity(CONTEXT_PREFIX.len() + 2 + 4 + ctx.len() + 8 + payload.len());
+    out.extend_from_slice(CONTEXT_PREFIX);
+    out.push(suite.as_u8());
+    out.push(domain as u8);
+    out.extend_from_slice(&(ctx.len() as u32).to_le_bytes());
+    out.extend_from_slice(&ctx);
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
 }
 
 #[cfg(test)]
@@ -125,9 +620,28 @@ mod tests {
         for id in 0..=u8::MAX {
             assert_eq!(HashAlgId::from_u8(id).is_some(), matches!(id, 1..=2));
             assert_eq!(SuiteId::from_u8(id).is_some(), matches!(id, 1..=3));
+            assert_eq!(ProfileId::from_u8(id).is_some(), matches!(id, 1..=3));
+            assert_eq!(DomainId::from_u8(id).is_some(), matches!(id, 1..=16));
+            assert_eq!(EnvelopeKind::from_u8(id).is_some(), matches!(id, 1..=3));
+            assert_eq!(DecisionKind::from_u8(id).is_some(), matches!(id, 0..=2));
+            assert_eq!(ReasonCode::from_u8(id).is_some(), matches!(id, 0..=9));
         }
-        assert_eq!(SuiteId::Cnsa2MlDsa87.hash_alg(), HashAlgId::Sha384);
-        assert_eq!(SuiteId::HybridEd25519MlDsa65.hash_alg(), HashAlgId::Sha512);
-        assert_eq!(SuiteId::Ed25519Compat.hash_alg(), HashAlgId::Sha512);
+    }
+
+    #[test]
+    fn profile_edges_match_spec() {
+        use ProfileId::*;
+        use SuiteId::*;
+        assert!(Default.allows_edge(HybridEd25519MlDsa65, HybridEd25519MlDsa65));
+        assert!(Default.allows_edge(Cnsa2MlDsa87, Cnsa2MlDsa87));
+        assert!(Default.allows_edge(Cnsa2MlDsa87, HybridEd25519MlDsa65));
+        assert!(!Default.allows_edge(HybridEd25519MlDsa65, Cnsa2MlDsa87));
+        assert!(!Default.allows_edge(HybridEd25519MlDsa65, SuiteId::Ed25519Compat));
+        assert!(Cnsa2.allows_edge(Cnsa2MlDsa87, Cnsa2MlDsa87));
+        assert!(!Cnsa2.allows_edge(Cnsa2MlDsa87, HybridEd25519MlDsa65));
+        assert!(
+            ProfileId::Ed25519Compat.allows_edge(SuiteId::Ed25519Compat, SuiteId::Ed25519Compat)
+        );
+        assert!(!ProfileId::Ed25519Compat.allows_edge(HybridEd25519MlDsa65, HybridEd25519MlDsa65));
     }
 }

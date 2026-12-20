@@ -26,6 +26,7 @@ pub enum JsonError {
     TrailingData,
     Protocol(ProtocolError),
     UnsupportedMethod(String),
+    InvalidParams(String),
     InvalidRequest(&'static str),
 }
 
@@ -48,6 +49,7 @@ impl core::fmt::Display for JsonError {
             Self::TrailingData => write!(f, "trailing data after JSON value"),
             Self::Protocol(e) => write!(f, "protocol error: {e}"),
             Self::UnsupportedMethod(m) => write!(f, "unsupported MCP method: {m}"),
+            Self::InvalidParams(m) => write!(f, "invalid MCP params: {m}"),
             Self::InvalidRequest(m) => write!(f, "invalid MCP request: {m}"),
         }
     }
@@ -415,16 +417,13 @@ pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<Rp
     match id_opt {
         None => {
             if method == "notifications/initialized" {
+                // Per JSON-RPC 2.0 §4.1, drop malformed notifications silently without replying or advancing state.
                 if let Some(p) = params_opt {
-                    let po = p.as_object().ok_or((
-                        None,
-                        JsonError::InvalidRequest("initialized params must be object"),
-                    ))?;
+                    let Some(po) = p.as_object() else {
+                        return Ok(McpMessage::IgnoredNotification);
+                    };
                     if !po.is_empty() {
-                        return Err((
-                            None,
-                            JsonError::InvalidRequest("initialized params must be empty"),
-                        ));
+                        return Ok(McpMessage::IgnoredNotification);
                     }
                 }
                 Ok(McpMessage::InitializedNotification)
@@ -476,13 +475,13 @@ pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<Rp
                 "tools/call" => {
                     let params = params_opt.and_then(JsonValue::as_object).ok_or((
                         Some(id.clone()),
-                        JsonError::InvalidRequest("tools/call requires params object"),
+                        JsonError::InvalidParams("tools/call requires params object".into()),
                     ))?;
                     if params.len() != 2 {
                         return Err((
                             Some(id.clone()),
-                            JsonError::InvalidRequest(
-                                "tools/call params must contain exactly name and arguments",
+                            JsonError::InvalidParams(
+                                "tools/call params must contain exactly name and arguments".into(),
                             ),
                         ));
                     }
@@ -490,19 +489,20 @@ pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<Rp
                         .and_then(JsonValue::as_str)
                         .ok_or((
                             Some(id.clone()),
-                            JsonError::InvalidRequest("missing string name"),
+                            JsonError::InvalidParams("missing string name".into()),
                         ))?;
                     let op = CallOperation::from_tool_name(tool_name).ok_or((
                         Some(id.clone()),
-                        JsonError::UnsupportedMethod(tool_name.to_string()),
+                        JsonError::InvalidParams(format!("unknown tool: {tool_name}")),
                     ))?;
                     let args = find_field(params, "arguments")
                         .and_then(JsonValue::as_object)
                         .ok_or((
                             Some(id.clone()),
-                            JsonError::InvalidRequest("missing arguments object"),
+                            JsonError::InvalidParams("missing arguments object".into()),
                         ))?;
-                    let call = classify_tool_args(op, args).map_err(|e| (Some(id.clone()), e))?;
+                    let call = classify_tool_args(op, args)
+                        .map_err(|e| (Some(id.clone()), JsonError::InvalidParams(e.to_string())))?;
                     Ok(McpMessage::ToolsCall { id, call })
                 }
                 other => Err((Some(id), JsonError::UnsupportedMethod(other.to_string()))),

@@ -871,4 +871,344 @@ fn full_cli_acceptance_workflow() {
     let r2 = run_one_read();
     assert!(r1.contains("\"text\":\"ok\""), "run1: {r1}");
     assert!(r2.contains("\"text\":\"ok\""), "run2 (resumed seq=2): {r2}");
+
+    // 10. Codex f833e8f regressions:
+    // 10a. grant / sign-action refuse overwriting their own signing key (direct & hardlink).
+    let root_key_before = std::fs::read(dir.join("root.key")).unwrap();
+    assert_eq!(
+        capgate()
+            .args([
+                "grant",
+                "--root-key",
+                dir.join("root.key").to_str().unwrap(),
+                "--child-pub",
+                dir.join("issuer.pub").to_str().unwrap(),
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--match",
+                "prefix",
+                "--scope",
+                "src",
+                "--mask",
+                "1",
+                "--not-before",
+                &(now - 60).to_string(),
+                "--exp",
+                &(now + 600).to_string(),
+                "--out",
+                dir.join("root.key").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        std::fs::read(dir.join("root.key")).unwrap(),
+        root_key_before
+    );
+    #[cfg(unix)]
+    {
+        let hl_leaf = dir.join("leaf_hl.key");
+        std::fs::hard_link(dir.join("leaf.key"), &hl_leaf).unwrap();
+        let leaf_before = std::fs::read(dir.join("leaf.key")).unwrap();
+        assert_eq!(
+            capgate()
+                .args([
+                    "sign-action",
+                    "--chain",
+                    child.to_str().unwrap(),
+                    "--leaf-key",
+                    dir.join("leaf.key").to_str().unwrap(),
+                    "--policy",
+                    pol.to_str().unwrap(),
+                    "--seq",
+                    "10",
+                    "--tool",
+                    "read_file",
+                    "--path",
+                    "src/auth/login.rs",
+                    "--out",
+                    hl_leaf.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .code(),
+            Some(2)
+        );
+        assert_eq!(std::fs::read(dir.join("leaf.key")).unwrap(), leaf_before);
+        std::fs::remove_file(&hl_leaf).unwrap();
+    }
+
+    // 10b. provision refuses --out-policy == --root-pub and refuses --state inside workspace.
+    let rp_before = std::fs::read(dir.join("root.pub")).unwrap();
+    assert_eq!(
+        capgate()
+            .args([
+                "provision",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--profile",
+                "default",
+                "--mode",
+                mode,
+                "--epoch",
+                "1",
+                "--root-pub",
+                dir.join("root.pub").to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--valid-from",
+                &(now - 600).to_string(),
+                "--valid-until",
+                &(now + 86_400).to_string(),
+                "--state",
+                dir.join("never.db").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--out-policy",
+                dir.join("root.pub").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    assert_eq!(std::fs::read(dir.join("root.pub")).unwrap(), rp_before);
+    assert_eq!(
+        capgate()
+            .args([
+                "provision",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--profile",
+                "default",
+                "--mode",
+                mode,
+                "--epoch",
+                "1",
+                "--root-pub",
+                dir.join("root.pub").to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--valid-from",
+                &(now - 600).to_string(),
+                "--valid-until",
+                &(now + 86_400).to_string(),
+                "--state",
+                ws.join("src/inside.db").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+
+    // 10c. Valid --workspace-dir . with DB in parent dir succeeds.
+    assert!(
+        capgate()
+            .current_dir(&ws)
+            .args([
+                "provision",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--profile",
+                "default",
+                "--mode",
+                mode,
+                "--epoch",
+                "1",
+                "--root-pub",
+                dir.join("root.pub").to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--valid-from",
+                &(now - 600).to_string(),
+                "--valid-until",
+                &(now + 86_400).to_string(),
+                "--state",
+                "../dot_parent.db",
+                "--workspace-dir",
+                ".",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 10d. Case-insensitive collision checks (runs when filesystem folds ASCII case, e.g. APFS).
+    let probe_lower = dir.join("caseprobe");
+    let probe_upper = dir.join("CASEPROBE");
+    std::fs::write(&probe_lower, b"x").unwrap();
+    if probe_upper.exists() {
+        let _ = std::fs::remove_file(&probe_lower);
+        assert_eq!(
+            capgate()
+                .args([
+                    "provision",
+                    "--audience",
+                    aud,
+                    "--workspace",
+                    ws_hex,
+                    "--profile",
+                    "default",
+                    "--mode",
+                    mode,
+                    "--epoch",
+                    "1",
+                    "--root-pub",
+                    dir.join("root.pub").to_str().unwrap(),
+                    "--gateway-pub",
+                    dir.join("gw.pub").to_str().unwrap(),
+                    "--valid-from",
+                    &(now - 600).to_string(),
+                    "--valid-until",
+                    &(now + 86_400).to_string(),
+                    "--state",
+                    dir.join("case.db").to_str().unwrap(),
+                    "--workspace-dir",
+                    ws.to_str().unwrap(),
+                    "--out-policy",
+                    dir.join("CASE.db").to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .code(),
+            Some(2)
+        );
+        assert!(!dir.join("case.db").exists());
+        assert_eq!(
+            capgate()
+                .args([
+                    "checkpoint",
+                    "--audience",
+                    aud,
+                    "--workspace",
+                    ws_hex,
+                    "--state",
+                    db.to_str().unwrap(),
+                    "--gateway-key",
+                    dir.join("gw.key").to_str().unwrap(),
+                    "--workspace-dir",
+                    ws.to_str().unwrap(),
+                    "--export-jsonl",
+                    dir.join("fresh").to_str().unwrap(),
+                    "--export-sidecar",
+                    dir.join("fresh.sc").to_str().unwrap(),
+                    "--out-anchor",
+                    dir.join("FRESH").to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .code(),
+            Some(2)
+        );
+        assert!(!dir.join("fresh").exists());
+    } else {
+        let _ = std::fs::remove_file(&probe_lower);
+    }
+
+    // 10e. Exact 0600 enforced on pre-existing anchor file (0700 rejected).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let anchor_0700 = dir.join("anchor_0700.txt");
+        std::fs::write(&anchor_0700, "keep0700").unwrap();
+        std::fs::set_permissions(&anchor_0700, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            capgate()
+                .args([
+                    "checkpoint",
+                    "--audience",
+                    aud,
+                    "--workspace",
+                    ws_hex,
+                    "--state",
+                    db.to_str().unwrap(),
+                    "--gateway-key",
+                    dir.join("gw.key").to_str().unwrap(),
+                    "--workspace-dir",
+                    ws.to_str().unwrap(),
+                    "--out-anchor",
+                    anchor_0700.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .code(),
+            Some(2)
+        );
+        assert_eq!(std::fs::read_to_string(&anchor_0700).unwrap(), "keep0700");
+    }
+
+    // 10f. Malformed notifications/initialized dropped silently (no reply, no advance),
+    // duplicate initialize during Initializing rejected (-32600), unknown tool & bad args -> -32602.
+    let mut pc = capgate()
+        .args([
+            "mcp-proxy",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--state",
+            db.to_str().unwrap(),
+            "--gateway-key",
+            dir.join("gw.key").to_str().unwrap(),
+            "--workspace-dir",
+            ws.to_str().unwrap(),
+            "--chain",
+            live_chain.to_str().unwrap(),
+            "--leaf-key",
+            live_leaf_k.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let s = pc.stdin.as_mut().unwrap();
+        writeln!(s, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-03-26","capabilities":{{}},"clientInfo":{{"name":"t","version":"1"}}}}}}"#).unwrap();
+        writeln!(s, r#"{{"jsonrpc":"2.0","id":2,"method":"initialize","params":{{"protocolVersion":"2025-03-26","capabilities":{{}},"clientInfo":{{"name":"t","version":"1"}}}}}}"#).unwrap();
+        // Malformed notification MUST NOT reply or advance to Ready.
+        writeln!(
+            s,
+            r#"{{"jsonrpc":"2.0","method":"notifications/initialized","params":{{"extra":1}}}}"#
+        )
+        .unwrap();
+        writeln!(s, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/list"}}"#).unwrap();
+        // Now properly initialize and test -32602 for unknown tool and bad args.
+        writeln!(
+            s,
+            r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+        )
+        .unwrap();
+        writeln!(
+            s,
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"bogus","arguments":{{}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            s,
+            r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"read_file","arguments":{{"bad":1}}}}}}"#
+        )
+        .unwrap();
+    }
+    let po = pc.wait_with_output().unwrap();
+    assert!(po.status.success());
+    let pl: Vec<&str> = core::str::from_utf8(&po.stdout).unwrap().lines().collect();
+    assert_eq!(pl.len(), 5, "got: {pl:?}");
+    assert!(pl[1].contains("\"id\":2") && pl[1].contains("-32600"));
+    assert!(pl[2].contains("\"id\":3") && pl[2].contains("-32002"));
+    assert!(pl[3].contains("\"id\":4") && pl[3].contains("-32602"));
+    assert!(pl[4].contains("\"id\":5") && pl[4].contains("-32602"));
 }

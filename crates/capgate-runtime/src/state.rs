@@ -96,12 +96,14 @@ impl StateStore {
     }
 
     /// Provision a brand-new deployment store bound permanently to a workspace root `(dev, ino)`.
+    /// Rejects any database path located inside the workspace root directory.
     pub fn provision_with_root(
         path: &Path,
         initial_epoch: &ValidatedEpoch,
         workspace_root: &Path,
     ) -> Result<Self, RuntimeError> {
         let (dev, ino) = stat_dir_identity(workspace_root)?;
+        ensure_outside_workspace_dir(path, workspace_root)?;
         Self::provision_inner(path, initial_epoch, Some((dev, ino)))
     }
 
@@ -1233,13 +1235,35 @@ fn verify_db_file_unchanged(db_path: &Path, expected_id: (u64, u64)) -> Result<(
     Ok(())
 }
 
-pub(crate) fn canonical_export_path(path: &Path) -> Result<PathBuf, RuntimeError> {
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
+pub(crate) fn ensure_outside_workspace_dir(
+    target: &Path,
+    workspace_root: &Path,
+) -> Result<(), RuntimeError> {
+    let canon_ws = std::fs::canonicalize(workspace_root)
+        .map_err(|e| RuntimeError::State(format!("canonicalize workspace root: {e}")))?;
+    let canon_target = canonical_export_path(target)?;
+    if canon_target.starts_with(&canon_ws) {
         return Err(RuntimeError::State(
-            "export path must be an ordinary non-symlink file".into(),
+            "database path must be outside the workspace root directory".into(),
         ));
+    }
+    Ok(())
+}
+
+pub(crate) fn canonical_export_path(path: &Path) -> Result<PathBuf, RuntimeError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(RuntimeError::State("symlink path rejected".into()));
+        }
+        if meta.file_type().is_dir() {
+            return std::fs::canonicalize(path)
+                .map_err(|e| RuntimeError::State(format!("canonicalize directory: {e}")));
+        }
+        if !meta.file_type().is_file() {
+            return Err(RuntimeError::State(
+                "export path must be an ordinary non-symlink file".into(),
+            ));
+        }
     }
     let parent = path
         .parent()
@@ -1450,9 +1474,9 @@ fn open_private_regular_checked(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if (meta.permissions().mode() & 0o077) != 0 {
+        if (meta.permissions().mode() & 0o777) != 0o600 {
             return Err(RuntimeError::State(
-                "export destination must not be group/world accessible (require mode 0600)".into(),
+                "export destination must have exact mode 0600".into(),
             ));
         }
     }

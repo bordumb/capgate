@@ -151,12 +151,28 @@ fn parse_u64(s: &str, label: &str) -> Result<u64, String> {
 }
 
 fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    write_file_checked(path, data, true, &[])
+}
+
+fn write_file_checked(
+    path: &Path,
+    data: &[u8],
+    require_private_0600: bool,
+    forbidden_inputs: &[(&str, &Path)],
+) -> Result<(), String> {
+    let input_ids = stat_existing_identities(forbidden_inputs)?;
+    let canon_out = canonical_path_no_follow(path)?;
+    for (flag, ipath) in forbidden_inputs {
+        if canonical_path_no_follow(ipath)? == canon_out {
+            return Err(format!("{flag} and --out must be distinct paths"));
+        }
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600)
+        opts.mode(if require_private_0600 { 0o600 } else { 0o644 })
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut f = opts.open(path).map_err(|e| e.to_string())?;
@@ -166,11 +182,15 @@ fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if (meta.permissions().mode() & 0o077) != 0 {
-            return Err(
-                "output file must not be group/world accessible (require mode 0600)".into(),
-            );
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let out_id = (meta.dev(), meta.ino());
+        for (flag, iid) in &input_ids {
+            if *iid == out_id {
+                return Err(format!("{flag} and --out resolve to the same file inode"));
+            }
+        }
+        if require_private_0600 && (meta.permissions().mode() & 0o777) != 0o600 {
+            return Err("output file must have exact mode 0600".into());
         }
     }
     f.set_len(0).map_err(|e| e.to_string())?;
@@ -179,11 +199,144 @@ fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+type FileIdEntry = (String, (u64, u64));
+
+#[cfg(unix)]
+fn stat_existing_identities(paths: &[(&str, &Path)]) -> Result<Vec<FileIdEntry>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = Vec::new();
+    for (flag, p) in paths {
+        if let Ok(m) = std::fs::symlink_metadata(p) {
+            if m.file_type().is_symlink() {
+                return Err(format!("symlink path rejected for {flag}: {}", p.display()));
+            }
+            out.push(((*flag).to_string(), (m.dev(), m.ino())));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(not(unix))]
+fn stat_existing_identities(_paths: &[(&str, &Path)]) -> Result<Vec<FileIdEntry>, String> {
+    Ok(Vec::new())
+}
+
+/// Holds files exclusively created (`create_new`) during reservation so any collision—including
+/// case-insensitive absent aliases on APFS/HFS+—fails immediately and cleans up only our files.
+struct ReservedOutputs {
+    created: Vec<PathBuf>,
+    committed: bool,
+    seen_ids: Vec<FileIdEntry>,
+}
+
+impl ReservedOutputs {
+    fn new(forbidden_inputs: &[(&str, &Path)]) -> Result<Self, String> {
+        Ok(Self {
+            created: Vec::new(),
+            committed: false,
+            seen_ids: stat_existing_identities(forbidden_inputs)?,
+        })
+    }
+
+    /// Reserve an output path exclusively if it does not yet exist; otherwise open it non-blocking
+    /// without following symlinks and verify its mode (if private) and distinctness from all
+    /// inputs and previously reserved outputs.
+    fn reserve(
+        &mut self,
+        flag: &str,
+        path: &Path,
+        require_private_0600: bool,
+        allow_existing: bool,
+    ) -> Result<(), String> {
+        let mode = if require_private_0600 { 0o600 } else { 0o644 };
+        let mut create_opts = std::fs::OpenOptions::new();
+        create_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            create_opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
+        }
+        match create_opts.open(path) {
+            Ok(f) => {
+                self.created.push(path.to_path_buf());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let m = f.metadata().map_err(|e| e.to_string())?;
+                    let id = (m.dev(), m.ino());
+                    for (prev_flag, prev_id) in &self.seen_ids {
+                        if *prev_id == id {
+                            return Err(format!(
+                                "{prev_flag} and {flag} resolve to the same file inode"
+                            ));
+                        }
+                    }
+                    self.seen_ids.push((flag.to_string(), id));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && allow_existing => {
+                let mut open_opts = std::fs::OpenOptions::new();
+                open_opts.write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                }
+                let f = open_opts.open(path).map_err(|oe| oe.to_string())?;
+                let m = f.metadata().map_err(|oe| oe.to_string())?;
+                if !m.file_type().is_file() {
+                    return Err(format!("{flag} must be a regular file"));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    if require_private_0600 && (m.permissions().mode() & 0o777) != 0o600 {
+                        return Err(format!("{flag} must have exact mode 0600"));
+                    }
+                    let id = (m.dev(), m.ino());
+                    for (prev_flag, prev_id) in &self.seen_ids {
+                        if *prev_id == id {
+                            return Err(format!(
+                                "{prev_flag} and {flag} resolve to the same file inode"
+                            ));
+                        }
+                    }
+                    self.seen_ids.push((flag.to_string(), id));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+                "{flag} already exists or collides with another output path: {}",
+                path.display()
+            )),
+            Err(e) => Err(format!("reserve {flag}: {e}")),
+        }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ReservedOutputs {
+    fn drop(&mut self) {
+        if !self.committed {
+            for p in &self.created {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
 fn canonical_path_no_follow(path: &Path) -> Result<PathBuf, String> {
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(format!("symlink path rejected: {}", path.display()));
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("symlink path rejected: {}", path.display()));
+        }
+        if meta.file_type().is_dir() {
+            return std::fs::canonicalize(path).map_err(|e| e.to_string());
+        }
     }
     let parent = path
         .parent()
@@ -194,6 +347,18 @@ fn canonical_path_no_follow(path: &Path) -> Result<PathBuf, String> {
         .file_name()
         .ok_or_else(|| format!("path missing file name: {}", path.display()))?;
     Ok(canon_parent.join(file_name))
+}
+
+fn ensure_outside_workspace(label: &str, target: &Path, ws_root: &Path) -> Result<(), String> {
+    let canon_ws = std::fs::canonicalize(ws_root).map_err(|e| e.to_string())?;
+    let canon_target = canonical_path_no_follow(target)?;
+    if canon_target.starts_with(&canon_ws) {
+        return Err(format!(
+            "{label} must be located outside --workspace-dir ({})",
+            canon_ws.display()
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_distinct_paths(entries: &[(&str, &Path)]) -> Result<(), String> {
@@ -417,19 +582,38 @@ fn run(args: &[String]) -> Result<(), String> {
             };
             let validated = ValidatedEpoch::validate(policy, trust).map_err(|e| e.to_string())?;
             let workspace_dir = p.req("--workspace-dir")?;
+            let ws_path = Path::new(workspace_dir);
+            ensure_outside_workspace("--state", &state_path, ws_path)?;
             ensure_distinct_paths(&collect_opt_paths(
                 &p,
-                &["--state", "--workspace-dir", "--out-policy", "--out-trust"],
+                &[
+                    "--state",
+                    "--workspace-dir",
+                    "--root-pub",
+                    "--gateway-pub",
+                    "--out-policy",
+                    "--out-trust",
+                ],
             ))?;
-            let _ =
-                StateStore::provision_with_root(&state_path, &validated, Path::new(workspace_dir))
-                    .map_err(|e| e.to_string())?;
+            let mut reserved = ReservedOutputs::new(&collect_opt_paths(
+                &p,
+                &["--workspace-dir", "--root-pub", "--gateway-pub"],
+            ))?;
             if let Some(p_out) = p.opt("--out-policy") {
-                std::fs::write(p_out, validated.policy_bytes()).map_err(|e| e.to_string())?;
+                reserved.reserve("--out-policy", Path::new(p_out), false, false)?;
             }
             if let Some(t_out) = p.opt("--out-trust") {
-                std::fs::write(t_out, validated.trust_bytes()).map_err(|e| e.to_string())?;
+                reserved.reserve("--out-trust", Path::new(t_out), false, false)?;
             }
+            let _ = StateStore::provision_with_root(&state_path, &validated, ws_path)
+                .map_err(|e| e.to_string())?;
+            if let Some(p_out) = p.opt("--out-policy") {
+                write_file_checked(Path::new(p_out), validated.policy_bytes(), false, &[])?;
+            }
+            if let Some(t_out) = p.opt("--out-trust") {
+                write_file_checked(Path::new(t_out), validated.trust_bytes(), false, &[])?;
+            }
+            reserved.commit();
             println!(
                 "provisioned deployment epoch={epoch_num} policy_digest={}",
                 to_hex(validated.policy_digest().as_bytes())
@@ -481,7 +665,15 @@ fn run(args: &[String]) -> Result<(), String> {
                 },
             )
             .map_err(|e| e.to_string())?;
-            std::fs::write(p.req("--out")?, bytes).map_err(|e| e.to_string())?;
+            write_file_checked(
+                Path::new(p.req("--out")?),
+                &bytes,
+                false,
+                &[
+                    ("--root-key", Path::new(p.req("--root-key")?)),
+                    ("--child-pub", Path::new(p.req("--child-pub")?)),
+                ],
+            )?;
             Ok(())
         }
         "attenuate" => {
@@ -525,7 +717,16 @@ fn run(args: &[String]) -> Result<(), String> {
                 },
             )
             .map_err(|e| e.to_string())?;
-            std::fs::write(p.req("--out")?, bytes).map_err(|e| e.to_string())?;
+            write_file_checked(
+                Path::new(p.req("--out")?),
+                &bytes,
+                false,
+                &[
+                    ("--parent-key", Path::new(p.req("--parent-key")?)),
+                    ("--parent-chain", Path::new(p.req("--parent-chain")?)),
+                    ("--child-pub", Path::new(p.req("--child-pub")?)),
+                ],
+            )?;
             Ok(())
         }
         "revoke" => {
@@ -559,7 +760,16 @@ fn run(args: &[String]) -> Result<(), String> {
                 .unwrap_or(now_unix_s()?);
             let bytes = sign_revoke_submission(&chain_bytes, index, &issuer, &policy, issued_at)
                 .map_err(|e| e.to_string())?;
-            write_private_file(Path::new(p.req("--out")?), &bytes)?;
+            write_file_checked(
+                Path::new(p.req("--out")?),
+                &bytes,
+                true,
+                &[
+                    ("--issuer-key", Path::new(p.req("--issuer-key")?)),
+                    ("--target-chain", Path::new(p.req("--target-chain")?)),
+                    ("--policy", Path::new(p.req("--policy")?)),
+                ],
+            )?;
             Ok(())
         }
         "sign-action" => {
@@ -619,7 +829,16 @@ fn run(args: &[String]) -> Result<(), String> {
             };
             let bytes = sign_action_submission(&chain_bytes, &leaf, &policy, seq, issued_at, call)
                 .map_err(|e| e.to_string())?;
-            write_private_file(Path::new(p.req("--out")?), &bytes)?;
+            write_file_checked(
+                Path::new(p.req("--out")?),
+                &bytes,
+                true,
+                &[
+                    ("--chain", Path::new(p.req("--chain")?)),
+                    ("--leaf-key", Path::new(p.req("--leaf-key")?)),
+                    ("--policy", Path::new(p.req("--policy")?)),
+                ],
+            )?;
             Ok(())
         }
         "submit" => {
@@ -739,6 +958,17 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--out-anchor",
                 ],
             ))?;
+            let mut reserved =
+                ReservedOutputs::new(&collect_opt_paths(&p, &["--state", "--gateway-key"]))?;
+            if let Some(j) = p.opt("--export-jsonl") {
+                reserved.reserve("--export-jsonl", Path::new(j), true, true)?;
+            }
+            if let Some(s) = p.opt("--export-sidecar") {
+                reserved.reserve("--export-sidecar", Path::new(s), true, true)?;
+            }
+            if let Some(a) = p.opt("--out-anchor") {
+                reserved.reserve("--out-anchor", Path::new(a), true, true)?;
+            }
             let mut gw = open_gateway(&p)?;
             let (idx, hash) = gw.append_checkpoint().map_err(|e| e.to_string())?;
             maybe_export(&mut gw, &p)?;
@@ -746,6 +976,7 @@ fn run(args: &[String]) -> Result<(), String> {
             if let Some(out) = p.opt("--out-anchor") {
                 write_private_file(Path::new(out), anchor_str.as_bytes())?;
             }
+            reserved.commit();
             print!("{anchor_str}");
             Ok(())
         }
@@ -779,6 +1010,11 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--export-sidecar",
                 ],
             ))?;
+            ensure_outside_workspace(
+                "--leaf-key",
+                Path::new(p.req("--leaf-key")?),
+                Path::new(p.req("--workspace-dir")?),
+            )?;
             let mut gw = open_gateway(&p)?;
             if gw
                 .store()
@@ -824,6 +1060,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     Err((maybe_id, e)) => {
                         let code = match e {
                             JsonError::UnsupportedMethod(_) => -32601,
+                            JsonError::InvalidParams(_) => -32602,
                             _ => -32600,
                         };
                         let id_json = maybe_id
@@ -848,7 +1085,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     }
                     McpMessage::IgnoredNotification => {}
                     McpMessage::Initialize { id } => {
-                        if state == ProxyState::Ready {
+                        if state != ProxyState::Uninitialized {
                             write_rpc_error(&mut out, &id, -32600, "server already initialized")?;
                             continue;
                         }
@@ -1089,8 +1326,11 @@ fn open_gateway(p: &ParsedArgs) -> Result<Gateway, String> {
     let audience = CanonicalName::parse(p.req("--audience")?).map_err(|e| e.to_string())?;
     let workspace = parse_id(p.req("--workspace")?)?;
     let state_path = PathBuf::from(p.req("--state")?);
-    let gw_key = load_secret_key(Path::new(p.req("--gateway-key")?)).map_err(|e| e.to_string())?;
+    let gw_key_path = Path::new(p.req("--gateway-key")?);
     let ws_dir = PathBuf::from(p.req("--workspace-dir")?);
+    ensure_outside_workspace("--state", &state_path, &ws_dir)?;
+    ensure_outside_workspace("--gateway-key", gw_key_path, &ws_dir)?;
+    let gw_key = load_secret_key(gw_key_path).map_err(|e| e.to_string())?;
     let store = StateStore::open_existing(
         &state_path,
         &Deployment {

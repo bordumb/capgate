@@ -477,3 +477,63 @@ fn openssl_3_5_bidirectional_interop_vectors() {
     }
     assert!(expected.is_empty(), "missing interop cases: {expected:?}");
 }
+
+/// The first v1 record was signed at t=1000 under epoch 1.
+fn replay_first_record(second_epoch_start: u64, cutoffs: &[u64]) -> Result<(), CryptoError> {
+    let v = load_vectors();
+    let mut trust = TrustBundle::decode_exact(&from_hex(v["trust"].as_str().unwrap())).unwrap();
+    let mut policy = PolicyRecord::decode_exact(&from_hex(v["policy"].as_str().unwrap())).unwrap();
+    let mut history = BTreeMap::new();
+    for (i, cutoff) in std::iter::once(0)
+        .chain(cutoffs.iter().copied())
+        .enumerate()
+    {
+        policy.epoch = i as u64 + 1;
+        trust.epoch = policy.epoch;
+        trust
+            .entries
+            .iter_mut()
+            .find(|entry| entry.role == TrustRole::ReceiptSigner)
+            .unwrap()
+            .revoked_at = cutoff;
+        policy.trust_digest = trust_digest(policy.profile.commitment_suite(), &trust);
+        history.insert(
+            policy.epoch,
+            ValidatedEpoch::validate(policy.clone(), trust.clone()).unwrap(),
+        );
+    }
+    let window = |epoch, valid_from, valid_until| capgate_crypto::EpochInterval {
+        epoch,
+        policy_digest: *history[&epoch].policy_digest().as_bytes(),
+        valid_from,
+        valid_until,
+    };
+    let options = VerifyOptions {
+        effective_intervals: Some(vec![
+            window(1, 0, second_epoch_start),
+            window(2, second_epoch_start, u64::MAX),
+        ]),
+        ..Default::default()
+    };
+    let record = from_hex(v["records"][0].as_str().unwrap());
+    verify_log_from_genesis(&[record], &policy.deployment, &history, &options).map(|_| ())
+}
+
+#[test]
+fn earliest_nonzero_cutoff_applies_across_all_trusted_epochs() {
+    replay_first_record(1001, &[1002, 1001, 0]).unwrap();
+    for cutoffs in [[1000, 1002, 0], [1002, 1000, 0], [0, 1002, 1000]] {
+        assert!(matches!(
+            replay_first_record(1001, &cutoffs),
+            Err(CryptoError::KeyRevoked { at: 1000 })
+        ));
+    }
+}
+
+#[test]
+fn activation_boundary_belongs_to_the_next_epoch() {
+    replay_first_record(1001, &[0]).unwrap();
+    assert!(
+        matches!(replay_first_record(1000, &[0]), Err(CryptoError::LogVerificationFailed(msg)) if msg.contains("active epoch is 2"))
+    );
+}

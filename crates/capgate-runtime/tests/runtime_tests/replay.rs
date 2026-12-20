@@ -205,3 +205,91 @@ fn reopen_rejects_stale_epoch_digest() {
     }
     assert!(StateStore::open_existing(&p_pd, &deployment).is_err());
 }
+
+fn reject_projection_change(sql: &str, expected: &str) {
+    let (path, deployment, _) = snapshot();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(conn.execute(sql, []).unwrap(), 1);
+    drop(conn);
+    let Err(error) = StateStore::open_existing(&path, &deployment) else {
+        panic!("reopened inconsistent projection after {sql}");
+    };
+    assert!(
+        matches!(&error, capgate_runtime::RuntimeError::State(reason) if reason.contains(expected)),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn replay_compares_action_record_even_if_submission_matches() {
+    reject_projection_change(
+        "UPDATE action_ids SET auth_record = (SELECT auth_record FROM order_ids)",
+        "action_ids bytes",
+    );
+}
+
+#[test]
+fn replay_compares_order_submission_even_if_signed_record_matches() {
+    reject_projection_change(
+        "UPDATE order_ids SET submission_bytes = (SELECT submission_bytes FROM action_ids)",
+        "order_ids bytes",
+    );
+}
+
+#[test]
+fn replay_checks_order_deployment_independently_of_issuer_and_id() {
+    reject_projection_change(
+        "UPDATE order_ids SET deployment = zeroblob(length(deployment))",
+        "order_ids bytes",
+    );
+}
+
+#[test]
+fn completed_attempt_keeps_the_signed_dispatch_identity() {
+    reject_projection_change(
+        "UPDATE attempts SET executor_id = 'other'",
+        "attempts row disagrees",
+    );
+}
+
+#[test]
+fn replay_compares_attempt_evidence_separately_from_action_cache() {
+    reject_projection_change(
+        "UPDATE attempts SET submission_bytes = (SELECT submission_bytes FROM order_ids)",
+        "attempts row disagrees",
+    );
+}
+
+#[test]
+fn pre_dispatch_recovery_cannot_acquire_execution_metadata() {
+    let Scenario { base, sub, .. } = scenario();
+    let path = base.dir.join("pending.db");
+    let store = StateStore::provision_with_root(&path, &base.epoch1, &base.ws).unwrap();
+    let mut gw = Gateway::new(
+        store,
+        EvaluatorBackend::ReferenceRust,
+        base.gw_key,
+        WorkspaceExecutor::open(&base.ws, EnforcementMode::Cooperative, "local").unwrap(),
+        AnchoredClock::from_system_checked(0).unwrap(),
+    )
+    .unwrap();
+    gw.authorize_action_tx(&sub).unwrap();
+    assert_eq!(gw.recover_incomplete().unwrap(), (1, 0));
+    gw.shutdown().unwrap();
+    drop(StateStore::open_existing(&path, &base.deployment).unwrap());
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE attempts SET executor_id = 'local', started_at = 1 WHERE status='TERMINAL'",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    drop(conn);
+    assert!(matches!(
+        StateStore::open_existing(&path, &base.deployment),
+        Err(capgate_runtime::RuntimeError::State(reason)) if reason.contains("attempts row disagrees")
+    ));
+}

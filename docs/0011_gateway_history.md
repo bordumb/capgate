@@ -75,3 +75,32 @@ Ed25519Compat chain and the Rust reference evaluator. Requests were signed
 outside the timed interval. Gateway submission includes authorization,
 dispatch, filesystem access, outcome recording and any automatic checkpoints.
 There was no per-action export or network transport.
+
+## Reopen memory after PR #5
+
+Reopening a gateway with 10,000 prior authorizations took about 4.2 seconds
+on both revisions. Peak additional Rust heap fell by 59%. The verifier now
+keeps IDs for duplicate detection. Reconciliation borrows the signed records
+and shares submission evidence between each action and its attempt. Startup
+still loads the full log and verifies every signature.
+
+| Prior authorizations | Peak on `989f35c` (MiB) | Peak after replay changes (MiB) |
+| ---: | ---: | ---: |
+| 100 | 1.81 | 0.77 |
+| 1,000 | 15.16 | 6.30 |
+| 10,000 | 148.49 | 61.26 |
+
+The benchmark resets the high-water mark immediately before reopening.
+`reopen_peak_bytes` reports the largest increase in live allocation sizes
+requested through the Rust global allocator during that operation. It
+excludes allocator overhead, SQLite's native allocations and filesystem
+caches. Each row comes from one local macOS arm64 run per revision, using
+the same workload and 20 additional sampled submissions at each size.
+
+Run both revisions with the updated benchmark driver so the allocator
+instrumentation is the same.
+
+```sh
+python3 scripts/verification/benchmark_history.py 989f35c --require-bounded
+python3 scripts/verification/benchmark_history.py HEAD --require-bounded
+```

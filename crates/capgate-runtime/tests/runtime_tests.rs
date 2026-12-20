@@ -1528,6 +1528,34 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             );
             drop(check_store);
             std::fs::remove_file(&m15_dir).unwrap();
+
+            // Codex 7c6c5fd P1-3: replacing missing parent with a symlink to a DIFFERENT external
+            // directory MUST fail reconciliation WITHOUT rewriting the JSONL pin!
+            let ext_other = dir.join("ext_other_dir");
+            std::fs::create_dir_all(&ext_other).unwrap();
+            std::os::unix::fs::symlink(&ext_other, &m15_dir).unwrap();
+            let redir_ext_store = StateStore::open_existing(&e15_db, &deployment).unwrap();
+            let redir_ext_exec =
+                WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+            let redir_ext_err = Gateway::new(
+                redir_ext_store,
+                EvaluatorBackend::ReferenceRust,
+                KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+                redir_ext_exec,
+                AnchoredClock::from_system_checked(0).unwrap(),
+            );
+            assert!(
+                redir_ext_err.is_err(),
+                "expected external parent symlink redirection error on reopen"
+            );
+            let check_store2 = StateStore::open_existing(&e15_db, &deployment).unwrap();
+            assert_eq!(
+                check_store2.pinned_export_paths().unwrap(),
+                orig_pins,
+                "external parent symlink redirection must NOT rewrite pinned export paths"
+            );
+            drop(check_store2);
+            std::fs::remove_file(&m15_dir).unwrap();
         }
 
         std::fs::create_dir_all(&m15_dir).unwrap();
@@ -1610,7 +1638,8 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         drop(e15a_gw);
         {
             let c = rusqlite::Connection::open(&e15a_db).unwrap();
-            let long_bytes = long_a.to_string_lossy().into_owned().into_bytes();
+            let long_canon = std::fs::canonicalize(&dir).unwrap().join("a".repeat(360));
+            let long_bytes = long_canon.to_string_lossy().into_owned().into_bytes();
             c.execute(
                 "UPDATE meta SET export_halted = 1, export_jsonl_path = ?1, export_sidecar_path = NULL WHERE id = 1",
                 rusqlite::params![long_bytes],
@@ -1860,5 +1889,113 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             )
             .unwrap();
         assert!(!rel_gw2.store().is_export_halted().unwrap());
+    }
+
+    // 18. Codex 7c6c5fd P1-1 & P1-2: final symlinks rejected before writing; changed pinned leaf
+    // (temporarily symlinked) preserves original pin bytes and fails reopen with Conflict!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sym_db = dir.join("sym18.db");
+        let sym_store = StateStore::provision_with_root(&sym_db, &epoch1, &ws).unwrap();
+        let sym_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut sym_gw = Gateway::new(
+            sym_store,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            sym_exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        sym_gw.append_checkpoint().unwrap();
+
+        let victim_j = dir.join("victim_j.jsonl");
+        let victim_s = dir.join("victim_s.bin");
+        std::fs::write(&victim_j, b"keep-j").unwrap();
+        std::fs::write(&victim_s, b"keep-s").unwrap();
+        std::fs::set_permissions(&victim_j, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&victim_s, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link_j = dir.join("link_j.jsonl");
+        let link_s = dir.join("link_s.bin");
+        std::os::unix::fs::symlink(&victim_j, &link_j).unwrap();
+        std::os::unix::fs::symlink(&victim_s, &link_s).unwrap();
+
+        assert!(sym_gw.sync_jsonl_export(&link_j).is_err());
+        assert_eq!(std::fs::read(&victim_j).unwrap(), b"keep-j");
+        assert!(
+            sym_gw
+                .export_bundle(&link_j, &dir.join("ok18.bin"))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&victim_j).unwrap(), b"keep-j");
+        // Clear the valid sidecar pin left by the rejected link_j attempt.
+        sym_gw
+            .export_bundle(&dir.join("ok18.jsonl"), &dir.join("ok18.bin"))
+            .unwrap();
+        assert!(
+            sym_gw
+                .export_bundle(&dir.join("ok18_reset.jsonl"), &link_s)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&victim_s).unwrap(), b"keep-s");
+
+        // Recover cleanly first, then pin a real conflicting JSONL and replace its leaf with a symlink.
+        sym_gw
+            .export_bundle(&dir.join("ok18_reset.jsonl"), &dir.join("ok18_reset.bin"))
+            .unwrap();
+        let conf_j = dir.join("conf18.jsonl");
+        let conf_s = dir.join("conf18.bin");
+        std::fs::write(&conf_j, "{\"bad\":1}\n").unwrap();
+        std::fs::set_permissions(&conf_j, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(sym_gw.export_bundle(&conf_j, &conf_s).is_err());
+        let saved_pins = sym_gw.store().pinned_export_paths().unwrap();
+        assert!(saved_pins.0.is_some() && saved_pins.1.is_some());
+        drop(sym_gw);
+
+        // Temporarily turn pinned JSONL leaf into a symlink to another regular file outside ws.
+        std::fs::remove_file(&conf_j).unwrap();
+        std::os::unix::fs::symlink(&victim_j, &conf_j).unwrap();
+        let sym_store2 = StateStore::open_existing(&sym_db, &deployment).unwrap();
+        let sym_exec2 =
+            WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let reopen_err = Gateway::new(
+            sym_store2,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            sym_exec2,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        );
+        assert!(
+            matches!(reopen_err, Err(capgate_runtime::RuntimeError::Conflict(_))),
+            "changed pinned leaf must fail reopen with Conflict"
+        );
+        let check_sym = StateStore::open_existing(&sym_db, &deployment).unwrap();
+        assert_eq!(
+            check_sym.pinned_export_paths().unwrap(),
+            saved_pins,
+            "changed pinned leaf must NOT clear original pin"
+        );
+        drop(check_sym);
+
+        // Restore original conflicting file: unrelated JSONL must still be refused!
+        std::fs::remove_file(&conf_j).unwrap();
+        std::fs::write(&conf_j, "{\"bad\":1}\n").unwrap();
+        std::fs::set_permissions(&conf_j, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let sym_store3 = StateStore::open_existing(&sym_db, &deployment).unwrap();
+        let sym_exec3 =
+            WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut sym_gw3 = Gateway::new(
+            sym_store3,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            sym_exec3,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            sym_gw3
+                .export_bundle(&dir.join("unrel18.jsonl"), &conf_s)
+                .is_err()
+        );
     }
 }

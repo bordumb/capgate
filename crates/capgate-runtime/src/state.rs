@@ -1416,17 +1416,17 @@ pub(crate) fn canonical_export_path_classified(path: &Path) -> Result<PathBuf, C
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(CanonError::Unusable(RuntimeError::State(
+                return Err(CanonError::ChangedLeaf(RuntimeError::State(
                     "symlink path rejected".into(),
                 )));
             }
             if meta.file_type().is_dir() {
-                return Err(CanonError::Unusable(RuntimeError::State(
+                return Err(CanonError::ChangedLeaf(RuntimeError::State(
                     "export path must be a regular file, not a directory".into(),
                 )));
             }
             if !meta.file_type().is_file() {
-                return Err(CanonError::Unusable(RuntimeError::State(
+                return Err(CanonError::ChangedLeaf(RuntimeError::State(
                     "export path must be an ordinary non-symlink file".into(),
                 )));
             }
@@ -2069,18 +2069,48 @@ pub(crate) fn is_unusable_path_io_error(e: &std::io::Error) -> bool {
     matches!(e.kind(), std::io::ErrorKind::InvalidInput)
 }
 
-/// Typed canonicalization failure preserving missing-dir vs unusable vs transient errors.
+/// Reject if any existing parent component of `path` is a symlink (detects parent-directory
+/// redirection on pinned export paths even when the target is outside the workspace/store).
+pub(crate) fn ensure_no_parent_symlink(path: &Path) -> Result<(), RuntimeError> {
+    let mut cur = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => return Ok(()),
+    };
+    loop {
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(RuntimeError::Conflict(
+                    "pinned export parent path was redirected through a symlink",
+                ));
+            }
+            Ok(_) | Err(_) => {
+                if !cur.pop() || cur.as_os_str().is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Typed canonicalization failure preserving missing-dir vs changed-leaf vs unusable vs transient.
 #[derive(Debug)]
 pub(crate) enum CanonError {
     MissingDir(RuntimeError),
+    /// Existing leaf is a symlink, directory, or non-regular file (never clears an existing pin).
+    ChangedLeaf(RuntimeError),
+    /// Permanently unusable pathname (e.g., ENAMETOOLONG, ENOTDIR, EINVAL, ELOOP).
     Unusable(RuntimeError),
+    /// Transient/permission error (e.g., EACCES, EPERM, ENOSPC, EROFS, EIO).
     Transient(RuntimeError),
 }
 
 impl CanonError {
     pub(crate) fn into_runtime(self) -> RuntimeError {
         match self {
-            Self::MissingDir(e) | Self::Unusable(e) | Self::Transient(e) => e,
+            Self::MissingDir(e) | Self::ChangedLeaf(e) | Self::Unusable(e) | Self::Transient(e) => {
+                e
+            }
         }
     }
 }

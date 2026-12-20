@@ -701,15 +701,18 @@ fn check_retroactive_revocations(
     Ok(())
 }
 
-/// Enforce historical revocation cutoffs on the root key and EVERY delegated hop key, and forbid
-/// any delegated (intermediate/leaf) key from reusing a historically trusted root or receipt key.
+/// Enforce historical revocation cutoffs on the root key and EVERY delegated hop key, forbid
+/// any delegated (intermediate/leaf) key from reusing a historically trusted root or receipt key,
+/// and enforce global component public-key ownership across trusted epochs and delegated hops.
 fn check_chain_retroactive_and_roles(
     chain: &VerifiedChain,
+    hops: &[capgate_protocol::ParsedSignedHop],
     at: u64,
     history: &BTreeMap<u64, ValidatedEpoch>,
+    component_owner: &mut BTreeMap<Vec<u8>, [u8; 32]>,
 ) -> Result<(), CryptoError> {
     check_retroactive_revocations(&chain.root_kid, at, history)?;
-    for kid in &chain.hop_kids {
+    for (hop, kid) in hops.iter().zip(chain.hop_kids.iter()) {
         for ep in history.values() {
             if ep.is_trusted_kid(kid) {
                 return Err(CryptoError::InvalidDelegation(
@@ -718,19 +721,53 @@ fn check_chain_retroactive_and_roles(
             }
         }
         check_retroactive_revocations(kid, at, history)?;
+        for comp in component_keys(&hop.body().child) {
+            if let Some(&owner_kid) = component_owner.get(&comp) {
+                if owner_kid != *kid {
+                    return Err(CryptoError::InvalidKeyEncoding(
+                        "delegated component public key reused under a different key ID (RFC 10073 §9.3)",
+                    ));
+                }
+            } else {
+                component_owner.insert(comp, *kid);
+            }
+        }
     }
     Ok(())
 }
 
-/// Check historical revocation cutoffs and role separation for a revocation issuer (keeping root
-/// cancellation of an inactive/revoked target valid).
+/// Check historical revocation cutoffs, role separation, and component ownership for a revocation
+/// submission (keeping root cancellation of an inactive/revoked target valid).
 fn check_revoke_issuer_retroactive(
     sub: &RevokeSubmission,
     verified: &VerifiedRevocation,
     at: u64,
     history: &BTreeMap<u64, ValidatedEpoch>,
+    component_owner: &mut BTreeMap<Vec<u8>, [u8; 32]>,
 ) -> Result<(), CryptoError> {
     check_retroactive_revocations(verified.root_kid(), at, history)?;
+    // Track global component ownership and role separation for ALL hops (including target hop).
+    for hop in sub.target_chain().hops() {
+        let hkid = key_id(&hop.body().child);
+        for ep in history.values() {
+            if ep.is_trusted_kid(&hkid) {
+                return Err(CryptoError::InvalidDelegation(
+                    "revocation target-chain key collides with historically trusted root or receipt key",
+                ));
+            }
+        }
+        for comp in component_keys(&hop.body().child) {
+            if let Some(&owner_kid) = component_owner.get(&comp) {
+                if owner_kid != hkid {
+                    return Err(CryptoError::InvalidKeyEncoding(
+                        "revocation target-chain component reused under a different key ID (RFC 10073 §9.3)",
+                    ));
+                }
+            } else {
+                component_owner.insert(comp, hkid);
+            }
+        }
+    }
     if !verified.signed_by_root() {
         let issuer_kid = &sub.order().issuer_kid;
         for ep in history.values() {
@@ -744,13 +781,6 @@ fn check_revoke_issuer_retroactive(
         let target_idx = sub.order().index as usize;
         for hop in sub.target_chain().hops().iter().take(target_idx) {
             let hkid = key_id(&hop.body().child);
-            for ep in history.values() {
-                if ep.is_trusted_kid(&hkid) {
-                    return Err(CryptoError::InvalidDelegation(
-                        "revocation issuer prefix collides with historically trusted root or receipt key",
-                    ));
-                }
-            }
             check_retroactive_revocations(&hkid, at, history)?;
         }
     }
@@ -1083,8 +1113,10 @@ fn verify_log_inner(
                         let verified = verify_action_submission(&sub, epoch, common.recorded_at)?;
                         check_chain_retroactive_and_roles(
                             verified.chain(),
+                            sub.chain().hops(),
                             common.recorded_at,
                             history,
+                            &mut component_owner,
                         )?;
                         let root_key = (
                             deployment.to_bytes(),
@@ -1154,6 +1186,7 @@ fn verify_log_inner(
                             &verified,
                             common.recorded_at,
                             history,
+                            &mut component_owner,
                         )?;
                         let root_key = (
                             deployment.to_bytes(),
@@ -1230,8 +1263,10 @@ fn verify_log_inner(
                     verify_action_submission(&entry.sub, epoch, common.recorded_at)?;
                 check_chain_retroactive_and_roles(
                     disp_verified.chain(),
+                    entry.sub.chain().hops(),
                     common.recorded_at,
                     history,
+                    &mut component_owner,
                 )?;
                 if entry
                     .verified

@@ -714,9 +714,22 @@ impl StateStore {
             ));
         }
         // Enforce historical revocation cutoffs (§4.A.2), single role per kid (P1-D),
-        // global component ownership (P1-E), and no collision with recorded delegated keys (P1-C).
-        let (revs, role_by_kid, component_owner) = load_historical_trust_invariants(&tx)?;
-        let recorded_delegated_kids = load_recorded_delegated_kids(&tx)?;
+        // global component ownership across epochs AND recorded delegated hops (P1-E, P1-G),
+        // and no collision with recorded delegated/target-chain keys (P1-C, P1-H).
+        let (revs, role_by_kid, mut component_owner) = load_historical_trust_invariants(&tx)?;
+        let (recorded_delegated_kids, recorded_comp_owner) =
+            load_recorded_delegated_identities(&tx)?;
+        for (comp, owner_kid) in recorded_comp_owner {
+            if let Some(&prev) = component_owner.get(&comp) {
+                if prev != owner_kid {
+                    return Err(RuntimeError::State(
+                        "existing history reuses a component public key across key IDs".into(),
+                    ));
+                }
+            } else {
+                component_owner.insert(comp, owner_kid);
+            }
+        }
         for entry in &next.trust().entries {
             let kid = capgate_crypto::key_id(&entry.key);
             if let Some(&prev_cut) = revs.get(&kid)
@@ -1178,8 +1191,54 @@ fn load_historical_trust_invariants(
     Ok((revs, role_by_kid, component_owner))
 }
 
-/// Collect every delegated/leaf key ID and non-root revoke issuer prefix key recorded in `log`.
-fn load_recorded_delegated_kids(conn: &Connection) -> Result<BTreeSet<[u8; 32]>, RuntimeError> {
+/// Load complete global component ownership (across trusted epochs AND recorded delegated hops).
+pub(crate) fn load_global_component_owners(
+    conn: &Connection,
+) -> Result<BTreeMap<Vec<u8>, [u8; 32]>, RuntimeError> {
+    let (_, _, mut component_owner) = load_historical_trust_invariants(conn)?;
+    let (_, del_owner) = load_recorded_delegated_identities(conn)?;
+    for (comp, owner_kid) in del_owner {
+        if let Some(&prev) = component_owner.get(&comp) {
+            if prev != owner_kid {
+                return Err(RuntimeError::State(
+                    "existing history reuses a component public key across key IDs".into(),
+                ));
+            }
+        } else {
+            component_owner.insert(comp, owner_kid);
+        }
+    }
+    Ok(component_owner)
+}
+
+pub(crate) fn ensure_delegated_components_valid(
+    component_owner: &BTreeMap<Vec<u8>, [u8; 32]>,
+    hops: &[capgate_protocol::ParsedSignedHop],
+) -> Result<(), RuntimeError> {
+    for hop in hops {
+        let kid = capgate_crypto::key_id(&hop.body().child);
+        for comp in capgate_crypto::component_keys(&hop.body().child) {
+            if let Some(&owner_kid) = component_owner.get(&comp)
+                && owner_kid != kid
+            {
+                return Err(RuntimeError::Crypto(
+                    capgate_crypto::CryptoError::InvalidKeyEncoding(
+                        "delegated component public key reused under a different key ID (RFC 10073 §9.3)",
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+type DelegatedIdentities = (BTreeSet<[u8; 32]>, BTreeMap<Vec<u8>, [u8; 32]>);
+
+/// Collect EVERY delegated/leaf key ID AND component ownership across recorded `Action` chains
+/// and ALL hops of `Revoke` target chains (including the target hop itself, P1-H).
+fn load_recorded_delegated_identities(
+    conn: &Connection,
+) -> Result<DelegatedIdentities, RuntimeError> {
     let mut stmt = conn
         .prepare("SELECT record_bytes FROM log WHERE domain = ?1")
         .map_err(|e| RuntimeError::State(e.to_string()))?;
@@ -1188,7 +1247,28 @@ fn load_recorded_delegated_kids(conn: &Connection) -> Result<BTreeSet<[u8; 32]>,
             r.get::<_, Vec<u8>>(0)
         })
         .map_err(|e| RuntimeError::State(e.to_string()))?;
-    let mut out = BTreeSet::new();
+    let mut kids = BTreeSet::new();
+    let mut comp_owner: BTreeMap<Vec<u8>, [u8; 32]> = BTreeMap::new();
+    let record_hop = |hop: &capgate_protocol::ParsedSignedHop,
+                      kids: &mut BTreeSet<[u8; 32]>,
+                      comp_owner: &mut BTreeMap<Vec<u8>, [u8; 32]>|
+     -> Result<(), RuntimeError> {
+        let hkid = capgate_crypto::key_id(&hop.body().child);
+        kids.insert(hkid);
+        for comp in capgate_crypto::component_keys(&hop.body().child) {
+            if let Some(&prev) = comp_owner.get(&comp) {
+                if prev != hkid {
+                    return Err(RuntimeError::State(
+                        "recorded delegated history reuses a component public key across key IDs"
+                            .into(),
+                    ));
+                }
+            } else {
+                comp_owner.insert(comp, hkid);
+            }
+        }
+        Ok(())
+    };
     for r in rows {
         let raw = r.map_err(|e| RuntimeError::State(e.to_string()))?;
         let (_, body, _) = capgate_protocol::ParsedRecord::peek_header(&raw)?;
@@ -1197,23 +1277,23 @@ fn load_recorded_delegated_kids(conn: &Connection) -> Result<BTreeSet<[u8; 32]>,
             RequestKind::Action => {
                 let sub = ActionSubmission::decode_exact(&auth.evidence)?;
                 for hop in sub.chain().hops() {
-                    out.insert(capgate_crypto::key_id(&hop.body().child));
+                    record_hop(hop, &mut kids, &mut comp_owner)?;
                 }
             }
             RequestKind::Revoke => {
                 let sub = RevokeSubmission::decode_exact(&auth.evidence)?;
-                let target_idx = sub.order().index as usize;
-                for hop in sub.target_chain().hops().iter().take(target_idx) {
-                    out.insert(capgate_crypto::key_id(&hop.body().child));
+                // Include ALL target-chain hops (including the target hop itself, P1-H).
+                for hop in sub.target_chain().hops() {
+                    record_hop(hop, &mut kids, &mut comp_owner)?;
                 }
                 let root_kid = sub.target_chain().hops()[0].body().parent_kid;
                 if sub.order().issuer_kid != root_kid {
-                    out.insert(sub.order().issuer_kid);
+                    kids.insert(sub.order().issuer_kid);
                 }
             }
         }
     }
-    Ok(out)
+    Ok((kids, comp_owner))
 }
 
 pub(crate) fn load_clock_hwm(conn: &Connection) -> Result<u64, RuntimeError> {
@@ -1290,6 +1370,8 @@ fn verify_log_consistency(
     expected_deployment: &Deployment,
 ) -> Result<(), RuntimeError> {
     let history = load_all_epochs(conn, expected_deployment)?;
+    // Validate cross-epoch role exclusivity & component ownership even on an empty log (P1-F).
+    let _ = load_historical_trust_invariants(conn)?;
     let (meta_dep, meta_epoch, clock_hwm, provisioned): (Vec<u8>, i64, i64, i64) = conn
         .query_row(
             "SELECT deployment, current_epoch, clock_hwm, provisioned FROM meta WHERE id = 1",

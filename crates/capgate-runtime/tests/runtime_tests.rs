@@ -2759,4 +2759,219 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         )
         .unwrap();
     }
+
+    // 26. Codex 3701627 P1-F, P1-G, P1-H:
+    // 26a (P1-F): empty-log startup rejects swapped trust roles before any write.
+    {
+        let db26f = dir.join("p26f.db");
+        let s26f = StateStore::provision_with_root(&db26f, &epoch1, &ws).unwrap();
+        drop(s26f);
+        let mut swapped_entries = vec![
+            TrustEntry {
+                role: TrustRole::Root,
+                key: gw_pub.clone(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+            TrustEntry {
+                role: TrustRole::ReceiptSigner,
+                key: root_pub.clone(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+        ];
+        swapped_entries.sort_by_key(|e| (e.role, key_id(&e.key)));
+        let swapped_trust = TrustBundle {
+            epoch: 2,
+            entries: swapped_entries,
+        };
+        let swapped_pol = PolicyRecord {
+            deployment: deployment.clone(),
+            profile: ProfileId::Ed25519Compat,
+            mode: EnforcementMode::Cooperative,
+            epoch: 2,
+            ttl_limit: 86_400,
+            skew: 30,
+            schema: SCHEMA_VERSION,
+            trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &swapped_trust),
+        };
+        let swapped_ep = ValidatedEpoch::validate(swapped_pol, swapped_trust).unwrap();
+        {
+            let c = rusqlite::Connection::open(&db26f).unwrap();
+            c.execute(
+                "INSERT INTO epochs (epoch, policy_bytes, trust_bytes, policy_digest) VALUES (2, ?1, ?2, ?3)",
+                rusqlite::params![
+                    swapped_ep.policy_bytes(),
+                    swapped_ep.trust_bytes(),
+                    swapped_ep.policy_digest().as_bytes().as_slice(),
+                ],
+            )
+            .unwrap();
+            c.execute("UPDATE meta SET current_epoch = 2 WHERE id = 1", [])
+                .unwrap();
+        }
+        assert!(
+            StateStore::open_existing(&db26f, &deployment).is_err(),
+            "P1-F: empty-log startup must reject swapped trust roles"
+        );
+    }
+
+    // 26b (P1-G): component reuse between trusted root and delegated leaf rejected in BOTH directions.
+    {
+        let r1 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+        let r2 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+        let gw_h = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+        let leaf_h = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+        let mk_mixed = |a: &KeyPair, b: &KeyPair| {
+            let sa = a.to_secret_bytes();
+            let sb = b.to_secret_bytes();
+            let mut buf = Vec::with_capacity(65);
+            buf.push(SuiteId::HybridEd25519MlDsa65.as_u8());
+            buf.extend_from_slice(&sa[1..33]);
+            buf.extend_from_slice(&sb[33..65]);
+            KeyPair::from_secret_bytes(&buf).unwrap()
+        };
+        let leaf_sharing_r1 = mk_mixed(&r1, &leaf_h);
+        let r2_sharing_leaf = mk_mixed(&leaf_h, &r2);
+        let mk_ep = |ep: u64, rk: &capgate_protocol::EncodedKey| {
+            let mut entries = vec![
+                TrustEntry {
+                    role: TrustRole::Root,
+                    key: rk.clone(),
+                    valid_from: now - 3600,
+                    valid_until: now + 86_400,
+                    revoked_at: 0,
+                },
+                TrustEntry {
+                    role: TrustRole::ReceiptSigner,
+                    key: gw_h.public_key(),
+                    valid_from: now - 3600,
+                    valid_until: now + 86_400,
+                    revoked_at: 0,
+                },
+            ];
+            entries.sort_by_key(|e| (e.role, key_id(&e.key)));
+            let trust = TrustBundle { epoch: ep, entries };
+            let pol = PolicyRecord {
+                deployment: deployment.clone(),
+                profile: ProfileId::Default,
+                mode: EnforcementMode::Cooperative,
+                epoch: ep,
+                ttl_limit: 86_400,
+                skew: 30,
+                schema: SCHEMA_VERSION,
+                trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &trust),
+            };
+            ValidatedEpoch::validate(pol, trust).unwrap()
+        };
+        let db26g = dir.join("p26g.db");
+        let mut s26g =
+            StateStore::provision_with_root(&db26g, &mk_ep(1, &r1.public_key()), &ws).unwrap();
+        let ep2_r2 = mk_ep(2, &r2.public_key());
+        s26g.activate_epoch(&ep2_r2).unwrap();
+        let e26g = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw26g = Gateway::new(
+            s26g,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_h.to_secret_bytes()).unwrap(),
+            e26g,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        // Forward: delegated leaf sharing retired r1's Ed25519 component must fail live.
+        let cid_f = ObjectId::from_bytes([0xE1; 16]).unwrap();
+        let hop_f = build_signed_hop(
+            &r2,
+            DomainId::RootGrant,
+            &HopBody {
+                chain_id: cid_f,
+                index: 0,
+                revocation_id: ObjectId::from_bytes([0xE2; 16]).unwrap(),
+                parent_kid: r2.kid(),
+                parent_suite: r2.suite(),
+                child: leaf_sharing_r1.public_key(),
+                deployment: deployment.clone(),
+                scope: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                mask: 0x01,
+                can_delegate: false,
+                not_before: now - 5,
+                exp: now + 300,
+                previous: [0u8; 64],
+            },
+        );
+        let cbf = DelegationChain::encode_from_signed(&[hop_f]).unwrap();
+        let chf = DelegationChain::decode_exact(&cbf).unwrap();
+        let sub_f = build_action_submission(
+            &cbf,
+            &chf,
+            &leaf_sharing_r1,
+            &deployment,
+            *ep2_r2.policy_digest().as_bytes(),
+            cid_f,
+            1,
+            ObjectId::from_bytes([0xE3; 16]).unwrap(),
+            now,
+            ToolCallRecord {
+                schema: SCHEMA_VERSION,
+                operation: CallOperation::ReadFile,
+                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                content: Vec::new(),
+            },
+        );
+        assert!(
+            gw26g.submit_action(&sub_f).is_err(),
+            "P1-G forward: delegated leaf reusing retired root component must fail"
+        );
+        // Reverse: valid read with leaf_h, then promoting a new root sharing leaf_h's component fails.
+        let cid_ok = ObjectId::from_bytes([0xE4; 16]).unwrap();
+        let hop_ok = build_signed_hop(
+            &r2,
+            DomainId::RootGrant,
+            &HopBody {
+                chain_id: cid_ok,
+                index: 0,
+                revocation_id: ObjectId::from_bytes([0xE5; 16]).unwrap(),
+                parent_kid: r2.kid(),
+                parent_suite: r2.suite(),
+                child: leaf_h.public_key(),
+                deployment: deployment.clone(),
+                scope: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                mask: 0x01,
+                can_delegate: false,
+                not_before: now - 5,
+                exp: now + 300,
+                previous: [0u8; 64],
+            },
+        );
+        let cbok = DelegationChain::encode_from_signed(&[hop_ok]).unwrap();
+        let chok = DelegationChain::decode_exact(&cbok).unwrap();
+        let sub_ok = build_action_submission(
+            &cbok,
+            &chok,
+            &leaf_h,
+            &deployment,
+            *ep2_r2.policy_digest().as_bytes(),
+            cid_ok,
+            1,
+            ObjectId::from_bytes([0xE6; 16]).unwrap(),
+            now,
+            ToolCallRecord {
+                schema: SCHEMA_VERSION,
+                operation: CallOperation::ReadFile,
+                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                content: Vec::new(),
+            },
+        );
+        gw26g.submit_action(&sub_ok).unwrap();
+        drop(gw26g);
+        let mut s26g_r = StateStore::open_existing(&db26g, &deployment).unwrap();
+        assert!(
+            s26g_r
+                .activate_epoch(&mk_ep(3, &r2_sharing_leaf.public_key()))
+                .is_err(),
+            "P1-G reverse: new root reusing recorded leaf component must fail"
+        );
+    }
 }

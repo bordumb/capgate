@@ -659,6 +659,7 @@ impl Gateway {
         let epoch = load_current_epoch(&tx)?;
         let revs = load_historical_revocations(&tx)?;
         let trusted_kids = load_historical_trusted_kids(&tx)?;
+        let comp_owners = load_global_component_owners(&tx)?;
         if epoch.policy().mode != exec_mode {
             return Err(RuntimeError::Conflict(
                 "executor mode does not match active policy mode",
@@ -671,6 +672,7 @@ impl Gateway {
         let verified: VerifiedAction = verify_action_submission(&sub, &epoch, now)?;
         ensure_not_retroactively_revoked(&revs, &verified.chain().root_kid, now)?;
         ensure_delegated_kids_valid(&revs, &trusted_kids, &verified.chain().hop_kids, now)?;
+        ensure_delegated_components_valid(&comp_owners, sub.chain().hops())?;
 
         // Check/bind root grant for (deployment, root_kid, chain_id).
         let root_key = root_binding_key(
@@ -887,6 +889,7 @@ impl Gateway {
         }
 
         let mut eligible = true;
+        let disp_comp_owners = load_global_component_owners(&tx)?;
         if let Ok(verified) = verify_action_submission(sub, &epoch, now) {
             if ensure_not_retroactively_revoked(&revs, &verified.chain().root_kid, now).is_err()
                 || ensure_delegated_kids_valid(
@@ -896,6 +899,7 @@ impl Gateway {
                     now,
                 )
                 .is_err()
+                || ensure_delegated_components_valid(&disp_comp_owners, sub.chain().hops()).is_err()
             {
                 eligible = false;
             }
@@ -1158,6 +1162,8 @@ impl Gateway {
         }
 
         let verified = verify_revoke_submission(&sub, &epoch, now)?;
+        let rev_comp_owners = load_global_component_owners(&tx)?;
+        ensure_delegated_components_valid(&rev_comp_owners, sub.target_chain().hops())?;
         ensure_not_retroactively_revoked(&revs, verified.root_kid(), now)?;
         if !verified.signed_by_root() {
             ensure_delegated_kids_valid(&revs, &trusted_kids, &[sub.order().issuer_kid], now)?;

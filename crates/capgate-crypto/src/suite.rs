@@ -13,6 +13,8 @@ use zeroize::Zeroize;
 
 pub const RFC10073_PREFIX: &[u8] = b"CompositeAlgorithmSignatures2025";
 pub const RFC10073_LABEL_MLDSA65_ED25519_SHA512: &[u8] = b"COMPSIG-MLDSA65-Ed25519-SHA512";
+const IPC_AUTH_PREFIX: &[u8] = b"CAPGATE-IPC-V1\0";
+const IPC_AUTH_CTX: &[u8] = b"capgate.v1.ipc.auth";
 
 const MLDSA65_PK_LEN: usize = 1952;
 const MLDSA65_SIG_LEN: usize = 3309;
@@ -91,6 +93,93 @@ fn verify_ed25519_strict(
     let sig = EdSig::from_bytes(&sig_arr);
     vk.verify_strict(message, &sig)
         .map_err(|_| CryptoError::SignatureVerificationFailed)
+}
+
+fn build_ipc_transcript(
+    suite: SuiteId,
+    role_tag: &[u8],
+    payload: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let role_len: u8 = role_tag
+        .len()
+        .try_into()
+        .map_err(|_| CryptoError::InvalidSignatureEncoding("ipc role tag exceeds 255 bytes"))?;
+    let payload_len: u32 = payload
+        .len()
+        .try_into()
+        .map_err(|_| CryptoError::InvalidSignatureEncoding("ipc payload too large"))?;
+    let mut out =
+        Vec::with_capacity(IPC_AUTH_PREFIX.len() + 2 + role_tag.len() + 4 + payload.len());
+    out.extend_from_slice(IPC_AUTH_PREFIX);
+    out.push(suite.as_u8());
+    out.push(role_len);
+    out.extend_from_slice(role_tag);
+    out.extend_from_slice(&payload_len.to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Verify a domain-separated local IPC channel authentication proof (completely disjoint from
+/// Spec 0001 domains 1..=16 so captured protocol signatures can never authenticate a channel).
+pub fn verify_channel_auth(
+    key: &EncodedKey,
+    role_tag: &[u8],
+    payload: &[u8],
+    signature: &[u8],
+) -> Result<(), CryptoError> {
+    if signature.len() != key.suite.signature_len() {
+        return Err(CryptoError::InvalidSignatureEncoding(
+            "suite signature length mismatch",
+        ));
+    }
+    let transcript = build_ipc_transcript(key.suite, role_tag, payload)?;
+    match key.suite {
+        SuiteId::HybridEd25519MlDsa65 => {
+            if key.raw.len() != MLDSA65_PK_LEN + ED25519_LEN {
+                return Err(CryptoError::InvalidKeyEncoding("hybrid pk length"));
+            }
+            let (ml_pk_bytes, ed_pk_bytes) = key.raw.split_at(MLDSA65_PK_LEN);
+            let (ml_sig_bytes, ed_sig_bytes) = signature.split_at(MLDSA65_SIG_LEN);
+            let m_prime = composite_message_rep(&transcript, IPC_AUTH_CTX)?;
+
+            let ml_pk_enc = ml_pk_bytes
+                .try_into()
+                .map_err(|_| CryptoError::InvalidKeyEncoding("mldsa65 pk length"))?;
+            let ml_vk = MlVk::<MlDsa65>::decode(ml_pk_enc);
+            let ml_sig_enc = ml_sig_bytes
+                .try_into()
+                .map_err(|_| CryptoError::InvalidSignatureEncoding("mldsa65 sig length"))?;
+            let ml_sig = MlSig::<MlDsa65>::decode(ml_sig_enc)
+                .ok_or(CryptoError::InvalidSignatureEncoding("mldsa65 sig decode"))?;
+            if !ml_vk.verify_with_context(&m_prime, RFC10073_LABEL_MLDSA65_ED25519_SHA512, &ml_sig)
+            {
+                return Err(CryptoError::SignatureVerificationFailed);
+            }
+            verify_ed25519_strict(ed_pk_bytes, &m_prime, ed_sig_bytes)
+        }
+        SuiteId::Cnsa2MlDsa87 => {
+            let ml_pk_enc = key
+                .raw
+                .as_slice()
+                .try_into()
+                .map_err(|_| CryptoError::InvalidKeyEncoding("mldsa87 pk length"))?;
+            let ml_vk = MlVk::<MlDsa87>::decode(ml_pk_enc);
+            let ml_sig_enc = signature
+                .try_into()
+                .map_err(|_| CryptoError::InvalidSignatureEncoding("mldsa87 sig length"))?;
+            let ml_sig = MlSig::<MlDsa87>::decode(ml_sig_enc)
+                .ok_or(CryptoError::InvalidSignatureEncoding("mldsa87 sig decode"))?;
+            if ml_vk.verify_with_context(&transcript, IPC_AUTH_CTX, &ml_sig) {
+                Ok(())
+            } else {
+                Err(CryptoError::SignatureVerificationFailed)
+            }
+        }
+        SuiteId::Ed25519Compat => {
+            let prehash = raw_sha512(&transcript);
+            verify_ed25519_strict(&key.raw, &prehash, signature)
+        }
+    }
 }
 
 /// Verify a signed payload `P` for domain `d` under a key-bound `EncodedKey`.
@@ -359,6 +448,50 @@ impl KeyPair {
                 let digest = digest_slot(SuiteId::Ed25519Compat, domain, payload);
                 let ed_sk = EdSk::from_bytes(ed_seed);
                 Ok(ed_sk.sign(digest.as_bytes()).to_bytes().to_vec())
+            }
+        }
+    }
+
+    /// Sign a domain-separated local IPC channel authentication proof (disjoint from domains 1..=16).
+    pub fn sign_channel_auth(
+        &self,
+        role_tag: &[u8],
+        payload: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let suite = self.suite();
+        let transcript = build_ipc_transcript(suite, role_tag, payload)?;
+        match &self.0 {
+            KeyPairInner::HybridEd25519MlDsa65 {
+                mldsa_seed,
+                ed_seed,
+            } => {
+                let m_prime = composite_message_rep(&transcript, IPC_AUTH_CTX)?;
+                let ml_sk = MlSk::<MlDsa65>::from_seed(mldsa_seed.into());
+                let ml_sig = ml_sk
+                    .expanded_key()
+                    .sign_deterministic(&m_prime, RFC10073_LABEL_MLDSA65_ED25519_SHA512)
+                    .map_err(|_| CryptoError::SignatureVerificationFailed)?;
+                let ed_sk = EdSk::from_bytes(ed_seed);
+                let ed_sig = ed_sk.sign(&m_prime);
+                let mut sig = Vec::with_capacity(MLDSA65_SIG_LEN + ED25519_SIG_LEN);
+                sig.extend_from_slice(ml_sig.encode().as_slice());
+                sig.extend_from_slice(&ed_sig.to_bytes());
+                Ok(sig)
+            }
+            KeyPairInner::Cnsa2MlDsa87 { mldsa_seed } => {
+                let ml_sk = MlSk::<MlDsa87>::from_seed(mldsa_seed.into());
+                let ml_sig = ml_sk
+                    .expanded_key()
+                    .sign_deterministic(&transcript, IPC_AUTH_CTX)
+                    .map_err(|_| CryptoError::SignatureVerificationFailed)?;
+                let sig = ml_sig.encode().as_slice().to_vec();
+                debug_assert_eq!(sig.len(), MLDSA87_SIG_LEN);
+                Ok(sig)
+            }
+            KeyPairInner::Ed25519Compat { ed_seed } => {
+                let prehash = raw_sha512(&transcript);
+                let ed_sk = EdSk::from_bytes(ed_seed);
+                Ok(ed_sk.sign(&prehash).to_bytes().to_vec())
             }
         }
     }

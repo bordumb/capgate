@@ -4,7 +4,7 @@
 use crate::RuntimeError;
 use capgate_crypto::{
     EpochInterval, StreamKey, TombstoneKey, ValidatedEpoch, VerifyOptions, digest_slot,
-    verify_log_for_store_reconciliation, verify_log_from_genesis,
+    verify_log_from_genesis,
 };
 use capgate_protocol::{
     ActionSubmission, AuthRecordBody, DecisionFrameV1, DecisionKind, Deployment,
@@ -186,6 +186,7 @@ impl StateStore {
         verify_db_file_unchanged(&canon_db, db_identity)?;
         configure_and_verify_pragmas(&conn)?;
         conn.execute_batch(SCHEMA_SQL)
+            .and_then(|()| conn.execute_batch(CREATE_SCHEDULE_TABLES))
             .map_err(|e| RuntimeError::State(e.to_string()))?;
 
         let tx = conn
@@ -238,6 +239,24 @@ impl StateStore {
         path: &Path,
         expected_deployment: &Deployment,
     ) -> Result<Self, RuntimeError> {
+        Self::open_inner(path, expected_deployment, None)
+    }
+
+    /// Install an independently pinned schedule on a store created before epoch windows.
+    /// Existing schedules (including partial ones) are never overwritten.
+    pub fn migrate_epoch_windows(
+        path: &Path,
+        expected_deployment: &Deployment,
+        intervals: &[EpochInterval],
+    ) -> Result<(), RuntimeError> {
+        Self::open_inner(path, expected_deployment, Some(intervals)).map(drop)
+    }
+
+    fn open_inner(
+        path: &Path,
+        expected_deployment: &Deployment,
+        migration: Option<&[EpochInterval]>,
+    ) -> Result<Self, RuntimeError> {
         let meta = std::fs::symlink_metadata(path)
             .map_err(|_| RuntimeError::State("state store does not exist".into()))?;
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -248,12 +267,11 @@ impl StateStore {
         // Acquire exclusive flock on the database inode BEFORE opening SQLite so aliases fail immediately.
         let (lock_file, db_identity, lock_path) = acquire_db_inode_lock(path)?;
         let canon_db = canonical_export_path(path)?;
-        let conn = Connection::open(&canon_db).map_err(|e| RuntimeError::State(e.to_string()))?;
+        let mut conn =
+            Connection::open(&canon_db).map_err(|e| RuntimeError::State(e.to_string()))?;
         verify_db_file_unchanged(&canon_db, db_identity)?;
         verify_db_and_companions_private(&canon_db, &lock_path)?;
-        // Verify store identity, deployment, and log consistency BEFORE applying any persistent
-        // PRAGMAs (e.g. journal_mode=WAL) or schema changes (e.g. checkpoint_debt) so opening an
-        // unrelated SQLite database leaves it completely untouched (P1 migration).
+        // Check the deployment before touching the schema or persistent PRAGMAs.
         let row: Option<(Vec<u8>, i64)> = conn
             .query_row(
                 "SELECT deployment, provisioned FROM meta WHERE id = 1",
@@ -269,13 +287,29 @@ impl StateStore {
                 "store deployment mismatch or unprovisioned".into(),
             ));
         }
-        verify_log_consistency(&conn, expected_deployment)?;
-        configure_and_verify_pragmas(&conn)?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS checkpoint_debt (id INTEGER PRIMARY KEY CHECK (id = 1), required INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE IF NOT EXISTS epoch_windows (epoch INTEGER PRIMARY KEY, valid_from INTEGER NOT NULL, valid_until INTEGER NOT NULL, CHECK (valid_from < valid_until));",
-        )
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
+        if let Some(intervals) = migration {
+            // A legacy Capgate database is already in WAL mode. Refuse to change
+            // journal mode on an unverified database during migration.
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .map_err(|e| RuntimeError::State(e.to_string()))?;
+            if !mode.eq_ignore_ascii_case("wal") {
+                return Err(RuntimeError::State(
+                    "legacy store must already use WAL".into(),
+                ));
+            }
+            configure_and_verify_pragmas(&conn)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| RuntimeError::State(e.to_string()))?;
+            install_epoch_windows(&tx, expected_deployment, intervals)?;
+            verify_log_consistency(&tx, expected_deployment)?;
+            tx.commit()
+                .map_err(|e| RuntimeError::State(e.to_string()))?;
+        } else {
+            verify_log_consistency(&conn, expected_deployment)?;
+            configure_and_verify_pragmas(&conn)?;
+        }
         Ok(Self {
             conn,
             db_path: canon_db,
@@ -782,42 +816,9 @@ impl StateStore {
 
     /// Return the persisted `[valid_from, valid_until)` activation schedule for all stored epochs.
     pub fn epoch_intervals(&self) -> Result<Vec<EpochInterval>, RuntimeError> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT e.epoch, e.policy_digest, w.valid_from, w.valid_until \
-                 FROM epochs e JOIN epoch_windows w ON e.epoch = w.epoch \
-                 ORDER BY e.epoch ASC",
-            )
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            })
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let mut out = Vec::new();
-        for r in rows {
-            let (ep, dig_b, vf, vu) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
-            if vf < 0 || vu < 0 || vf >= vu {
-                return Err(RuntimeError::State("corrupt persisted epoch window".into()));
-            }
-            let policy_digest: [u8; 64] = dig_b
-                .try_into()
-                .map_err(|_| RuntimeError::State("corrupt epoch policy_digest".into()))?;
-            out.push(EpochInterval {
-                epoch: ep as u64,
-                policy_digest,
-                valid_from: vf as u64,
-                valid_until: vu as u64,
-            });
-        }
-        out.sort_by_key(|iv| iv.epoch);
-        Ok(out)
+        let current = self.current_epoch()?;
+        let history = load_all_epochs(&self.conn, &current.policy().deployment)?;
+        load_verified_epoch_intervals(&self.conn, &history)
     }
 
     /// Install a strictly newer policy/trust epoch pinned to an explicit `expected_policy_digest`
@@ -826,9 +827,11 @@ impl StateStore {
     /// - `next.policy_digest()` does not match `expected_policy_digest`,
     /// - `valid_from >= valid_until` or exceeds signed 64-bit SQLite bounds,
     /// - current wall time `now` is outside `[valid_from, valid_until)` or behind `clock_hwm`,
-    /// - the new window overlaps (`valid_from <= cur.valid_from`) or leaves a gap
-    ///   (`valid_from > cur.valid_until`) relative to the active epoch, or
+    /// - the new start would erase the current window or leave a gap, or
     /// - any already-recorded log event has `recorded_at >= valid_from`.
+    ///
+    /// An early rotation shortens the current interval to end at the new start
+    /// in the same transaction. Previously recorded events must remain covered.
     pub fn activate_epoch(
         &mut self,
         next: &ValidatedEpoch,
@@ -1310,16 +1313,46 @@ fn default_epoch_window(epoch: &ValidatedEpoch) -> Result<(u64, u64), RuntimeErr
     Ok((min_vf, max_vu))
 }
 
-fn epoch_windows_table_exists(conn: &Connection) -> Result<bool, RuntimeError> {
-    let exists: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'epoch_windows'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
+const MISSING_WINDOWS: &str = "missing epoch windows: use migrate-epoch-windows with independently pinned --effective-intervals";
+
+fn install_epoch_windows(
+    tx: &rusqlite::Transaction<'_>,
+    deployment: &Deployment,
+    intervals: &[EpochInterval],
+) -> Result<(), RuntimeError> {
+    let history = load_all_epochs(tx, deployment)?;
+    if intervals.is_empty() || intervals.len() != history.len() {
+        return Err(RuntimeError::State(
+            "migration requires exactly one interval per stored epoch".into(),
+        ));
+    }
+    tx.execute_batch(CREATE_SCHEDULE_TABLES)
         .map_err(|e| RuntimeError::State(e.to_string()))?;
-    Ok(exists.is_some())
+    let populated: bool = tx
+        .query_row("SELECT EXISTS(SELECT 1 FROM epoch_windows)", [], |r| {
+            r.get(0)
+        })
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    if populated {
+        return Err(RuntimeError::State(
+            "refusing to replace existing epoch windows".into(),
+        ));
+    }
+    for ((epoch, stored), iv) in history.iter().zip(intervals) {
+        if *epoch != iv.epoch || stored.policy_digest().as_bytes() != &iv.policy_digest {
+            return Err(RuntimeError::State(
+                "pinned interval epoch or policy digest disagrees with stored history".into(),
+            ));
+        }
+        validate_window_bounds(iv.valid_from, iv.valid_until)?;
+        tx.execute(
+            "INSERT INTO epoch_windows (epoch, valid_from, valid_until) VALUES (?1, ?2, ?3)",
+            params![iv.epoch as i64, iv.valid_from as i64, iv.valid_until as i64],
+        )
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    }
+    // The caller checks continuity and replays every record before committing.
+    Ok(())
 }
 
 /// Enforce the active epoch's persisted half-open `[valid_from, valid_until)` window on live
@@ -1329,15 +1362,6 @@ pub(crate) fn ensure_epoch_active_at(
     epoch: u64,
     now: u64,
 ) -> Result<(), RuntimeError> {
-    if !epoch_windows_table_exists(conn)? {
-        return Ok(());
-    }
-    let total_rows: i64 = conn
-        .query_row("SELECT COUNT(*) FROM epoch_windows", [], |r| r.get(0))
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
-    if total_rows == 0 {
-        return Ok(());
-    }
     let row: Option<(i64, i64)> = conn
         .query_row(
             "SELECT valid_from, valid_until FROM epoch_windows WHERE epoch = ?1",
@@ -1363,13 +1387,17 @@ pub(crate) fn ensure_epoch_active_at(
     Ok(())
 }
 
-/// Load and validate all persisted epoch windows if `epoch_windows` exists and is non-empty.
+/// Require one contiguous schedule covering every stored policy, including at genesis.
 fn load_verified_epoch_intervals(
     conn: &Connection,
     history: &BTreeMap<u64, ValidatedEpoch>,
-) -> Result<Option<Vec<EpochInterval>>, RuntimeError> {
-    if !epoch_windows_table_exists(conn)? {
-        return Ok(None);
+) -> Result<Vec<EpochInterval>, RuntimeError> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'epoch_windows')",
+        [], |row| row.get(0),
+    ).map_err(|e| RuntimeError::State(e.to_string()))?;
+    if !exists {
+        return Err(RuntimeError::State(MISSING_WINDOWS.into()));
     }
     let mut stmt = conn
         .prepare("SELECT epoch, valid_from, valid_until FROM epoch_windows")
@@ -1399,7 +1427,7 @@ fn load_verified_epoch_intervals(
         }
     }
     if windows.is_empty() {
-        return Ok(None);
+        return Err(RuntimeError::State(MISSING_WINDOWS.into()));
     }
     if windows.len() != history.len() {
         return Err(RuntimeError::State(
@@ -1427,7 +1455,7 @@ fn load_verified_epoch_intervals(
             valid_until: vu,
         });
     }
-    Ok(Some(intervals))
+    Ok(intervals)
 }
 
 /// Earliest nonzero `revoked_at` cutoff for every key ID across all stored epochs (§4.A.2).
@@ -1749,7 +1777,7 @@ fn verify_log_consistency(
     let history = load_all_epochs(conn, expected_deployment)?;
     // Validate cross-epoch role exclusivity & component ownership even on an empty log (P1-F).
     let _ = load_historical_trust_invariants(conn)?;
-    // Validate persisted effective-window schedule (if present) even on an empty log (P1-3d).
+    // Validate the persisted effective-window schedule even on an empty log (P1-3d).
     let persisted_intervals = load_verified_epoch_intervals(conn, &history)?;
     let (meta_dep, meta_epoch, clock_hwm, provisioned): (Vec<u8>, i64, i64, i64) = conn
         .query_row(
@@ -1840,30 +1868,12 @@ fn verify_log_consistency(
         }
     }
     let records: Vec<Vec<u8>> = log_rows.iter().map(|(_, _, b, _)| b.clone()).collect();
-    let (report_record_count, report_allowed, report_denied, report_revoked) =
-        if let Some(intervals) = persisted_intervals {
-            let opts = VerifyOptions {
-                effective_intervals: Some(intervals),
-                ..Default::default()
-            };
-            let full = verify_log_from_genesis(&records, expected_deployment, &history, &opts)
-                .map_err(|e| RuntimeError::State(format!("startup log replay failed: {e}")))?;
-            (
-                full.record_count,
-                full.allowed_count,
-                full.denied_count,
-                full.revoked_count,
-            )
-        } else {
-            let s = verify_log_for_store_reconciliation(&records, expected_deployment, &history)
-                .map_err(|e| RuntimeError::State(format!("startup log replay failed: {e}")))?;
-            (
-                s.record_count,
-                s.allowed_count,
-                s.denied_count,
-                s.revoked_count,
-            )
-        };
+    let opts = VerifyOptions {
+        effective_intervals: Some(persisted_intervals),
+        ..Default::default()
+    };
+    let report = verify_log_from_genesis(&records, expected_deployment, &history, &opts)
+        .map_err(|e| RuntimeError::State(format!("startup log replay failed: {e}")))?;
 
     let policy_by_digest: BTreeMap<[u8; 64], &ValidatedEpoch> = history
         .values()
@@ -2100,12 +2110,12 @@ fn verify_log_consistency(
     }
 
     // Reconcile action_ids.
-    if report_record_count as i64 != log_count {
+    if report.record_count as i64 != log_count {
         return Err(RuntimeError::State(
             "replayed record count disagrees with SQLite log count".into(),
         ));
     }
-    if actions_cnt as u64 != report_allowed + report_denied
+    if actions_cnt as u64 != report.allowed_count + report.denied_count
         || actions_cnt as usize != expected_actions.len()
     {
         return Err(RuntimeError::State(
@@ -2142,7 +2152,7 @@ fn verify_log_consistency(
     }
 
     // Reconcile order_ids.
-    if orders_cnt as u64 != report_revoked || orders_cnt as usize != expected_orders.len() {
+    if orders_cnt as u64 != report.revoked_count || orders_cnt as usize != expected_orders.len() {
         return Err(RuntimeError::State(
             "order_ids count disagrees with signed log".into(),
         ));
@@ -2232,7 +2242,9 @@ fn verify_log_consistency(
     }
 
     // Reconcile attempts row-by-row (status, attempt_id, bytes, executor_id, started_at).
-    if attempts_cnt as u64 != report_allowed || attempts_cnt as usize != expected_attempts.len() {
+    if attempts_cnt as u64 != report.allowed_count
+        || attempts_cnt as usize != expected_attempts.len()
+    {
         return Err(RuntimeError::State(
             "attempts count disagrees with signed log ALLOW records".into(),
         ));
@@ -3274,11 +3286,20 @@ pub(crate) fn path_to_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
-const SCHEMA_SQL: &str = r#"
+const CREATE_SCHEDULE_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS epoch_windows (
+    epoch INTEGER PRIMARY KEY,
+    valid_from INTEGER NOT NULL,
+    valid_until INTEGER NOT NULL,
+    CHECK (valid_from < valid_until)
+);
 CREATE TABLE IF NOT EXISTS checkpoint_debt (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     required INTEGER NOT NULL DEFAULT 0
 );
+"#;
+
+const SCHEMA_SQL: &str = r#"
 CREATE TABLE meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     deployment BLOB NOT NULL,
@@ -3296,12 +3317,6 @@ CREATE TABLE epochs (
     policy_bytes BLOB NOT NULL,
     trust_bytes BLOB NOT NULL,
     policy_digest BLOB NOT NULL
-);
-CREATE TABLE epoch_windows (
-    epoch INTEGER PRIMARY KEY,
-    valid_from INTEGER NOT NULL,
-    valid_until INTEGER NOT NULL,
-    CHECK (valid_from < valid_until)
 );
 CREATE TABLE root_bindings (
     root_key BLOB PRIMARY KEY,

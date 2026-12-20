@@ -10,6 +10,8 @@ use capgate_runtime::{
     AnchoredClock, EvaluatorBackend, Gateway, JsonError, MAX_MCP_MESSAGE_BYTES, McpMessage, RpcId,
     StateStore, WorkspaceExecutor, classify_mcp_message_with_id,
 };
+#[cfg(unix)]
+use capgate_runtime::{GatewayClient, GatewayServer, ServerExportConfig};
 use capgate_sdk::{
     GrantParams, attenuate_grant, load_public_key, load_secret_key, mint_root_grant,
     save_keypair_exclusive, sign_action_submission, sign_revoke_submission,
@@ -667,6 +669,57 @@ fn validate_existing_anchor_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_effective_intervals(path: &Path) -> Result<Vec<capgate_crypto::EpochInterval>, String> {
+    let iv_bytes = read_bounded_regular_file(path, MAX_INPUT_BYTES, "--effective-intervals")?;
+    let iv_text =
+        core::str::from_utf8(&iv_bytes).map_err(|_| "--effective-intervals must be valid UTF-8")?;
+    if iv_text.contains('\r') {
+        return Err("CRLF forbidden in --effective-intervals (LF only)".into());
+    }
+    if iv_text.is_empty() || !iv_text.ends_with('\n') {
+        return Err("--effective-intervals must be non-empty and end with a trailing LF".into());
+    }
+    let parse_strict_u64 = |s: &str, label: &str| -> Result<u64, String> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "invalid {label}: expected unsigned decimal digits without sign"
+            ));
+        }
+        s.parse::<u64>()
+            .map_err(|_| format!("invalid {label}: integer overflow"))
+    };
+    let mut intervals = Vec::new();
+    for (lineno, line) in iv_text[..iv_text.len() - 1].split('\n').enumerate() {
+        if line.is_empty() {
+            return Err(format!(
+                "line {}: blank lines forbidden in --effective-intervals",
+                lineno + 1
+            ));
+        }
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.len() != 4 {
+            return Err(format!(
+                "line {}: expected exactly 4 single-space-delimited fields (<epoch> <digest> <valid_from> <valid_until>)",
+                lineno + 1
+            ));
+        }
+        let epoch = parse_strict_u64(fields[0], "interval.epoch")?;
+        let digest_raw = parse_lower_hex(fields[1])?;
+        let policy_digest: [u8; 64] = digest_raw
+            .try_into()
+            .map_err(|_| format!("line {}: policy_digest must be 64 bytes", lineno + 1))?;
+        let valid_from = parse_strict_u64(fields[2], "interval.valid_from")?;
+        let valid_until = parse_strict_u64(fields[3], "interval.valid_until")?;
+        intervals.push(capgate_crypto::EpochInterval {
+            epoch,
+            policy_digest,
+            valid_from,
+            valid_until,
+        });
+    }
+    Ok(intervals)
+}
+
 /// Stream bounded `(policy_bytes, trust_bytes)` epoch pairs from a sidecar file so >16 MiB
 /// histories with many rotations verify consistently with `StateStore::load_sidecar_bytes`.
 fn parse_sidecar(path: &Path) -> Result<(BTreeMap<u64, ValidatedEpoch>, Vec<u8>), String> {
@@ -793,7 +846,7 @@ fn read_bounded_line(
 
 fn run(args: &[String]) -> Result<(), String> {
     let cmd = args.first().map(String::as_str).ok_or(
-        "usage: capgate <keygen|provision|grant|attenuate|revoke|sign-action|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt> [flags]",
+        "usage: capgate <keygen|provision|migrate-epoch-windows|serve|grant|attenuate|revoke|sign-action|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt> [flags]",
     )?;
     let rest = &args[1..];
 
@@ -807,6 +860,31 @@ fn run(args: &[String]) -> Result<(), String> {
             let kp = KeyPair::generate(suite).map_err(|e| e.to_string())?;
             save_keypair_exclusive(out_key, out_pub, &kp).map_err(|e| e.to_string())?;
             println!("generated {:?} keypair kid={}", suite, to_hex(&kp.kid()));
+            Ok(())
+        }
+        "migrate-epoch-windows" => {
+            let p = ParsedArgs::parse(
+                rest,
+                &[
+                    "--audience",
+                    "--workspace",
+                    "--state",
+                    "--effective-intervals",
+                ],
+                &[],
+            )?;
+            let deployment = Deployment {
+                audience: CanonicalName::parse(p.req("--audience")?).map_err(|e| e.to_string())?,
+                workspace: parse_id(p.req("--workspace")?)?,
+            };
+            let db = Path::new(p.req("--state")?);
+            let pins = Path::new(p.req("--effective-intervals")?);
+            ensure_not_db_companion(&p)?;
+            ensure_distinct_paths(&[("--state", db), ("--effective-intervals", pins)])?;
+            let intervals = parse_effective_intervals(pins)?;
+            StateStore::migrate_epoch_windows(db, &deployment, &intervals)
+                .map_err(|e| e.to_string())?;
+            println!("migrated {} epoch windows", intervals.len());
             Ok(())
         }
         "provision" => {
@@ -1182,6 +1260,82 @@ fn run(args: &[String]) -> Result<(), String> {
             )?;
             Ok(())
         }
+        "serve" => {
+            #[cfg(not(unix))]
+            {
+                let _ = rest;
+                return Err("capgate serve requires a Unix platform (macOS or Linux)".into());
+            }
+            #[cfg(unix)]
+            {
+                let p = ParsedArgs::parse(
+                    rest,
+                    &[
+                        "--audience",
+                        "--workspace",
+                        "--state",
+                        "--gateway-key",
+                        "--workspace-dir",
+                        "--socket",
+                        "--socket-mode",
+                        "--export-jsonl",
+                        "--export-sidecar",
+                        "--max-requests",
+                    ],
+                    &[],
+                )?;
+                validate_export_pair(&p)?;
+                ensure_not_db_companion(&p)?;
+                let socket_path = PathBuf::from(p.req("--socket")?);
+                let ws_path = Path::new(p.req("--workspace-dir")?);
+                ensure_outside_workspace("--socket", &socket_path, ws_path)?;
+                ensure_distinct_paths(&collect_opt_paths(
+                    &p,
+                    &[
+                        "--state",
+                        "--gateway-key",
+                        "--socket",
+                        "--export-jsonl",
+                        "--export-sidecar",
+                    ],
+                ))?;
+                let socket_mode = match p.opt("--socket-mode") {
+                    None | Some("0600") | Some("600") => 0o600u32,
+                    Some("0660") | Some("660") => 0o660u32,
+                    Some(other) => {
+                        return Err(format!(
+                            "invalid --socket-mode '{other}': only 0600 or 0660 is permitted"
+                        ));
+                    }
+                };
+                let max_requests = p
+                    .opt("--max-requests")
+                    .map(|v| parse_u64(v, "--max-requests"))
+                    .transpose()?;
+                let mut gw = open_gateway(&p)?;
+                gw.finalize_checkpoint_or_halt()
+                    .map_err(|e| e.to_string())?;
+                maybe_export(&mut gw, &p)?;
+                let export_cfg = match (p.opt("--export-jsonl"), p.opt("--export-sidecar")) {
+                    (Some(j), Some(s)) => Some(ServerExportConfig {
+                        jsonl_path: PathBuf::from(j),
+                        sidecar_path: PathBuf::from(s),
+                    }),
+                    _ => None,
+                };
+                let server = GatewayServer::bind(&gw, &socket_path, socket_mode, export_cfg)
+                    .map_err(|e| e.to_string())?;
+                let serve_res = server
+                    .serve(&mut gw, max_requests)
+                    .map_err(|e| e.to_string());
+                let cp_res = gw.finalize_checkpoint_or_halt().map_err(|e| e.to_string());
+                let exp_res = maybe_export(&mut gw, &p);
+                serve_res?;
+                exp_res?;
+                cp_res?;
+                Ok(())
+            }
+        }
         "submit" => {
             let p = ParsedArgs::parse(
                 rest,
@@ -1194,9 +1348,77 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--submission",
                     "--export-jsonl",
                     "--export-sidecar",
+                    "--socket",
+                    "--gateway-pub",
+                    "--leaf-key",
                 ],
                 &[],
             )?;
+            if p.opt("--socket").is_some() {
+                #[cfg(not(unix))]
+                return Err("remote --socket submission requires Unix".into());
+                #[cfg(unix)]
+                {
+                    for forbidden in [
+                        "--state",
+                        "--gateway-key",
+                        "--workspace-dir",
+                        "--export-jsonl",
+                        "--export-sidecar",
+                    ] {
+                        if p.opt(forbidden).is_some() {
+                            return Err(format!(
+                                "{forbidden} is forbidden with --socket (caller holds leaf key only)"
+                            ));
+                        }
+                    }
+                    let sub_bytes = read_bounded_regular_file(
+                        Path::new(p.req("--submission")?),
+                        MAX_INPUT_BYTES,
+                        "--submission",
+                    )?;
+                    let gw_pub = load_public_key(Path::new(p.req("--gateway-pub")?))
+                        .map_err(|e| e.to_string())?;
+                    let leaf = load_secret_key(Path::new(p.req("--leaf-key")?))
+                        .map_err(|e| e.to_string())?;
+                    let mut client =
+                        GatewayClient::connect(Path::new(p.req("--socket")?), &gw_pub, &leaf)
+                            .map_err(|e| e.to_string())?;
+                    let res = client
+                        .submit_action(&sub_bytes)
+                        .map_err(|e| e.to_string())?;
+                    let line = format!(
+                        "decision={:?} reason={:?} replayed={} outcome={:?} receipt_id={}",
+                        res.decision.decision,
+                        res.decision.reason,
+                        res.replayed,
+                        res.outcome,
+                        to_hex(res.auth_receipt_id.as_bytes())
+                    );
+                    let mut stdout = std::io::stdout().lock();
+                    writeln!(stdout, "{line}")
+                        .and_then(|()| stdout.flush())
+                        .map_err(|e| format!("stdout write failed: {e}"))?;
+                    if res.decision.decision != DecisionKind::Allow {
+                        return Err(format!("denied: {:?}", res.decision.reason));
+                    }
+                    if res.replayed {
+                        return Err(
+                            "replayed exact ALLOW receipt without re-executing (check audit log for original outcome)"
+                                .into(),
+                        );
+                    }
+                    if res.outcome != Some(ExecOutcome::Succeeded) {
+                        return Err(format!("execution failed: {:?}", res.outcome));
+                    }
+                    return Ok(());
+                }
+            }
+            for remote_only in ["--gateway-pub", "--leaf-key"] {
+                if p.opt(remote_only).is_some() {
+                    return Err(format!("{remote_only} requires --socket"));
+                }
+            }
             validate_export_pair(&p)?;
             ensure_not_db_companion(&p)?;
             ensure_distinct_paths(&collect_opt_paths(
@@ -1273,9 +1495,64 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--revocation",
                     "--export-jsonl",
                     "--export-sidecar",
+                    "--socket",
+                    "--gateway-pub",
+                    "--issuer-key",
                 ],
                 &[],
             )?;
+            if p.opt("--socket").is_some() {
+                #[cfg(not(unix))]
+                return Err("remote --socket revocation requires Unix".into());
+                #[cfg(unix)]
+                {
+                    for forbidden in [
+                        "--state",
+                        "--gateway-key",
+                        "--workspace-dir",
+                        "--export-jsonl",
+                        "--export-sidecar",
+                    ] {
+                        if p.opt(forbidden).is_some() {
+                            return Err(format!(
+                                "{forbidden} is forbidden with --socket (caller holds issuer key only)"
+                            ));
+                        }
+                    }
+                    let rev_bytes = read_bounded_regular_file(
+                        Path::new(p.req("--revocation")?),
+                        MAX_INPUT_BYTES,
+                        "--revocation",
+                    )?;
+                    let gw_pub = load_public_key(Path::new(p.req("--gateway-pub")?))
+                        .map_err(|e| e.to_string())?;
+                    let issuer = load_secret_key(Path::new(p.req("--issuer-key")?))
+                        .map_err(|e| e.to_string())?;
+                    let mut client =
+                        GatewayClient::connect(Path::new(p.req("--socket")?), &gw_pub, &issuer)
+                            .map_err(|e| e.to_string())?;
+                    let res = client
+                        .submit_revoke(&rev_bytes)
+                        .map_err(|e| e.to_string())?;
+                    let line = format!(
+                        "decision={:?} reason={:?} replayed={} receipt_id={}",
+                        res.decision.decision,
+                        res.decision.reason,
+                        res.replayed,
+                        to_hex(res.auth_receipt_id.as_bytes())
+                    );
+                    let mut stdout = std::io::stdout().lock();
+                    writeln!(stdout, "{line}")
+                        .and_then(|()| stdout.flush())
+                        .map_err(|e| format!("stdout write failed: {e}"))?;
+                    return Ok(());
+                }
+            }
+            for remote_only in ["--gateway-pub", "--issuer-key"] {
+                if p.opt(remote_only).is_some() {
+                    return Err(format!("{remote_only} requires --socket"));
+                }
+            }
             validate_export_pair(&p)?;
             ensure_not_db_companion(&p)?;
             ensure_distinct_paths(&collect_opt_paths(
@@ -1385,7 +1662,10 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "mcp-proxy" => {
-            // Combined single-process caller+gateway adapter: explicitly cooperative-only per §1.
+            // Supports BOTH:
+            // 1. Leaf-only remote mode (`--socket` + `--gateway-pub` + `--chain` + `--leaf-key`),
+            //    holding zero gateway secrets and compatible with enforced & cooperative modes.
+            // 2. Combined single-process local mode (explicitly cooperative-only per §1).
             let p = ParsedArgs::parse(
                 rest,
                 &[
@@ -1399,9 +1679,225 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--start-seq",
                     "--export-jsonl",
                     "--export-sidecar",
+                    "--socket",
+                    "--gateway-pub",
                 ],
                 &[],
             )?;
+            if p.opt("--socket").is_some() {
+                #[cfg(not(unix))]
+                return Err("remote --socket mcp-proxy requires Unix".into());
+                #[cfg(unix)]
+                {
+                    for forbidden in [
+                        "--audience",
+                        "--workspace",
+                        "--state",
+                        "--gateway-key",
+                        "--workspace-dir",
+                        "--export-jsonl",
+                        "--export-sidecar",
+                    ] {
+                        if p.opt(forbidden).is_some() {
+                            return Err(format!(
+                                "{forbidden} is forbidden with --socket (leaf-only mcp-proxy holds no gateway credentials)"
+                            ));
+                        }
+                    }
+                    let chain_bytes = read_bounded_regular_file(
+                        Path::new(p.req("--chain")?),
+                        MAX_INPUT_BYTES,
+                        "--chain",
+                    )?;
+                    let chain = capgate_protocol::DelegationChain::decode_exact(&chain_bytes)
+                        .map_err(|e| e.to_string())?;
+                    let leaf = load_secret_key(Path::new(p.req("--leaf-key")?))
+                        .map_err(|e| e.to_string())?;
+                    let leaf_hop = chain
+                        .hops()
+                        .last()
+                        .ok_or_else(|| "empty delegation chain".to_string())?;
+                    if key_id(&leaf_hop.body().child) != leaf.kid() {
+                        return Err(
+                            "--leaf-key does not match the final child key in --chain".into()
+                        );
+                    }
+                    let gw_pub = load_public_key(Path::new(p.req("--gateway-pub")?))
+                        .map_err(|e| e.to_string())?;
+                    let mut client =
+                        GatewayClient::connect(Path::new(p.req("--socket")?), &gw_pub, &leaf)
+                            .map_err(|e| e.to_string())?;
+                    if client.policy().deployment != chain.hops()[0].body().deployment {
+                        return Err("gateway deployment does not match --chain deployment".into());
+                    }
+                    let mut seq = match p.opt("--start-seq") {
+                        Some(v) => parse_u64(v, "--start-seq")?,
+                        None => client.next_seq(&chain_bytes).map_err(|e| e.to_string())?,
+                    };
+                    #[derive(PartialEq, Eq)]
+                    enum RemoteProxyState {
+                        Uninitialized,
+                        Initializing,
+                        Ready,
+                    }
+                    let mut state = RemoteProxyState::Uninitialized;
+                    let stdin = std::io::stdin();
+                    let mut reader = stdin.lock();
+                    let stdout = std::io::stdout();
+                    let mut out = stdout.lock();
+                    while let Some(raw_line) =
+                        read_bounded_line(&mut reader, MAX_MCP_MESSAGE_BYTES)?
+                    {
+                        if raw_line.iter().all(|b| b.is_ascii_whitespace()) {
+                            continue;
+                        }
+                        let msg = match classify_mcp_message_with_id(&raw_line) {
+                            Ok(m) => m,
+                            Err((maybe_id, e)) => {
+                                let code = match e {
+                                    JsonError::InvalidSyntax(_)
+                                    | JsonError::InvalidUtf8
+                                    | JsonError::InvalidEscape
+                                    | JsonError::InvalidNumber(_)
+                                    | JsonError::TrailingData
+                                    | JsonError::NestingTooDeep
+                                    | JsonError::DuplicateKey(_) => -32700,
+                                    JsonError::UnsupportedMethod(_) => -32601,
+                                    JsonError::InvalidParams(_) => -32602,
+                                    _ => -32600,
+                                };
+                                let id_json = maybe_id
+                                    .as_ref()
+                                    .map(rpc_id_json)
+                                    .unwrap_or_else(|| "null".into());
+                                writeln!(
+                                    out,
+                                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":{code},\"message\":{}}}}}",
+                                    json_str(&e.to_string())
+                                )
+                                .map_err(|io| io.to_string())?;
+                                out.flush().map_err(|io| io.to_string())?;
+                                continue;
+                            }
+                        };
+                        match msg {
+                            McpMessage::InitializedNotification => {
+                                if state == RemoteProxyState::Initializing {
+                                    state = RemoteProxyState::Ready;
+                                }
+                            }
+                            McpMessage::IgnoredNotification => {}
+                            McpMessage::Initialize { id } => {
+                                if state != RemoteProxyState::Uninitialized {
+                                    write_rpc_error(
+                                        &mut out,
+                                        &id,
+                                        -32600,
+                                        "server already initialized",
+                                    )?;
+                                    continue;
+                                }
+                                state = RemoteProxyState::Initializing;
+                                write_rpc_result(
+                                    &mut out,
+                                    &id,
+                                    "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"capgate\",\"version\":\"0.1.0\"}}",
+                                )?;
+                            }
+                            McpMessage::Ping { id } => {
+                                write_rpc_result(&mut out, &id, "{}")?;
+                            }
+                            McpMessage::ToolsList { id } => {
+                                if state != RemoteProxyState::Ready {
+                                    write_rpc_error(
+                                        &mut out,
+                                        &id,
+                                        -32002,
+                                        "server not initialized",
+                                    )?;
+                                    continue;
+                                }
+                                write_rpc_result(
+                                    &mut out,
+                                    &id,
+                                    "{\"tools\":[\
+                                        {\"name\":\"read_file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}},\
+                                        {\"name\":\"list_directory\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}},\
+                                        {\"name\":\"write_file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}}\
+                                    ]}",
+                                )?;
+                            }
+                            McpMessage::ToolsCall { id, call } => {
+                                if state != RemoteProxyState::Ready {
+                                    write_rpc_error(
+                                        &mut out,
+                                        &id,
+                                        -32002,
+                                        "server not initialized",
+                                    )?;
+                                    continue;
+                                }
+                                let now = now_unix_s()?;
+                                let op = call.operation;
+                                let sub = sign_action_submission(
+                                    &chain_bytes,
+                                    &leaf,
+                                    client.policy(),
+                                    seq,
+                                    now,
+                                    call,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                match client.submit_action(&sub) {
+                                    Ok(res) if res.decision.decision == DecisionKind::Allow => {
+                                        seq += 1;
+                                        if res.outcome != Some(ExecOutcome::Succeeded) {
+                                            write_rpc_error(
+                                                &mut out,
+                                                &id,
+                                                -32003,
+                                                &format!("execution failed: {:?}", res.outcome),
+                                            )?;
+                                            continue;
+                                        }
+                                        let out_bytes = res.output.as_deref().unwrap_or(&[]);
+                                        match format_tool_output(op, out_bytes) {
+                                            Ok(text) => {
+                                                write_rpc_result(
+                                                    &mut out,
+                                                    &id,
+                                                    &format!(
+                                                        "{{\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}",
+                                                        json_str(&text)
+                                                    ),
+                                                )?;
+                                            }
+                                            Err(err_msg) => {
+                                                write_rpc_error(&mut out, &id, -32004, &err_msg)?;
+                                            }
+                                        }
+                                    }
+                                    Ok(res) => {
+                                        write_rpc_error(
+                                            &mut out,
+                                            &id,
+                                            -32001,
+                                            &format!("denied: {:?}", res.decision.reason),
+                                        )?;
+                                    }
+                                    Err(e) => {
+                                        write_rpc_error(&mut out, &id, -32002, &e.to_string())?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            if p.opt("--gateway-pub").is_some() {
+                return Err("--gateway-pub requires --socket".into());
+            }
             validate_export_pair(&p)?;
             ensure_not_db_companion(&p)?;
             ensure_distinct_paths(&collect_opt_paths(
@@ -1685,59 +2181,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let records = parse_canonical_jsonl(Path::new(p.req("--jsonl")?))?;
             let (sidecar_hist, _) = parse_sidecar(Path::new(p.req("--sidecar")?))?;
             let (trusted_hist, _) = parse_sidecar(Path::new(p.req("--trusted-history")?))?;
-            let iv_bytes = read_bounded_regular_file(
-                Path::new(p.req("--effective-intervals")?),
-                MAX_INPUT_BYTES,
-                "--effective-intervals",
-            )?;
-            let iv_text = core::str::from_utf8(&iv_bytes)
-                .map_err(|_| "--effective-intervals must be valid UTF-8")?;
-            if iv_text.contains('\r') {
-                return Err("CRLF forbidden in --effective-intervals (LF only)".into());
-            }
-            if iv_text.is_empty() || !iv_text.ends_with('\n') {
-                return Err(
-                    "--effective-intervals must be non-empty and end with a trailing LF".into(),
-                );
-            }
-            let parse_strict_u64 = |s: &str, label: &str| -> Result<u64, String> {
-                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(format!(
-                        "invalid {label}: expected unsigned decimal digits without sign"
-                    ));
-                }
-                s.parse::<u64>()
-                    .map_err(|_| format!("invalid {label}: integer overflow"))
-            };
-            let mut intervals = Vec::new();
-            for (lineno, line) in iv_text[..iv_text.len() - 1].split('\n').enumerate() {
-                if line.is_empty() {
-                    return Err(format!(
-                        "line {}: blank lines forbidden in --effective-intervals",
-                        lineno + 1
-                    ));
-                }
-                let fields: Vec<&str> = line.split(' ').collect();
-                if fields.len() != 4 {
-                    return Err(format!(
-                        "line {}: expected exactly 4 single-space-delimited fields (<epoch> <digest> <valid_from> <valid_until>)",
-                        lineno + 1
-                    ));
-                }
-                let epoch = parse_strict_u64(fields[0], "interval.epoch")?;
-                let digest_raw = parse_lower_hex(fields[1])?;
-                let policy_digest: [u8; 64] = digest_raw
-                    .try_into()
-                    .map_err(|_| format!("line {}: policy_digest must be 64 bytes", lineno + 1))?;
-                let valid_from = parse_strict_u64(fields[2], "interval.valid_from")?;
-                let valid_until = parse_strict_u64(fields[3], "interval.valid_until")?;
-                intervals.push(capgate_crypto::EpochInterval {
-                    epoch,
-                    policy_digest,
-                    valid_from,
-                    valid_until,
-                });
-            }
+            let intervals = parse_effective_intervals(Path::new(p.req("--effective-intervals")?))?;
 
             // Ensure every sidecar epoch matches the independently pinned trusted history byte-for-byte.
             let sidecar_digests: BTreeSet<[u8; 64]> = sidecar_hist
@@ -1914,11 +2358,13 @@ fn ensure_not_db_companion(p: &ParsedArgs) -> Result<(), String> {
     for (flag, path) in collect_opt_paths(
         p,
         &[
+            "--socket",
             "--export-jsonl",
             "--export-sidecar",
             "--out-anchor",
             "--out-policy",
             "--out-trust",
+            "--effective-intervals",
             "--submission",
             "--revocation",
             "--chain",

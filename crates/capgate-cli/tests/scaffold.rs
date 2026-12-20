@@ -368,7 +368,29 @@ fn full_cli_acceptance_workflow() {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    std::fs::write(&intervals_file, format!("1 {pol_hex} 0 {}\n", u64::MAX)).unwrap();
+    std::fs::write(
+        &intervals_file,
+        format!("1 {pol_hex} {} {}\n", now - 600, now + 86_400),
+    )
+    .unwrap();
+
+    // The one-time migration cannot replace a provisioned schedule.
+    let replacement = capgate()
+        .args([
+            "migrate-epoch-windows",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--state",
+            db.to_str().unwrap(),
+            "--effective-intervals",
+            intervals_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(replacement.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&replacement.stderr).contains("refusing to replace"));
 
     // Missing --effective-intervals must fail closed.
     assert!(
@@ -1510,4 +1532,394 @@ fn full_cli_acceptance_workflow() {
         assert!(!cafe_db.exists());
         assert!(!cafe_wal_out.exists());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn split_gateway_and_leaf_adapter_end_to_end() {
+    let dir = temp_dir("split");
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(ws.join("src/auth")).unwrap();
+    std::fs::create_dir_all(ws.join("src/payments")).unwrap();
+    std::fs::write(ws.join("src/auth/login.rs"), "pub fn ok() {}\n").unwrap();
+    std::fs::write(ws.join("src/payments/k.rs"), "secret\n").unwrap();
+    std::fs::write(ws.join(".env"), "TOKEN=nope\n").unwrap();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let aud = "split-e2e";
+    let ws_hex = "11223344556677889900aabbccddeeff";
+    let mode = if cfg!(target_os = "linux") {
+        "enforced"
+    } else {
+        "cooperative"
+    };
+
+    for name in ["root", "gw", "issuer", "leaf"] {
+        assert!(
+            capgate()
+                .args([
+                    "keygen",
+                    "--suite",
+                    "hybrid",
+                    "--out-key",
+                    dir.join(format!("{name}.key")).to_str().unwrap(),
+                    "--out-pub",
+                    dir.join(format!("{name}.pub")).to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let db = dir.join("gw.db");
+    let pol = dir.join("ep1.policy");
+    let tr = dir.join("ep1.trust");
+    assert!(
+        capgate()
+            .args([
+                "provision",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--profile",
+                "default",
+                "--mode",
+                mode,
+                "--epoch",
+                "1",
+                "--root-pub",
+                dir.join("root.pub").to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--valid-from",
+                &(now - 600).to_string(),
+                "--valid-until",
+                &(now + 86_400).to_string(),
+                "--state",
+                db.to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--out-policy",
+                pol.to_str().unwrap(),
+                "--out-trust",
+                tr.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let session = dir.join("session.cap");
+    let child = dir.join("child.cap");
+    assert!(
+        capgate()
+            .args([
+                "grant",
+                "--root-key",
+                dir.join("root.key").to_str().unwrap(),
+                "--child-pub",
+                dir.join("issuer.pub").to_str().unwrap(),
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--match",
+                "prefix",
+                "--scope",
+                "src",
+                "--mask",
+                "1",
+                "--can-delegate",
+                "--not-before",
+                &(now - 60).to_string(),
+                "--exp",
+                &(now + 600).to_string(),
+                "--out",
+                session.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "attenuate",
+                "--parent-key",
+                dir.join("issuer.key").to_str().unwrap(),
+                "--parent-chain",
+                session.to_str().unwrap(),
+                "--child-pub",
+                dir.join("leaf.pub").to_str().unwrap(),
+                "--match",
+                "prefix",
+                "--scope",
+                "src/auth",
+                "--mask",
+                "1",
+                "--not-before",
+                &(now - 30).to_string(),
+                "--exp",
+                &(now + 120).to_string(),
+                "--out",
+                child.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let sock = dir.join("capgate.sock");
+    let jsonl = dir.join("audit.jsonl");
+    let sidecar = dir.join("audit.sidecar");
+
+    // 1. Start standalone gateway daemon holding ONLY gateway key + DB + workspace (zero leaf secrets).
+    // Requests: next_seq (1) + 4 MCP tool calls (2..5) + remote submit-revoke (6) + post-revoke denied call (7) = 7.
+    let mut gw_child = capgate()
+        .args([
+            "serve",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--state",
+            db.to_str().unwrap(),
+            "--gateway-key",
+            dir.join("gw.key").to_str().unwrap(),
+            "--workspace-dir",
+            ws.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+            "--export-jsonl",
+            jsonl.to_str().unwrap(),
+            "--export-sidecar",
+            sidecar.to_str().unwrap(),
+            "--max-requests",
+            "7",
+        ])
+        .spawn()
+        .unwrap();
+
+    // Wait up to 3s for socket creation.
+    for _ in 0..150 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(sock.exists(), "capgate serve failed to bind socket");
+
+    // Mixed credentials MUST fail closed on remote mcp-proxy.
+    assert_eq!(
+        capgate()
+            .args([
+                "mcp-proxy",
+                "--socket",
+                sock.to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--chain",
+                child.to_str().unwrap(),
+                "--leaf-key",
+                dir.join("leaf.key").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+
+    // 2. Run leaf-only mcp-proxy holding ONLY --socket, --gateway-pub, --chain, --leaf-key!
+    let mut proxy = capgate()
+        .args([
+            "mcp-proxy",
+            "--socket",
+            sock.to_str().unwrap(),
+            "--gateway-pub",
+            dir.join("gw.pub").to_str().unwrap(),
+            "--chain",
+            child.to_str().unwrap(),
+            "--leaf-key",
+            dir.join("leaf.key").to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let s = proxy.stdin.as_mut().unwrap();
+        writeln!(s, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-03-26","capabilities":{{}},"clientInfo":{{"name":"agent","version":"1"}}}}}}"#).unwrap();
+        writeln!(
+            s,
+            r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+        )
+        .unwrap();
+        writeln!(s, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"read_file","arguments":{{"path":"src/auth/login.rs"}}}}}}"#).unwrap();
+        writeln!(s, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"read_file","arguments":{{"path":"src/payments/k.rs"}}}}}}"#).unwrap();
+        writeln!(s, r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"read_file","arguments":{{"path":".env"}}}}}}"#).unwrap();
+        // Reuses seq=2 after two denials!
+        writeln!(s, r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"read_file","arguments":{{"path":"src/auth/login.rs"}}}}}}"#).unwrap();
+    }
+    let pout = proxy.wait_with_output().unwrap();
+    assert!(pout.status.success());
+    let plines: Vec<&str> = core::str::from_utf8(&pout.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(plines.len(), 5, "got: {plines:?}");
+    assert!(plines[1].contains("pub fn ok()"), "allow #1: {}", plines[1]);
+    assert!(
+        plines[2].contains("ResourceDenied"),
+        "deny #1: {}",
+        plines[2]
+    );
+    assert!(
+        plines[3].contains("ResourceDenied"),
+        "deny #2: {}",
+        plines[3]
+    );
+    assert!(plines[4].contains("pub fn ok()"), "allow #2: {}", plines[4]);
+
+    // 3. Issuer revokes child remotely without gateway key or state DB!
+    let rev_file = dir.join("rev.bin");
+    assert!(
+        capgate()
+            .args([
+                "revoke",
+                "--issuer-key",
+                dir.join("issuer.key").to_str().unwrap(),
+                "--target-chain",
+                child.to_str().unwrap(),
+                "--index",
+                "1",
+                "--policy",
+                pol.to_str().unwrap(),
+                "--out",
+                rev_file.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "submit-revoke",
+                "--socket",
+                sock.to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--issuer-key",
+                dir.join("issuer.key").to_str().unwrap(),
+                "--revocation",
+                rev_file.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 4. Leaf submits a signed action remotely after revocation -> fails closed as Revoked!
+    let post_rev_sub = dir.join("post_rev.sub");
+    assert!(
+        capgate()
+            .args([
+                "sign-action",
+                "--chain",
+                child.to_str().unwrap(),
+                "--leaf-key",
+                dir.join("leaf.key").to_str().unwrap(),
+                "--policy",
+                pol.to_str().unwrap(),
+                "--seq",
+                "3",
+                "--tool",
+                "read_file",
+                "--path",
+                "src/auth/login.rs",
+                "--out",
+                post_rev_sub.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        capgate()
+            .args([
+                "submit",
+                "--socket",
+                sock.to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--leaf-key",
+                dir.join("leaf.key").to_str().unwrap(),
+                "--submission",
+                post_rev_sub.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+
+    // Gateway cleanly exits after max_requests=7, commits final checkpoint & exports!
+    let gw_status = gw_child.wait().unwrap();
+    assert!(gw_status.success(), "capgate serve exited with {gw_status}");
+    assert!(!sock.exists(), "socket must be removed on clean shutdown");
+
+    // 5. Verify exported audit log independently against provisioned policy & trust history!
+    let trusted_hist = dir.join("trusted.history");
+    {
+        let p_b = std::fs::read(&pol).unwrap();
+        let t_b = std::fs::read(&tr).unwrap();
+        let mut h = Vec::new();
+        h.extend_from_slice(&(p_b.len() as u32).to_le_bytes());
+        h.extend_from_slice(&p_b);
+        h.extend_from_slice(&(t_b.len() as u32).to_le_bytes());
+        h.extend_from_slice(&t_b);
+        std::fs::write(&trusted_hist, h).unwrap();
+    }
+    let pol_rec =
+        capgate_protocol::PolicyRecord::decode_exact(&std::fs::read(&pol).unwrap()).unwrap();
+    let pdig_hex: String = capgate_crypto::policy_digest(&pol_rec)
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let iv_file = dir.join("intervals.txt");
+    std::fs::write(
+        &iv_file,
+        format!("1 {pdig_hex} {} {}\n", now - 600, now + 86_400),
+    )
+    .unwrap();
+    assert!(
+        capgate()
+            .args([
+                "verify-receipt",
+                "--jsonl",
+                jsonl.to_str().unwrap(),
+                "--sidecar",
+                sidecar.to_str().unwrap(),
+                "--trusted-history",
+                trusted_hist.to_str().unwrap(),
+                "--effective-intervals",
+                iv_file.to_str().unwrap(),
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
 }

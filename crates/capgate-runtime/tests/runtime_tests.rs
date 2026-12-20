@@ -3578,8 +3578,15 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             let t0 = cur_now();
             // 29a. Future-window provisioned epoch rejects live actions and checkpoints until valid_from.
             let db_fut = dir.join("p29_fut.db");
-            let s_fut = StateStore::provision_with_window(&db_fut, &epoch1, &ws, t0 + 60, t0 + 120)
-                .unwrap();
+            let mut s_fut =
+                StateStore::provision_with_window(&db_fut, &epoch1, &ws, t0 + 60, t0 + 120)
+                    .unwrap();
+            let ep2_dig = *epoch2.policy_digest().as_bytes();
+            // Use a contiguous boundary so a gap cannot mask the clock check.
+            assert!(matches!(
+                s_fut.activate_epoch(&epoch2, &ep2_dig, t0 + 120, t0 + 240),
+                Err(capgate_runtime::RuntimeError::Conflict(m)) if m.contains("outside the new epoch")
+            ));
             let mut gw_fut = new_gateway(s_fut);
             assert!(
                 matches!(
@@ -3599,8 +3606,12 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
 
             // 29b. Expired-window provisioned epoch rejects live actions and checkpoints at/after valid_until.
             let db_exp = dir.join("p29_exp.db");
-            let s_exp =
+            let mut s_exp =
                 StateStore::provision_with_window(&db_exp, &epoch1, &ws, t0 - 120, t0 - 1).unwrap();
+            assert!(matches!(
+                s_exp.activate_epoch(&epoch2, &ep2_dig, t0 - 1, t0),
+                Err(capgate_runtime::RuntimeError::Conflict(m)) if m.contains("outside the new epoch")
+            ));
             let mut gw_exp = new_gateway(s_exp);
             assert!(
                 matches!(
@@ -3618,32 +3629,30 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             );
             drop(gw_exp);
 
-            // 29c. Pinned future start for epoch 2 (T+60) rejects premature activation, wrong digest,
-            // gap, and overlap; planned contiguous boundary succeeds and passes offline replay!
+            // 29c. Rotate at a contiguous boundary and replay both epochs.
+            // Keep the first clock inside the old window without racing a two-second deadline.
             let db_rot = dir.join("p29_rot.db");
-            let boundary = t0 + 2;
+            let boundary = t0;
             let s_rot = StateStore::provision_with_window(&db_rot, &epoch1, &ws, t0 - 60, boundary)
                 .unwrap();
-            let mut gw_rot = new_gateway(s_rot);
+            let mut gw_rot = Gateway::new(
+                s_rot,
+                EvaluatorBackend::ReferenceRust,
+                KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+                WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap(),
+                AnchoredClock::fixed_for_test(t0 - 10),
+            )
+            .unwrap();
             let r1 = gw_rot.submit_action(&signed_read(1, 0xE3)).unwrap();
             assert_eq!(r1.decision.decision, DecisionKind::Allow);
             gw_rot.shutdown().unwrap();
 
             let mut s_rot2 = StateStore::open_existing(&db_rot, &deployment).unwrap();
-            let ep2_dig = *epoch2.policy_digest().as_bytes();
             // Wrong pinned policy digest fails closed.
             assert!(
                 s_rot2
                     .activate_epoch(&epoch2, &[0x99; 64], boundary, boundary + 3600)
                     .is_err()
-            );
-            // Premature activation before pinned valid_from = t0 + 60 fails closed (Codex P1-3d repro).
-            assert!(
-                matches!(
-                    s_rot2.activate_epoch(&epoch2, &ep2_dig, t0 + 60, t0 + 120),
-                    Err(capgate_runtime::RuntimeError::Conflict(_))
-                ),
-                "P1-3d: activating future epoch at T+60 before its start must fail closed"
             );
             // Gap after epoch 1 (boundary + 1 > boundary) fails closed.
             assert!(
@@ -3663,10 +3672,6 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             );
             assert_eq!(s_rot2.current_epoch().unwrap().policy().epoch, 1);
 
-            // Wait until planned contiguous boundary arrives, then activate epoch 2 cleanly.
-            while cur_now() < boundary {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
             s_rot2
                 .activate_epoch(&epoch2, &ep2_dig, boundary, boundary + 3600)
                 .unwrap();
@@ -3707,13 +3712,324 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
                 &deployment,
                 &hist,
                 &capgate_crypto::VerifyOptions {
-                    effective_intervals: Some(persisted_ivs),
+                    effective_intervals: Some(persisted_ivs.clone()),
                     ..Default::default()
                 },
             )
             .unwrap();
             assert_eq!(rep.allowed_count, 2);
             assert_eq!(rep.succeeded_count, 2);
+            drop(s_rot3);
+            check_window_migration(&db_rot, &deployment, &persisted_ivs, &recs);
         }
     }
+}
+
+fn check_window_migration(
+    path: &std::path::Path,
+    deployment: &Deployment,
+    intervals: &[capgate_crypto::EpochInterval],
+    records: &[Vec<u8>],
+) {
+    let migrate = |pins: &[capgate_crypto::EpochInterval]| {
+        StateStore::migrate_epoch_windows(path, deployment, pins)
+    };
+    let open = || StateStore::open_existing(path, deployment);
+    let sql = |stmt: &str| {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute_batch(stmt)
+            .unwrap();
+    };
+    // Neither an existing schedule nor a damaged partial one may be overwritten.
+    assert!(migrate(intervals).is_err());
+    sql("DELETE FROM epoch_windows WHERE epoch = 1");
+    assert!(open().is_err());
+    assert!(migrate(intervals).is_err());
+
+    // Older stores may have no table, or an empty table from a prior open.
+    for stmt in ["DROP TABLE epoch_windows", "DELETE FROM epoch_windows"] {
+        sql(stmt);
+        assert!(
+            open()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("migrate-epoch-windows")
+        );
+        assert!(migrate(&intervals[..1]).is_err());
+        let mut wrong = intervals.to_vec();
+        wrong[1].policy_digest[0] ^= 1;
+        assert!(migrate(&wrong).unwrap_err().to_string().contains("digest"));
+        let mut gap = intervals.to_vec();
+        gap[1].valid_from += 1;
+        assert!(
+            migrate(&gap)
+                .unwrap_err()
+                .to_string()
+                .contains("contiguous")
+        );
+        let mut misplaced = intervals.to_vec();
+        misplaced[0].valid_until = misplaced[0].valid_from + 1;
+        misplaced[1].valid_from = misplaced[0].valid_until;
+        assert!(
+            migrate(&misplaced)
+                .unwrap_err()
+                .to_string()
+                .contains("startup log replay")
+        );
+        // The failed migrations rolled back. An independently correct schedule still works.
+        migrate(intervals).unwrap();
+        let store = open().unwrap();
+        assert_eq!(store.epoch_intervals().unwrap(), intervals);
+        assert_eq!(store.load_log_records().unwrap(), records);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn principal_bound_ipc_separates_principals_and_blocks_captured_replay() {
+    use capgate_runtime::{GatewayClient, GatewayServer};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("ipc");
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(ws.join("src/auth")).unwrap();
+    std::fs::write(ws.join("src/auth/login.rs"), "pub fn login() {}\n").unwrap();
+    std::fs::write(ws.join(".env"), "SECRET=nope\n").unwrap();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let root = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let leaf_a = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let leaf_b = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let gw_key = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let rogue_gw = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let deployment = Deployment {
+        audience: CanonicalName::parse("ipc-split").unwrap(),
+        workspace: ObjectId::from_bytes([0x55; 16]).unwrap(),
+    };
+    let mut entries = vec![
+        TrustEntry {
+            role: TrustRole::Root,
+            key: root.public_key(),
+            valid_from: now - 600,
+            valid_until: now + 86_400,
+            revoked_at: 0,
+        },
+        TrustEntry {
+            role: TrustRole::ReceiptSigner,
+            key: gw_key.public_key(),
+            valid_from: now - 600,
+            valid_until: now + 86_400,
+            revoked_at: 0,
+        },
+    ];
+    entries.sort_by_key(|e| (e.role, key_id(&e.key)));
+    let trust = TrustBundle { epoch: 1, entries };
+    let policy = PolicyRecord {
+        deployment: deployment.clone(),
+        profile: ProfileId::Default,
+        mode: EnforcementMode::Cooperative,
+        epoch: 1,
+        ttl_limit: 86_400,
+        skew: 30,
+        schema: SCHEMA_VERSION,
+        trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &trust),
+    };
+    let epoch = ValidatedEpoch::validate(policy, trust).unwrap();
+    let pol_digest = *epoch.policy_digest().as_bytes();
+
+    let db = dir.join("gw.db");
+    let store =
+        StateStore::provision_with_window(&db, &epoch, &ws, now - 600, now + 86_400).unwrap();
+    let exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+    let gw_pub = gw_key.public_key();
+    let mut gw = Gateway::new(
+        store,
+        EvaluatorBackend::ReferenceRust,
+        gw_key,
+        exec,
+        AnchoredClock::from_system_checked(0).unwrap(),
+    )
+    .unwrap();
+
+    // Socket safety guards: reject world-accessible mode, inside-workspace path, and DB companion.
+    let sock = dir.join("gateway.sock");
+    assert!(GatewayServer::bind(&gw, &sock, 0o666, None).is_err());
+    assert!(GatewayServer::bind(&gw, &ws.join("inside.sock"), 0o600, None).is_err());
+    assert!(GatewayServer::bind(&gw, &dir.join("gw.db-wal"), 0o600, None).is_err());
+
+    let server = GatewayServer::bind(&gw, &sock, 0o600, None).unwrap();
+    let smode = std::fs::symlink_metadata(&sock)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(smode, 0o600);
+
+    let chain_id = ObjectId::from_bytes([0x61; 16]).unwrap();
+    let rev_id = ObjectId::from_bytes([0x62; 16]).unwrap();
+    let hop0 = build_signed_hop(
+        &root,
+        DomainId::RootGrant,
+        &HopBody {
+            chain_id,
+            index: 0,
+            revocation_id: rev_id,
+            parent_kid: root.kid(),
+            parent_suite: root.suite(),
+            child: leaf_a.public_key(),
+            deployment: deployment.clone(),
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap(),
+            mask: 0x01,
+            can_delegate: false,
+            not_before: now - 30,
+            exp: now + 300,
+            previous: [0u8; 64],
+        },
+    );
+    let chain_bytes = DelegationChain::encode_from_signed(&[hop0]).unwrap();
+    let chain = DelegationChain::decode_exact(&chain_bytes).unwrap();
+
+    // Serve 8 authenticated requests total across multiple clients, then cleanly shut down.
+    let server_thread = std::thread::spawn(move || {
+        let handled = server.serve(&mut gw, Some(8)).unwrap();
+        assert_eq!(handled, 8);
+        let recs = gw.store().load_log_records().unwrap();
+        let ivs = gw.store().epoch_intervals().unwrap();
+        gw.shutdown().unwrap();
+        (recs, ivs)
+    });
+
+    // 1. Client with wrong pinned gateway public key MUST fail handshake before sending auth.
+    assert!(
+        GatewayClient::connect(&sock, &rogue_gw.public_key(), &leaf_a).is_err(),
+        "wrong pinned gateway pubkey must fail handshake"
+    );
+
+    // 2. Principal A authenticates, queries next_seq (req #1), and submits ALLOW read (req #2).
+    let mut client_a = GatewayClient::connect(&sock, &gw_pub, &leaf_a).unwrap();
+    assert_eq!(client_a.next_seq(&chain_bytes).unwrap(), 1);
+    let sub_allow = build_action_submission(
+        &chain_bytes,
+        &chain,
+        &leaf_a,
+        &deployment,
+        pol_digest,
+        chain_id,
+        1,
+        ObjectId::from_bytes([0x71; 16]).unwrap(),
+        now,
+        ToolCallRecord {
+            schema: SCHEMA_VERSION,
+            operation: CallOperation::ReadFile,
+            resource: ResourceScope::parse_fs(MatchMode::Exact, "src/auth/login.rs").unwrap(),
+            content: Vec::new(),
+        },
+    );
+    let res_a = client_a.submit_action(&sub_allow).unwrap();
+    assert_eq!(res_a.decision.decision, DecisionKind::Allow);
+    assert_eq!(
+        res_a.outcome,
+        Some(capgate_protocol::ExecOutcome::Succeeded)
+    );
+    assert_eq!(
+        res_a.output.as_deref(),
+        Some(b"pub fn login() {}\n".as_slice())
+    );
+    drop(client_a);
+
+    // 3. Principal B (distinct leaf) connects and attempts to query A's seq (req #3) or replay
+    //    A's captured signed ActionSubmission (req #4) — BOTH MUST FAIL CLOSED with zero output!
+    let mut client_b = GatewayClient::connect(&sock, &gw_pub, &leaf_b).unwrap();
+    assert!(
+        client_b.next_seq(&chain_bytes).is_err(),
+        "principal B must not query principal A's stream sequence"
+    );
+    assert!(
+        client_b.submit_action(&sub_allow).is_err(),
+        "principal B must not retrieve principal A's captured action receipt or output"
+    );
+    drop(client_b);
+
+    // 4. Root connects and revokes A's grant (req #5).
+    let rev_bytes = build_revoke_submission(
+        &chain_bytes,
+        &root,
+        &deployment,
+        pol_digest,
+        chain_id,
+        0,
+        rev_id,
+        ObjectId::from_bytes([0x72; 16]).unwrap(),
+        now,
+    );
+
+    let mut client_root = GatewayClient::connect(&sock, &gw_pub, &root).unwrap();
+    let rev_res = client_root.submit_revoke(&rev_bytes).unwrap();
+    assert_eq!(rev_res.decision.decision, DecisionKind::RevokedAck);
+    assert!(!rev_res.replayed);
+    // Exact retry by authenticated original issuer (Root) returns replayed=true (req #6).
+    let rev_retry = client_root.submit_revoke(&rev_bytes).unwrap();
+    assert_eq!(rev_retry.decision.decision, DecisionKind::RevokedAck);
+    assert!(rev_retry.replayed);
+    assert_eq!(rev_retry.auth_receipt_id, rev_res.auth_receipt_id);
+    drop(client_root);
+
+    // 5. Principal B presenting Root's captured RevokeSubmission MUST FAIL CLOSED (req #7)!
+    let mut client_b2 = GatewayClient::connect(&sock, &gw_pub, &leaf_b).unwrap();
+    assert!(
+        client_b2.submit_revoke(&rev_bytes).is_err(),
+        "principal B must not retrieve Root's captured revoke order receipt"
+    );
+    drop(client_b2);
+
+    // 6. Principal A submits a fresh signed action after revocation -> DENY Revoked (req #8).
+    let mut client_a2 = GatewayClient::connect(&sock, &gw_pub, &leaf_a).unwrap();
+    let sub_after_rev = build_action_submission(
+        &chain_bytes,
+        &chain,
+        &leaf_a,
+        &deployment,
+        pol_digest,
+        chain_id,
+        2,
+        ObjectId::from_bytes([0x73; 16]).unwrap(),
+        now,
+        ToolCallRecord {
+            schema: SCHEMA_VERSION,
+            operation: CallOperation::ReadFile,
+            resource: ResourceScope::parse_fs(MatchMode::Exact, "src/auth/login.rs").unwrap(),
+            content: Vec::new(),
+        },
+    );
+    let after_res = client_a2.submit_action(&sub_after_rev).unwrap();
+    assert_eq!(after_res.decision.decision, DecisionKind::Deny);
+    assert_eq!(after_res.decision.reason, ReasonCode::Revoked);
+    drop(client_a2);
+
+    let (recs, ivs) = server_thread.join().unwrap();
+    assert!(
+        !sock.exists(),
+        "GatewayServer Drop must remove its owned socket"
+    );
+    let mut hist = BTreeMap::new();
+    hist.insert(1, epoch);
+    let rep = capgate_crypto::verify_log_from_genesis(
+        &recs,
+        &deployment,
+        &hist,
+        &capgate_crypto::VerifyOptions {
+            effective_intervals: Some(ivs),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep.allowed_count, 1);
+    assert_eq!(rep.succeeded_count, 1);
+    assert_eq!(rep.revoked_count, 1);
+    assert_eq!(rep.denied_count, 1);
 }

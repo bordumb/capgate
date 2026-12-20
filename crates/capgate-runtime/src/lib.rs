@@ -5,11 +5,15 @@ pub mod classifier;
 pub mod executor;
 pub mod ipc;
 pub mod state;
+#[cfg(unix)]
+pub mod transport;
 
 pub use classifier::*;
 pub use executor::*;
 pub use ipc::*;
 pub use state::*;
+#[cfg(unix)]
+pub use transport::*;
 
 use capgate_crypto::{
     CryptoError, KeyPair, VerifiedAction, compute_output_digest, sign_log_record,
@@ -25,6 +29,8 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
 
 pub const AUTO_CHECKPOINT_INTERVAL: u64 = 1024;
+/// Bounded deadline covering evaluator execution + auth record signing inside `BEGIN IMMEDIATE` (§4.D.2 item 3).
+pub const DEFAULT_AUTH_SIGN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub enum RuntimeError {
@@ -295,6 +301,25 @@ impl Gateway {
 
     pub fn store(&self) -> &StateStore {
         &self.store
+    }
+
+    /// Public key of the gateway's active receipt signer (for mutual IPC authentication).
+    pub fn gateway_public_key(&self) -> capgate_protocol::EncodedKey {
+        self.gateway_key.public_key()
+    }
+
+    /// Sign a domain-separated local IPC handshake challenge (disjoint from Spec 0001 domains 1..=16).
+    pub fn sign_ipc_challenge(&self, payload: &[u8]) -> Result<Vec<u8>, RuntimeError> {
+        Ok(self
+            .gateway_key
+            .sign_channel_auth(b"server-hello", payload)?)
+    }
+
+    /// Verify a candidate path (e.g. a Unix socket) is outside the active workspace and store files.
+    pub(crate) fn validate_socket_path(&self, socket_path: &Path) -> Result<(), RuntimeError> {
+        self.store.ensure_not_store_path(socket_path)?;
+        self.ensure_workspace_unmoved_and_outside(&[socket_path])?;
+        Ok(())
     }
 
     fn check_worker_idle(&mut self) -> Result<(), RuntimeError> {
@@ -623,6 +648,23 @@ impl Gateway {
         self.finalize_checkpoint_or_halt()
     }
 
+    /// Principal-bound action submission (§4.A.3:103): requires the authenticated channel peer
+    /// `peer_kid` to equal `Action.leaf_kid` before ANY state lookup, retry retrieval, or output
+    /// delivery so captured signed submissions cannot retrieve receipts or outputs.
+    pub fn submit_action_as(
+        &mut self,
+        peer_kid: &[u8; 32],
+        submission_bytes: &[u8],
+    ) -> Result<ActionResult, RuntimeError> {
+        let sub = ActionSubmission::decode_exact(submission_bytes)?;
+        if sub.action().leaf_kid() != peer_kid {
+            return Err(RuntimeError::Conflict(
+                "authenticated peer does not match action leaf_kid",
+            ));
+        }
+        self.submit_action(submission_bytes)
+    }
+
     /// Transaction 1 + 2 + Execution + Transaction 3 for a signed `ActionSubmission`.
     pub fn submit_action(&mut self, submission_bytes: &[u8]) -> Result<ActionResult, RuntimeError> {
         self.ensure_admitting_and_catchup()?;
@@ -796,6 +838,7 @@ impl Gateway {
             }
         }
 
+        let eval_sign_start = std::time::Instant::now();
         let eval_req = verified.build_eval_envelope(state_seq, state_revoked)?;
         let backend_res = self.backend.evaluate(&eval_req)?;
         let (_, dp) = decode_envelope(&backend_res.response_env)?;
@@ -827,6 +870,11 @@ impl Gateway {
         }
         .to_bytes();
         let (rec_bytes, rec_hash) = sign_log_record(&self.gateway_key, RecordDomain::Auth, &body)?;
+        if eval_sign_start.elapsed() > DEFAULT_AUTH_SIGN_DEADLINE {
+            return Err(RuntimeError::Backend(
+                "authorization evaluation/signing exceeded bounded deadline".into(),
+            ));
+        }
         insert_log_row(
             &tx,
             log_index,
@@ -1145,6 +1193,22 @@ impl Gateway {
         Ok(())
     }
 
+    /// Principal-bound revocation submission (§4.A.4:119): requires the authenticated channel peer
+    /// `peer_kid` to equal `Order.issuer_kid` BEFORE checking `order_ids` for exact retry lookup.
+    pub fn submit_revoke_as(
+        &mut self,
+        peer_kid: &[u8; 32],
+        revoke_bytes: &[u8],
+    ) -> Result<ActionResult, RuntimeError> {
+        let sub = RevokeSubmission::decode_exact(revoke_bytes)?;
+        if &sub.order().issuer_kid != peer_kid {
+            return Err(RuntimeError::Conflict(
+                "authenticated peer does not match revocation issuer_kid",
+            ));
+        }
+        self.submit_revoke(revoke_bytes)
+    }
+
     /// Submit a signed `RevokeSubmission` in a single `BEGIN IMMEDIATE` transaction.
     pub fn submit_revoke(&mut self, revoke_bytes: &[u8]) -> Result<ActionResult, RuntimeError> {
         self.ensure_admitting_and_catchup()?;
@@ -1282,6 +1346,7 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?
             .is_some();
 
+        let eval_sign_start = std::time::Instant::now();
         let eval_req = verified.build_eval_envelope(already_rev)?;
         let backend_res = self.backend.evaluate(&eval_req)?;
         let (_, dp) = decode_envelope(&backend_res.response_env)?;
@@ -1313,6 +1378,11 @@ impl Gateway {
         }
         .to_bytes();
         let (rec_bytes, rec_hash) = sign_log_record(&self.gateway_key, RecordDomain::Auth, &body)?;
+        if eval_sign_start.elapsed() > DEFAULT_AUTH_SIGN_DEADLINE {
+            return Err(RuntimeError::Backend(
+                "revocation evaluation/signing exceeded bounded deadline".into(),
+            ));
+        }
         insert_log_row(
             &tx,
             log_index,

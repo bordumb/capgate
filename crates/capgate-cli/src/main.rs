@@ -224,6 +224,7 @@ struct ReservedEntry {
     path: PathBuf,
     file: std::fs::File,
     expected_id: Option<(u64, u64)>,
+    require_private_0600: bool,
     created_by_us: bool,
 }
 
@@ -277,6 +278,7 @@ impl ReservedOutputs {
                                     path: path.to_path_buf(),
                                     file: f,
                                     expected_id: Some(id),
+                                    require_private_0600,
                                     created_by_us: true,
                                 },
                             );
@@ -296,6 +298,7 @@ impl ReservedOutputs {
                         path: path.to_path_buf(),
                         file: f,
                         expected_id,
+                        require_private_0600,
                         created_by_us: true,
                     },
                 );
@@ -342,6 +345,7 @@ impl ReservedOutputs {
                         path: path.to_path_buf(),
                         file: f,
                         expected_id,
+                        require_private_0600,
                         created_by_us: false,
                     },
                 );
@@ -375,27 +379,51 @@ impl ReservedOutputs {
             .map_err(|e| e.to_string())
     }
 
-    /// Verify that every retained output (new OR existing) still lives at its path with our exact inode.
+    /// Verify that every retained output (new OR existing) still lives at its path with our exact
+    /// inode, regular file type, `nlink == 1`, and required mode (`0600` if private) — checked on
+    /// BOTH the live path and the retained descriptor before truncation and before commit!
     fn verify_still_linked(&self, flag: &str) -> Result<(), String> {
         let entry = self
             .entries
             .get(flag)
             .ok_or_else(|| format!("missing reserved entry for {flag}"))?;
-        let Some(expected_id) = entry.expected_id else {
-            return Ok(());
-        };
+        let fm = entry.file.metadata().map_err(|e| e.to_string())?;
+        if !fm.file_type().is_file() {
+            return Err(format!("{flag} descriptor is no longer a regular file"));
+        }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            let m = std::fs::symlink_metadata(&entry.path)
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if fm.nlink() != 1 {
+                return Err(format!(
+                    "{flag} gained extra hard link(s) during command execution"
+                ));
+            }
+            if entry.require_private_0600 && (fm.permissions().mode() & 0o777) != 0o600 {
+                return Err(format!(
+                    "{flag} permissions changed from exact mode 0600 during command execution"
+                ));
+            }
+            let pm = std::fs::symlink_metadata(&entry.path)
                 .map_err(|_| format!("{flag} was removed or replaced during command execution"))?;
-            if (m.dev(), m.ino()) != expected_id {
+            if pm.file_type().is_symlink() || !pm.file_type().is_file() {
+                return Err(format!("{flag} is no longer a regular non-symlink file"));
+            }
+            if let Some(expected_id) = entry.expected_id
+                && ((pm.dev(), pm.ino()) != expected_id || (fm.dev(), fm.ino()) != expected_id)
+            {
                 return Err(format!("{flag} inode changed during command execution"));
             }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = expected_id;
+            if pm.nlink() != 1 {
+                return Err(format!(
+                    "{flag} gained extra hard link(s) during command execution"
+                ));
+            }
+            if entry.require_private_0600 && (pm.permissions().mode() & 0o777) != 0o600 {
+                return Err(format!(
+                    "{flag} permissions changed from exact mode 0600 during command execution"
+                ));
+            }
         }
         Ok(())
     }

@@ -186,6 +186,34 @@ impl WorkspaceExecutor {
         &self.root
     }
 
+    /// Compare the live configured root pathname against `expected_ws` on ALL Unix targets
+    /// (on Linux, `fstat(root_fd)` stays pinned after rename, so live path stat catches renames).
+    #[cfg(unix)]
+    pub(crate) fn verify_live_root_path(
+        &self,
+        expected_ws: (u64, u64),
+    ) -> Result<(), RuntimeError> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(&self.root).map_err(|e| {
+            RuntimeError::Conflict(if e.kind() == std::io::ErrorKind::NotFound {
+                "bound workspace root directory disappeared or was renamed"
+            } else {
+                "failed to stat bound workspace root directory"
+            })
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(RuntimeError::Conflict(
+                "bound workspace root path is no longer a non-symlink directory",
+            ));
+        }
+        if (meta.dev(), meta.ino()) != expected_ws {
+            return Err(RuntimeError::Conflict(
+                "bound workspace root directory changed or moved since gateway open",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn mode(&self) -> EnforcementMode {
         self.mode
     }

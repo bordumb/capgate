@@ -181,6 +181,8 @@ impl Gateway {
                     "bound workspace root directory changed or moved since gateway open",
                 ));
             }
+            // On Linux, root_identity() fstats the pinned FD; also verify the live pathname!
+            self.executor.verify_live_root_path(expected_ws)?;
             for t in targets {
                 ensure_not_inside_workspace_identity(t, expected_ws)?;
             }

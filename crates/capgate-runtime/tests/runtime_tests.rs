@@ -660,6 +660,7 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
     let epoch1 = make_epoch(1);
     let epoch2 = make_epoch(2);
     let pol1_digest = policy_digest(epoch1.policy()).into_bytes();
+    let gw_secret_bytes = gw_key.to_secret_bytes();
 
     // 1. Unbound StateStore::provision() MUST be rejected by Gateway::new().
     let unbound_db = dir.join("unbound.db");
@@ -1016,34 +1017,85 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
     assert!(!jgw.store().is_export_halted().unwrap());
     drop(jgw);
 
-    // 9b2. Renamed bound workspace root with replacement dir at old path fails closed on export.
+    // 9b2. Renamed bound workspace root with replacement dir at old path fails closed on export
+    // and admission (using the epoch's trusted signer with a passing pre-rename control!).
     #[cfg(unix)]
     {
         let mv_ws = dir.join("mv_ws");
         let mv_ws_new = dir.join("mv_ws_new");
-        std::fs::create_dir_all(&mv_ws).unwrap();
+        std::fs::create_dir_all(mv_ws.join("src")).unwrap();
+        std::fs::write(mv_ws.join("src/a.txt"), "orig").unwrap();
         let mv_db = dir.join("mv.db");
         let mv_store = StateStore::provision_with_root(&mv_db, &epoch1, &mv_ws).unwrap();
         let mv_exec =
             WorkspaceExecutor::open(&mv_ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mv_gw_key = KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap();
         let mut mv_gw = Gateway::new(
             mv_store,
             EvaluatorBackend::ReferenceRust,
-            KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+            mv_gw_key,
             mv_exec,
             AnchoredClock::from_system_checked(0).unwrap(),
         )
         .unwrap();
+        // Control call BEFORE rename succeeds with the trusted signer.
+        let mv_sub_ok = build_action_submission(
+            &chain_bytes,
+            &chain,
+            &leaf,
+            &deployment,
+            pol1_digest,
+            chain_id,
+            1,
+            ObjectId::from_bytes([0x23; 16]).unwrap(),
+            now,
+            ToolCallRecord {
+                schema: SCHEMA_VERSION,
+                operation: CallOperation::ReadFile,
+                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                content: Vec::new(),
+            },
+        );
+        let ctrl = mv_gw.submit_action(&mv_sub_ok).unwrap();
+        assert_eq!(ctrl.decision.decision, DecisionKind::Allow);
+        let log_len_before = mv_gw.store().load_log_records().unwrap().len();
+
         std::fs::rename(&mv_ws, &mv_ws_new).unwrap();
-        std::fs::create_dir_all(&mv_ws).unwrap();
+        std::fs::create_dir_all(mv_ws.join("src")).unwrap();
+        std::fs::write(mv_ws.join("src/a.txt"), "replacement").unwrap();
+
+        let mv_sub_after = build_action_submission(
+            &chain_bytes,
+            &chain,
+            &leaf,
+            &deployment,
+            pol1_digest,
+            chain_id,
+            2,
+            ObjectId::from_bytes([0x24; 16]).unwrap(),
+            now,
+            ToolCallRecord {
+                schema: SCHEMA_VERSION,
+                operation: CallOperation::ReadFile,
+                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                content: Vec::new(),
+            },
+        );
+        let err = mv_gw.submit_action(&mv_sub_after).unwrap_err();
+        assert!(
+            matches!(err, capgate_runtime::RuntimeError::Conflict(m) if m.contains("workspace")),
+            "expected workspace conflict, got: {err:?}"
+        );
+        assert_eq!(
+            mv_gw.store().load_log_records().unwrap().len(),
+            log_len_before
+        );
         assert!(
             mv_gw
                 .export_bundle(&mv_ws_new.join("j.jsonl"), &dir.join("mv_sc.bin"))
                 .is_err()
         );
         assert!(!mv_ws_new.join("j.jsonl").exists());
-        // Even with exports disabled, admission rejects renamed bound root!
-        assert!(mv_gw.submit_action(&sub).is_err());
 
         // Symlink-relative provision_with_root(link/../moved.db) inside workspace fails closed.
         let nested = ws.join("src/nested");

@@ -1,38 +1,36 @@
 # capgate
 
-**Pre-v0.1 design and workspace scaffold.** The CLI exits with status 2 for every command. There is no usable gateway, verifier, verified executable or published installation workflow in this tree.
+**v0.1 implementation (Rust reference evaluator, RFC 10073 hybrid + ML-DSA-87 + Ed25519Compat, SQLite WAL state, CLI, and offline verifier).** The formally verified Linux x86-64 Rattle evaluator (`core/evaluator`, Stage 1) and `--strict-verdict` release-manifest verification land in v0.2 per [0002](docs/specs/0002_rattle_migration.md).
 
-Capgate is designed to let an agent delegate a narrower filesystem grant, authorize a specific action and retain evidence that another party can check offline. The v1 contract binds the caller's signature to one chain, workspace and typed call. A verifier must rebuild the evaluator input from that evidence before replaying the decision.
+`capgate` lets an agent delegate narrower filesystem grants, authorize specific typed invocations with leaf Proof-of-Possession, serialize replay and revocation durably, and emit independently replayable genesis-to-head evidence bundles.
 
-| Boundary | Planned responsibility |
+| Boundary | Status in v0.1 |
 |---|---|
-| Caller | Hold the leaf key separately from the gateway and sign each action |
-| Rust gateway (v0.1) | Authenticate delegations, classify requests, serialize replay and revocation state, record decisions and dispatch at most once |
-| Built-in Linux executor | Open resources under a pinned workspace handle. Enforced mode requires isolation from alternate access paths |
-| Audit verifier | Verify signatures, reconstruct state and compare input and output bytes. Execution outcomes, time and host settings remain gateway assertions |
-| Rattle evaluator (v0.2 target) | Prove the bounded codec and policy transition with a separate blocking I/O contract |
+| `capgate-protocol` | Canonical v1 codecs, `ResourceScope`, `CPGE` envelope, immutable parsed views, pure Rust evaluator matching all [v1 fixtures](docs/vectors/README.md) |
+| `capgate-crypto` | RFC 10073 `id-MLDSA65-Ed25519-SHA512` (default), pure FIPS 204 ML-DSA-87 (`cnsa2`), strict RFC 8032 Ed25519, retroactive cutoff replay, `strict_verdict` fails closed until Stage 1 |
+| `capgate-runtime` | Strict JSON-RPC 2.0 classifier (no duplicate keys, depth ≤ 16), SQLite WAL + `synchronous=FULL` store, `AuthorizedInvocation`, Linux `openat2` / explicit non-Linux cooperative mode |
+| `capgate-sdk`, `capgate-cli`, `@capgate/mcp` | `keygen`, `provision`, `grant`, `attenuate`, `revoke`, `sign-action`, `submit`, `submit-revoke`, `checkpoint`, `mcp-proxy`, `verify-receipt` |
+| `core/evaluator` | v0.2 target — see [0002](docs/specs/0002_rattle_migration.md) and [build notes](core/evaluator/README.md) |
 
-External MCP forwarding is cooperative. v1 requires proof of possession. The default signature profile targets RFC 10073 composite ML-DSA-65/Ed25519. The optional CNSA 2.0 algorithm-selection profile uses pure ML-DSA-87 and SHA-384. No certification or validation is claimed.
+No NSS certification, CMVP validation, hardware attestation, or distributed consensus is claimed. Non-Linux hosts must select `--mode cooperative` explicitly (enforced mode requires Linux `openat2`).
 
-## Read first
+## Specifications
 
-- [Protocol, authorization semantics, evidence and acceptance tests](docs/specs/0001_initial_spec.md)
-- [Rattle migration, proof obligations and release gates](docs/specs/0002_rattle_migration.md)
+- [Spec 0001 — Protocol, authorization semantics, evidence and acceptance tests](docs/specs/0001_initial_spec.md)
+- [Spec 0002 — Rattle migration, proof obligations and release gates](docs/specs/0002_rattle_migration.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)
 
-## Check the scaffold
+## Verify
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --locked --all-targets -- -D warnings
 cargo test --workspace --locked
-cargo package --workspace --locked --offline --allow-dirty --target-dir "$(mktemp -d)"
+cargo test --release -p capgate-protocol --locked
 node scripts/check-vectors.mjs
+node --check packages/mcp-proxy/src/cli.mjs
+python3 scripts/check-toolchain.py
 ```
-
-These checks cover scaffold invariants, packaging and fixture reproducibility. They do not demonstrate working authorization or cryptography. The fresh target directory prevents Cargo from reusing earlier local packages with the same version. Packaging checks the current tree without publishing. Node 22 or newer uses only built-in modules for the fixture check. No Bazel installation is needed for those commands.
-
-With the sibling source checkouts available, run `python3 scripts/check-toolchain.py` to check [reviewed source pins](toolchain.lock.json). See [the evaluator build notes](core/evaluator/README.md) for what still blocks a verdict.
 
 [Apache-2.0](LICENSE)

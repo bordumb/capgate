@@ -37,6 +37,7 @@ dependencies = [
  "capgate-crypto",
  "capgate-protocol",
  "capgate-runtime",
+ "capgate-sdk",
 ]
 
 [[package]]

@@ -135,6 +135,7 @@ impl Gateway {
                 ));
             }
         }
+        ensure_outside_workspace_dir(store.db_path(), executor.root_path())?;
         let halted = store.is_export_halted()?;
         Ok(Self {
             store,
@@ -176,6 +177,8 @@ impl Gateway {
         let canon_s = canonical_export_path(sidecar_path)?;
         self.store.ensure_not_store_path(&canon_j)?;
         self.store.ensure_not_store_path(&canon_s)?;
+        ensure_outside_workspace_dir(&canon_j, self.executor.root_path())?;
+        ensure_outside_workspace_dir(&canon_s, self.executor.root_path())?;
         ensure_distinct_export_files(&canon_j, &canon_s)?;
         if self.export_failed || self.store.is_export_halted()? {
             let (pin_j, pin_s) = self.store.pinned_export_paths()?;
@@ -210,6 +213,7 @@ impl Gateway {
             }
         };
         self.store.ensure_not_store_path(&canon)?;
+        ensure_outside_workspace_dir(&canon, self.executor.root_path())?;
         let canon_b = path_to_bytes(&canon);
         if self.export_failed || self.store.is_export_halted()? {
             let (pin_j, _) = self.store.pinned_export_paths()?;
@@ -1155,6 +1159,8 @@ impl Gateway {
         };
         self.store.ensure_not_store_path(&canon_jsonl)?;
         self.store.ensure_not_store_path(&canon_sidecar)?;
+        ensure_outside_workspace_dir(&canon_jsonl, self.executor.root_path())?;
+        ensure_outside_workspace_dir(&canon_sidecar, self.executor.root_path())?;
         ensure_distinct_export_files(&canon_jsonl, &canon_sidecar)?;
         let cj_b = path_to_bytes(&canon_jsonl);
         let cs_b = path_to_bytes(&canon_sidecar);

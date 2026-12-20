@@ -446,12 +446,12 @@ pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<Rp
                     if let Some(p) = params_opt {
                         let po = p.as_object().ok_or((
                             Some(id.clone()),
-                            JsonError::InvalidRequest("ping params must be object"),
+                            JsonError::InvalidParams("ping params must be object".into()),
                         ))?;
                         if !po.is_empty() {
                             return Err((
                                 Some(id.clone()),
-                                JsonError::InvalidRequest("ping params must be empty"),
+                                JsonError::InvalidParams("ping params must be empty".into()),
                             ));
                         }
                     }
@@ -461,12 +461,12 @@ pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<Rp
                     if let Some(p) = params_opt {
                         let po = p.as_object().ok_or((
                             Some(id.clone()),
-                            JsonError::InvalidRequest("tools/list params must be object"),
+                            JsonError::InvalidParams("tools/list params must be object".into()),
                         ))?;
                         if !po.is_empty() {
                             return Err((
                                 Some(id.clone()),
-                                JsonError::InvalidRequest("tools/list params must be empty"),
+                                JsonError::InvalidParams("tools/list params must be empty".into()),
                             ));
                         }
                     }

@@ -150,10 +150,6 @@ fn parse_u64(s: &str, label: &str) -> Result<u64, String> {
         .map_err(|_| format!("invalid integer for {label}: {s}"))
 }
 
-fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String> {
-    write_file_checked(path, data, true, &[])
-}
-
 fn write_file_checked(
     path: &Path,
     data: &[u8],
@@ -183,6 +179,9 @@ fn write_file_checked(
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.nlink() != 1 {
+            return Err("output file must not have multiple hard links".into());
+        }
         let out_id = (meta.dev(), meta.ino());
         for (flag, iid) in &input_ids {
             if *iid == out_id {
@@ -221,10 +220,12 @@ fn stat_existing_identities(_paths: &[(&str, &Path)]) -> Result<Vec<FileIdEntry>
     Ok(Vec::new())
 }
 
-/// Holds files exclusively created (`create_new`) during reservation so any collision—including
-/// case-insensitive absent aliases on APFS/HFS+—fails immediately and cleans up only our files.
+type ReservedEntry = (PathBuf, std::fs::File, Option<(u64, u64)>);
+
+/// Retains opened descriptors for reserved output files and writes directly through them.
+/// On `Drop` (when uncommitted), removes only files WE created whose `(dev, ino)` still matches.
 struct ReservedOutputs {
-    created: Vec<PathBuf>,
+    entries: BTreeMap<String, ReservedEntry>,
     committed: bool,
     seen_ids: Vec<FileIdEntry>,
 }
@@ -232,15 +233,15 @@ struct ReservedOutputs {
 impl ReservedOutputs {
     fn new(forbidden_inputs: &[(&str, &Path)]) -> Result<Self, String> {
         Ok(Self {
-            created: Vec::new(),
+            entries: BTreeMap::new(),
             committed: false,
             seen_ids: stat_existing_identities(forbidden_inputs)?,
         })
     }
 
     /// Reserve an output path exclusively if it does not yet exist; otherwise open it non-blocking
-    /// without following symlinks and verify its mode (if private) and distinctness from all
-    /// inputs and previously reserved outputs.
+    /// without following symlinks and verify regular file, `nlink == 1`, exact mode `0600` (if
+    /// private), and distinctness from all inputs and previously reserved outputs.
     fn reserve(
         &mut self,
         flag: &str,
@@ -258,21 +259,27 @@ impl ReservedOutputs {
         }
         match create_opts.open(path) {
             Ok(f) => {
-                self.created.push(path.to_path_buf());
                 #[cfg(unix)]
-                {
+                let created_id = {
                     use std::os::unix::fs::MetadataExt;
                     let m = f.metadata().map_err(|e| e.to_string())?;
                     let id = (m.dev(), m.ino());
                     for (prev_flag, prev_id) in &self.seen_ids {
                         if *prev_id == id {
+                            self.entries
+                                .insert(flag.to_string(), (path.to_path_buf(), f, Some(id)));
                             return Err(format!(
                                 "{prev_flag} and {flag} resolve to the same file inode"
                             ));
                         }
                     }
                     self.seen_ids.push((flag.to_string(), id));
-                }
+                    Some(id)
+                };
+                #[cfg(not(unix))]
+                let created_id: Option<(u64, u64)> = None;
+                self.entries
+                    .insert(flag.to_string(), (path.to_path_buf(), f, created_id));
                 Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && allow_existing => {
@@ -291,6 +298,9 @@ impl ReservedOutputs {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    if m.nlink() != 1 {
+                        return Err(format!("{flag} must not have multiple hard links"));
+                    }
                     if require_private_0600 && (m.permissions().mode() & 0o777) != 0o600 {
                         return Err(format!("{flag} must have exact mode 0600"));
                     }
@@ -304,6 +314,8 @@ impl ReservedOutputs {
                     }
                     self.seen_ids.push((flag.to_string(), id));
                 }
+                self.entries
+                    .insert(flag.to_string(), (path.to_path_buf(), f, None));
                 Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
@@ -314,6 +326,20 @@ impl ReservedOutputs {
         }
     }
 
+    /// Write bytes directly through the retained descriptor (no reopen by path).
+    fn write_to(&mut self, flag: &str, data: &[u8]) -> Result<(), String> {
+        use std::io::{Seek, SeekFrom};
+        let (_, f, _) = self
+            .entries
+            .get_mut(flag)
+            .ok_or_else(|| format!("missing retained descriptor for {flag}"))?;
+        f.set_len(0).map_err(|e| e.to_string())?;
+        f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        f.write_all(data)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| e.to_string())
+    }
+
     fn commit(mut self) {
         self.committed = true;
     }
@@ -322,8 +348,24 @@ impl ReservedOutputs {
 impl Drop for ReservedOutputs {
     fn drop(&mut self) {
         if !self.committed {
-            for p in &self.created {
-                let _ = std::fs::remove_file(p);
+            for (p, _f, created_id) in self.entries.values() {
+                let Some(expected_id) = *created_id else {
+                    continue;
+                };
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if let Ok(m) = std::fs::symlink_metadata(p)
+                        && (m.dev(), m.ino()) == expected_id
+                    {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = expected_id;
+                    let _ = std::fs::remove_file(p);
+                }
             }
         }
     }
@@ -583,7 +625,12 @@ fn run(args: &[String]) -> Result<(), String> {
             let validated = ValidatedEpoch::validate(policy, trust).map_err(|e| e.to_string())?;
             let workspace_dir = p.req("--workspace-dir")?;
             let ws_path = Path::new(workspace_dir);
+            ensure_not_db_companion(&p)?;
             ensure_outside_workspace("--state", &state_path, ws_path)?;
+            for (f, op) in collect_opt_paths(&p, &["--out-policy", "--out-trust"]) {
+                ensure_not_dir_target(f, op)?;
+                ensure_outside_workspace(f, op, ws_path)?;
+            }
             ensure_distinct_paths(&collect_opt_paths(
                 &p,
                 &[
@@ -607,11 +654,11 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             let _ = StateStore::provision_with_root(&state_path, &validated, ws_path)
                 .map_err(|e| e.to_string())?;
-            if let Some(p_out) = p.opt("--out-policy") {
-                write_file_checked(Path::new(p_out), validated.policy_bytes(), false, &[])?;
+            if p.opt("--out-policy").is_some() {
+                reserved.write_to("--out-policy", validated.policy_bytes())?;
             }
-            if let Some(t_out) = p.opt("--out-trust") {
-                write_file_checked(Path::new(t_out), validated.trust_bytes(), false, &[])?;
+            if p.opt("--out-trust").is_some() {
+                reserved.write_to("--out-trust", validated.trust_bytes())?;
             }
             reserved.commit();
             println!(
@@ -964,6 +1011,13 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--out-anchor",
                 ],
             ))?;
+            let ws_path = Path::new(p.req("--workspace-dir")?);
+            for (f, op) in
+                collect_opt_paths(&p, &["--export-jsonl", "--export-sidecar", "--out-anchor"])
+            {
+                ensure_not_dir_target(f, op)?;
+                ensure_outside_workspace(f, op, ws_path)?;
+            }
             let mut reserved =
                 ReservedOutputs::new(&collect_opt_paths(&p, &["--state", "--gateway-key"]))?;
             if let Some(j) = p.opt("--export-jsonl") {
@@ -980,8 +1034,8 @@ fn run(args: &[String]) -> Result<(), String> {
             let (idx, hash) = gw.append_checkpoint().map_err(|e| e.to_string())?;
             maybe_export(&mut gw, &p)?;
             let anchor_str = format!("{idx} {}\n", to_hex(&hash));
-            if let Some(out) = p.opt("--out-anchor") {
-                write_private_file(Path::new(out), anchor_str.as_bytes())?;
+            if p.opt("--out-anchor").is_some() {
+                reserved.write_to("--out-anchor", anchor_str.as_bytes())?;
             }
             reserved.commit();
             print!("{anchor_str}");
@@ -1068,6 +1122,13 @@ fn run(args: &[String]) -> Result<(), String> {
                     Ok(m) => m,
                     Err((maybe_id, e)) => {
                         let code = match e {
+                            JsonError::InvalidSyntax(_)
+                            | JsonError::InvalidUtf8
+                            | JsonError::InvalidEscape
+                            | JsonError::InvalidNumber(_)
+                            | JsonError::TrailingData
+                            | JsonError::NestingTooDeep
+                            | JsonError::DuplicateKey(_) => -32700,
                             JsonError::UnsupportedMethod(_) => -32601,
                             JsonError::InvalidParams(_) => -32602,
                             _ => -32600,
@@ -1372,6 +1433,15 @@ fn validate_export_pair(p: &ParsedArgs) -> Result<(), String> {
     }
 }
 
+fn ensure_not_dir_target(flag: &str, path: &Path) -> Result<(), String> {
+    if let Ok(m) = std::fs::symlink_metadata(path)
+        && m.file_type().is_dir()
+    {
+        return Err(format!("{flag} must be a regular file, not a directory"));
+    }
+    Ok(())
+}
+
 fn ensure_not_db_companion(p: &ParsedArgs) -> Result<(), String> {
     let Some(state_str) = p.opt("--state") else {
         return Ok(());
@@ -1390,9 +1460,25 @@ fn ensure_not_db_companion(p: &ParsedArgs) -> Result<(), String> {
         let parent = canon_db.parent().unwrap_or_else(|| Path::new("."));
         reserved.push(parent.join(format!(".capgate-lock-{}-{}", m.dev(), m.ino())));
     }
-    for (flag, path) in
-        collect_opt_paths(p, &["--export-jsonl", "--export-sidecar", "--out-anchor"])
-    {
+    // Check EVERY input and output flag (never let policy/trust/anchor/exports/keys alias DB companions).
+    for (flag, path) in collect_opt_paths(
+        p,
+        &[
+            "--export-jsonl",
+            "--export-sidecar",
+            "--out-anchor",
+            "--out-policy",
+            "--out-trust",
+            "--submission",
+            "--revocation",
+            "--chain",
+            "--gateway-key",
+            "--leaf-key",
+            "--root-pub",
+            "--gateway-pub",
+        ],
+    ) {
+        ensure_not_dir_target(flag, path)?;
         let canon = canonical_path_no_follow(path)?;
         for r in &reserved {
             if &canon == r {
@@ -1419,6 +1505,11 @@ fn ensure_not_db_companion(p: &ParsedArgs) -> Result<(), String> {
 
 fn validate_configured_exports(gw: &Gateway, p: &ParsedArgs) -> Result<(), String> {
     if let (Some(jsonl), Some(sidecar)) = (p.opt("--export-jsonl"), p.opt("--export-sidecar")) {
+        if let Some(ws) = p.opt("--workspace-dir") {
+            let ws_path = Path::new(ws);
+            ensure_outside_workspace("--export-jsonl", Path::new(jsonl), ws_path)?;
+            ensure_outside_workspace("--export-sidecar", Path::new(sidecar), ws_path)?;
+        }
         gw.validate_export_targets(Path::new(jsonl), Path::new(sidecar))
             .map_err(|e| e.to_string())?;
     }

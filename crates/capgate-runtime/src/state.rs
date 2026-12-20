@@ -224,6 +224,10 @@ impl StateStore {
         std::sync::Arc::clone(&self._lock_file)
     }
 
+    pub(crate) fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
     /// Reject export targets that match the SQLite DB, WAL, SHM, journal, or lockfile
     /// (by canonical path or existing inode).
     pub(crate) fn ensure_not_store_path(&self, candidate: &Path) -> Result<(), RuntimeError> {
@@ -1293,8 +1297,9 @@ pub(crate) fn canonical_export_path(path: &Path) -> Result<PathBuf, RuntimeError
             return Err(RuntimeError::State("symlink path rejected".into()));
         }
         if meta.file_type().is_dir() {
-            return std::fs::canonicalize(path)
-                .map_err(|e| RuntimeError::State(format!("canonicalize directory: {e}")));
+            return Err(RuntimeError::State(
+                "export path must be a regular file, not a directory".into(),
+            ));
         }
         if !meta.file_type().is_file() {
             return Err(RuntimeError::State(
@@ -1510,7 +1515,12 @@ fn open_private_regular_checked(
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.nlink() != 1 {
+            return Err(RuntimeError::State(
+                "export destination must not have multiple hard links".into(),
+            ));
+        }
         if (meta.permissions().mode() & 0o777) != 0o600 {
             return Err(RuntimeError::State(
                 "export destination must have exact mode 0600".into(),

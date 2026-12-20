@@ -186,7 +186,12 @@ pub fn load_secret_key(path: &Path) -> Result<KeyPair, SdkError> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.nlink() != 1 {
+            return Err(SdkError::InvalidInput(
+                "secret key file must not have multiple hard links",
+            ));
+        }
         if (meta.permissions().mode() & 0o777) != 0o600 {
             return Err(SdkError::InvalidInput(
                 "secret key file must be owner-only (mode 0600)",

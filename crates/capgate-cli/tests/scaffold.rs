@@ -1211,4 +1211,219 @@ fn full_cli_acceptance_workflow() {
     assert!(pl[2].contains("\"id\":3") && pl[2].contains("-32002"));
     assert!(pl[3].contains("\"id\":4") && pl[3].contains("-32602"));
     assert!(pl[4].contains("\"id\":5") && pl[4].contains("-32602"));
+
+    // 11. Codex ae8f7ff regressions:
+    // 11a. Companion targets (db-wal, db-shm, db-journal) rejected on checkpoint and provision.
+    let db_wal = dir.join("capgate.db-wal");
+    assert_eq!(
+        capgate()
+            .args([
+                "checkpoint",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--out-anchor",
+                db_wal.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        capgate()
+            .args([
+                "provision",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--profile",
+                "default",
+                "--mode",
+                mode,
+                "--epoch",
+                "1",
+                "--root-pub",
+                dir.join("root.pub").to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--valid-from",
+                &(now - 600).to_string(),
+                "--valid-until",
+                &(now + 86_400).to_string(),
+                "--state",
+                dir.join("comp_test.db").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--out-policy",
+                dir.join("comp_test.db-wal").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+
+    // 11b. Unrelated hard-linked root key cannot be overwritten by sign-action.
+    #[cfg(unix)]
+    {
+        let hl_root = dir.join("root_unrelated_hl.bin");
+        std::fs::hard_link(dir.join("root.key"), &hl_root).unwrap();
+        let root_before = std::fs::read(dir.join("root.key")).unwrap();
+        assert_eq!(
+            capgate()
+                .args([
+                    "sign-action",
+                    "--chain",
+                    live_chain.to_str().unwrap(),
+                    "--leaf-key",
+                    live_leaf_k.to_str().unwrap(),
+                    "--policy",
+                    pol.to_str().unwrap(),
+                    "--seq",
+                    "99",
+                    "--tool",
+                    "read_file",
+                    "--path",
+                    "src/auth/login.rs",
+                    "--out",
+                    hl_root.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .code(),
+            Some(2)
+        );
+        assert_eq!(std::fs::read(dir.join("root.key")).unwrap(), root_before);
+        std::fs::remove_file(&hl_root).unwrap();
+
+        // 11c. Gateway key hard-linked into ws/src is rejected (nlink != 1).
+        let gw_ws_hl = ws.join("src/gw_hl.key");
+        std::fs::hard_link(dir.join("gw.key"), &gw_ws_hl).unwrap();
+        assert_eq!(
+            capgate()
+                .args([
+                    "checkpoint",
+                    "--audience",
+                    aud,
+                    "--workspace",
+                    ws_hex,
+                    "--state",
+                    db.to_str().unwrap(),
+                    "--gateway-key",
+                    dir.join("gw.key").to_str().unwrap(),
+                    "--workspace-dir",
+                    ws.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .code(),
+            Some(2)
+        );
+        std::fs::remove_file(&gw_ws_hl).unwrap();
+    }
+
+    // 11d. Export inside workspace and directory as --export-sidecar both fail closed.
+    assert_eq!(
+        capgate()
+            .args([
+                "checkpoint",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--export-jsonl",
+                ws.join("src/j.jsonl").to_str().unwrap(),
+                "--export-sidecar",
+                dir.join("sc_ok.bin").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        capgate()
+            .args([
+                "checkpoint",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--export-jsonl",
+                dir.join("j_ok.jsonl").to_str().unwrap(),
+                "--export-sidecar",
+                ws.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+
+    // 11e. Malformed JSON -> -32700; ping / tools/list with unexpected params -> -32602.
+    let mut pc2 = capgate()
+        .args([
+            "mcp-proxy",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--state",
+            db.to_str().unwrap(),
+            "--gateway-key",
+            dir.join("gw.key").to_str().unwrap(),
+            "--workspace-dir",
+            ws.to_str().unwrap(),
+            "--chain",
+            live_chain.to_str().unwrap(),
+            "--leaf-key",
+            live_leaf_k.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let s = pc2.stdin.as_mut().unwrap();
+        writeln!(s, "{{not json").unwrap();
+        writeln!(
+            s,
+            r#"{{"jsonrpc":"2.0","id":10,"method":"ping","params":{{"x":1}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            s,
+            r#"{{"jsonrpc":"2.0","id":11,"method":"tools/list","params":{{"x":1}}}}"#
+        )
+        .unwrap();
+    }
+    let po2 = pc2.wait_with_output().unwrap();
+    assert!(po2.status.success());
+    let pl2: Vec<&str> = core::str::from_utf8(&po2.stdout).unwrap().lines().collect();
+    assert_eq!(pl2.len(), 3, "got: {pl2:?}");
+    assert!(pl2[0].contains("-32700"), "got: {}", pl2[0]);
+    assert!(pl2[1].contains("\"id\":10") && pl2[1].contains("-32602"));
+    assert!(pl2[2].contains("\"id\":11") && pl2[2].contains("-32602"));
 }

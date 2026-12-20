@@ -119,7 +119,6 @@ pub enum ExecutionTimeoutError {
 
 /// Pinned workspace root executor.
 pub struct WorkspaceExecutor {
-    #[cfg(not(target_os = "linux"))]
     root: std::path::PathBuf,
     mode: EnforcementMode,
     executor_id: String,
@@ -138,6 +137,8 @@ impl WorkspaceExecutor {
                 "workspace root is not a directory".into(),
             ));
         }
+        let canon = std::fs::canonicalize(root)
+            .map_err(|e| RuntimeError::Executor(format!("canonicalize root: {e}")))?;
         #[cfg(not(target_os = "linux"))]
         {
             if mode == EnforcementMode::Enforced {
@@ -147,8 +148,6 @@ impl WorkspaceExecutor {
                         .into(),
                 ));
             }
-            let canon = std::fs::canonicalize(root)
-                .map_err(|e| RuntimeError::Executor(format!("canonicalize root: {e}")))?;
             Ok(Self {
                 root: canon,
                 mode,
@@ -175,11 +174,16 @@ impl WorkspaceExecutor {
             let root_fd =
                 unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw_fd) };
             Ok(Self {
+                root: canon,
                 mode,
                 executor_id: executor_id.to_string(),
                 root_fd,
             })
         }
+    }
+
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.root
     }
 
     pub fn mode(&self) -> EnforcementMode {
@@ -230,6 +234,7 @@ impl WorkspaceExecutor {
                 .try_clone()
                 .map_err(|e| RuntimeError::Executor(format!("clone root fd: {e}")))?;
             Ok(Self {
+                root: self.root.clone(),
                 mode: self.mode,
                 executor_id: self.executor_id.clone(),
                 root_fd: cloned,

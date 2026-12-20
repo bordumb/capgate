@@ -97,6 +97,8 @@ fn full_cli_acceptance_workflow() {
             &(now + 86_400).to_string(),
             "--state",
             db.to_str().unwrap(),
+            "--workspace-dir",
+            ws.to_str().unwrap(),
             "--out-policy",
             pol.to_str().unwrap(),
         ])

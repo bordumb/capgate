@@ -10,8 +10,10 @@ use capgate_protocol::{CallOperation, EnforcementMode, ObjectId, ToolCallRecord}
 use std::io::Read;
 use std::path::Path;
 
-/// Maximum bytes read from a single `read_file` execution (16 MiB).
+/// Maximum bytes read from a single `read_file` or `list_directory` execution (16 MiB).
 pub const MAX_EXEC_READ_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum directory entries returned by a single `list_directory` execution.
+pub const MAX_EXEC_DIR_ENTRIES: usize = 10_000;
 
 /// Private, non-cloneable invocation token owning validated call inputs and attempt binding.
 /// Consumed by value on execution.
@@ -122,6 +124,29 @@ impl WorkspaceExecutor {
         &self.executor_id
     }
 
+    /// Return `(dev, ino)` identity of the pinned workspace root directory.
+    #[cfg(unix)]
+    pub fn root_identity(&self) -> Result<(u64, u64), RuntimeError> {
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(not(target_os = "linux"))]
+        let meta = std::fs::symlink_metadata(&self.root)
+            .map_err(|e| RuntimeError::Executor(format!("stat root: {e}")))?;
+        #[cfg(target_os = "linux")]
+        let meta = {
+            use std::os::fd::AsRawFd;
+            let mut st: libc::stat = unsafe { core::mem::zeroed() };
+            if unsafe { libc::fstat(self.root_fd.as_raw_fd(), &mut st) } < 0 {
+                return Err(RuntimeError::Executor(format!(
+                    "fstat root: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            return Ok((st.st_dev as u64, st.st_ino));
+        };
+        #[cfg(not(target_os = "linux"))]
+        Ok((meta.dev(), meta.ino()))
+    }
+
     fn run_call(&self, call: &ToolCallRecord) -> Result<Vec<u8>, RuntimeError> {
         #[cfg(target_os = "linux")]
         {
@@ -177,12 +202,23 @@ impl WorkspaceExecutor {
                 for entry in std::fs::read_dir(&current)
                     .map_err(|e| RuntimeError::Executor(format!("readdir: {e}")))?
                 {
+                    if names.len() >= MAX_EXEC_DIR_ENTRIES {
+                        return Err(RuntimeError::Executor(
+                            "directory entry count exceeds MAX_EXEC_DIR_ENTRIES".into(),
+                        ));
+                    }
                     let entry =
                         entry.map_err(|e| RuntimeError::Executor(format!("dirent: {e}")))?;
                     use std::os::unix::ffi::OsStrExt;
                     names.push(entry.file_name().as_bytes().to_vec());
                 }
-                Ok(encode_directory_output(names)?)
+                let encoded = encode_directory_output(names)?;
+                if encoded.len() as u64 > MAX_EXEC_READ_BYTES {
+                    return Err(RuntimeError::Executor(
+                        "directory listing exceeds MAX_EXEC_READ_BYTES".into(),
+                    ));
+                }
+                Ok(encoded)
             }
             CallOperation::WriteFile => {
                 use std::io::Write;
@@ -301,13 +337,25 @@ impl WorkspaceExecutor {
                     if name == b"." || name == b".." {
                         continue;
                     }
+                    if names.len() >= MAX_EXEC_DIR_ENTRIES {
+                        read_err = Some(std::io::Error::other(
+                            "directory entry count exceeds MAX_EXEC_DIR_ENTRIES",
+                        ));
+                        break;
+                    }
                     names.push(name.to_vec());
                 }
                 unsafe { libc::closedir(dir_ptr) };
                 if let Some(e) = read_err {
                     return Err(RuntimeError::Executor(format!("readdir failed: {e}")));
                 }
-                Ok(encode_directory_output(names)?)
+                let encoded = encode_directory_output(names)?;
+                if encoded.len() as u64 > MAX_EXEC_READ_BYTES {
+                    return Err(RuntimeError::Executor(
+                        "directory listing exceeds MAX_EXEC_READ_BYTES".into(),
+                    ));
+                }
+                Ok(encoded)
             }
             CallOperation::WriteFile => {
                 let fd = match open_one(

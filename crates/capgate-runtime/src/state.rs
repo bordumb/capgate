@@ -2,9 +2,12 @@
 //! stream counters, permanent tombstones, dispatch claims, and signed log export (Spec 0001 §4.D.2).
 
 use crate::RuntimeError;
-use capgate_crypto::{StreamKey, TombstoneKey, ValidatedEpoch};
+use capgate_crypto::{
+    StreamKey, TombstoneKey, ValidatedEpoch, VerifyOptions, verify_log_from_genesis,
+};
 use capgate_protocol::{Deployment, ObjectId, PolicyRecord, RecordDomain, TrustBundle};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -72,21 +75,50 @@ pub struct AttemptRow {
     pub started_at: Option<u64>,
 }
 
-/// Durable SQLite WAL transactional state authority holding an exclusive advisory lock file.
+/// Durable SQLite WAL transactional state authority holding an inode-bound `flock` on the DB file.
 pub struct StateStore {
     conn: Connection,
     _lock_file: std::fs::File,
 }
 
 impl StateStore {
-    /// Explicitly provision a brand-new deployment store (fails if file already exists).
+    /// Provision a brand-new deployment store without a bound root (prefer `provision_with_root`).
     pub fn provision(path: &Path, initial_epoch: &ValidatedEpoch) -> Result<Self, RuntimeError> {
-        if path.exists() {
+        Self::provision_inner(path, initial_epoch, None)
+    }
+
+    /// Provision a brand-new deployment store bound permanently to a workspace root `(dev, ino)`.
+    pub fn provision_with_root(
+        path: &Path,
+        initial_epoch: &ValidatedEpoch,
+        workspace_root: &Path,
+    ) -> Result<Self, RuntimeError> {
+        let (dev, ino) = stat_dir_identity(workspace_root)?;
+        Self::provision_inner(path, initial_epoch, Some((dev, ino)))
+    }
+
+    fn provision_inner(
+        path: &Path,
+        initial_epoch: &ValidatedEpoch,
+        root_id: Option<(u64, u64)>,
+    ) -> Result<Self, RuntimeError> {
+        if path.exists() || std::fs::symlink_metadata(path).is_ok() {
             return Err(RuntimeError::State(
                 "store already exists; refusing reset".into(),
             ));
         }
-        let lock_file = acquire_exclusive_lock(path)?;
+        // Create the DB file exclusively first so we can lock by its stable (dev, ino) identity
+        // without conflicting with SQLite's own internal locking on macOS/Linux.
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| RuntimeError::State(format!("create db: {e}")))?;
+        }
+        let lock_file = acquire_db_inode_lock(path)?;
         let mut conn = Connection::open(path).map_err(|e| RuntimeError::State(e.to_string()))?;
         configure_and_verify_pragmas(&conn)?;
         conn.execute_batch(SCHEMA_SQL)
@@ -96,9 +128,13 @@ impl StateStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         let dep_bytes = initial_epoch.policy().deployment.to_bytes();
+        let (rdev, rino) = root_id
+            .map(|(d, i)| (Some(d as i64), Some(i as i64)))
+            .unwrap_or((None, None));
         tx.execute(
-            "INSERT INTO meta (id, deployment, current_epoch, clock_hwm, provisioned) VALUES (1, ?1, ?2, 0, 1)",
-            params![dep_bytes, initial_epoch.policy().epoch as i64],
+            "INSERT INTO meta (id, deployment, current_epoch, clock_hwm, provisioned, export_halted, ws_dev, ws_ino) \
+             VALUES (1, ?1, ?2, 0, 1, 0, ?3, ?4)",
+            params![dep_bytes, initial_epoch.policy().epoch as i64, rdev, rino],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
         tx.execute(
@@ -119,15 +155,21 @@ impl StateStore {
         })
     }
 
-    /// Open an already-provisioned store with sole-writer lock and state/log consistency check.
+    /// Open an already-provisioned store with inode-bound lock (rejecting symlinks) and full
+    /// signed-log replay reconciliation against durable state.
     pub fn open_existing(
         path: &Path,
         expected_deployment: &Deployment,
     ) -> Result<Self, RuntimeError> {
-        if !path.exists() {
-            return Err(RuntimeError::State("state store does not exist".into()));
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|_| RuntimeError::State("state store does not exist".into()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(RuntimeError::State(
+                "state store path must be an ordinary non-symlink file".into(),
+            ));
         }
-        let lock_file = acquire_exclusive_lock(path)?;
+        // Acquire exclusive flock on the database inode BEFORE opening SQLite so aliases fail immediately.
+        let lock_file = acquire_db_inode_lock(path)?;
         let conn = Connection::open(path).map_err(|e| RuntimeError::State(e.to_string()))?;
         configure_and_verify_pragmas(&conn)?;
         let row: Option<(Vec<u8>, i64)> = conn
@@ -145,7 +187,7 @@ impl StateStore {
                 "store deployment mismatch or unprovisioned".into(),
             ));
         }
-        verify_log_consistency(&conn)?;
+        verify_log_consistency(&conn, expected_deployment)?;
         Ok(Self {
             conn,
             _lock_file: lock_file,
@@ -156,12 +198,42 @@ impl StateStore {
         &mut self.conn
     }
 
-    pub fn clock_high_water(&self) -> Result<u64, RuntimeError> {
+    pub fn workspace_binding(&self) -> Result<Option<(u64, u64)>, RuntimeError> {
+        let (dev, ino): (Option<i64>, Option<i64>) = self
+            .conn
+            .query_row("SELECT ws_dev, ws_ino FROM meta WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        match (dev, ino) {
+            (Some(d), Some(i)) => Ok(Some((d as u64, i as u64))),
+            (None, None) => Ok(None),
+            _ => Err(RuntimeError::State("corrupt workspace root binding".into())),
+        }
+    }
+
+    pub fn is_export_halted(&self) -> Result<bool, RuntimeError> {
         let v: i64 = self
             .conn
-            .query_row("SELECT clock_hwm FROM meta WHERE id = 1", [], |r| r.get(0))
+            .query_row("SELECT export_halted FROM meta WHERE id = 1", [], |r| {
+                r.get(0)
+            })
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        Ok(v as u64)
+        Ok(v != 0)
+    }
+
+    pub fn set_export_halted(&mut self, halted: bool) -> Result<(), RuntimeError> {
+        self.conn
+            .execute(
+                "UPDATE meta SET export_halted = ?1 WHERE id = 1",
+                params![i64::from(halted)],
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn clock_high_water(&self) -> Result<u64, RuntimeError> {
+        load_clock_hwm(&self.conn)
     }
 
     pub fn current_epoch(&self) -> Result<ValidatedEpoch, RuntimeError> {
@@ -208,20 +280,8 @@ impl StateStore {
         Ok(())
     }
 
-    /// Load all binary log records in order (`log_index` ascending).
     pub fn load_log_records(&self) -> Result<Vec<Vec<u8>>, RuntimeError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT record_bytes FROM log ORDER BY log_index ASC")
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, Vec<u8>>(0))
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| RuntimeError::State(e.to_string()))?);
-        }
-        Ok(out)
+        load_log_records_conn(&self.conn)
     }
 
     /// Export all records as canonical JSONL `{"record":"<hex>"}\n`, repairing only a torn
@@ -256,7 +316,6 @@ impl StateStore {
                     cursor += exp_line.len();
                     continue;
                 }
-                // Only repair a torn FINAL line without trailing LF that is a prefix of exp_line.
                 if !rem.contains('\n') && exp_line.starts_with(rem) {
                     let mut tail = exp_line[rem.len()..].to_string();
                     for line in &expected_lines[i + 1..] {
@@ -310,6 +369,18 @@ impl StateStore {
             w.write_blob(&t);
         }
         Ok(w.into_bytes())
+    }
+
+    pub fn has_incomplete_attempts(&self) -> Result<bool, RuntimeError> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM attempts WHERE status IN ('PENDING', 'CLAIMED')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        Ok(count > 0)
     }
 
     pub fn list_incomplete_attempts(&self) -> Result<Vec<AttemptRow>, RuntimeError> {
@@ -396,7 +467,49 @@ pub(crate) fn load_clock_hwm(conn: &Connection) -> Result<u64, RuntimeError> {
     Ok(v as u64)
 }
 
-fn verify_log_consistency(conn: &Connection) -> Result<(), RuntimeError> {
+fn load_log_records_conn(conn: &Connection) -> Result<Vec<Vec<u8>>, RuntimeError> {
+    let mut stmt = conn
+        .prepare("SELECT record_bytes FROM log ORDER BY log_index ASC")
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| RuntimeError::State(e.to_string()))?);
+    }
+    Ok(out)
+}
+
+fn load_all_epochs(conn: &Connection) -> Result<BTreeMap<u64, ValidatedEpoch>, RuntimeError> {
+    let mut stmt = conn
+        .prepare("SELECT epoch, policy_bytes, trust_bytes FROM epochs ORDER BY epoch ASC")
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let mut map = BTreeMap::new();
+    for r in rows {
+        let (ep_num, p_b, t_b) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
+        let p = PolicyRecord::decode_exact(&p_b)?;
+        let t = TrustBundle::decode_exact(&t_b)?;
+        let ep = ValidatedEpoch::validate(p, t)?;
+        map.insert(ep_num as u64, ep);
+    }
+    Ok(map)
+}
+
+/// Replay the signed log against stored epochs and verify durable state tables match.
+fn verify_log_consistency(
+    conn: &Connection,
+    expected_deployment: &Deployment,
+) -> Result<(), RuntimeError> {
     let (log_count, min_idx, max_idx): (i64, Option<i64>, Option<i64>) = conn
         .query_row(
             "SELECT COUNT(*), MIN(log_index), MAX(log_index) FROM log",
@@ -409,35 +522,135 @@ fn verify_log_consistency(conn: &Connection) -> Result<(), RuntimeError> {
             "signed log indices are not contiguous 1..=N".into(),
         ));
     }
-    let state_rows: i64 = conn
-        .query_row(
-            "SELECT (SELECT COUNT(*) FROM streams) + (SELECT COUNT(*) FROM action_ids) + \
-             (SELECT COUNT(*) FROM order_ids) + (SELECT COUNT(*) FROM tombstones) + \
-             (SELECT COUNT(*) FROM attempts)",
-            [],
-            |r| r.get(0),
-        )
+
+    let streams_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM streams", [], |r| r.get(0))
         .map_err(|e| RuntimeError::State(e.to_string()))?;
-    if state_rows > 0 && log_count == 0 {
+    let actions_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM action_ids", [], |r| r.get(0))
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let orders_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM order_ids", [], |r| r.get(0))
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let tomb_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM tombstones", [], |r| r.get(0))
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let attempts_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM attempts", [], |r| r.get(0))
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+
+    if log_count == 0 {
+        if streams_cnt + actions_cnt + orders_cnt + tomb_cnt + attempts_cnt > 0 {
+            return Err(RuntimeError::State(
+                "state rows exist but signed log is empty (possible log loss)".into(),
+            ));
+        }
+        return Ok(());
+    }
+
+    let records = load_log_records_conn(conn)?;
+    let history = load_all_epochs(conn)?;
+    let report = verify_log_from_genesis(
+        &records,
+        expected_deployment,
+        &history,
+        &VerifyOptions::default(),
+    )
+    .map_err(|e| RuntimeError::State(format!("startup log replay failed: {e}")))?;
+
+    // Check durable tables match replayed totals and exact per-stream counters.
+    if actions_cnt as u64 != report.allowed_count + report.denied_count {
         return Err(RuntimeError::State(
-            "state rows exist but signed log is empty (possible log loss)".into(),
+            "action_ids count disagrees with signed log".into(),
         ));
+    }
+    if orders_cnt as u64 != report.revoked_count {
+        return Err(RuntimeError::State(
+            "order_ids count disagrees with signed log".into(),
+        ));
+    }
+    if attempts_cnt as u64 != report.allowed_count {
+        return Err(RuntimeError::State(
+            "attempts count disagrees with signed log ALLOW records".into(),
+        ));
+    }
+    // Reconstruct exact expected stream seq map and compare row-by-row.
+    let mut expected_streams: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+    for raw in &records {
+        let (domain, body, _) = capgate_protocol::ParsedRecord::peek_header(raw)?;
+        if domain != RecordDomain::Auth {
+            continue;
+        }
+        let auth = capgate_protocol::AuthRecordBody::decode_exact(&body)?;
+        if auth.request_kind != capgate_protocol::RequestKind::Action {
+            continue;
+        }
+        let (_, dp) = capgate_protocol::decode_envelope(&auth.decision)?;
+        let dec = capgate_protocol::DecisionFrameV1::decode_exact(dp)?;
+        if dec.decision != capgate_protocol::DecisionKind::Allow {
+            continue;
+        }
+        let sub = capgate_protocol::ActionSubmission::decode_exact(&auth.evidence)?;
+        let sk = stream_db_key(&StreamKey {
+            deployment_bytes: expected_deployment.to_bytes(),
+            root_kid: sub.chain().hops()[0].body().parent_kid,
+            chain_id: sub.action().chain_id(),
+            leaf_kid: *sub.action().leaf_kid(),
+        });
+        expected_streams.insert(sk, dec.next_seq);
+    }
+    if streams_cnt as usize != expected_streams.len() {
+        return Err(RuntimeError::State(
+            "streams count disagrees with signed log".into(),
+        ));
+    }
+    let mut stmt = conn
+        .prepare("SELECT stream_key, seq FROM streams")
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    for r in rows {
+        let (sk, seq) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
+        let Some(&exp_seq) = expected_streams.get(&sk) else {
+            return Err(RuntimeError::State(
+                "unexpected stream row missing from signed log".into(),
+            ));
+        };
+        if seq as u64 != exp_seq {
+            return Err(RuntimeError::State(
+                "stream sequence disagrees with signed log".into(),
+            ));
+        }
     }
     Ok(())
 }
 
-fn acquire_exclusive_lock(db_path: &Path) -> Result<std::fs::File, RuntimeError> {
+/// Lock a companion lockfile keyed by the database file's `(st_dev, st_ino)` identity via
+/// `flock(LOCK_EX | LOCK_NB)`. Immune to symlink and hardlink path aliases while never colliding
+/// with SQLite's own internal file locks.
+fn acquire_db_inode_lock(db_path: &Path) -> Result<std::fs::File, RuntimeError> {
     use std::os::fd::AsRawFd;
-    let mut lock_os = db_path.as_os_str().to_os_string();
-    lock_os.push(".lock");
-    let lock_path = std::path::PathBuf::from(lock_os);
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(db_path)
+        .map_err(|e| RuntimeError::State(format!("stat db for lock: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(RuntimeError::State(
+            "database path must be an ordinary non-symlink file".into(),
+        ));
+    }
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let lock_path = parent.join(format!(".capgate-lock-{}-{}", meta.dev(), meta.ino()));
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)
-        .map_err(|e| RuntimeError::State(format!("open lock file: {e}")))?;
+        .map_err(|e| RuntimeError::State(format!("open inode lock file: {e}")))?;
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
         return Err(RuntimeError::State(
@@ -445,6 +658,26 @@ fn acquire_exclusive_lock(db_path: &Path) -> Result<std::fs::File, RuntimeError>
         ));
     }
     Ok(file)
+}
+
+#[cfg(unix)]
+fn stat_dir_identity(dir: &Path) -> Result<(u64, u64), RuntimeError> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| RuntimeError::State(format!("stat workspace root: {e}")))?;
+    if !meta.file_type().is_dir() {
+        return Err(RuntimeError::State(
+            "workspace root must be a directory".into(),
+        ));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn stat_dir_identity(_dir: &Path) -> Result<(u64, u64), RuntimeError> {
+    Err(RuntimeError::State(
+        "workspace identity binding requires Unix".into(),
+    ))
 }
 
 pub(crate) fn stream_db_key(s: &StreamKey) -> Vec<u8> {
@@ -555,7 +788,10 @@ CREATE TABLE meta (
     deployment BLOB NOT NULL,
     current_epoch INTEGER NOT NULL,
     clock_hwm INTEGER NOT NULL,
-    provisioned INTEGER NOT NULL
+    provisioned INTEGER NOT NULL,
+    export_halted INTEGER NOT NULL DEFAULT 0,
+    ws_dev INTEGER,
+    ws_ino INTEGER
 );
 CREATE TABLE epochs (
     epoch INTEGER PRIMARY KEY,

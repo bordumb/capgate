@@ -248,6 +248,45 @@ fn codex_433b29b_runtime_regressions() {
         gw.authorize_action_tx(b"anything"),
         Err(capgate_runtime::RuntimeError::AuditHalted)
     ));
+    // Durable export_halted survives reopening the store!
+    assert!(gw.store().is_export_halted().unwrap());
+
+    // 5. Symlink alias cannot bypass DB inode flock.
+    #[cfg(unix)]
+    {
+        let alias = dir.join("db_alias.db");
+        std::os::unix::fs::symlink(&db_path, &alias).unwrap();
+        assert!(StateStore::open_existing(&alias, &deployment).is_err());
+    }
+
+    // 6. Workspace root binding rejects reopening against a different directory.
+    let db2 = dir.join("bound.db");
+    let other_ws = dir.join("other_ws");
+    std::fs::create_dir_all(&other_ws).unwrap();
+    let bound_store = StateStore::provision_with_root(&db2, &epoch1, &ws).unwrap();
+    let other_exec =
+        WorkspaceExecutor::open(&other_ws, EnforcementMode::Cooperative, "local").unwrap();
+    let gw_key2 = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    assert!(
+        Gateway::new(
+            bound_store,
+            EvaluatorBackend::ReferenceRust,
+            gw_key2,
+            other_exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .is_err()
+    );
+
+    // 7. Strict initialize params rejects empty {} and extra fields.
+    assert!(
+        classify_mcp_message(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+            .is_err()
+    );
+    assert!(classify_mcp_message(
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#
+    )
+    .is_ok());
 }
 
 #[test]

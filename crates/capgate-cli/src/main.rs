@@ -266,6 +266,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--valid-from",
                     "--valid-until",
                     "--state",
+                    "--workspace-dir",
                     "--out-policy",
                     "--out-trust",
                 ],
@@ -329,7 +330,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 trust_digest: trust_digest(profile.commitment_suite(), &trust),
             };
             let validated = ValidatedEpoch::validate(policy, trust).map_err(|e| e.to_string())?;
-            let _ = StateStore::provision(&state_path, &validated).map_err(|e| e.to_string())?;
+            let _ = match p.opt("--workspace-dir") {
+                Some(ws) => StateStore::provision_with_root(&state_path, &validated, Path::new(ws)),
+                None => StateStore::provision(&state_path, &validated),
+            }
+            .map_err(|e| e.to_string())?;
             if let Some(p_out) = p.opt("--out-policy") {
                 std::fs::write(p_out, validated.policy_bytes()).map_err(|e| e.to_string())?;
             }
@@ -890,14 +895,16 @@ fn open_gateway(p: &ParsedArgs) -> Result<Gateway, String> {
     let executor = WorkspaceExecutor::open(&ws_dir, epoch.policy().mode, "local")
         .map_err(|e| e.to_string())?;
     let clock = AnchoredClock::from_system_checked(hwm).map_err(|e| e.to_string())?;
-    Gateway::new(
+    let mut gw = Gateway::new(
         store,
         EvaluatorBackend::ReferenceRust,
         gw_key,
         executor,
         clock,
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    let _ = gw.recover_incomplete().map_err(|e| e.to_string())?;
+    Ok(gw)
 }
 
 fn maybe_export(gw: &mut Gateway, p: &ParsedArgs) -> Result<(), String> {

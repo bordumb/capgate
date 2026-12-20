@@ -122,13 +122,23 @@ impl Gateway {
                 "executor mode does not match pinned policy mode",
             ));
         }
+        #[cfg(unix)]
+        if let Some(expected_ws) = store.workspace_binding()? {
+            let actual_ws = executor.root_identity()?;
+            if actual_ws != expected_ws {
+                return Err(RuntimeError::Conflict(
+                    "workspace directory identity does not match provisioned binding",
+                ));
+            }
+        }
+        let halted = store.is_export_halted()?;
         Ok(Self {
             store,
             backend,
             gateway_key,
             executor,
             clock,
-            export_failed: false,
+            export_failed: halted,
         })
     }
 
@@ -138,20 +148,23 @@ impl Gateway {
 
     pub fn sync_jsonl_export(&mut self, export_path: &Path) -> Result<u64, RuntimeError> {
         match self.store.sync_jsonl_export(export_path) {
-            Ok(count) => {
-                self.export_failed = false;
-                Ok(count)
-            }
+            Ok(count) => Ok(count),
             Err(e) => {
                 self.export_failed = true;
+                let _ = self.store.set_export_halted(true);
                 Err(e)
             }
         }
     }
 
     fn ensure_admitting(&self) -> Result<(), RuntimeError> {
-        if self.export_failed {
+        if self.export_failed || self.store.is_export_halted()? {
             return Err(RuntimeError::AuditHalted);
+        }
+        if self.store.has_incomplete_attempts()? {
+            return Err(RuntimeError::Conflict(
+                "incomplete PENDING/CLAIMED attempts exist; run recover_incomplete before admitting new work",
+            ));
         }
         Ok(())
     }
@@ -394,6 +407,7 @@ impl Gateway {
 
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
+        self.maybe_auto_checkpoint()?;
         Ok((auth_receipt_id, dec, false))
     }
 
@@ -517,6 +531,7 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
             tx.commit()
                 .map_err(|e| RuntimeError::State(e.to_string()))?;
+            self.maybe_auto_checkpoint()?;
             return Ok(None);
         }
 
@@ -555,6 +570,7 @@ impl Gateway {
         .map_err(|e| RuntimeError::State(e.to_string()))?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
+        self.maybe_auto_checkpoint()?;
 
         // Build invocation strictly from the verified submission's immutable call.
         let call = ToolCallRecord::decode_exact(sub.action().call_bytes())?;
@@ -987,16 +1003,25 @@ impl Gateway {
         Ok((log_index, rec_hash.into_bytes()))
     }
 
-    /// Export audit JSONL and sidecar bundle (halting future admissions on unrecoverable failure).
+    /// Export audit JSONL and sidecar bundle; persists halt flag on any failure and clears it
+    /// ONLY once both JSONL and sidecar succeed durably.
     pub fn export_bundle(
         &mut self,
         jsonl_path: &Path,
         sidecar_path: &Path,
     ) -> Result<u64, RuntimeError> {
+        use std::io::Write;
         let count = self.sync_jsonl_export(jsonl_path)?;
         let sidecar = self.store.load_sidecar_bytes()?;
-        std::fs::write(sidecar_path, sidecar)
-            .map_err(|e| RuntimeError::State(format!("write sidecar: {e}")))?;
+        let res = std::fs::File::create(sidecar_path)
+            .and_then(|mut f| f.write_all(&sidecar).and_then(|_| f.sync_all()));
+        if let Err(e) = res {
+            self.export_failed = true;
+            let _ = self.store.set_export_halted(true);
+            return Err(RuntimeError::State(format!("write sidecar: {e}")));
+        }
+        self.export_failed = false;
+        self.store.set_export_halted(false)?;
         Ok(count)
     }
 

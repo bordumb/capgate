@@ -419,7 +419,7 @@ pub fn classify_mcp_message(raw: &[u8]) -> Result<McpMessage, JsonError> {
                     let p = params_opt.and_then(JsonValue::as_object).ok_or(
                         JsonError::InvalidRequest("initialize requires params object"),
                     )?;
-                    let _ = p;
+                    validate_initialize_params(p)?;
                     Ok(McpMessage::Initialize { id })
                 }
                 "ping" => {
@@ -470,6 +470,51 @@ pub fn classify_mcp_message(raw: &[u8]) -> Result<McpMessage, JsonError> {
             }
         }
     }
+}
+
+fn validate_initialize_params(p: &[(String, JsonValue)]) -> Result<(), JsonError> {
+    if p.len() != 3 {
+        return Err(JsonError::InvalidRequest(
+            "initialize params must contain exactly protocolVersion, capabilities, and clientInfo",
+        ));
+    }
+    let proto = find_field(p, "protocolVersion")
+        .and_then(JsonValue::as_str)
+        .ok_or(JsonError::InvalidRequest(
+            "initialize protocolVersion must be string",
+        ))?;
+    if proto != "2025-03-26" {
+        return Err(JsonError::InvalidRequest(
+            "unsupported MCP protocolVersion (expected 2025-03-26)",
+        ));
+    }
+    let _caps = find_field(p, "capabilities")
+        .and_then(JsonValue::as_object)
+        .ok_or(JsonError::InvalidRequest(
+            "initialize capabilities must be object",
+        ))?;
+    let info = find_field(p, "clientInfo")
+        .and_then(JsonValue::as_object)
+        .ok_or(JsonError::InvalidRequest(
+            "initialize clientInfo must be object",
+        ))?;
+    if info.len() != 2 {
+        return Err(JsonError::InvalidRequest(
+            "clientInfo must contain exactly name and version",
+        ));
+    }
+    if find_field(info, "name")
+        .and_then(JsonValue::as_str)
+        .is_none()
+        || find_field(info, "version")
+            .and_then(JsonValue::as_str)
+            .is_none()
+    {
+        return Err(JsonError::InvalidRequest(
+            "clientInfo name and version must be strings",
+        ));
+    }
+    Ok(())
 }
 
 fn classify_tool_args(

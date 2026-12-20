@@ -11,9 +11,7 @@ impl Gateway {
     ) -> Result<ActionResult, RuntimeError> {
         let sub = RevokeSubmission::decode_exact(revoke_bytes)?;
         if &sub.order().issuer_kid != peer_kid {
-            return Err(RuntimeError::Conflict(
-                "authenticated peer does not match revocation issuer_kid",
-            ));
+            return Err(RuntimeError::WrongPrincipal);
         }
         self.ensure_admitting_and_catchup()?;
         self.submit_parsed_revoke(&sub)
@@ -64,9 +62,7 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         if let Some((orig_sub, orig_rec)) = existing_order {
             if orig_sub != revoke_bytes {
-                return Err(RuntimeError::Conflict(
-                    "order_id reused with different signed bytes",
-                ));
+                return Err(RuntimeError::OrderIdReuse);
             }
             let (_, body, _) = capgate_protocol::ParsedRecord::peek_header(&orig_rec)?;
             let auth = AuthRecordBody::decode_exact(&body)?;

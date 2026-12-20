@@ -241,7 +241,7 @@ fn concurrent_siblings_isolate_ids_denials_and_revocation_across_restart() {
     let before = gw.store().load_log_records().unwrap();
     assert!(matches!(
         gw.submit_action(&action(&a, &la, 2, 8, "src/data")),
-        Err(RuntimeError::Conflict(_))
+        Err(RuntimeError::ActionIdReuse)
     ));
     assert!(gw.submit_revoke(&order(&a, &ib, 9)).is_err());
     // A signed request from a different branch cannot be substituted.
@@ -269,9 +269,7 @@ fn concurrent_siblings_isolate_ids_denials_and_revocation_across_restart() {
     );
     assert!(matches!(
         gw.submit_revoke(&changed_order),
-        Err(RuntimeError::Conflict(
-            "order_id reused with different signed bytes"
-        ))
+        Err(RuntimeError::OrderIdReuse)
     ));
     assert_eq!(
         gw.submit_revoke(&order(&a, &ia, 12))

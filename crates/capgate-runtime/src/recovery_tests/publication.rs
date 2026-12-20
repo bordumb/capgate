@@ -295,3 +295,43 @@ fn local_mcp_preserves_failed_export() {
     );
     check_recovery(&dir, Some(&receipt));
 }
+
+#[test]
+fn outcome_storage_failure_preserves_authorization_and_never_repeats_write() {
+    let _guard = SPAWN_OR_REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = private_dir();
+    let (_, sub) = setup(&dir, 300);
+    let mut gw = open(&dir);
+    gw.store
+        .conn_mut()
+        .execute_batch(
+            "CREATE TEMP TRIGGER interrupt_outcome
+        BEFORE UPDATE OF status ON attempts WHEN NEW.status='TERMINAL'
+        BEGIN SELECT RAISE(ABORT,'interrupted outcome'); END;",
+        )
+        .unwrap();
+    let error = gw.submit_action(&sub).unwrap_err();
+    let RuntimeError::ExecutionUncertain { receipt, source } = error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(source.code(), ErrorCode::State);
+    assert_eq!(receipt.outcome, None);
+    assert_eq!(receipt.decision.decision, DecisionKind::Allow);
+    let receipt_id = receipt.auth_receipt_id;
+    assert_eq!(fs::read(dir.join("ws/output")).unwrap(), b"effect");
+    assert!(matches!(
+        gw.store().incomplete_attempts().unwrap()[0].phase,
+        AttemptPhase::Claimed { .. }
+    ));
+    drop(gw);
+    fs::write(dir.join("ws/output"), b"sentinel").unwrap();
+    let mut gw = open(&dir);
+    assert_eq!(gw.recover_incomplete().unwrap(), (0, 1));
+    gw.finalize_checkpoint_or_halt().unwrap();
+    let replay = gw.submit_action(&sub).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.auth_receipt_id, receipt_id);
+    assert_eq!(fs::read(dir.join("ws/output")).unwrap(), b"sentinel");
+    drop(gw);
+    fs::remove_dir_all(dir).unwrap();
+}

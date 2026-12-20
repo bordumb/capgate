@@ -329,9 +329,7 @@ impl GatewayServer {
                 crate::ensure_epoch_active_at(gateway.store.conn_mut(), epoch.policy().epoch, now)?;
                 let verified = verify_chain(&chain, &epoch, now)?;
                 if &verified.leaf_kid != peer_kid {
-                    return Err(RuntimeError::Conflict(
-                        "authenticated peer does not match delegation chain leaf key",
-                    ));
+                    return Err(RuntimeError::WrongPrincipal);
                 }
                 let next_seq = gateway.store().next_seq_for_chain(&chain, peer_kid)?;
                 let mut w = Writer::new();

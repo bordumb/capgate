@@ -12,9 +12,7 @@ impl Gateway {
     ) -> Result<ActionResult, RuntimeError> {
         let sub = ParsedAction::parse(submission_bytes)?;
         if sub.submission.action().leaf_kid() != peer_kid {
-            return Err(RuntimeError::Conflict(
-                "authenticated peer does not match action leaf_kid",
-            ));
+            return Err(RuntimeError::WrongPrincipal);
         }
         self.ensure_admitting_and_catchup()?;
         self.submit_parsed_action(&sub)
@@ -42,7 +40,19 @@ impl Gateway {
             });
         }
 
-        let claimed = self.claim_dispatch_tx(auth_receipt_id, sub)?;
+        let uncertain = |source| RuntimeError::ExecutionUncertain {
+            receipt: Box::new(ActionResult {
+                auth_receipt_id,
+                decision: decision.clone(),
+                replayed: false,
+                outcome: None,
+                output: None,
+            }),
+            source: Box::new(source),
+        };
+        let claimed = self
+            .claim_dispatch_tx(auth_receipt_id, sub)
+            .map_err(uncertain)?;
         let Some(invocation) = claimed else {
             return Ok(ActionResult {
                 auth_receipt_id,
@@ -59,20 +69,15 @@ impl Gateway {
             self.store.lock_lease(),
         );
         let (outcome, output) = match exec_result {
-            Ok(bytes) => {
-                self.record_exec_outcome_tx(auth_receipt_id, ExecOutcome::Succeeded, Some(&bytes))?;
-                (ExecOutcome::Succeeded, Some(bytes))
-            }
-            Err(ExecutionTimeoutError::Failed(_)) => {
-                self.record_exec_outcome_tx(auth_receipt_id, ExecOutcome::Failed, None)?;
-                (ExecOutcome::Failed, None)
-            }
+            Ok(bytes) => (ExecOutcome::Succeeded, Some(bytes)),
+            Err(ExecutionTimeoutError::Failed(_)) => (ExecOutcome::Failed, None),
             Err(ExecutionTimeoutError::TimedOut(handle)) => {
                 self.inflight_worker = Some(handle);
-                self.record_exec_outcome_tx(auth_receipt_id, ExecOutcome::Unknown, None)?;
                 (ExecOutcome::Unknown, None)
             }
         };
+        self.record_exec_outcome_tx(auth_receipt_id, outcome, output.as_deref())
+            .map_err(uncertain)?;
 
         Ok(ActionResult {
             auth_receipt_id,
@@ -170,9 +175,7 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         if let Some((orig_sub, orig_rec)) = existing_action {
             if orig_sub != submission_bytes {
-                return Err(RuntimeError::Conflict(
-                    "action_id reused with different signed bytes",
-                ));
+                return Err(RuntimeError::ActionIdReuse);
             }
             let (_, body, _) = capgate_protocol::ParsedRecord::peek_header(&orig_rec)?;
             let auth = AuthRecordBody::decode_exact(&body)?;

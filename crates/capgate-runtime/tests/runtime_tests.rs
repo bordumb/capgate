@@ -3952,7 +3952,7 @@ fn recovery_requires_checkpoint_even_after_pending_was_checkpointed() {
         let next = signed_read(2, 0xFD);
         let err = gw.submit_action(&next).unwrap_err();
         assert!(
-            matches!(err, capgate_runtime::RuntimeError::Conflict(m) if m.contains("checkpoint")),
+            matches!(err, capgate_runtime::RuntimeError::CheckpointRequired),
             "expected pending-checkpoint conflict below threshold, got: {err:?}"
         );
         assert_eq!(gw.store().non_checkpoint_since_last().unwrap(), tail);

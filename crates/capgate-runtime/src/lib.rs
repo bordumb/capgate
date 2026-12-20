@@ -18,7 +18,7 @@ mod worker;
 
 use authorization::ParsedAction;
 use checkpoint::{commit_log_event, next_record_common};
-pub use error::RuntimeError;
+pub use error::{ErrorCode, RuntimeError};
 use worker::{AuthJob, run_auth_job};
 pub mod classifier;
 pub mod executor;
@@ -200,14 +200,10 @@ impl Gateway {
             return Err(RuntimeError::AuditHalted);
         }
         if self.checkpoint_required_for_admission {
-            return Err(RuntimeError::Conflict(
-                "pending required checkpoint must succeed before admitting new work",
-            ));
+            return Err(RuntimeError::CheckpointRequired);
         }
         if self.store.has_incomplete_attempts()? {
-            return Err(RuntimeError::Conflict(
-                "incomplete PENDING/CLAIMED attempts exist; run recover_incomplete before admitting new work",
-            ));
+            return Err(RuntimeError::PendingAttempts);
         }
         Ok(())
     }

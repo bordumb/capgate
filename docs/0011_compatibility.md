@@ -22,7 +22,7 @@ data to distinguish these cases. On uncertainty reconcile with retained
 evidence before taking further action. A missing reply never proves failure.
 
 Roll back clients before servers. Preserve the v1 signed log, evaluator
-frames, fixtures and SQLite schema. Rebuild any connection-local ownership
+frames, fixtures and SQLite table layouts. Rebuild any connection-local ownership
 index from verified records on every open. Closing the connection discards
 it, so rollback requires no data migration.
 
@@ -33,7 +33,7 @@ with a changed target to detect any second execution.
 
 ## Follow-up for the admission scan
 
-The ownership benchmark still showed 6.143 ms median latency at 10,000
+The [ownership benchmark](0011_gateway_history.md) still showed 6.143 ms median latency at 10,000
 authorizations. Admission also counts unfinished attempts by scanning all
 terminal rows. Add a SQLite partial index on incomplete receipt IDs. This is
 the only durable addition to the original plan. No columns, rows, signed

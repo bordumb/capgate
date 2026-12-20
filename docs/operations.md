@@ -109,6 +109,13 @@ unknown attempts. A verified log can include denials and failed executions.
 The gateway asserts execution outcomes. A final anchor bounds truncation only
 if it is trusted and current. Strict Rattle verdicts remain unavailable.
 
+## Upgrading a split gateway
+
+Upgrade the gateway before the clients and roll back clients first. Existing
+clients can still use the original submission methods. New clients require
+signed publication reports. An older gateway rejects these methods without
+executing the request. Clients never resubmit automatically.
+
 ## Recovery
 
 - Stop dispatch and retain the original store, WAL and evidence together.
@@ -123,6 +130,12 @@ if it is trusted and current. Strict Rattle verdicts remain unavailable.
   the receipt, restore the configured destinations, reconcile conflicts against
   retained evidence and rerun checkpoint. Never retry with a new ID to fix an
   export. Preserve all prior anchors.
+- MCP error `-32005` with `error.data.export` set to `failed` carries
+  `receipt_id`, `decision`, `reason`, `outcome` and `replayed`. Keep these
+  with the recovery record. An export status of `preflight_failed` means
+  the submission was rejected before authorization. Error `-32006` means
+  the reply was lost or unusable. Check the log and the workspace before
+  deciding whether to issue another request.
 - For a lost leaf key, revoke its grant and issue a fresh leaf. Revocation
   prevents new claims. Work already claimed can finish. For signer replacement,
   stop admissions, retain the old history, provision a separately trusted

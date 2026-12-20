@@ -365,6 +365,43 @@ impl ReservedOutputs {
         Ok(())
     }
 
+    /// Kernel-authoritative check against DB, `-wal`, `-shm`, `-journal`, and lockfile using the
+    /// actual `(dev, ino)` of every reserved output (catches APFS Unicode case-folding and NFC/NFD).
+    fn verify_not_db_companion(&self, state_path: &Path) -> Result<(), String> {
+        let canon_db = canonical_path_no_follow(state_path)?;
+        let db_os = canon_db.as_os_str().to_string_lossy();
+        let mut companions = vec![
+            canon_db.clone(),
+            PathBuf::from(format!("{db_os}-wal")),
+            PathBuf::from(format!("{db_os}-shm")),
+            PathBuf::from(format!("{db_os}-journal")),
+        ];
+        #[cfg(unix)]
+        if let Ok(m) = std::fs::symlink_metadata(&canon_db) {
+            use std::os::unix::fs::MetadataExt;
+            let parent = canon_db.parent().unwrap_or_else(|| Path::new("."));
+            companions.push(parent.join(format!(".capgate-lock-{}-{}", m.dev(), m.ino())));
+        }
+        #[cfg(unix)]
+        for comp in &companions {
+            let Ok(cm) = std::fs::symlink_metadata(comp) else {
+                continue;
+            };
+            use std::os::unix::fs::MetadataExt;
+            let cid = (cm.dev(), cm.ino());
+            for (flag, (_, _, created_id)) in &self.entries {
+                if *created_id == Some(cid) {
+                    return Err(format!(
+                        "{flag} aliases reserved database/companion/lock entry ({})",
+                        comp.display()
+                    ));
+                }
+            }
+        }
+        let _ = companions;
+        Ok(())
+    }
+
     fn commit(mut self) {
         self.committed = true;
     }
@@ -677,6 +714,7 @@ fn run(args: &[String]) -> Result<(), String> {
             if let Some(t_out) = p.opt("--out-trust") {
                 reserved.reserve("--out-trust", Path::new(t_out), false, false)?;
             }
+            reserved.verify_not_db_companion(&state_path)?;
             let _ = StateStore::provision_with_root(&state_path, &validated, ws_path)
                 .map_err(|e| e.to_string())?;
             if p.opt("--out-policy").is_some() {
@@ -1067,6 +1105,7 @@ fn run(args: &[String]) -> Result<(), String> {
             if let Some(a) = p.opt("--out-anchor") {
                 reserved.reserve("--out-anchor", Path::new(a), true, true)?;
             }
+            reserved.verify_not_db_companion(Path::new(p.req("--state")?))?;
             let mut gw = open_gateway(&p)?;
             validate_configured_exports(&gw, &p)?;
             let (idx, hash) = gw.append_checkpoint().map_err(|e| e.to_string())?;
@@ -1213,6 +1252,15 @@ fn run(args: &[String]) -> Result<(), String> {
                             write_rpc_error(&mut out, &id, -32002, "server not initialized")?;
                             continue;
                         }
+                        if let Err(e) = validate_configured_exports(&gw, &p) {
+                            write_rpc_error(
+                                &mut out,
+                                &id,
+                                -32005,
+                                &format!("export preflight failed: {e}"),
+                            )?;
+                            continue;
+                        }
                         write_rpc_result(
                             &mut out,
                             &id,
@@ -1226,6 +1274,15 @@ fn run(args: &[String]) -> Result<(), String> {
                     McpMessage::ToolsCall { id, call } => {
                         if state != ProxyState::Ready {
                             write_rpc_error(&mut out, &id, -32002, "server not initialized")?;
+                            continue;
+                        }
+                        if let Err(e) = validate_configured_exports(&gw, &p) {
+                            write_rpc_error(
+                                &mut out,
+                                &id,
+                                -32005,
+                                &format!("export preflight failed: {e}"),
+                            )?;
                             continue;
                         }
                         let epoch = gw.store().current_epoch().map_err(|e| e.to_string())?;

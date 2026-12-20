@@ -286,12 +286,23 @@ impl StateStore {
         Ok(())
     }
 
-    /// Preflight JSONL destination before dispatch/recovery: verify existing file is a regular
-    /// non-symlink, single-link, exact `0600` file whose contents are a valid prefix of the log.
+    /// Preflight JSONL destination before dispatch/recovery: verify parent is a directory,
+    /// propagate non-`NotFound` errors (`ENOTDIR`, `ENAMETOOLONG`, etc.), and verify any existing
+    /// file is a regular non-symlink, single-link, exact `0600` prefix of the authoritative log.
     pub(crate) fn preflight_jsonl_export(&self, canon_export: &Path) -> Result<(), RuntimeError> {
         use std::io::Read;
-        let Ok(meta) = std::fs::symlink_metadata(canon_export) else {
-            return Ok(());
+        let parent = canon_export.parent().unwrap_or_else(|| Path::new("."));
+        let pmeta = std::fs::symlink_metadata(parent)
+            .map_err(|e| RuntimeError::State(format!("stat export parent: {e}")))?;
+        if !pmeta.file_type().is_dir() {
+            return Err(RuntimeError::State(
+                "export parent path is not a directory".into(),
+            ));
+        }
+        let meta = match std::fs::symlink_metadata(canon_export) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(RuntimeError::State(format!("stat export: {e}"))),
         };
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(RuntimeError::State(
@@ -1411,9 +1422,9 @@ pub(crate) fn canonical_export_path(path: &Path) -> Result<PathBuf, RuntimeError
     Ok(canon_parent.join(file_name))
 }
 
-/// Resolve a path to a stable canonical-prefix absolute path WITHOUT requiring trailing
-/// non-existent parent components to exist yet (handles `/var` -> `/private/var` consistently
-/// with `canonical_export_path` so relative/missing-dir halt pins match after dir creation).
+/// Resolve a path left-to-right honoring symlinks before `..` (so `link/../missing/side.bin`
+/// resolves `link` to `base/sub` first, then `..` to `base`, then pushes `missing/side.bin`).
+/// Rejects `..` after a non-existent path component as ambiguous.
 pub(crate) fn normalize_export_path_lossless(path: &Path) -> Result<PathBuf, RuntimeError> {
     use std::path::Component;
     let abs = if path.is_relative() {
@@ -1423,17 +1434,27 @@ pub(crate) fn normalize_export_path_lossless(path: &Path) -> Result<PathBuf, Run
     } else {
         path.to_path_buf()
     };
-    let mut cleaned = PathBuf::new();
+    let mut cur = PathBuf::new();
     for comp in abs.components() {
         match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                cleaned.pop();
+                if !cur.exists() {
+                    return Err(RuntimeError::State(
+                        "ambiguous '..' after non-existent path component".into(),
+                    ));
+                }
+                cur = std::fs::canonicalize(&cur)
+                    .map_err(|e| RuntimeError::State(format!("canonicalize before '..': {e}")))?;
+                cur.pop();
             }
-            other => cleaned.push(other.as_os_str()),
+            Component::Normal(name) => cur.push(name),
         }
     }
-    let mut existing = cleaned.clone();
+    // Canonicalize the deepest existing ancestor (handles /var -> /private/var consistently).
+    let mut existing = cur;
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     while !existing.exists() {
         let Some(name) = existing.file_name() else {
@@ -1454,6 +1475,81 @@ pub(crate) fn normalize_export_path_lossless(path: &Path) -> Result<PathBuf, Run
         base.push(part);
     }
     Ok(base)
+}
+
+/// Probe creating absent file(s) exclusively (`create_new` + `O_NOFOLLOW` + `0600`) so the kernel
+/// catches Unicode case-folding/NFC-NFD collisions (`élog`/`Élog`) and path errors (`ENAMETOOLONG`,
+/// `ENOTDIR`) before dispatch, removing only files created by this probe (verifying inode match).
+pub(crate) fn probe_distinct_export_files(
+    canon_j: &Path,
+    canon_s: &Path,
+) -> Result<(), RuntimeError> {
+    let mut created: Vec<(PathBuf, Option<(u64, u64)>)> = Vec::new();
+    let probe_one = |p: &Path,
+                     created: &mut Vec<(PathBuf, Option<(u64, u64)>)>|
+     -> Result<(), RuntimeError> {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) => {
+                // On APFS, if probing canon_j created "élog", symlink_metadata("Élog") returns Ok
+                // with the exact same (dev, ino) — catch Unicode/NFC/NFD aliasing in the kernel!
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let id = (m.dev(), m.ino());
+                    if created.iter().any(|(_, cid)| *cid == Some(id)) {
+                        return Err(RuntimeError::State(
+                            "JSONL and sidecar export paths alias the same filesystem entry".into(),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+                }
+                let f = opts
+                    .open(p)
+                    .map_err(|oe| RuntimeError::State(format!("probe export target: {oe}")))?;
+                #[cfg(unix)]
+                let id = {
+                    use std::os::unix::fs::MetadataExt;
+                    let m = f
+                        .metadata()
+                        .map_err(|oe| RuntimeError::State(format!("stat probe target: {oe}")))?;
+                    Some((m.dev(), m.ino()))
+                };
+                #[cfg(not(unix))]
+                let id: Option<(u64, u64)> = None;
+                created.push((p.to_path_buf(), id));
+                Ok(())
+            }
+            Err(e) => Err(RuntimeError::State(format!("stat export target: {e}"))),
+        }
+    };
+    let res = probe_one(canon_j, &mut created).and_then(|()| probe_one(canon_s, &mut created));
+    // Clean up our probe files (verifying inode matches what we created).
+    for (p, maybe_id) in created {
+        #[cfg(unix)]
+        if let Some(expected_id) = maybe_id {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(m) = std::fs::symlink_metadata(&p)
+                && (m.dev(), m.ino()) == expected_id
+            {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = maybe_id;
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    res
 }
 
 pub(crate) fn ensure_distinct_export_files(a: &Path, b: &Path) -> Result<(), RuntimeError> {

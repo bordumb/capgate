@@ -739,9 +739,10 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         DecisionKind::RevokedAck
     );
 
-    // 3. export_bundle rejects identical path and hard-linked alias before writing.
+    // 3. validate_export_targets rejects identical path before writing without halting.
     let same = dir.join("same.bin");
-    assert!(gw.export_bundle(&same, &same).is_err());
+    assert!(gw.validate_export_targets(&same, &same).is_err());
+    assert!(!gw.store().is_export_halted().unwrap());
     let jsonl = dir.join("ok.jsonl");
     let sidecar = dir.join("ok.sidecar");
     gw.export_bundle(&jsonl, &sidecar).unwrap();
@@ -1071,14 +1072,22 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             AnchoredClock::from_system_checked(0).unwrap(),
         )
         .unwrap();
-        // Now rejected in preflight BEFORE creating either file or halting admission!
+        // Preflight rejects casebundle/CASEBUNDLE without creating files or halting;
+        // post-commit export_bundle rejects AND persists durable halt.
+        assert!(
+            cb_gw
+                .validate_export_targets(&dir.join("casebundle"), &dir.join("CASEBUNDLE"))
+                .is_err()
+        );
+        assert!(!dir.join("casebundle").exists());
+        assert!(!cb_gw.store().is_export_halted().unwrap());
         assert!(
             cb_gw
                 .export_bundle(&dir.join("casebundle"), &dir.join("CASEBUNDLE"))
                 .is_err()
         );
         assert!(!dir.join("casebundle").exists());
-        assert!(!cb_gw.store().is_export_halted().unwrap());
+        assert!(cb_gw.store().is_export_halted().unwrap());
     }
 
     // 10. Codex ec75d90 regressions:
@@ -1175,4 +1184,83 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
     );
     assert!(rel_j.exists() && rel_s.exists());
     assert!(!rel_gw.store().is_export_halted().unwrap());
+
+    // 11. Codex 0f161a3 regressions:
+    // 11a. Regular file as sidecar parent & 360-char basename fail validate_export_targets!
+    let file_parent = dir.join("not_a_dir");
+    std::fs::write(&file_parent, b"file").unwrap();
+    assert!(
+        rel_gw
+            .validate_export_targets(&dir.join("ok_j11.jsonl"), &file_parent.join("sc.bin"))
+            .is_err()
+    );
+    let long_name = "x".repeat(360);
+    assert!(
+        rel_gw
+            .validate_export_targets(&dir.join("ok_j11.jsonl"), &dir.join(long_name))
+            .is_err()
+    );
+
+    // 11b. Unicode case-folded absent pair (élog / Élog) rejected in preflight on APFS.
+    let probe_u1 = dir.join("éprobe");
+    let probe_u2 = dir.join("Éprobe");
+    std::fs::write(&probe_u1, b"x").unwrap();
+    let is_unicode_ci = probe_u2.exists();
+    let _ = std::fs::remove_file(&probe_u1);
+    if is_unicode_ci {
+        assert!(
+            rel_gw
+                .validate_export_targets(&dir.join("élog"), &dir.join("Élog"))
+                .is_err()
+        );
+        assert!(!dir.join("élog").exists());
+    }
+
+    // 11c. Symlink-aware missing-parent pin: link -> base/sub, link/../missing/side.bin pins base/missing/side.bin.
+    #[cfg(unix)]
+    {
+        let base = dir.join("sym_base");
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let link = dir.join("sym_link");
+        std::os::unix::fs::symlink(&sub, &link).unwrap();
+        let sym_db = dir.join("sym.db");
+        let sym_store = StateStore::provision_with_root(&sym_db, &epoch1, &ws).unwrap();
+        let sym_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut sym_gw = Gateway::new(
+            sym_store,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+            sym_exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        let sym_target = link.join("../missing/side.bin");
+        assert!(
+            sym_gw
+                .export_bundle(&dir.join("sym_j.jsonl"), &sym_target)
+                .is_err()
+        );
+        let expected_sc = std::fs::canonicalize(&base)
+            .unwrap()
+            .join("missing/side.bin");
+        let (_, pin_s) = sym_gw.store().pinned_export_paths().unwrap();
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(pin_s.as_deref(), Some(expected_sc.as_os_str().as_bytes()));
+    }
+
+    // 11d. Post-commit export_bundle failure on a 0644 sidecar sets export_halted = true.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sc0644 = dir.join("sc0644.bin");
+        std::fs::write(&sc0644, b"old").unwrap();
+        std::fs::set_permissions(&sc0644, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            rel_gw
+                .export_bundle(&dir.join("j_for_0644.jsonl"), &sc0644)
+                .is_err()
+        );
+        assert!(rel_gw.store().is_export_halted().unwrap());
+    }
 }

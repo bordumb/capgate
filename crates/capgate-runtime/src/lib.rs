@@ -207,30 +207,42 @@ impl Gateway {
         self.ensure_workspace_unmoved_and_outside(&[&canon_j, &canon_s])?;
         ensure_distinct_export_files(&canon_j, &canon_s)?;
         self.store.preflight_jsonl_export(&canon_j)?;
-        if std::fs::symlink_metadata(&canon_s).is_ok() {
-            // Verify existing sidecar destination permissions/type/nlink before dispatch.
-            let m = std::fs::symlink_metadata(&canon_s)
-                .map_err(|e| RuntimeError::State(format!("stat sidecar: {e}")))?;
-            if m.file_type().is_symlink() || !m.file_type().is_file() {
-                return Err(RuntimeError::State(
-                    "sidecar destination must be an ordinary non-symlink file".into(),
-                ));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                if m.nlink() != 1 {
-                    return Err(RuntimeError::State(
-                        "sidecar destination must not have multiple hard links".into(),
-                    ));
-                }
-                if (m.permissions().mode() & 0o777) != 0o600 {
-                    return Err(RuntimeError::State(
-                        "sidecar destination must have exact mode 0600".into(),
-                    ));
-                }
-            }
+        let s_parent = canon_s.parent().unwrap_or_else(|| Path::new("."));
+        let sp_meta = std::fs::symlink_metadata(s_parent)
+            .map_err(|e| RuntimeError::State(format!("stat sidecar parent: {e}")))?;
+        if !sp_meta.file_type().is_dir() {
+            return Err(RuntimeError::State(
+                "sidecar parent path is not a directory".into(),
+            ));
         }
+        match std::fs::symlink_metadata(&canon_s) {
+            Ok(m) => {
+                if m.file_type().is_symlink() || !m.file_type().is_file() {
+                    return Err(RuntimeError::State(
+                        "sidecar destination must be an ordinary non-symlink file".into(),
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    if m.nlink() != 1 {
+                        return Err(RuntimeError::State(
+                            "sidecar destination must not have multiple hard links".into(),
+                        ));
+                    }
+                    if (m.permissions().mode() & 0o777) != 0o600 {
+                        return Err(RuntimeError::State(
+                            "sidecar destination must have exact mode 0600".into(),
+                        ));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(RuntimeError::State(format!("stat sidecar: {e}"))),
+        }
+        // Kernel create_new probe catches Unicode case-folding / NFC-NFD aliases (élog/Élog)
+        // and path errors (ENAMETOOLONG) before dispatch.
+        probe_distinct_export_files(&canon_j, &canon_s)?;
         if self.export_failed || self.store.is_export_halted()? {
             let (pin_j, pin_s) = self.store.pinned_export_paths()?;
             let cj_b = path_to_bytes(&canon_j);
@@ -1210,7 +1222,10 @@ impl Gateway {
         let norm_s = normalize_export_path_lossless(sidecar_path)?;
         let norm_j_b = path_to_bytes(&norm_j);
         let norm_s_b = path_to_bytes(&norm_s);
-        ensure_distinct_export_files(&norm_j, &norm_s)?;
+        if let Err(e) = ensure_distinct_export_files(&norm_j, &norm_s) {
+            self.halt_with_error(Some(&norm_j_b), Some(&norm_s_b))?;
+            return Err(e);
+        }
         // Check existing pins BEFORE updating any pin or failing on missing dirs!
         if self.export_failed || self.store.is_export_halted()? {
             let (pin_j, pin_s) = self.store.pinned_export_paths()?;
@@ -1283,6 +1298,39 @@ impl Gateway {
         if let Err(e) = ensure_distinct_export_files(&canon_jsonl, &canon_sidecar) {
             self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
             return Err(e);
+        }
+        // Check existing sidecar destination mode/type/nlink before renaming over it; halt on failure!
+        match std::fs::symlink_metadata(&canon_sidecar) {
+            Ok(m) => {
+                let bad = if m.file_type().is_symlink() || !m.file_type().is_file() {
+                    Some("sidecar destination must be an ordinary non-symlink file")
+                } else {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                        if m.nlink() != 1 {
+                            Some("sidecar destination must not have multiple hard links")
+                        } else if (m.permissions().mode() & 0o777) != 0o600 {
+                            Some("sidecar destination must have exact mode 0600")
+                        } else {
+                            None
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        None
+                    }
+                };
+                if let Some(msg) = bad {
+                    self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
+                    return Err(RuntimeError::State(msg.into()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
+                return Err(RuntimeError::State(format!("stat sidecar: {e}")));
+            }
         }
         let sidecar = match self.store.load_sidecar_bytes() {
             Ok(b) => b,

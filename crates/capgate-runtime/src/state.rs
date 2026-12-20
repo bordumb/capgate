@@ -230,6 +230,17 @@ impl StateStore {
 
     /// Reject export targets that match the SQLite DB, WAL, SHM, journal, or lockfile
     /// (by canonical path, ASCII case-folded companion name in DB dir, or existing inode).
+    pub(crate) fn reserved_companion_paths(&self) -> Vec<PathBuf> {
+        let db_os = self.db_path.as_os_str().to_string_lossy();
+        vec![
+            self.db_path.clone(),
+            PathBuf::from(format!("{db_os}-wal")),
+            PathBuf::from(format!("{db_os}-shm")),
+            PathBuf::from(format!("{db_os}-journal")),
+            self.lock_path.clone(),
+        ]
+    }
+
     pub(crate) fn ensure_not_store_path(&self, candidate: &Path) -> Result<(), RuntimeError> {
         let mut reserved = vec![self.db_path.clone(), self.lock_path.clone()];
         let db_os = self.db_path.as_os_str().to_string_lossy();
@@ -1409,6 +1420,9 @@ pub(crate) fn canonical_export_path(path: &Path) -> Result<PathBuf, RuntimeError
                 "export path must be an ordinary non-symlink file".into(),
             ));
         }
+        // Return the canonical on-disk spelling (matches APFS case folding just like normalize_export_path_lossless).
+        return std::fs::canonicalize(path)
+            .map_err(|e| RuntimeError::State(format!("canonicalize export file: {e}")));
     }
     let parent = path
         .parent()
@@ -1483,10 +1497,31 @@ pub(crate) fn normalize_export_path_lossless(path: &Path) -> Result<PathBuf, Run
 pub(crate) fn probe_distinct_export_files(
     canon_j: &Path,
     canon_s: &Path,
+    reserved_companions: &[PathBuf],
 ) -> Result<(), RuntimeError> {
     let mut created: Vec<(PathBuf, Option<(u64, u64)>)> = Vec::new();
+    let mut checked_ids: Vec<(u64, u64)> = Vec::new();
+    let check_not_companion = |ids: &[(u64, u64)]| -> Result<(), RuntimeError> {
+        #[cfg(unix)]
+        for comp in reserved_companions {
+            let Ok(cm) = std::fs::symlink_metadata(comp) else {
+                continue;
+            };
+            use std::os::unix::fs::MetadataExt;
+            let cid = (cm.dev(), cm.ino());
+            if ids.contains(&cid) {
+                return Err(RuntimeError::State(format!(
+                    "export target aliases reserved database/companion/lock entry ({})",
+                    comp.display()
+                )));
+            }
+        }
+        let _ = (ids, reserved_companions);
+        Ok(())
+    };
     let probe_one = |p: &Path,
-                     created: &mut Vec<(PathBuf, Option<(u64, u64)>)>|
+                     created: &mut Vec<(PathBuf, Option<(u64, u64)>)>,
+                     checked_ids: &mut Vec<(u64, u64)>|
      -> Result<(), RuntimeError> {
         match std::fs::symlink_metadata(p) {
             Ok(m) => {
@@ -1501,7 +1536,9 @@ pub(crate) fn probe_distinct_export_files(
                             "JSONL and sidecar export paths alias the same filesystem entry".into(),
                         ));
                     }
+                    checked_ids.push(id);
                 }
+                let _ = (&m, checked_ids);
                 Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1521,7 +1558,9 @@ pub(crate) fn probe_distinct_export_files(
                     let m = f
                         .metadata()
                         .map_err(|oe| RuntimeError::State(format!("stat probe target: {oe}")))?;
-                    Some((m.dev(), m.ino()))
+                    let id = (m.dev(), m.ino());
+                    checked_ids.push(id);
+                    Some(id)
                 };
                 #[cfg(not(unix))]
                 let id: Option<(u64, u64)> = None;
@@ -1531,7 +1570,9 @@ pub(crate) fn probe_distinct_export_files(
             Err(e) => Err(RuntimeError::State(format!("stat export target: {e}"))),
         }
     };
-    let res = probe_one(canon_j, &mut created).and_then(|()| probe_one(canon_s, &mut created));
+    let res = probe_one(canon_j, &mut created, &mut checked_ids)
+        .and_then(|()| probe_one(canon_s, &mut created, &mut checked_ids))
+        .and_then(|()| check_not_companion(&checked_ids));
     // Clean up our probe files (verifying inode matches what we created).
     for (p, maybe_id) in created {
         #[cfg(unix)]

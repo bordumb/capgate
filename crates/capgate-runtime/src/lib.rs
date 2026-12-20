@@ -240,9 +240,9 @@ impl Gateway {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(RuntimeError::State(format!("stat sidecar: {e}"))),
         }
-        // Kernel create_new probe catches Unicode case-folding / NFC-NFD aliases (élog/Élog)
-        // and path errors (ENAMETOOLONG) before dispatch.
-        probe_distinct_export_files(&canon_j, &canon_s)?;
+        // Kernel create_new probe catches Unicode case-folding / NFC-NFD aliases (élog/Élog,
+        // café0.db/CAFÉ0.DB-journal) and path errors (ENAMETOOLONG) before dispatch.
+        probe_distinct_export_files(&canon_j, &canon_s, &self.store.reserved_companion_paths())?;
         if self.export_failed || self.store.is_export_halted()? {
             let (pin_j, pin_s) = self.store.pinned_export_paths()?;
             let cj_b = path_to_bytes(&canon_j);
@@ -1225,11 +1225,8 @@ impl Gateway {
         let norm_s = normalize_export_path_lossless(sidecar_path)?;
         let norm_j_b = path_to_bytes(&norm_j);
         let norm_s_b = path_to_bytes(&norm_s);
-        if let Err(e) = ensure_distinct_export_files(&norm_j, &norm_s) {
-            self.halt_with_error(Some(&norm_j_b), Some(&norm_s_b))?;
-            return Err(e);
-        }
-        // Check existing pins BEFORE updating any pin or failing on missing dirs!
+        // Check existing pins FIRST before ANY alias check or pin mutation so an unrelated
+        // export_bundle(B, B) cannot populate an empty sidecar slot after a JSONL-only halt!
         if self.export_failed || self.store.is_export_halted()? {
             let (pin_j, pin_s) = self.store.pinned_export_paths()?;
             if let Some(ref pj) = pin_j
@@ -1246,6 +1243,13 @@ impl Gateway {
                     "halted export recovery must reconcile the original pinned sidecar path".into(),
                 ));
             }
+        }
+        // When JSONL and sidecar alias each other (e.g. export_bundle(A, A) or casebundle/CASEBUNDLE),
+        // pin ONLY the JSONL path so admission stays halted while allowing recovery with a valid
+        // distinct sidecar path (A, A.sidecar) without manually editing SQLite!
+        if let Err(e) = ensure_distinct_export_files(&norm_j, &norm_s) {
+            self.halt_with_error(Some(&norm_j_b), None)?;
+            return Err(e);
         }
         let canon_jsonl = match canonical_export_path(jsonl_path) {
             Ok(p) => p,
@@ -1267,9 +1271,20 @@ impl Gateway {
         self.store.ensure_not_store_path(&canon_sidecar)?;
         ensure_outside_workspace_dir(&canon_jsonl, self.executor.root_path())?;
         ensure_outside_workspace_dir(&canon_sidecar, self.executor.root_path())?;
-        ensure_distinct_export_files(&canon_jsonl, &canon_sidecar)?;
         let cj_b = path_to_bytes(&canon_jsonl);
         let cs_b = path_to_bytes(&canon_sidecar);
+        if let Err(e) = probe_distinct_export_files(
+            &canon_jsonl,
+            &canon_sidecar,
+            &self.store.reserved_companion_paths(),
+        ) {
+            self.halt_with_error(Some(&cj_b), None)?;
+            return Err(e);
+        }
+        if let Err(e) = ensure_distinct_export_files(&canon_jsonl, &canon_sidecar) {
+            self.halt_with_error(Some(&cj_b), None)?;
+            return Err(e);
+        }
 
         if self.export_failed || self.store.is_export_halted()? {
             let (pin_j, pin_s) = self.store.pinned_export_paths()?;

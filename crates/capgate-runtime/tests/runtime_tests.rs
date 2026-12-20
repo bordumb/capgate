@@ -1282,4 +1282,91 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         );
         assert!(rel_gw.store().is_export_halted().unwrap());
     }
+
+    // 12. Codex 71f9edf regressions:
+    // 12a. Direct export_bundle(A, A) halts with JSONL pin only (sidecar_pin = None),
+    // rejects unrelated (B, B.sc), and recovers cleanly with (A, A.sc) without editing SQLite!
+    let aa_db = dir.join("aa.db");
+    let aa_store = StateStore::provision_with_root(&aa_db, &epoch1, &ws).unwrap();
+    let aa_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+    let mut aa_gw = Gateway::new(
+        aa_store,
+        EvaluatorBackend::ReferenceRust,
+        KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+        aa_exec,
+        AnchoredClock::from_system_checked(0).unwrap(),
+    )
+    .unwrap();
+    let path_a = dir.join("aa_log.jsonl");
+    let path_a_sc = dir.join("aa_log.sc");
+    assert!(aa_gw.export_bundle(&path_a, &path_a).is_err());
+    assert!(aa_gw.store().is_export_halted().unwrap());
+    let (pj, ps) = aa_gw.store().pinned_export_paths().unwrap();
+    assert!(pj.is_some() && ps.is_none());
+    // Unrelated (B, B) MUST fail without touching sidecar_pin!
+    assert!(
+        aa_gw
+            .export_bundle(&dir.join("bb.jsonl"), &dir.join("bb.jsonl"))
+            .is_err()
+    );
+    let (_, ps2) = aa_gw.store().pinned_export_paths().unwrap();
+    assert!(ps2.is_none());
+    // Corrected (A, A.sc) recovers cleanly and clears the halt!
+    aa_gw.export_bundle(&path_a, &path_a_sc).unwrap();
+    assert!(!aa_gw.store().is_export_halted().unwrap());
+    assert!(path_a.exists() && path_a_sc.exists());
+
+    // 12b. APFS Unicode companion (café0.db + CAFÉ0.DB-journal) rejected in runtime preflight.
+    if is_unicode_ci {
+        let cu_db = dir.join("café0.db");
+        let cu_store = StateStore::provision_with_root(&cu_db, &epoch1, &ws).unwrap();
+        let cu_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let cu_gw = Gateway::new(
+            cu_store,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+            cu_exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            cu_gw
+                .validate_export_targets(&dir.join("CAFÉ0.DB-journal"), &dir.join("cu_sc.bin"))
+                .is_err()
+        );
+        assert!(
+            cu_gw
+                .validate_export_targets(&dir.join("cu_j.jsonl"), &dir.join("CAFÉ0.DB-journal"))
+                .is_err()
+        );
+
+        // 12c. APFS case-spelling consistency: trigger conflict via PREVIOUS.JSONL on existing
+        // previous.jsonl, repair in place, and recover via either spelling.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let prev_db = dir.join("prev.db");
+            let prev_store = StateStore::provision_with_root(&prev_db, &epoch1, &ws).unwrap();
+            let prev_exec =
+                WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+            let mut prev_gw = Gateway::new(
+                prev_store,
+                EvaluatorBackend::ReferenceRust,
+                KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+                prev_exec,
+                AnchoredClock::from_system_checked(0).unwrap(),
+            )
+            .unwrap();
+            let prev_j = dir.join("previous.jsonl");
+            let prev_upper = dir.join("PREVIOUS.JSONL");
+            let prev_sc = dir.join("prev_sc.bin");
+            std::fs::write(&prev_j, "{\"record\":\"bad\"}\n").unwrap();
+            std::fs::set_permissions(&prev_j, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(prev_gw.export_bundle(&prev_upper, &prev_sc).is_err());
+            assert!(prev_gw.store().is_export_halted().unwrap());
+            std::fs::write(&prev_j, "").unwrap();
+            prev_gw.export_bundle(&prev_j, &prev_sc).unwrap();
+            assert!(!prev_gw.store().is_export_halted().unwrap());
+        }
+    }
 }

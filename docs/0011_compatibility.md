@@ -30,3 +30,20 @@ Check old requests against the new handler, new requests against the old
 method set, and compare the same signed write on fresh equivalent stores.
 Exercise preflight failure, committed export failure, reply loss and restart
 with a changed target to detect any second execution.
+
+## Follow-up for the admission scan
+
+The ownership benchmark still showed 6.143 ms median latency at 10,000
+authorizations. Admission also counts unfinished attempts by scanning all
+terminal rows. Add a SQLite partial index on incomplete receipt IDs. This is
+the only durable addition to the original plan. No columns, rows, signed
+bytes or schema version change. Install it during provisioning and on first
+open after successful replay. Compare its contents to a table scan under the
+writer lock before admitting traffic. Fail closed on storage errors or
+disagreement. SQLite maintains the index with each attempt transaction.
+
+Older gateways can read and update indexed databases unchanged. Leave the
+index in place on rollback. For an exact schema rollback, stop the gateway
+and drop only the capgate_incomplete_attempts index. A later upgrade rebuilds
+it from the verified table. Test opening an unindexed store with a pending
+attempt, then recovery, and rerun the process exit matrix.

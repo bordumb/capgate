@@ -30,6 +30,8 @@ fn gateway_history() {
     let mut gw = f.config().open(load_secret_key).unwrap();
     let mut seq = 0;
     for target in [100, 1000, 10000] {
+        gw.trace_scans();
+        let mut scan_steps = 0;
         let mut times = Vec::new();
         let mut allocations = 0;
         let mut decoded = 0;
@@ -41,6 +43,7 @@ fn gateway_history() {
                 .as_secs();
             seq += 1;
             let signed = f.action(seq, "src/data");
+            capgate_runtime::SCAN_STEPS.store(0, Relaxed);
             let before = ALLOCS.load(Relaxed);
             let start = Instant::now();
             let res = gw.submit_action(&signed).unwrap();
@@ -54,6 +57,7 @@ fn gateway_history() {
                 allocations += count;
                 decoded += work;
                 scans += trust;
+                scan_steps += capgate_runtime::SCAN_STEPS.load(Relaxed);
             }
             if seq % 1000 == 0 {
                 eprintln!("seeded {seq}");
@@ -72,7 +76,7 @@ fn gateway_history() {
         let start = Instant::now();
         gw = f.config().open(load_secret_key).unwrap();
         eprintln!(
-            "prior={target} median_us={} p95_us={} allocations={} decoded={} decoded_total={decoded} trust_scans_total={scans} full={full:?} existing={existing:?} reopen={:?}",
+            "prior={target} median_us={} p95_us={} allocations={} decoded={} decoded_total={decoded} trust_scans_total={scans} fullscan_steps={scan_steps} full={full:?} existing={existing:?} reopen={:?}",
             times[9],
             times[18],
             allocations / 20,
@@ -80,7 +84,7 @@ fn gateway_history() {
             start.elapsed()
         );
         if require_bounded {
-            assert_eq!((decoded, scans), (0, 0), "historical work at {target}");
+            assert_eq!((decoded, scans, scan_steps), (0, 0, 0), "historical work at {target}");
         }
     }
     gw.shutdown().unwrap();

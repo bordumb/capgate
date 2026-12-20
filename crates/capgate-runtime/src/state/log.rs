@@ -156,6 +156,8 @@ pub(crate) fn tombstone_db_key(t: &TombstoneKey) -> Vec<u8> {
     w.into_bytes()
 }
 
+const HEAD_POLICY: &str = "SELECT policy_bytes, trust_bytes FROM epochs WHERE policy_digest = ?1";
+
 pub(crate) fn log_head(tx: &rusqlite::Transaction<'_>) -> Result<(u64, [u8; 64]), RuntimeError> {
     let row: Option<(i64, i64, Vec<u8>, Vec<u8>)> = tx
         .query_row(
@@ -179,11 +181,9 @@ pub(crate) fn log_head(tx: &rusqlite::Transaction<'_>) -> Result<(u64, [u8; 64])
             }
             let common = capgate_protocol::ParsedRecord::peek_common(&body)?;
             let (p_bytes, t_bytes): (Vec<u8>, Vec<u8>) = tx
-                .query_row(
-                    "SELECT policy_bytes, trust_bytes FROM epochs WHERE policy_digest = ?1",
-                    params![common.policy_digest.as_slice()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
+                .query_row(HEAD_POLICY, params![common.policy_digest.as_slice()], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
                 .map_err(|e| RuntimeError::State(format!("lookup log head epoch: {e}")))?;
             let ep = ValidatedEpoch::validate(
                 PolicyRecord::decode_exact(&p_bytes)?,
@@ -250,4 +250,32 @@ pub(crate) fn insert_log_row(
     )
     .map_err(|e| RuntimeError::State(e.to_string()))?;
     Ok(())
+}
+
+#[test]
+fn digest_lookup_uses_index_on_upgrade_and_new_epochs() {
+    use rusqlite::StatementStatus;
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(SCHEMA_SQL).unwrap();
+    let insert = |i: i64| {
+        conn.execute(
+            "INSERT INTO epochs VALUES(?1,x'01',x'02',?2)",
+            params![i, i.to_le_bytes()],
+        )
+        .unwrap();
+    };
+    for n in 1..=100 {
+        insert(n);
+    }
+    let steps = |n: i64| {
+        let mut stmt = conn.prepare(HEAD_POLICY).unwrap();
+        let policy: Vec<u8> = stmt.query_row([n.to_le_bytes()], |row| row.get(0)).unwrap();
+        assert_eq!(policy, [1]);
+        stmt.get_status(StatementStatus::FullscanStep)
+    };
+    assert!(steps(100) >= 99);
+    prepare_lookup_indexes(&conn).unwrap();
+    assert_eq!(steps(100), 0);
+    insert(101);
+    assert_eq!(steps(101), 0);
 }

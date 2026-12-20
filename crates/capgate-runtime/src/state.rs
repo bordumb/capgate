@@ -235,7 +235,7 @@ impl StateStore {
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         ownership::rebuild(&conn)?;
-        attempts::prepare_index(&conn)?;
+        prepare_lookup_indexes(&conn)?;
         Ok(Self {
             conn,
             db_path: canon_db,
@@ -324,7 +324,7 @@ impl StateStore {
             configure_and_verify_pragmas(&conn)?;
         }
         ownership::rebuild(&conn)?;
-        attempts::prepare_index(&conn)?;
+        prepare_lookup_indexes(&conn)?;
         Ok(Self {
             conn,
             db_path: canon_db,
@@ -505,6 +505,17 @@ CREATE TABLE IF NOT EXISTS checkpoint_debt (
     required INTEGER NOT NULL DEFAULT 0
 );
 "#;
+
+// Install on upgrade as well as provision. Existing writers maintain these
+// ordinary SQLite indexes, including when rolling back to an older binary.
+fn prepare_lookup_indexes(conn: &Connection) -> Result<(), RuntimeError> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS capgate_policy_digest ON epochs(policy_digest);
+         CREATE INDEX IF NOT EXISTS capgate_checkpoints ON log(log_index) WHERE domain = 8;",
+    )
+    .map_err(|e| RuntimeError::State(e.to_string()))?;
+    attempts::prepare_index(conn)
+}
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE meta (

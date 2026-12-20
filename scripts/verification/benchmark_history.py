@@ -36,6 +36,29 @@ def instrument(tree: Path) -> None:
             lib.write(f"\npub static {name}: std::sync::atomic::AtomicU64 = "
                       "std::sync::atomic::AtomicU64::new(0);\n")
 
+    # Profile all SQL during submissions, including lookups that the explicit
+    # source counters cannot see. The feature is enabled only in this archive.
+    manifest = tree / "crates/capgate-runtime/Cargo.toml"
+    manifest.write_text(manifest.read_text().replace('["bundled"]', '["bundled", "trace"]'))
+    with (tree / "crates/capgate-runtime/src/lib.rs").open("a") as lib:
+        lib.write(r"""
+pub static SCAN_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+impl Gateway {
+    pub fn trace_scans(&mut self) {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        self.store.conn_mut().trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(|event: TraceEvent<'_>| {
+                if let TraceEvent::Profile(stmt, _) = event {
+                    let steps = stmt.get_status(rusqlite::StatementStatus::FullscanStep);
+                    if steps > 0 {
+                        SCAN_STEPS.fetch_add(steps as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            })).unwrap();
+    }
+}
+""")
+
     test = tree / "crates/capgate-cli/tests/library_workflow.rs"
     fixture = test.read_text()
     if fixture.count("exp: now + 600,") != 1:

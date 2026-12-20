@@ -493,5 +493,107 @@ fn full_cli_acceptance_workflow() {
                 .code(),
             Some(2)
         );
+        // Exported files created with owner-only permissions (0600)
+        assert_eq!(
+            std::fs::metadata(&jsonl).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        assert_eq!(
+            std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o077,
+            0
+        );
     }
+    // 6. write_file requires explicit --content; read_file forbids --content
+    assert_eq!(
+        capgate()
+            .args([
+                "sign-action",
+                "--chain",
+                child.to_str().unwrap(),
+                "--leaf-key",
+                dir.join("leaf.key").to_str().unwrap(),
+                "--policy",
+                pol.to_str().unwrap(),
+                "--seq",
+                "1",
+                "--tool",
+                "write_file",
+                "--path",
+                "src/auth/login.rs",
+                "--out",
+                dir.join("bad_w.bin").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        capgate()
+            .args([
+                "sign-action",
+                "--chain",
+                child.to_str().unwrap(),
+                "--leaf-key",
+                dir.join("leaf.key").to_str().unwrap(),
+                "--policy",
+                pol.to_str().unwrap(),
+                "--seq",
+                "1",
+                "--tool",
+                "read_file",
+                "--path",
+                "src/auth/login.rs",
+                "--content",
+                "nope",
+                "--out",
+                dir.join("bad_r.bin").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    // 7. Identical keygen paths rejected before creating files
+    let dup_k = dir.join("dup.key");
+    assert_eq!(
+        capgate()
+            .args([
+                "keygen",
+                "--suite",
+                "hybrid",
+                "--out-key",
+                dup_k.to_str().unwrap(),
+                "--out-pub",
+                dup_k.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    assert!(!dup_k.exists());
+    // 8. Unpaired --export-jsonl rejected
+    assert_eq!(
+        capgate()
+            .args([
+                "checkpoint",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--export-jsonl",
+                jsonl.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
 }

@@ -1013,7 +1013,15 @@ impl Gateway {
         use std::io::Write;
         let count = self.sync_jsonl_export(jsonl_path)?;
         let sidecar = self.store.load_sidecar_bytes()?;
-        let res = std::fs::File::create(sidecar_path)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let res = opts
+            .open(sidecar_path)
             .and_then(|mut f| f.write_all(&sidecar).and_then(|_| f.sync_all()));
         if let Err(e) = res {
             self.export_failed = true;

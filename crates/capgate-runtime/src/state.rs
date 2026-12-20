@@ -764,7 +764,15 @@ fn configure_and_verify_pragmas(conn: &Connection) -> Result<(), RuntimeError> {
 
 fn write_and_fsync(path: &Path, data: &[u8]) -> Result<(), RuntimeError> {
     use std::io::Write;
-    let mut f = std::fs::File::create(path)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(path)
         .map_err(|e| RuntimeError::State(format!("create export: {e}")))?;
     f.write_all(data)
         .and_then(|_| f.sync_all())

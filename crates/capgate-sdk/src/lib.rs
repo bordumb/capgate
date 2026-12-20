@@ -86,17 +86,28 @@ pub fn save_secret_key(path: &Path, kp: &KeyPair) -> Result<(), SdkError> {
 }
 
 pub fn load_secret_key(path: &Path) -> Result<KeyPair, SdkError> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(SdkError::InvalidInput(
+            "secret key path must be a regular file",
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path)?.permissions().mode();
-        if (mode & 0o077) != 0 {
+        if (meta.permissions().mode() & 0o077) != 0 {
             return Err(SdkError::InvalidInput(
                 "secret key file must be owner-only (mode 0600)",
             ));
         }
     }
-    let bytes = std::fs::read(path)?;
+    let mut bytes = Vec::with_capacity(65);
+    file.take(129).read_to_end(&mut bytes)?;
+    if bytes.len() > 128 {
+        return Err(SdkError::InvalidInput("secret key file exceeds size bound"));
+    }
     Ok(KeyPair::from_secret_bytes(&bytes)?)
 }
 
@@ -234,6 +245,19 @@ pub fn sign_action_submission(
         .hops()
         .last()
         .ok_or(SdkError::InvalidInput("empty chain"))?;
+    let last_body = last.body();
+    if last_body.deployment != policy.deployment {
+        return Err(SdkError::InvalidInput(
+            "chain deployment does not match policy",
+        ));
+    }
+    if leaf.suite() != last_body.child.suite
+        || leaf.kid() != capgate_crypto::key_id(&last_body.child)
+    {
+        return Err(SdkError::InvalidInput(
+            "signing key does not match chain leaf",
+        ));
+    }
     let chain_digest = digest_slot(leaf.suite(), DomainId::ChainDigest, chain.raw());
     let pol_digest = capgate_crypto::policy_digest(policy).into_bytes();
     let action_id = random_object_id()?;
@@ -276,6 +300,20 @@ pub fn sign_revoke_submission(
         .collect();
     let target_chain_bytes = DelegationChain::encode_from_signed(&prefix_hops)?;
     let target_hop = full.hops()[idx].body();
+    let root_hop = full.hops()[0].body();
+    if target_hop.deployment != policy.deployment {
+        return Err(SdkError::InvalidInput(
+            "chain deployment does not match policy",
+        ));
+    }
+    let issuer_kid = issuer.kid();
+    let authorized = (issuer_kid == root_hop.parent_kid && issuer.suite() == root_hop.parent_suite)
+        || (issuer_kid == target_hop.parent_kid && issuer.suite() == target_hop.parent_suite);
+    if !authorized {
+        return Err(SdkError::InvalidInput(
+            "revoke signer is neither chain root nor target immediate issuer",
+        ));
+    }
     let tcd = digest_slot(issuer.suite(), DomainId::ChainDigest, &target_chain_bytes).into_bytes();
     let pol_digest = capgate_crypto::policy_digest(policy).into_bytes();
     let order_id = random_object_id()?;

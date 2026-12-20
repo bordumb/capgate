@@ -150,6 +150,20 @@ fn parse_u64(s: &str, label: &str) -> Result<u64, String> {
         .map_err(|_| format!("invalid integer for {label}: {s}"))
 }
 
+fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).map_err(|e| e.to_string())?;
+    f.write_all(data)
+        .and_then(|_| f.sync_all())
+        .map_err(|e| e.to_string())
+}
+
 fn parse_sidecar(path: &Path) -> Result<(BTreeMap<u64, ValidatedEpoch>, Vec<u8>), String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let mut r = Reader::new(&bytes);
@@ -160,7 +174,7 @@ fn parse_sidecar(path: &Path) -> Result<(BTreeMap<u64, ValidatedEpoch>, Vec<u8>)
             .read_blob(4096, "sidecar.policy")
             .map_err(|e| e.to_string())?;
         let t_bytes = r
-            .read_blob(131_072, "sidecar.trust")
+            .read_blob(1_048_576, "sidecar.trust")
             .map_err(|e| e.to_string())?;
         let p = PolicyRecord::decode_exact(p_bytes).map_err(|e| e.to_string())?;
         let t = TrustBundle::decode_exact(t_bytes).map_err(|e| e.to_string())?;
@@ -181,24 +195,27 @@ fn parse_sidecar(path: &Path) -> Result<(BTreeMap<u64, ValidatedEpoch>, Vec<u8>)
 }
 
 fn parse_canonical_jsonl(path: &Path) -> Result<Vec<Vec<u8>>, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    if bytes.is_empty() {
-        return Err("audit JSONL is empty".into());
-    }
-    if bytes.contains(&b'\r') {
-        return Err("CRLF forbidden in canonical JSONL (LF only)".into());
-    }
-    if !bytes.ends_with(b"\n") {
-        return Err("canonical JSONL must end with LF".into());
-    }
-    let text = core::str::from_utf8(&bytes).map_err(|_| "audit JSONL is not valid UTF-8")?;
+    const MAX_JSONL_LINE: usize = capgate_protocol::MAX_RECORD_BYTES * 2 + 32;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut reader = std::io::BufReader::new(file);
     let mut records = Vec::new();
-    for line in text[..text.len() - 1].split('\n') {
-        let hex = line
+    while let Some(raw_line) = read_bounded_line(&mut reader, MAX_JSONL_LINE)? {
+        if raw_line.contains(&b'\r') {
+            return Err("CRLF forbidden in canonical JSONL (LF only)".into());
+        }
+        let text = core::str::from_utf8(&raw_line).map_err(|_| "audit JSONL line not UTF-8")?;
+        let hex = text
             .strip_prefix("{\"record\":\"")
             .and_then(|s| s.strip_suffix("\"}"))
             .ok_or("invalid canonical JSONL line")?;
-        records.push(parse_lower_hex(hex)?);
+        let rec = parse_lower_hex(hex)?;
+        if rec.len() > capgate_protocol::MAX_RECORD_BYTES {
+            return Err("binary record exceeds MAX_RECORD_BYTES".into());
+        }
+        records.push(rec);
+    }
+    if records.is_empty() {
+        return Err("audit JSONL is empty".into());
     }
     Ok(records)
 }
@@ -243,10 +260,17 @@ fn run(args: &[String]) -> Result<(), String> {
         "keygen" => {
             let p = ParsedArgs::parse(rest, &["--suite", "--out-key", "--out-pub"], &[])?;
             let suite = parse_suite(p.req("--suite")?)?;
+            let out_key = Path::new(p.req("--out-key")?);
+            let out_pub = Path::new(p.req("--out-pub")?);
+            if out_key == out_pub {
+                return Err("--out-key and --out-pub must be distinct paths".into());
+            }
+            if out_key.exists() || out_pub.exists() {
+                return Err("key output path already exists; refusing overwrite".into());
+            }
             let kp = KeyPair::generate(suite).map_err(|e| e.to_string())?;
-            save_secret_key(Path::new(p.req("--out-key")?), &kp).map_err(|e| e.to_string())?;
-            save_public_key(Path::new(p.req("--out-pub")?), &kp.public_key())
-                .map_err(|e| e.to_string())?;
+            save_secret_key(out_key, &kp).map_err(|e| e.to_string())?;
+            save_public_key(out_pub, &kp.public_key()).map_err(|e| e.to_string())?;
             println!("generated {:?} keypair kid={}", suite, to_hex(&kp.kid()));
             Ok(())
         }
@@ -505,10 +529,23 @@ fn run(args: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("unknown tool: {tool}"))?;
             let resource = ResourceScope::parse_fs_cli(MatchMode::Exact, p.req("--path")?)
                 .map_err(|e| e.to_string())?;
-            let content = p
-                .opt("--content")
-                .map(|s| s.as_bytes().to_vec())
-                .unwrap_or_default();
+            let content = match op {
+                CallOperation::WriteFile => p
+                    .opt("--content")
+                    .ok_or(
+                        "write_file requires explicit --content (pass --content \"\" for empty)",
+                    )?
+                    .as_bytes()
+                    .to_vec(),
+                CallOperation::ReadFile | CallOperation::ListDirectory => {
+                    if p.opt("--content").is_some() {
+                        return Err(
+                            "--content is forbidden for read_file and list_directory".into()
+                        );
+                    }
+                    Vec::new()
+                }
+            };
             let call = capgate_protocol::ToolCallRecord {
                 schema: SCHEMA_VERSION,
                 operation: op,
@@ -517,7 +554,7 @@ fn run(args: &[String]) -> Result<(), String> {
             };
             let bytes = sign_action_submission(&chain_bytes, &leaf, &policy, seq, issued_at, call)
                 .map_err(|e| e.to_string())?;
-            std::fs::write(p.req("--out")?, bytes).map_err(|e| e.to_string())?;
+            write_private_file(Path::new(p.req("--out")?), &bytes)?;
             Ok(())
         }
         "submit" => {
@@ -535,6 +572,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 ],
                 &[],
             )?;
+            validate_export_pair(&p)?;
             let mut gw = open_gateway(&p)?;
             let sub_bytes = std::fs::read(p.req("--submission")?).map_err(|e| e.to_string())?;
             let res = gw.submit_action(&sub_bytes).map_err(|e| e.to_string())?;
@@ -550,7 +588,13 @@ fn run(args: &[String]) -> Result<(), String> {
             if res.decision.decision != DecisionKind::Allow {
                 return Err(format!("denied: {:?}", res.decision.reason));
             }
-            if !res.replayed && res.outcome != Some(ExecOutcome::Succeeded) {
+            if res.replayed {
+                return Err(
+                    "replayed exact ALLOW receipt without re-executing (check audit log for original outcome)"
+                        .into(),
+                );
+            }
+            if res.outcome != Some(ExecOutcome::Succeeded) {
                 return Err(format!("execution failed: {:?}", res.outcome));
             }
             Ok(())
@@ -570,6 +614,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 ],
                 &[],
             )?;
+            validate_export_pair(&p)?;
             let mut gw = open_gateway(&p)?;
             let rev_bytes = std::fs::read(p.req("--revocation")?).map_err(|e| e.to_string())?;
             let res = gw.submit_revoke(&rev_bytes).map_err(|e| e.to_string())?;
@@ -598,12 +643,13 @@ fn run(args: &[String]) -> Result<(), String> {
                 ],
                 &[],
             )?;
+            validate_export_pair(&p)?;
             let mut gw = open_gateway(&p)?;
             let (idx, hash) = gw.append_checkpoint().map_err(|e| e.to_string())?;
             maybe_export(&mut gw, &p)?;
             let anchor_str = format!("{idx} {}\n", to_hex(&hash));
             if let Some(out) = p.opt("--out-anchor") {
-                std::fs::write(out, &anchor_str).map_err(|e| e.to_string())?;
+                write_private_file(Path::new(out), anchor_str.as_bytes())?;
             }
             print!("{anchor_str}");
             Ok(())
@@ -626,6 +672,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 ],
                 &[],
             )?;
+            validate_export_pair(&p)?;
             let mut gw = open_gateway(&p)?;
             if gw
                 .store()
@@ -648,7 +695,13 @@ fn run(args: &[String]) -> Result<(), String> {
                 .map(|v| parse_u64(v, "--start-seq"))
                 .transpose()?
                 .unwrap_or(1);
-            let mut initialized = false;
+            #[derive(PartialEq, Eq)]
+            enum ProxyState {
+                Uninitialized,
+                Initializing,
+                Ready,
+            }
+            let mut state = ProxyState::Uninitialized;
 
             let stdin = std::io::stdin();
             let mut reader = stdin.lock();
@@ -672,9 +725,14 @@ fn run(args: &[String]) -> Result<(), String> {
                     }
                 };
                 match msg {
-                    McpMessage::InitializedNotification | McpMessage::IgnoredNotification => {}
+                    McpMessage::InitializedNotification => {
+                        if state == ProxyState::Initializing {
+                            state = ProxyState::Ready;
+                        }
+                    }
+                    McpMessage::IgnoredNotification => {}
                     McpMessage::Initialize { id } => {
-                        initialized = true;
+                        state = ProxyState::Initializing;
                         write_rpc_result(
                             &mut out,
                             &id,
@@ -685,7 +743,7 @@ fn run(args: &[String]) -> Result<(), String> {
                         write_rpc_result(&mut out, &id, "{}")?;
                     }
                     McpMessage::ToolsList { id } => {
-                        if !initialized {
+                        if state != ProxyState::Ready {
                             write_rpc_error(&mut out, &id, -32002, "server not initialized")?;
                             continue;
                         }
@@ -700,7 +758,7 @@ fn run(args: &[String]) -> Result<(), String> {
                         )?;
                     }
                     McpMessage::ToolsCall { id, call } => {
-                        if !initialized {
+                        if state != ProxyState::Ready {
                             write_rpc_error(&mut out, &id, -32002, "server not initialized")?;
                             continue;
                         }
@@ -730,15 +788,21 @@ fn run(args: &[String]) -> Result<(), String> {
                                     continue;
                                 }
                                 let out_bytes = res.output.as_deref().unwrap_or(&[]);
-                                let text = format_tool_output(op, out_bytes)?;
-                                write_rpc_result(
-                                    &mut out,
-                                    &id,
-                                    &format!(
-                                        "{{\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}",
-                                        json_str(&text)
-                                    ),
-                                )?;
+                                match format_tool_output(op, out_bytes) {
+                                    Ok(text) => {
+                                        write_rpc_result(
+                                            &mut out,
+                                            &id,
+                                            &format!(
+                                                "{{\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}",
+                                                json_str(&text)
+                                            ),
+                                        )?;
+                                    }
+                                    Err(err_msg) => {
+                                        write_rpc_error(&mut out, &id, -32004, &err_msg)?;
+                                    }
+                                }
                             }
                             Ok(res) => {
                                 maybe_export(&mut gw, &p)?;
@@ -793,6 +857,22 @@ fn run(args: &[String]) -> Result<(), String> {
             let (trusted_hist, _) = parse_sidecar(Path::new(p.req("--trusted-history")?))?;
 
             // Ensure every sidecar epoch matches the independently pinned trusted history byte-for-byte.
+            let sidecar_digests: BTreeSet<[u8; 64]> = sidecar_hist
+                .values()
+                .map(|ep| *ep.policy_digest().as_bytes())
+                .collect();
+            for (i, raw) in records.iter().enumerate() {
+                let (_, body, _) =
+                    capgate_protocol::ParsedRecord::peek_header(raw).map_err(|e| e.to_string())?;
+                let common = capgate_protocol::ParsedRecord::peek_common(&body)
+                    .map_err(|e| e.to_string())?;
+                if !sidecar_digests.contains(&common.policy_digest) {
+                    return Err(format!(
+                        "record {}: referenced policy digest missing from sidecar",
+                        i + 1
+                    ));
+                }
+            }
             for (ep_num, sc_ep) in &sidecar_hist {
                 let tr_ep = trusted_hist.get(ep_num).ok_or_else(|| {
                     format!("sidecar epoch {ep_num} missing from trusted history")
@@ -905,6 +985,13 @@ fn open_gateway(p: &ParsedArgs) -> Result<Gateway, String> {
     .map_err(|e| e.to_string())?;
     let _ = gw.recover_incomplete().map_err(|e| e.to_string())?;
     Ok(gw)
+}
+
+fn validate_export_pair(p: &ParsedArgs) -> Result<(), String> {
+    match (p.opt("--export-jsonl"), p.opt("--export-sidecar")) {
+        (Some(_), Some(_)) | (None, None) => Ok(()),
+        _ => Err("--export-jsonl and --export-sidecar must be supplied together".into()),
+    }
 }
 
 fn maybe_export(gw: &mut Gateway, p: &ParsedArgs) -> Result<(), String> {

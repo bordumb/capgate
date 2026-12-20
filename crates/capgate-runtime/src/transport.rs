@@ -424,7 +424,7 @@ impl<'a> GatewayClient<'a> {
     ) -> Result<Self, RuntimeError> {
         let socket = std::path::absolute(socket_path)
             .map_err(|e| RuntimeError::State(format!("resolve socket path: {e}")))?;
-        let (policy, _) = exchange(&socket, expected_gateway_pub, principal_key, None, &[])?;
+        let (policy, _) = exchange(&socket, expected_gateway_pub, principal_key, None, None)?;
         Ok(Self {
             socket,
             gateway: expected_gateway_pub.clone(),
@@ -477,15 +477,12 @@ impl<'a> GatewayClient<'a> {
         if payload.len() > capgate_protocol::MAX_RECORD_BYTES {
             return Err(RuntimeError::State("IPC request payload too large".into()));
         }
-        let mut w = header(KIND_REQUEST);
-        w.write_u8(method);
-        w.write_blob(payload);
         let (policy, body) = exchange(
             &self.socket,
             &self.gateway,
             self.principal,
             Some(&self.policy),
-            &w.into_bytes(),
+            Some((method, payload)),
         )?;
         let mut r = Reader::new(&body);
         if body.get(6) == Some(&KIND_ERROR) {
@@ -494,12 +491,23 @@ impl<'a> GatewayClient<'a> {
             r.finish()?;
             return Err(error);
         }
-        expect_header(&mut r, KIND_RESPONSE)?;
-        if r.read_u8()? != method {
-            return Err(RuntimeError::State("IPC response method mismatch".into()));
+        expect_header(&mut r, KIND_RESPONSE).map_err(|e| unconfirmed(method, e))?;
+        if r.read_u8().map_err(|e| unconfirmed(method, e.into()))? != method {
+            return Err(unconfirmed(
+                method,
+                RuntimeError::State("IPC response method mismatch".into()),
+            ));
         }
         self.policy = policy;
-        Ok(body[8..].to_vec())
+        Ok(body[r.position()..].to_vec())
+    }
+}
+
+fn unconfirmed(method: u8, source: RuntimeError) -> RuntimeError {
+    if matches!(method, METHOD_ACTION_REPORT | METHOD_REVOKE_REPORT) {
+        RuntimeError::SubmissionUncertain(Box::new(source))
+    } else {
+        source
     }
 }
 
@@ -508,8 +516,16 @@ fn exchange(
     gateway: &EncodedKey,
     principal: &KeyPair,
     previous: Option<&PolicyRecord>,
-    request: &[u8],
+    call: Option<(u8, &[u8])>,
 ) -> Result<(PolicyRecord, Vec<u8>), RuntimeError> {
+    let request = if let Some((method, payload)) = call {
+        let mut w = header(KIND_REQUEST);
+        w.write_u8(method);
+        w.write_blob(payload);
+        w.into_bytes()
+    } else {
+        Vec::new()
+    };
     let meta = std::fs::symlink_metadata(socket)
         .map_err(|e| RuntimeError::State(format!("stat gateway socket: {e}")))?;
     if !meta.file_type().is_socket() || !matches!(meta.mode() & 0o7777, 0o600 | 0o660) {
@@ -545,22 +561,16 @@ fn exchange(
             "gateway deployment or policy history changed",
         ));
     }
-    bind_request(&mut transcript, &principal.kid(), request);
+    bind_request(&mut transcript, &principal.kid(), &request);
     let signature = principal.sign_channel_auth(b"client-auth", &transcript)?;
     let mut auth = header(KIND_CLIENT_AUTH);
     auth.write_blob(&principal.public_key().to_bytes());
-    auth.write_blob(request);
+    auth.write_blob(&request);
     auth.write_blob(&signature);
     // Once transmission begins, a failed exchange cannot establish non-execution.
-    let uncertain = |e| {
-        if matches!(
-            request.get(7),
-            Some(&METHOD_ACTION_REPORT | &METHOD_REVOKE_REPORT)
-        ) {
-            RuntimeError::SubmissionUncertain(Box::new(e))
-        } else {
-            e
-        }
+    let uncertain = |e| match call {
+        Some((method, _)) => unconfirmed(method, e),
+        None => e,
     };
     write_frame(&mut stream, &auth.into_bytes(), MAX_REQUEST, deadline).map_err(uncertain)?;
     let raw = read_frame(&mut stream, MAX_RESPONSE, Instant::now() + RESPONSE_TIMEOUT)
@@ -654,6 +664,13 @@ fn encode_report(
 }
 
 fn decode_report(body: &[u8]) -> Result<PublishedSubmission, RuntimeError> {
+    parse_report(body).map_err(|e| match e {
+        RuntimeError::ExportPreflight(_) => e,
+        other => RuntimeError::SubmissionUncertain(Box::new(other)),
+    })
+}
+
+fn parse_report(body: &[u8]) -> Result<PublishedSubmission, RuntimeError> {
     let mut r = Reader::new(body);
     if r.read_u8()? != REPORT_VERSION {
         return Err(RuntimeError::State(
@@ -892,9 +909,9 @@ mod tests {
             &[1, 2, 0, 0, 0, 0],
             &[1, 1],
         ] {
-            assert!(!matches!(
+            assert!(matches!(
                 decode_report(bytes),
-                Ok(_) | Err(RuntimeError::ExportPreflight(_))
+                Err(RuntimeError::SubmissionUncertain(_))
             ));
         }
     }

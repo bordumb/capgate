@@ -8,9 +8,9 @@ For a release, use fresh isolated siblings at the locked commits, no inherited b
 
 ```sh
 set -eu
-python3 scripts/check-toolchain.py
+python3 scripts/verification/check_toolchain.py
 bazel build --define checked=off //core/evaluator:capgate_core //core/evaluator:capgate_core.unopt
-python3 scripts/check-toolchain.py
+python3 scripts/verification/check_toolchain.py
 ```
 
 The check covers Git revisions, tracked trees, visible uncommitted changes and declared Bazel versions. It cannot authenticate ignored bootstrap binaries, Bazel configuration or caches. Require the independent proof, artifact and provenance checks in 0002 before release. A stale executable or `.verdict` after a failed build is never evidence. The comparison target selects the baseline generator. The O3 target forbids optimization fallback. Both target names share the namespace before the first dot. The generated `.dev` target only rechecks edits.

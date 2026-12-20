@@ -14,7 +14,7 @@ import tomllib
 from urllib.request import urlopen
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 REPORT = ROOT / "compliance/cargo-licenses.csv"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 CACHE = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry/cache"
@@ -117,7 +117,7 @@ if __name__ == "__main__":
             REPORT.write_text(report)
         elif REPORT.read_text() != report:
             sys.exit(
-                "Stale license inventory. Review the change and run check-licenses.py --write."
+                "Stale license inventory. Review the change and run python3 scripts/compliance/check_licenses.py --write."
             )
         print(
             f"Checked Apache-2.0 and {len(report.splitlines()) - 1} locked dependencies."

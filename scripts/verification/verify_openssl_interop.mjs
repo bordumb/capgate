@@ -6,8 +6,8 @@
 //   - Suite 3: Strict RFC 8032 Ed25519 over SHA-512(T)
 //
 // Usage:
-//   node scripts/verify-openssl-interop.mjs [--openssl /path/to/openssl] [--require-openssl35]
-//   node scripts/verify-openssl-interop.mjs --generate-openssl-side [--openssl /path/to/openssl]
+//   node scripts/verification/verify_openssl_interop.mjs [--openssl /path/to/openssl] [--require-openssl35]
+//   node scripts/verification/verify_openssl_interop.mjs --generate-openssl-side [--openssl /path/to/openssl]
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -17,7 +17,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const VECTOR_PATH = resolve(__dirname, '../docs/vectors/crypto-interop-v1.json');
+const VECTOR_PATH = resolve(__dirname, '../../docs/vectors/crypto-interop-v1.json');
 
 const CONTEXT_PREFIX = Buffer.from('capgate/v1', 'ascii');
 const RFC10073_PREFIX = Buffer.from('CompositeAlgorithmSignatures2025', 'ascii');

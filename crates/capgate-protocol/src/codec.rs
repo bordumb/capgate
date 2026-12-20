@@ -1679,3 +1679,32 @@ pub fn parse_digest_slot(
 ) -> Result<CanonicalDigest64, ProtocolError> {
     CanonicalDigest64::from_slot(alg, raw).ok_or(ProtocolError::InvalidPadding)
 }
+
+/// Strict lowercase ASCII hex decoder (rejects uppercase, non-ASCII, odd lengths without panicking).
+pub fn parse_lower_hex(s: &str) -> Result<Vec<u8>, ProtocolError> {
+    if !s.is_ascii() {
+        return Err(ProtocolError::InvalidEnvelope("hex string must be ASCII"));
+    }
+    let (pairs, remainder) = s.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(ProtocolError::InvalidEnvelope(
+            "hex string must have even length",
+        ));
+    }
+    let hex_val = |b: u8| -> Result<u8, ProtocolError> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            _ => Err(ProtocolError::InvalidEnvelope("invalid lowercase hex byte")),
+        }
+    };
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[high, low] in pairs {
+        out.push((hex_val(high)? << 4) | hex_val(low)?);
+    }
+    Ok(out)
+}
+
+pub fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}

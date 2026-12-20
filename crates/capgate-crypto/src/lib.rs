@@ -80,3 +80,14 @@ impl core::fmt::Display for CryptoError {
 }
 
 impl std::error::Error for CryptoError {}
+
+/// Generate a nonzero v1 identifier from the operating system CSPRNG.
+pub fn random_object_id() -> Result<capgate_protocol::ObjectId, CryptoError> {
+    loop {
+        let mut buf = [0u8; 16];
+        getrandom::fill(&mut buf).map_err(|_| CryptoError::RandomFailure)?;
+        if buf != [0u8; 16] {
+            return Ok(capgate_protocol::ObjectId::from_bytes(buf).expect("non-zero checked"));
+        }
+    }
+}

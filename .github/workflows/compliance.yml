@@ -21,12 +21,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           sparse-checkout-cone-mode: false
-          sparse-checkout: /scripts/check-dco.py
+          sparse-checkout: /scripts/compliance/check_dco.py
       - name: Check author trailers on incoming commits
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: python3 scripts/check-dco.py --base "$BASE" --head "$HEAD_SHA"
+        run: python3 scripts/compliance/check_dco.py --base "$BASE" --head "$HEAD_SHA"
 
   licenses:
     name: Dependency licenses
@@ -43,8 +43,8 @@ jobs:
             /Cargo.lock
             /LICENSE
             /compliance/cargo-licenses.csv
-            /scripts/check-dco.py
-            /scripts/check-licenses.py
-            /scripts/test-compliance.py
-      - run: python3 scripts/test-compliance.py
-      - run: python3 scripts/check-licenses.py
+            /scripts/compliance/check_dco.py
+            /scripts/compliance/check_licenses.py
+            /scripts/compliance/test_compliance.py
+      - run: python3 scripts/compliance/test_compliance.py
+      - run: python3 scripts/compliance/check_licenses.py

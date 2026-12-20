@@ -10,4 +10,4 @@ Include the commit, operating system, enforcement mode, expected behavior and ob
 
 ## Running a demo
 
-Run the [local demo](scripts/demo.py) with disposable data. A cooperative demonstration gives callers no isolation from other programs running under the same account. Treat the example seeds in the public fixtures as known to everyone.
+Run the [local demo](scripts/cli/demo.py) with disposable data. A cooperative demonstration gives callers no isolation from other programs running under the same account. Treat the example seeds in the public fixtures as known to everyone.

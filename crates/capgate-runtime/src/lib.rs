@@ -3,7 +3,10 @@
 
 pub mod classifier;
 pub mod executor;
+mod files;
 pub mod ipc;
+pub mod mcp;
+pub mod operations;
 pub mod state;
 #[cfg(unix)]
 pub mod transport;
@@ -11,6 +14,8 @@ pub mod transport;
 pub use classifier::*;
 pub use executor::*;
 pub use ipc::*;
+pub use mcp::McpSession;
+pub use operations::*;
 pub use state::*;
 #[cfg(unix)]
 pub use transport::*;
@@ -40,6 +45,19 @@ pub enum RuntimeError {
     Crypto(CryptoError),
     Json(JsonError),
     State(String),
+    Filesystem(String),
+    Mcp(String),
+    CommittedExport {
+        receipt: Box<ActionResult>,
+        source: Box<RuntimeError>,
+    },
+    /// The checkpoint is durable. Its publication failed after the log commit.
+    Publication {
+        index: u64,
+        hash: Box<[u8; 64]>,
+        exports_published: bool,
+        detail: String,
+    },
     Clock(&'static str),
     Backend(String),
     Executor(String),
@@ -70,6 +88,22 @@ impl core::fmt::Display for RuntimeError {
             Self::Protocol(e) => write!(f, "protocol error: {e}"),
             Self::Crypto(e) => write!(f, "crypto error: {e}"),
             Self::Json(e) => write!(f, "json error: {e}"),
+            Self::Mcp(m) => f.write_str(m),
+            Self::CommittedExport { receipt, source } => write!(
+                f,
+                "committed receipt_id={} but export failed: {source}",
+                capgate_protocol::to_hex(receipt.auth_receipt_id.as_bytes())
+            ),
+            Self::Filesystem(m) => f.write_str(m),
+            Self::Publication {
+                index,
+                exports_published,
+                detail,
+                ..
+            } => write!(
+                f,
+                "checkpoint {index} committed (exports published={exports_published}): {detail}"
+            ),
             Self::State(m) => write!(f, "state error: {m}"),
             Self::Clock(m) => write!(f, "clock error: {m}"),
             Self::Backend(m) => write!(f, "backend error: {m}"),
@@ -86,14 +120,9 @@ impl core::fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
+/// Compatibility entry point for existing gateway consumers.
 pub fn random_object_id() -> Result<ObjectId, RuntimeError> {
-    loop {
-        let mut buf = [0u8; 16];
-        getrandom::fill(&mut buf).map_err(|_| RuntimeError::RandomFailure)?;
-        if buf != [0u8; 16] {
-            return Ok(ObjectId::from_bytes(buf).expect("non-zero checked"));
-        }
-    }
+    capgate_crypto::random_object_id().map_err(|_| RuntimeError::RandomFailure)
 }
 
 /// Result of submitting an action or revocation through the gateway.

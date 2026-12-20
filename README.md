@@ -10,10 +10,10 @@ From a checkout, use stable Rust, a C compiler for bundled SQLite, Node.js 22 or
 
 ```sh
 cargo build --locked -p capgate-cli
-python3 scripts/demo.py
+python3 scripts/cli/demo.py
 ```
 
-The [demo](scripts/demo.py) creates temporary keys, delegates read access from `src` to `src/auth`, starts a separate gateway, and sends reads through the Node MCP adapter. It revokes the child grant and repeats the first read.
+The [demo](scripts/cli/demo.py) creates temporary keys, delegates read access from `src` to `src/auth`, starts a separate gateway, and sends reads through the Node MCP adapter. It revokes the child grant and repeats the first read.
 
 ```text
 ALLOW  src/auth/login.rs  pub fn login() {}
@@ -36,9 +36,12 @@ The last line starts with `VERIFIED` and includes `pending=0`, `anchored=true` a
 | --- | --- |
 | [Protocol](crates/capgate-protocol) | Canonical codecs, resource scopes and the pure Rust evaluator |
 | [Crypto](crates/capgate-crypto) | Hybrid ML-DSA-65 + Ed25519 by default, ML-DSA-87 and Ed25519 compatibility profiles, signed log replay and [interop fixtures](docs/vectors/README.md) |
-| [Runtime](crates/capgate-runtime) | Typed MCP calls, SQLite WAL state, revocation, dispatch and checkpoints |
-| [CLI](crates/capgate-cli) and [SDK](crates/capgate-sdk) | Provisioning, delegation, signed submissions, daemon and offline verification |
+| [SDK](crates/capgate-sdk) | Caller keys, provisioning inputs, delegation, signed submissions and offline verification |
+| [Runtime](crates/capgate-runtime) | Gateway startup and recovery, MCP sessions, SQLite WAL state, dispatch, revocation, checkpoints and exports |
+| [CLI](crates/capgate-cli) | Command arguments, standard streams, result formatting and exit status |
 | [Node adapter](packages/mcp-proxy) | Launches `capgate mcp-proxy` over standard input and output |
+
+Rust callers can use `capgate-sdk` without the gateway or SQLite. The [Rust workflow test](crates/capgate-cli/tests/library_workflow.rs) shows how to provision a gateway, submit signed requests and verify an anchored export with independently pinned trust inputs. Check the receipt, checkpoint and export results separately. A failed export can follow a committed action.
 
 `capgate serve` holds the receipt key, state and workspace. Give the caller-side `mcp-proxy` only `--socket`, `--gateway-pub`, `--chain` and `--leaf-key`. For direct submissions use `submit --socket` with the leaf key or `submit-revoke --socket` with the issuer key. Keep all keys, state and audit files outside the workspace.
 
@@ -62,10 +65,17 @@ Legacy stores halted with `export_halted = 1` and no pins require `capgate check
 - [Spec 0001 — Protocol, authorization semantics, evidence and acceptance tests](docs/specs/0001_initial_spec.md)
 - [Spec 0002 — Rattle migration, proof obligations and release gates](docs/specs/0002_rattle_migration.md)
 - [Spec 0003 — Proposed CLI and SDK boundaries](docs/specs/0003_cli_sdk_boundaries.md)
+- [Spec 0006 — Dynamic access requests (draft)](docs/specs/0006_dynamic_access_requests.md)
+- [Spec 0007 — Reviewable workspace changes (draft)](docs/specs/0007_reviewable_workspace_changes.md)
+- [Spec 0008 — Policy discovery and simulation (draft)](docs/specs/0008_policy_discovery_and_simulation.md)
+- [Spec 0009 — Credential and network mediation (draft)](docs/specs/0009_credential_and_network_mediation.md)
+- [Spec 0010 — Independent audit and incident reconstruction (draft)](docs/specs/0010_incident_reconstruction.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)
 
 ## Verify
+
+See the [script guide](scripts/README.md) for commands grouped by purpose.
 
 The interoperability check requires OpenSSL 3.5 or newer with ML-DSA support. Set `OPENSSL_BIN` to select a particular installation.
 
@@ -74,14 +84,14 @@ cargo fmt --all -- --check
 cargo clippy --workspace --locked --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo test --release -p capgate-protocol --locked
-node scripts/check-vectors.mjs
-node scripts/verify-openssl-interop.mjs --require-openssl35
+node scripts/verification/check_vectors.mjs
+node scripts/verification/verify_openssl_interop.mjs --require-openssl35
 node --check packages/mcp-proxy/src/cli.mjs
-python3 scripts/test-compliance.py
-python3 scripts/check-licenses.py
+python3 scripts/compliance/test_compliance.py
+python3 scripts/compliance/check_licenses.py
 ```
 
-For Rattle development only, `python3 scripts/check-toolchain.py` checks the sibling repositories against [the pinned revisions](toolchain.lock.json). The demo and Rust tests run without those repositories.
+For Rattle development only, `python3 scripts/verification/check_toolchain.py` checks the sibling repositories against [the pinned revisions](toolchain.lock.json). The demo and Rust tests run without those repositories.
 
 ## Contributing
 

@@ -1,0 +1,514 @@
+//! File-backed gateway lifecycle. All paths are checked before opening state for recovery.
+pub use crate::files::{Artifact, write_artifact};
+use crate::files::{
+    MAX_INPUT_BYTES, ReservedOutputs, check_state_paths, ensure_outside_workspace,
+    parse_existing_anchor_pair, read_bounded_regular_file,
+};
+use crate::{
+    ActionResult, AnchoredClock, EvaluatorBackend, Gateway, RuntimeError, StateStore,
+    WorkspaceExecutor,
+};
+use RuntimeError::Filesystem;
+use capgate_crypto::{EpochInterval, KeyPair, ValidatedEpoch};
+use capgate_protocol::{Deployment, RequestKind, to_hex};
+use std::{fmt::Display, io::Write, path::Path};
+
+/// Optional input paths protect the source public keys against output aliasing.
+/// Omit them when the keys were supplied in memory.
+#[derive(Default)]
+pub struct ProvisionFiles<'a> {
+    pub root_public: Option<&'a Path>,
+    pub gateway_public: Option<&'a Path>,
+    pub policy: Option<&'a Path>,
+    pub trust: Option<&'a Path>,
+}
+
+impl ProvisionFiles<'_> {
+    pub fn provision(
+        &self,
+        state: &Path,
+        workspace: &Path,
+        epoch: &ValidatedEpoch,
+        valid_from: u64,
+        valid_until: u64,
+    ) -> Result<(), RuntimeError> {
+        let mut paths = Vec::new();
+        if let Some(p) = self.root_public {
+            paths.push(("root public key", p));
+        }
+        if let Some(p) = self.gateway_public {
+            paths.push(("gateway public key", p));
+        }
+        let mut inputs = paths.clone();
+        inputs.push(("workspace", workspace));
+        let outputs = [
+            ("policy", self.policy, epoch.policy_bytes()),
+            ("trust", self.trust, epoch.trust_bytes()),
+        ];
+        ensure_outside_workspace("state", state, workspace).map_err(Filesystem)?;
+        for (name, path, _) in outputs {
+            if let Some(path) = path {
+                paths.push((name, path));
+                ensure_outside_workspace(name, path, workspace).map_err(Filesystem)?;
+            }
+        }
+        check_state_paths(state, &paths).map_err(Filesystem)?;
+        let mut reserved = ReservedOutputs::new(&inputs).map_err(Filesystem)?;
+        for (name, path, _) in outputs {
+            if let Some(path) = path {
+                reserved
+                    .reserve(name, path, false, false)
+                    .map_err(Filesystem)?;
+            }
+        }
+        reserved
+            .verify_not_db_companion(state)
+            .map_err(Filesystem)?;
+        let _store =
+            StateStore::provision_with_window(state, epoch, workspace, valid_from, valid_until)?;
+        for (name, path, data) in outputs {
+            if path.is_some() {
+                reserved.write_to(name, data).map_err(Filesystem)?;
+                reserved.verify_still_linked(name).map_err(Filesystem)?;
+            }
+        }
+        reserved.commit();
+        Ok(())
+    }
+}
+
+pub fn migrate_epoch_windows<E: Display>(
+    state: &Path,
+    deployment: &Deployment,
+    pins: &Path,
+    load: impl FnOnce(&Path) -> Result<Vec<EpochInterval>, E>,
+) -> Result<usize, RuntimeError> {
+    check_state_paths(state, &[("effective intervals", pins)]).map_err(Filesystem)?;
+    let intervals = load(pins).map_err(|e| Filesystem(e.to_string()))?;
+    StateStore::migrate_epoch_windows(state, deployment, &intervals)?;
+    Ok(intervals.len())
+}
+
+#[derive(Clone, Copy)]
+pub struct ExportPaths<'a> {
+    pub jsonl: &'a Path,
+    pub sidecar: &'a Path,
+}
+
+/// Never retry an effect based on a post-commit publication error.
+#[derive(Debug)]
+#[must_use]
+pub struct SubmissionReport {
+    pub receipt: ActionResult,
+    pub checkpoint: Result<(), RuntimeError>,
+    /// None means no export was requested.
+    pub export: Result<Option<u64>, RuntimeError>,
+}
+
+#[derive(Debug)]
+pub struct Checkpoint {
+    pub index: u64,
+    pub hash: [u8; 64],
+}
+
+pub struct GatewayConfig<'a> {
+    pub state: &'a Path,
+    pub workspace: &'a Path,
+    pub deployment: Deployment,
+    pub gateway_key: &'a Path,
+    pub exports: Option<ExportPaths<'a>>,
+}
+
+impl GatewayConfig<'_> {
+    pub(crate) fn check_paths(&self, extra: &[(&str, &Path)]) -> Result<(), RuntimeError> {
+        let mut paths = vec![("gateway key", self.gateway_key)];
+        ensure_outside_workspace("state", self.state, self.workspace).map_err(Filesystem)?;
+        ensure_outside_workspace("gateway key", self.gateway_key, self.workspace)
+            .map_err(Filesystem)?;
+        if let Some(exports) = self.exports {
+            for (name, path) in [
+                ("export jsonl", exports.jsonl),
+                ("export sidecar", exports.sidecar),
+            ] {
+                ensure_outside_workspace(name, path, self.workspace).map_err(Filesystem)?;
+                paths.push((name, path));
+            }
+        }
+        paths.extend_from_slice(extra);
+        check_state_paths(self.state, &paths).map_err(Filesystem)
+    }
+
+    /// Supply the SDK key loader so secrets are read only after path checks.
+    pub fn open<E: Display>(
+        &self,
+        load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
+    ) -> Result<Gateway, RuntimeError> {
+        self.check_paths(&[])?;
+        let key = load_key(self.gateway_key).map_err(|e| Filesystem(e.to_string()))?;
+        let store = StateStore::open_existing(self.state, &self.deployment)?;
+        let epoch = store.current_epoch()?;
+        let executor = WorkspaceExecutor::open(self.workspace, epoch.policy().mode, "local")?;
+        let clock = AnchoredClock::from_system_checked(store.clock_high_water()?)?;
+        let mut gateway =
+            Gateway::new(store, EvaluatorBackend::ReferenceRust, key, executor, clock)?;
+        // A bad destination must never trigger recovery that mutates the log.
+        preflight(&mut gateway, self.exports)?;
+        gateway.recover_incomplete()?;
+        Ok(gateway)
+    }
+
+    /// Read before acquiring the gateway lock. Notify the caller after commit, before
+    /// export. The observer should retain any presentation error and return normally.
+    pub fn submit_file<E: Display>(
+        &self,
+        kind: RequestKind,
+        input: &Path,
+        load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
+        committed: impl FnOnce(&ActionResult),
+    ) -> Result<SubmissionReport, RuntimeError> {
+        self.check_paths(&[("submission", input)])?;
+        let bytes =
+            read_bounded_regular_file(input, MAX_INPUT_BYTES, "submission").map_err(Filesystem)?;
+        let mut gw = self.open(load_key)?;
+        preflight(&mut gw, self.exports)?;
+        let receipt = match kind {
+            RequestKind::Action => gw.submit_action(&bytes)?,
+            RequestKind::Revoke => gw.submit_revoke(&bytes)?,
+        };
+        let checkpoint = gw.finalize_checkpoint_or_halt();
+        committed(&receipt);
+        let export = export(&mut gw, self.exports);
+        Ok(SubmissionReport {
+            receipt,
+            checkpoint,
+            export,
+        })
+    }
+
+    #[cfg(unix)]
+    pub fn serve<E: Display>(
+        &self,
+        socket: &Path,
+        mode: u32,
+        max_requests: Option<u64>,
+        load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
+    ) -> Result<u64, RuntimeError> {
+        self.check_paths(&[("socket", socket)])?;
+        ensure_outside_workspace("socket", socket, self.workspace).map_err(Filesystem)?;
+        let mut gw = self.open(load_key)?;
+        gw.finalize_checkpoint_or_halt()?;
+        export(&mut gw, self.exports)?;
+        let exports = self.exports.map(|p| crate::ServerExportConfig {
+            jsonl_path: p.jsonl.to_owned(),
+            sidecar_path: p.sidecar.to_owned(),
+        });
+        let server = crate::GatewayServer::bind(&gw, socket, mode, exports)?;
+        let served = server.serve(&mut gw, max_requests);
+        let checkpoint = gw.finalize_checkpoint_or_halt();
+        let published = export(&mut gw, self.exports);
+        let count = served?;
+        published?;
+        checkpoint?;
+        Ok(count)
+    }
+
+    pub fn checkpoint<E: Display>(
+        &self,
+        anchor: Option<&Path>,
+        load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
+    ) -> Result<Checkpoint, RuntimeError> {
+        if let Some(a) = anchor {
+            ensure_outside_workspace("anchor", a, self.workspace).map_err(Filesystem)?;
+            self.check_paths(&[("anchor", a)])?;
+        } else {
+            self.check_paths(&[])?;
+        }
+        let mut reserved =
+            ReservedOutputs::new(&[("state", self.state), ("gateway key", self.gateway_key)])
+                .map_err(Filesystem)?;
+        if let Some(paths) = self.exports {
+            reserved
+                .reserve("export jsonl", paths.jsonl, true, true)
+                .map_err(Filesystem)?;
+            reserved
+                .reserve("export sidecar", paths.sidecar, true, true)
+                .map_err(Filesystem)?;
+        }
+        if let Some(path) = anchor {
+            parse_existing_anchor_pair(path).map_err(Filesystem)?;
+            reserved
+                .reserve("anchor", path, true, true)
+                .map_err(Filesystem)?;
+        }
+        reserved
+            .verify_not_db_companion(self.state)
+            .map_err(Filesystem)?;
+        let mut gw = self.open(load_key)?;
+        if let Some(path) = anchor
+            && let Some((idx, hash)) = parse_existing_anchor_pair(path).map_err(Filesystem)?
+        {
+            gw.store().verify_anchor_matches_log(idx, &hash)?;
+        }
+        preflight(&mut gw, self.exports)?;
+        publish_checkpoint_and_anchor(&mut gw, self.exports, anchor, reserved, |_| Ok(()))
+    }
+}
+
+pub(crate) fn preflight(
+    gw: &mut Gateway,
+    paths: Option<ExportPaths<'_>>,
+) -> Result<(), RuntimeError> {
+    if let Some(paths) = paths {
+        gw.preflight_exports_or_halt(paths.jsonl, paths.sidecar)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn export(
+    gw: &mut Gateway,
+    paths: Option<ExportPaths<'_>>,
+) -> Result<Option<u64>, RuntimeError> {
+    paths
+        .map(|p| gw.export_bundle(p.jsonl, p.sidecar))
+        .transpose()
+}
+
+fn publish_checkpoint_and_anchor(
+    gw: &mut Gateway,
+    paths: Option<ExportPaths<'_>>,
+    anchor: Option<&Path>,
+    mut reserved: ReservedOutputs,
+    before_anchor: impl FnOnce(&ReservedOutputs) -> Result<(), String>,
+) -> Result<Checkpoint, RuntimeError> {
+    let (idx, hash) = gw.append_checkpoint()?;
+    let failed = |exports_published, detail| RuntimeError::Publication {
+        index: idx,
+        hash: Box::new(hash),
+        exports_published,
+        detail,
+    };
+    export(gw, paths).map_err(|e| failed(false, e.to_string()))?;
+    // Never unlink a committed export if a later anchor publication fails.
+    reserved.release_cleanup("export jsonl");
+    reserved.release_cleanup("export sidecar");
+    if let Some(path) = anchor {
+        before_anchor(&reserved)
+            .and_then(|()| publish_anchor(&mut reserved, path, idx, &hash))
+            .map_err(|msg| failed(paths.is_some(), msg))?;
+    }
+    reserved.commit();
+    Ok(Checkpoint { index: idx, hash })
+}
+
+fn publish_anchor(
+    reserved: &mut ReservedOutputs,
+    anchor_path: &Path,
+    idx: u64,
+    hash: &[u8; 64],
+) -> Result<(), String> {
+    let anchor_str = format!("{idx} {}\n", to_hex(hash));
+    // Verify existing anchor descriptor hasn't drifted (mode/nlink/inode), then publish
+    // atomically via temp file + sync_all + rename + parent fsync so EFBIG or write errors
+    // never truncate or corrupt the prior valid anchor (P1-6).
+    reserved.verify_still_linked("anchor")?;
+    let parent = anchor_path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp_opts = std::fs::OpenOptions::new();
+    tmp_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        tmp_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".capgate-anchor-{pid}-{nanos}.tmp"));
+    let mut tmp_file = tmp_opts
+        .open(&tmp_path)
+        .map_err(|e| format!("create anchor temp file: {e}"))?;
+    let write_res = tmp_file
+        .write_all(anchor_str.as_bytes())
+        .and_then(|()| tmp_file.sync_all())
+        .and_then(|()| {
+            drop(tmp_file);
+            reserved
+                .verify_still_linked("anchor")
+                .map_err(|msg| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))
+        })
+        .and_then(|()| std::fs::rename(&tmp_path, anchor_path))
+        .and_then(|()| {
+            #[cfg(unix)]
+            {
+                std::fs::File::open(parent).and_then(|d| d.sync_all())
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(())
+            }
+        });
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("publish anchor atomically: {e}"));
+    }
+    reserved.release_cleanup("anchor");
+
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use capgate_protocol::{EnforcementMode, ObjectId, SuiteId};
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_preserves_published_exports_on_anchor_failure_and_cleans_unpublished() {
+        use capgate_crypto::trust_digest;
+        use capgate_protocol::{
+            PolicyRecord, ProfileId, SCHEMA_VERSION, TrustBundle, TrustEntry, TrustRole,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "capgate-runtime-reserved-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = dir.join("cp.db");
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let root_key = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+        let gw_key = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+        let gw_secret = gw_key.to_secret_bytes();
+        let deployment = Deployment {
+            audience: capgate_protocol::CanonicalName::parse("svc.example").unwrap(),
+            workspace: ObjectId::from_bytes([0x44; 16]).unwrap(),
+        };
+        let mut entries = vec![
+            TrustEntry {
+                role: TrustRole::Root,
+                key: root_key.public_key(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+            TrustEntry {
+                role: TrustRole::ReceiptSigner,
+                key: gw_key.public_key(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+        ];
+        entries.sort_by_key(|e| (e.role, capgate_crypto::key_id(&e.key)));
+        let trust = TrustBundle { epoch: 1, entries };
+        let policy = PolicyRecord {
+            deployment: deployment.clone(),
+            profile: ProfileId::Ed25519Compat,
+            mode: EnforcementMode::Cooperative,
+            epoch: 1,
+            ttl_limit: 86_400,
+            skew: 30,
+            schema: SCHEMA_VERSION,
+            trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust),
+        };
+        let epoch1 = ValidatedEpoch::validate(policy, trust).unwrap();
+        let store = StateStore::provision_with_root(&db, &epoch1, &ws).unwrap();
+        let exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw = Gateway::new(
+            store,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret).unwrap(),
+            exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+
+        let j = dir.join("audit.jsonl");
+        let s = dir.join("sidecar.bin");
+        let a = dir.join("anchor.txt");
+        let unpub = dir.join("unpublished.txt");
+
+        let paths = ExportPaths {
+            jsonl: &j,
+            sidecar: &s,
+        };
+        let mut reserved = ReservedOutputs::new(&[]).unwrap();
+        reserved.reserve("export jsonl", &j, true, true).unwrap();
+        reserved.reserve("export sidecar", &s, true, true).unwrap();
+        reserved.reserve("anchor", &a, true, true).unwrap();
+        reserved.reserve("unpublished", &unpub, true, true).unwrap();
+
+        let log_len_before = gw.store().load_log_records().unwrap().len();
+
+        // Exercise the exact production checkpoint publication function, injecting anchor chmod
+        // failure AFTER export and BEFORE anchor write. Moving or removing EITHER
+        // release_cleanup call causes this test to fail immediately.
+        let res = publish_checkpoint_and_anchor(&mut gw, Some(paths), Some(&a), reserved, |r| {
+            assert!(
+                !r.owns_cleanup("export jsonl"),
+                "JSONL cleanup must be released before anchor write"
+            );
+            assert!(
+                !r.owns_cleanup("export sidecar"),
+                "sidecar cleanup must be released before anchor write"
+            );
+            assert!(
+                r.owns_cleanup("anchor"),
+                "anchor cleanup must remain active until commit"
+            );
+            std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o644))
+                .map_err(|e| e.to_string())
+        });
+        let err = res.expect_err("expected anchor 0644 drift to fail checkpoint");
+        assert!(
+            matches!(
+                err,
+                RuntimeError::Publication {
+                    exports_published: true,
+                    ..
+                }
+            ) && err.to_string().contains("0600"),
+            "expected anchor mode 0600 error, got: {err}"
+        );
+        let records = gw.store().load_log_records().unwrap();
+        assert_eq!(
+            records.len(),
+            log_len_before + 1,
+            "checkpoint must append exactly one record"
+        );
+        let (last_domain, _, _) =
+            capgate_protocol::ParsedRecord::peek_header(records.last().unwrap()).unwrap();
+        assert_eq!(last_domain, capgate_protocol::RecordDomain::Checkpoint);
+
+        // Published JSONL/sidecar remain intact and match SQLite byte-for-byte; anchor and
+        // unpublished reservations are removed on Drop.
+        assert!(
+            !a.exists(),
+            "failed anchor reservation should be cleaned up"
+        );
+        assert!(
+            !unpub.exists(),
+            "unpublished reservation should be cleaned up"
+        );
+        assert!(!gw.store().is_export_halted().unwrap());
+        let ref_j = dir.join("ref.jsonl");
+        let ref_s = dir.join("ref.bin");
+        gw.export_bundle(&ref_j, &ref_s).unwrap();
+        assert_eq!(std::fs::read(&j).unwrap(), std::fs::read(&ref_j).unwrap());
+        assert_eq!(std::fs::read(&s).unwrap(), std::fs::read(&ref_s).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

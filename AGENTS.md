@@ -2,6 +2,17 @@
 
 Read [0001](docs/specs/0001_initial_spec.md), [0002](docs/specs/0002_rattle_migration.md) and [the fixtures](docs/vectors/README.md) before changing a contract. Keep wire sizes, domain numbers, reason precedence, fixture bytes and tests in sync. Keep unsupported CLI operations fail-closed. Run the split gateway demo after changing IPC or the MCP adapter.
 
+## Pull request descriptions
+
+- Keep branch names, pull requests, commit messages and notes focused on the project. Omit model names and assistant attribution.
+- Use [Conventional Commits](https://www.conventionalcommits.org/) for the title and follow the [PR template](.github/pull_request_template.md). Aim for fewer than 150 words.
+- Write for a technically competent reader who lacks the project context. Use plain language and skip filler and promotional claims.
+- **What** should describe the observable change for users or maintainers in 1–3 sentences.
+- **Why** should explain the problem and the cost of leaving it unresolved. Link relevant issues, specs or design decisions.
+- **Considerations** is optional. Mention non-obvious tradeoffs, architectural consequences, security or compatibility implications, unusual tests, verification gaps and known limitations when relevant. Omit empty sections.
+- Include implementation details only when they explain a decision the diff cannot convey. Avoid inventories of files, functions or modules, routine test commands and CI logs.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for sign-off, verification, provenance and license disclosures. Summarize test coverage and platforms briefly, and include required disclosures even if they exceed the word target.
+
 ## Architectural Rules
 
 1. **Parse, don't validate (Type-Driven Development)**

@@ -164,18 +164,10 @@ impl ReservedOutputs {
                 }
                 let f = open_opts.open(path).map_err(|oe| oe.to_string())?;
                 let m = f.metadata().map_err(|oe| oe.to_string())?;
-                if !m.file_type().is_file() {
-                    return Err(format!("{label} must be a regular file"));
-                }
+                check_regular(&m, label, require_private_0600)?;
                 #[cfg(unix)]
                 let expected_id = {
-                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                    if m.nlink() != 1 {
-                        return Err(format!("{label} must not have multiple hard links"));
-                    }
-                    if require_private_0600 && (m.permissions().mode() & 0o777) != 0o600 {
-                        return Err(format!("{label} must have exact mode 0600"));
-                    }
+                    use std::os::unix::fs::MetadataExt;
                     let id = (m.dev(), m.ino());
                     for (prev_label, prev_id) in &self.seen_ids {
                         if *prev_id == id {
@@ -238,41 +230,17 @@ impl ReservedOutputs {
             .get(label)
             .ok_or_else(|| format!("missing reserved entry for {label}"))?;
         let fm = entry.file.metadata().map_err(|e| e.to_string())?;
-        if !fm.file_type().is_file() {
-            return Err(format!("{label} descriptor is no longer a regular file"));
-        }
+        check_regular(&fm, label, entry.require_private_0600)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if fm.nlink() != 1 {
-                return Err(format!(
-                    "{label} gained extra hard link(s) during publication"
-                ));
-            }
-            if entry.require_private_0600 && (fm.permissions().mode() & 0o777) != 0o600 {
-                return Err(format!(
-                    "{label} permissions changed from exact mode 0600 during publication"
-                ));
-            }
+            use std::os::unix::fs::MetadataExt;
             let pm = std::fs::symlink_metadata(&entry.path)
                 .map_err(|_| format!("{label} was removed or replaced during publication"))?;
-            if pm.file_type().is_symlink() || !pm.file_type().is_file() {
-                return Err(format!("{label} is no longer a regular non-symlink file"));
-            }
+            check_regular(&pm, label, entry.require_private_0600)?;
             if let Some(expected_id) = entry.expected_id
                 && ((pm.dev(), pm.ino()) != expected_id || (fm.dev(), fm.ino()) != expected_id)
             {
                 return Err(format!("{label} inode changed during publication"));
-            }
-            if pm.nlink() != 1 {
-                return Err(format!(
-                    "{label} gained extra hard link(s) during publication"
-                ));
-            }
-            if entry.require_private_0600 && (pm.permissions().mode() & 0o777) != 0o600 {
-                return Err(format!(
-                    "{label} permissions changed from exact mode 0600 during publication"
-                ));
             }
         }
         Ok(())
@@ -601,4 +569,29 @@ pub(crate) fn publish_atomic(
         return Err(e);
     }
     crate::state::sync_dir_fsync(parent).map_err(io)
+}
+
+/// Apply the same type, link and mode rules to paths and opened descriptors.
+/// Callers that reserve a destination must additionally check inode identity.
+pub(crate) fn check_regular(
+    meta: &std::fs::Metadata,
+    label: &str,
+    private: bool,
+) -> Result<(), String> {
+    if !meta.file_type().is_file() {
+        return Err(format!("{label} must be a regular non-symlink file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(format!("{label} must not have multiple hard links"));
+        }
+        if private && meta.mode() & 0o777 != 0o600 {
+            return Err(format!("{label} must have exact mode 0600"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    Ok(())
 }

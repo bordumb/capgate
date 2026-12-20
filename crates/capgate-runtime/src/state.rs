@@ -100,6 +100,7 @@ pub type PinnedExportPaths = (Option<Vec<u8>>, Option<Vec<u8>>);
 /// Durable SQLite WAL transactional state authority holding an inode-bound `flock` on the DB file.
 pub struct StateStore {
     conn: Connection,
+    exports: exports::ExportCache,
     db_path: PathBuf,
     #[cfg(unix)]
     db_identity: (u64, u64),
@@ -240,6 +241,7 @@ impl StateStore {
         Ok(Self {
             conn,
             db_path: canon_db,
+            exports: exports::ExportCache::default(),
             #[cfg(unix)]
             db_identity,
             lock_path,
@@ -330,6 +332,7 @@ impl StateStore {
         Ok(Self {
             conn,
             db_path: canon_db,
+            exports: exports::ExportCache::default(),
             #[cfg(unix)]
             db_identity,
             lock_path,

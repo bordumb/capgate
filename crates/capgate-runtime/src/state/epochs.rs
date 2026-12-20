@@ -58,7 +58,7 @@ impl StateStore {
             )
             .optional()
             .map_err(|e| RuntimeError::State(e.to_string()))?
-            .ok_or_else(|| RuntimeError::Epoch(crate::EpochError::MissingCurrentWindow))?;
+            .ok_or(RuntimeError::Epoch(crate::EpochError::MissingCurrentWindow))?;
         if cur_from_i < 0 || cur_until_i < 0 || cur_from_i >= cur_until_i {
             return Err(RuntimeError::Epoch(crate::EpochError::CorruptCurrentWindow));
         }
@@ -180,6 +180,7 @@ impl StateStore {
         ownership::record(&tx, next.trust().entries.iter().map(|entry| &entry.key))?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
+        self.exports.invalidate_sidecar();
         Ok(())
     }
 }
@@ -216,14 +217,14 @@ pub(super) fn default_epoch_window(epoch: &ValidatedEpoch) -> Result<(u64, u64),
         .iter()
         .map(|e| e.valid_from)
         .min()
-        .ok_or_else(|| RuntimeError::Epoch(crate::EpochError::EmptyTrust))?;
+        .ok_or(RuntimeError::Epoch(crate::EpochError::EmptyTrust))?;
     let max_vu = epoch
         .trust()
         .entries
         .iter()
         .map(|e| e.valid_until)
         .max()
-        .ok_or_else(|| RuntimeError::Epoch(crate::EpochError::EmptyTrust))?;
+        .ok_or(RuntimeError::Epoch(crate::EpochError::EmptyTrust))?;
     validate_window_bounds(min_vf, max_vu)?;
     Ok((min_vf, max_vu))
 }
@@ -277,8 +278,7 @@ pub(crate) fn ensure_epoch_active_at(
         )
         .optional()
         .map_err(|e| RuntimeError::State(e.to_string()))?;
-    let (vf_i, vu_i) =
-        row.ok_or_else(|| RuntimeError::Epoch(crate::EpochError::MissingActiveWindow))?;
+    let (vf_i, vu_i) = row.ok_or(RuntimeError::Epoch(crate::EpochError::MissingActiveWindow))?;
     if vf_i < 0 || vu_i < 0 || vf_i >= vu_i {
         return Err(RuntimeError::Epoch(crate::EpochError::CorruptActiveWindow));
     }
@@ -335,7 +335,7 @@ pub(super) fn load_verified_epoch_intervals(
     for (&ep_num, ep) in history {
         let &(vf, vu) = windows
             .get(&ep_num)
-            .ok_or_else(|| RuntimeError::Epoch(crate::EpochError::MissingWindow))?;
+            .ok_or(RuntimeError::Epoch(crate::EpochError::MissingWindow))?;
         if let Some(pu) = prev_until
             && vf != pu
         {

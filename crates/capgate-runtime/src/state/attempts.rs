@@ -86,7 +86,7 @@ pub(crate) fn load(conn: &Connection, id: ObjectId) -> Result<IncompleteAttempt,
     decode(
         rows.next()
             .map_err(storage)?
-            .ok_or_else(|| RuntimeError::Attempt(crate::AttemptError::Missing))?,
+            .ok_or(RuntimeError::Attempt(crate::AttemptError::Missing))?,
     )
 }
 
@@ -105,7 +105,7 @@ pub(crate) fn pending_id(
     let row = rows
         .next()
         .map_err(storage)?
-        .ok_or_else(|| RuntimeError::Attempt(crate::AttemptError::Missing))?;
+        .ok_or(RuntimeError::Attempt(crate::AttemptError::Missing))?;
     let attempt = decode(row)?;
     if attempt.phase != AttemptPhase::Pending {
         return Err(RuntimeError::Attempt(crate::AttemptError::NotPending));
@@ -233,6 +233,6 @@ impl StateStore {
             )
             .map_err(storage)?;
         ExecOutcome::from_u8(value)
-            .ok_or_else(|| RuntimeError::Attempt(crate::AttemptError::InvalidOutcome))
+            .ok_or(RuntimeError::Attempt(crate::AttemptError::InvalidOutcome))
     }
 }

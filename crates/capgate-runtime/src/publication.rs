@@ -3,27 +3,8 @@ use super::*;
 
 fn check_sidecar(canon_s: &Path) -> Result<(), RuntimeError> {
     match std::fs::symlink_metadata(canon_s) {
-        Ok(m) => {
-            if m.file_type().is_symlink() || !m.file_type().is_file() {
-                return Err(RuntimeError::State(
-                    "sidecar destination must be an ordinary non-symlink file".into(),
-                ));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                if m.nlink() != 1 {
-                    return Err(RuntimeError::State(
-                        "sidecar destination must not have multiple hard links".into(),
-                    ));
-                }
-                if (m.permissions().mode() & 0o777) != 0o600 {
-                    return Err(RuntimeError::State(
-                        "sidecar destination must have exact mode 0600".into(),
-                    ));
-                }
-            }
-        }
+        Ok(m) => crate::files::check_regular(&m, "sidecar destination", true)
+            .map_err(RuntimeError::Filesystem)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(RuntimeError::State(format!("stat sidecar: {e}"))),
     }
@@ -507,7 +488,7 @@ impl Gateway {
         }
         #[cfg(test)]
         recovery_tests::boundary("jsonl");
-        let sidecar = match self.store.load_sidecar_bytes() {
+        let sidecar = match self.store.sidecar_for_export() {
             Ok(b) => b,
             Err(e) => {
                 self.halt_with_error(Some(&cj_b), Some(&cs_b))?;

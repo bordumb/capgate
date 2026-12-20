@@ -33,4 +33,9 @@ node --check packages/mcp-proxy/src/cli.mjs
 python3 scripts/check-toolchain.py
 ```
 
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for DCO sign-off and license checks.
+The [release checklist](compliance/README.md) covers attribution and provenance.
+
 [Apache-2.0](LICENSE)

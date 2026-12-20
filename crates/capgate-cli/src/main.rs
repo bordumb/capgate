@@ -919,8 +919,9 @@ fn run(args: &[String]) -> Result<(), String> {
             validate_configured_exports(&gw, &p)?;
             let sub_bytes = std::fs::read(p.req("--submission")?).map_err(|e| e.to_string())?;
             let res = gw.submit_action(&sub_bytes).map_err(|e| e.to_string())?;
-            // Report committed receipt/outcome BEFORE post-commit export so audit failures never hide it.
-            println!(
+            // Report committed receipt/outcome fallibly BEFORE post-commit export so a broken pipe
+            // never panics or skips durable export / halt persistence.
+            let line = format!(
                 "decision={:?} reason={:?} replayed={} outcome={:?} receipt_id={}",
                 res.decision.decision,
                 res.decision.reason,
@@ -928,7 +929,12 @@ fn run(args: &[String]) -> Result<(), String> {
                 res.outcome,
                 to_hex(res.auth_receipt_id.as_bytes())
             );
+            let mut stdout = std::io::stdout().lock();
+            let print_res = writeln!(stdout, "{line}")
+                .and_then(|()| stdout.flush())
+                .map_err(|e| format!("stdout write failed: {e}"));
             maybe_export(&mut gw, &p)?;
+            print_res?;
             if res.decision.decision != DecisionKind::Allow {
                 return Err(format!("denied: {:?}", res.decision.reason));
             }
@@ -974,14 +980,19 @@ fn run(args: &[String]) -> Result<(), String> {
             validate_configured_exports(&gw, &p)?;
             let rev_bytes = std::fs::read(p.req("--revocation")?).map_err(|e| e.to_string())?;
             let res = gw.submit_revoke(&rev_bytes).map_err(|e| e.to_string())?;
-            println!(
+            let line = format!(
                 "decision={:?} reason={:?} replayed={} receipt_id={}",
                 res.decision.decision,
                 res.decision.reason,
                 res.replayed,
                 to_hex(res.auth_receipt_id.as_bytes())
             );
+            let mut stdout = std::io::stdout().lock();
+            let print_res = writeln!(stdout, "{line}")
+                .and_then(|()| stdout.flush())
+                .map_err(|e| format!("stdout write failed: {e}"));
             maybe_export(&mut gw, &p)?;
+            print_res?;
             Ok(())
         }
         "checkpoint" => {
@@ -1204,7 +1215,20 @@ fn run(args: &[String]) -> Result<(), String> {
                         match gw.submit_action(&sub) {
                             Ok(res) if res.decision.decision == DecisionKind::Allow => {
                                 seq += 1;
-                                maybe_export(&mut gw, &p)?;
+                                if let Err(export_err) = maybe_export(&mut gw, &p) {
+                                    let _ = write_rpc_error(
+                                        &mut out,
+                                        &id,
+                                        -32005,
+                                        &format!(
+                                            "committed receipt_id={} decision={:?} outcome={:?} but export failed: {export_err}",
+                                            to_hex(res.auth_receipt_id.as_bytes()),
+                                            res.decision.decision,
+                                            res.outcome
+                                        ),
+                                    );
+                                    return Err(export_err);
+                                }
                                 if res.outcome != Some(ExecOutcome::Succeeded) {
                                     write_rpc_error(
                                         &mut out,
@@ -1232,7 +1256,20 @@ fn run(args: &[String]) -> Result<(), String> {
                                 }
                             }
                             Ok(res) => {
-                                maybe_export(&mut gw, &p)?;
+                                if let Err(export_err) = maybe_export(&mut gw, &p) {
+                                    let _ = write_rpc_error(
+                                        &mut out,
+                                        &id,
+                                        -32005,
+                                        &format!(
+                                            "committed receipt_id={} decision={:?} reason={:?} but export failed: {export_err}",
+                                            to_hex(res.auth_receipt_id.as_bytes()),
+                                            res.decision.decision,
+                                            res.decision.reason
+                                        ),
+                                    );
+                                    return Err(export_err);
+                                }
                                 write_rpc_error(
                                     &mut out,
                                     &id,
@@ -1422,6 +1459,8 @@ fn open_gateway(p: &ParsedArgs) -> Result<Gateway, String> {
         clock,
     )
     .map_err(|e| e.to_string())?;
+    // Validate configured export targets BEFORE crash recovery mutates the log.
+    validate_configured_exports(&gw, p)?;
     let _ = gw.recover_incomplete().map_err(|e| e.to_string())?;
     Ok(gw)
 }
@@ -1480,10 +1519,27 @@ fn ensure_not_db_companion(p: &ParsedArgs) -> Result<(), String> {
     ) {
         ensure_not_dir_target(flag, path)?;
         let canon = canonical_path_no_follow(path)?;
+        let cp = canon.parent();
+        let cn_low = canon
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase());
         for r in &reserved {
             if &canon == r {
                 return Err(format!(
                     "{flag} must not target database, WAL, SHM, journal, or lock file"
+                ));
+            }
+            if let (Some(p1), Some(p2), Some(n1), Some(n2)) = (
+                cp,
+                r.parent(),
+                cn_low.as_deref(),
+                r.file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase()),
+            ) && p1 == p2
+                && n1 == n2
+            {
+                return Err(format!(
+                    "{flag} collides (case-insensitively) with database, WAL, SHM, journal, or lock file"
                 ));
             }
             #[cfg(unix)]

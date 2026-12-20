@@ -229,7 +229,7 @@ impl StateStore {
     }
 
     /// Reject export targets that match the SQLite DB, WAL, SHM, journal, or lockfile
-    /// (by canonical path or existing inode).
+    /// (by canonical path, ASCII case-folded companion name in DB dir, or existing inode).
     pub(crate) fn ensure_not_store_path(&self, candidate: &Path) -> Result<(), RuntimeError> {
         let mut reserved = vec![self.db_path.clone(), self.lock_path.clone()];
         let db_os = self.db_path.as_os_str().to_string_lossy();
@@ -237,10 +237,30 @@ impl StateStore {
         reserved.push(PathBuf::from(format!("{db_os}-shm")));
         reserved.push(PathBuf::from(format!("{db_os}-journal")));
 
+        let cand_abs =
+            normalize_export_path_lossless(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+        let cand_parent = cand_abs.parent();
+        let cand_name_low = cand_abs
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase());
+
         for r in &reserved {
-            if candidate == r {
+            if candidate == r || cand_abs == *r {
                 return Err(RuntimeError::State(
                     "export path must not target database, WAL, SHM, journal, or lock file".into(),
+                ));
+            }
+            if let (Some(cp), Some(rp), Some(cn), Some(rn)) = (
+                cand_parent,
+                r.parent(),
+                cand_name_low.as_deref(),
+                r.file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase()),
+            ) && cp == rp
+                && cn == rn
+            {
+                return Err(RuntimeError::State(
+                    "export path collides (case-insensitively) with database, WAL, SHM, journal, or lock file".into(),
                 ));
             }
         }
@@ -262,6 +282,53 @@ impl StateStore {
                     ));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Preflight JSONL destination before dispatch/recovery: verify existing file is a regular
+    /// non-symlink, single-link, exact `0600` file whose contents are a valid prefix of the log.
+    pub(crate) fn preflight_jsonl_export(&self, canon_export: &Path) -> Result<(), RuntimeError> {
+        use std::io::Read;
+        let Ok(meta) = std::fs::symlink_metadata(canon_export) else {
+            return Ok(());
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(RuntimeError::State(
+                "export path must be an ordinary non-symlink file".into(),
+            ));
+        }
+        let mut f = open_private_regular_checked(canon_export, true, false, false)?;
+        let mut existing = Vec::new();
+        f.read_to_end(&mut existing)
+            .map_err(|e| RuntimeError::State(format!("read export: {e}")))?;
+        let existing_str = core::str::from_utf8(&existing)
+            .map_err(|_| RuntimeError::State("export contains non-UTF-8".into()))?;
+        let records = self.load_log_records()?;
+        let mut cursor = 0usize;
+        for (i, raw) in records.iter().enumerate() {
+            let rem = &existing_str[cursor..];
+            if rem.is_empty() {
+                return Ok(());
+            }
+            let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            let exp_line = format!("{{\"record\":\"{hex}\"}}\n");
+            if rem.starts_with(exp_line.as_str()) {
+                cursor += exp_line.len();
+                continue;
+            }
+            if !rem.contains('\n') && exp_line.starts_with(rem) {
+                return Ok(());
+            }
+            return Err(RuntimeError::State(format!(
+                "export conflict at record {}",
+                i + 1
+            )));
+        }
+        if cursor != existing_str.len() {
+            return Err(RuntimeError::State(
+                "export contains extra records beyond authoritative log".into(),
+            ));
         }
         Ok(())
     }
@@ -1319,10 +1386,70 @@ pub(crate) fn canonical_export_path(path: &Path) -> Result<PathBuf, RuntimeError
     Ok(canon_parent.join(file_name))
 }
 
+/// Resolve a path to a stable canonical-prefix absolute path WITHOUT requiring trailing
+/// non-existent parent components to exist yet (handles `/var` -> `/private/var` consistently
+/// with `canonical_export_path` so relative/missing-dir halt pins match after dir creation).
+pub(crate) fn normalize_export_path_lossless(path: &Path) -> Result<PathBuf, RuntimeError> {
+    use std::path::Component;
+    let abs = if path.is_relative() {
+        std::env::current_dir()
+            .map_err(|e| RuntimeError::State(format!("current_dir: {e}")))?
+            .join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut cleaned = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cleaned.pop();
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    let mut existing = cleaned.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut base = if existing.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        std::fs::canonicalize(&existing)
+            .map_err(|e| RuntimeError::State(format!("canonicalize ancestor: {e}")))?
+    };
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    Ok(base)
+}
+
 pub(crate) fn ensure_distinct_export_files(a: &Path, b: &Path) -> Result<(), RuntimeError> {
     if a == b {
         return Err(RuntimeError::State(
             "JSONL and sidecar export paths must be distinct".into(),
+        ));
+    }
+    if let (Some(ap), Some(bp), Some(an), Some(bn)) = (
+        a.parent(),
+        b.parent(),
+        a.file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase()),
+        b.file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase()),
+    ) && ap == bp
+        && an == bn
+    {
+        return Err(RuntimeError::State(
+            "JSONL and sidecar export paths collide case-insensitively in the same directory"
+                .into(),
         ));
     }
     #[cfg(unix)]

@@ -180,6 +180,31 @@ impl Gateway {
         ensure_outside_workspace_dir(&canon_j, self.executor.root_path())?;
         ensure_outside_workspace_dir(&canon_s, self.executor.root_path())?;
         ensure_distinct_export_files(&canon_j, &canon_s)?;
+        self.store.preflight_jsonl_export(&canon_j)?;
+        if std::fs::symlink_metadata(&canon_s).is_ok() {
+            // Verify existing sidecar destination permissions/type/nlink before dispatch.
+            let m = std::fs::symlink_metadata(&canon_s)
+                .map_err(|e| RuntimeError::State(format!("stat sidecar: {e}")))?;
+            if m.file_type().is_symlink() || !m.file_type().is_file() {
+                return Err(RuntimeError::State(
+                    "sidecar destination must be an ordinary non-symlink file".into(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if m.nlink() != 1 {
+                    return Err(RuntimeError::State(
+                        "sidecar destination must not have multiple hard links".into(),
+                    ));
+                }
+                if (m.permissions().mode() & 0o777) != 0o600 {
+                    return Err(RuntimeError::State(
+                        "sidecar destination must have exact mode 0600".into(),
+                    ));
+                }
+            }
+        }
         if self.export_failed || self.store.is_export_halted()? {
             let (pin_j, pin_s) = self.store.pinned_export_paths()?;
             let cj_b = path_to_bytes(&canon_j);
@@ -204,11 +229,23 @@ impl Gateway {
 
     pub fn sync_jsonl_export(&mut self, export_path: &Path) -> Result<u64, RuntimeError> {
         self.store.ensure_not_store_path(export_path)?;
-        let raw_j = path_to_bytes(export_path);
+        let norm_j = normalize_export_path_lossless(export_path)?;
+        let norm_j_b = path_to_bytes(&norm_j);
+        // Check existing pins BEFORE halting or updating any pin.
+        if self.export_failed || self.store.is_export_halted()? {
+            let (pin_j, _) = self.store.pinned_export_paths()?;
+            if let Some(ref pj) = pin_j
+                && pj != &norm_j_b
+            {
+                return Err(RuntimeError::State(
+                    "halted export recovery must reconcile the original pinned JSONL path".into(),
+                ));
+            }
+        }
         let canon = match canonical_export_path(export_path) {
             Ok(p) => p,
             Err(e) => {
-                self.halt_with_error(Some(&raw_j), None)?;
+                self.halt_with_error(Some(&norm_j_b), None)?;
                 return Err(e);
             }
         };
@@ -1139,13 +1176,34 @@ impl Gateway {
         use std::io::Write;
         self.store.ensure_not_store_path(jsonl_path)?;
         self.store.ensure_not_store_path(sidecar_path)?;
-        let raw_j = path_to_bytes(jsonl_path);
-        let raw_s = path_to_bytes(sidecar_path);
+        let norm_j = normalize_export_path_lossless(jsonl_path)?;
+        let norm_s = normalize_export_path_lossless(sidecar_path)?;
+        let norm_j_b = path_to_bytes(&norm_j);
+        let norm_s_b = path_to_bytes(&norm_s);
+        ensure_distinct_export_files(&norm_j, &norm_s)?;
+        // Check existing pins BEFORE updating any pin or failing on missing dirs!
+        if self.export_failed || self.store.is_export_halted()? {
+            let (pin_j, pin_s) = self.store.pinned_export_paths()?;
+            if let Some(ref pj) = pin_j
+                && pj != &norm_j_b
+            {
+                return Err(RuntimeError::State(
+                    "halted export recovery must reconcile the original pinned JSONL path".into(),
+                ));
+            }
+            if let Some(ref ps) = pin_s
+                && ps != &norm_s_b
+            {
+                return Err(RuntimeError::State(
+                    "halted export recovery must reconcile the original pinned sidecar path".into(),
+                ));
+            }
+        }
         let canon_jsonl = match canonical_export_path(jsonl_path) {
             Ok(p) => p,
             Err(e) => {
-                // Retain the requested pair losslessly so unrelated destinations cannot clear halt.
-                self.halt_with_error(Some(&raw_j), Some(&raw_s))?;
+                // Retain the normalized absolute pair losslessly so relative paths match after dir creation.
+                self.halt_with_error(Some(&norm_j_b), Some(&norm_s_b))?;
                 return Err(e);
             }
         };
@@ -1153,7 +1211,7 @@ impl Gateway {
             Ok(p) => p,
             Err(e) => {
                 let cj_b = path_to_bytes(&canon_jsonl);
-                self.halt_with_error(Some(&cj_b), Some(&raw_s))?;
+                self.halt_with_error(Some(&cj_b), Some(&norm_s_b))?;
                 return Err(e);
             }
         };

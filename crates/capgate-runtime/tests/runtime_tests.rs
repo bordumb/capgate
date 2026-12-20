@@ -1016,13 +1016,108 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             AnchoredClock::from_system_checked(0).unwrap(),
         )
         .unwrap();
+        // Now rejected in preflight BEFORE creating either file or halting admission!
         assert!(
             cb_gw
                 .export_bundle(&dir.join("casebundle"), &dir.join("CASEBUNDLE"))
                 .is_err()
         );
-        assert!(cb_gw.store().is_export_halted().unwrap());
-        // JSONL file MUST NOT have been replaced by binary sidecar bytes!
-        assert_eq!(std::fs::read(dir.join("casebundle")).unwrap(), b"");
+        assert!(!dir.join("casebundle").exists());
+        assert!(!cb_gw.store().is_export_halted().unwrap());
     }
+
+    // 10. Codex ec75d90 regressions:
+    // 10a. JSONL-only halt preserves empty sidecar pin when an unrelated export fails.
+    let jonly_db = dir.join("jonly.db");
+    let jonly_store = StateStore::provision_with_root(&jonly_db, &epoch1, &ws).unwrap();
+    let jonly_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+    let mut jonly_gw = Gateway::new(
+        jonly_store,
+        EvaluatorBackend::ReferenceRust,
+        KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+        jonly_exec,
+        AnchoredClock::from_system_checked(0).unwrap(),
+    )
+    .unwrap();
+    let bad_j1 = dir.join("bad_j1.jsonl");
+    std::fs::write(&bad_j1, "{\"record\":\"1111\"}\n").unwrap();
+    assert!(jonly_gw.sync_jsonl_export(&bad_j1).is_err());
+    let (pj, ps) = jonly_gw.store().pinned_export_paths().unwrap();
+    assert!(pj.is_some() && ps.is_none());
+    // Unrelated export_bundle must fail pin check WITHOUT populating empty sidecar pin!
+    assert!(
+        jonly_gw
+            .export_bundle(&dir.join("other_j2.jsonl"), &dir.join("other_s2.bin"))
+            .is_err()
+    );
+    let (_, ps_after) = jonly_gw.store().pinned_export_paths().unwrap();
+    assert!(ps_after.is_none());
+
+    // 10b. Preflight rejects 0644 JSONL and conflicting 0600 JSONL before dispatch.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let pre_db = dir.join("pre.db");
+        let pre_store = StateStore::provision_with_root(&pre_db, &epoch1, &ws).unwrap();
+        let pre_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let pre_gw = Gateway::new(
+            pre_store,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+            pre_exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        let j_0644 = dir.join("j0644.jsonl");
+        std::fs::write(&j_0644, "").unwrap();
+        std::fs::set_permissions(&j_0644, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            pre_gw
+                .validate_export_targets(&j_0644, &dir.join("sc_pre.bin"))
+                .is_err()
+        );
+        let j_conflict = dir.join("jconf.jsonl");
+        std::fs::write(&j_conflict, "{\"record\":\"dead\"}\n").unwrap();
+        std::fs::set_permissions(&j_conflict, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            pre_gw
+                .validate_export_targets(&j_conflict, &dir.join("sc_pre.bin"))
+                .is_err()
+        );
+    }
+
+    // 10c. Missing-parent relative path halt pin matches canonical path after dir creation.
+    let rel_db = dir.join("rel.db");
+    let rel_store = StateStore::provision_with_root(&rel_db, &epoch1, &ws).unwrap();
+    let rel_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+    let mut rel_gw = Gateway::new(
+        rel_store,
+        EvaluatorBackend::ReferenceRust,
+        KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+        rel_exec,
+        AnchoredClock::from_system_checked(0).unwrap(),
+    )
+    .unwrap();
+    let rel_missing_dir = dir.join("later_dir");
+    let rel_j = dir.join("rel_ok.jsonl");
+    let rel_s = rel_missing_dir.join("sc.bin");
+    let orig_cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&dir).unwrap();
+    let res_fail = rel_gw.export_bundle(
+        std::path::Path::new("rel_ok.jsonl"),
+        std::path::Path::new("later_dir/sc.bin"),
+    );
+    assert!(res_fail.is_err());
+    std::fs::create_dir_all(&rel_missing_dir).unwrap();
+    let res_ok = rel_gw.export_bundle(
+        std::path::Path::new("rel_ok.jsonl"),
+        std::path::Path::new("later_dir/sc.bin"),
+    );
+    std::env::set_current_dir(&orig_cwd).unwrap();
+    assert!(
+        res_ok.is_ok(),
+        "expected relative recovery after dir creation: {res_ok:?}"
+    );
+    assert!(rel_j.exists() && rel_s.exists());
+    assert!(!rel_gw.store().is_export_halted().unwrap());
 }

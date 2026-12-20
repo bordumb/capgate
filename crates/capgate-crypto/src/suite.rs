@@ -40,36 +40,29 @@ pub fn composite_message_rep(message: &[u8], ctx: &[u8]) -> Result<Vec<u8>, Cryp
     Ok(out)
 }
 
-/// Check canonical RFC 8032 compressed Edwards point encoding:
-/// the 255-bit little-endian y-coordinate must be strictly less than `p = 2^255 - 19`,
-/// and negative zero (`y == 0` with sign bit 1) is rejected.
+/// Check canonical RFC 8032 compressed Edwards point y-coordinate encoding:
+/// the 255-bit little-endian y-coordinate must be strictly less than `p = 2^255 - 19`.
+/// Note: RFC 8032 §5.1.3's negative-zero rule concerns recovered `x == 0` with sign bit `1`,
+/// which is enforced during point decompression in `ed25519-dalek::VerifyingKey::from_bytes` /
+/// `verify_strict` (along with small-order rejection).
 pub fn is_canonical_edwards_y(bytes: &[u8; 32]) -> bool {
-    // Field prime p = 2^255 - 19 in little-endian limbs (ignoring bit 255 sign bit).
+    // Field prime p = 2^255 - 19 in little-endian bytes (ignoring sign bit 255).
     const P: [u8; 32] = [
         0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
         0xff, 0x7f,
     ];
-    let sign = (bytes[31] & 0x80) != 0;
     let mut y = *bytes;
     y[31] &= 0x7f;
-    // Compare y < P from most-significant byte down.
-    let mut less_than_p = false;
     for i in (0..32).rev() {
         if y[i] < P[i] {
-            less_than_p = true;
-            break;
-        } else if y[i] > P[i] {
+            return true;
+        }
+        if y[i] > P[i] {
             return false;
         }
     }
-    if !less_than_p {
-        return false;
-    }
-    if sign && y.iter().all(|&b| b == 0) {
-        return false;
-    }
-    true
+    false
 }
 
 /// Verify an Ed25519 signature strictly per RFC 8032 §5.1.7 (canonical A/R/S, no small-order A/R,
@@ -271,6 +264,11 @@ impl KeyPair {
                 let mut ed_seed = [0u8; 32];
                 mldsa_seed.copy_from_slice(&rest[..32]);
                 ed_seed.copy_from_slice(&rest[32..]);
+                if mldsa_seed == ed_seed {
+                    return Err(CryptoError::InvalidKeyEncoding(
+                        "hybrid component seeds must be independent (RFC 10073 §9.3)",
+                    ));
+                }
                 Ok(Self::HybridEd25519MlDsa65 {
                     mldsa_seed,
                     ed_seed,

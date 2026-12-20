@@ -93,19 +93,19 @@ impl StateStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let dep_bytes = initial_epoch.policy.deployment.to_bytes();
+        let dep_bytes = initial_epoch.policy().deployment.to_bytes();
         tx.execute(
             "INSERT INTO meta (id, deployment, current_epoch, clock_hwm, provisioned) VALUES (1, ?1, ?2, 0, 1)",
-            params![dep_bytes, initial_epoch.policy.epoch as i64],
+            params![dep_bytes, initial_epoch.policy().epoch as i64],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
         tx.execute(
             "INSERT INTO epochs (epoch, policy_bytes, trust_bytes, policy_digest) VALUES (?1, ?2, ?3, ?4)",
             params![
-                initial_epoch.policy.epoch as i64,
-                initial_epoch.policy_bytes,
-                initial_epoch.trust_bytes,
-                initial_epoch.policy_digest.as_bytes().as_slice(),
+                initial_epoch.policy().epoch as i64,
+                initial_epoch.policy_bytes(),
+                initial_epoch.trust_bytes(),
+                initial_epoch.policy_digest().as_bytes().as_slice(),
             ],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
@@ -181,10 +181,10 @@ impl StateStore {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        if dep_bytes != next.policy.deployment.to_bytes() {
+        if dep_bytes != next.policy().deployment.to_bytes() {
             return Err(RuntimeError::State("epoch deployment mismatch".into()));
         }
-        if next.policy.epoch <= cur_epoch as u64 {
+        if next.policy().epoch <= cur_epoch as u64 {
             return Err(RuntimeError::State(
                 "new policy epoch must strictly increase".into(),
             ));
@@ -192,16 +192,16 @@ impl StateStore {
         tx.execute(
             "INSERT INTO epochs (epoch, policy_bytes, trust_bytes, policy_digest) VALUES (?1, ?2, ?3, ?4)",
             params![
-                next.policy.epoch as i64,
-                next.policy_bytes,
-                next.trust_bytes,
-                next.policy_digest.as_bytes().as_slice(),
+                next.policy().epoch as i64,
+                next.policy_bytes(),
+                next.trust_bytes(),
+                next.policy_digest().as_bytes().as_slice(),
             ],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
         tx.execute(
             "UPDATE meta SET current_epoch = ?1 WHERE id = 1",
-            params![next.policy.epoch as i64],
+            params![next.policy().epoch as i64],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
         tx.commit()

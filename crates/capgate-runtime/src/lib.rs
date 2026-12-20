@@ -12,8 +12,8 @@ pub use ipc::*;
 pub use state::*;
 
 use capgate_crypto::{
-    CryptoError, KeyPair, VerifiedAction, build_action_eval_envelope, build_revoke_eval_envelope,
-    compute_output_digest, sign_log_record, verify_action_submission, verify_revoke_submission,
+    CryptoError, KeyPair, VerifiedAction, compute_output_digest, sign_log_record,
+    verify_action_submission, verify_revoke_submission,
 };
 use capgate_protocol::{
     ActionSubmission, AuthRecordBody, CanonicalName, CheckpointRecordBody, DecisionFrameV1,
@@ -113,7 +113,7 @@ impl Gateway {
         clock: AnchoredClock,
     ) -> Result<Self, RuntimeError> {
         let epoch = store.current_epoch()?;
-        if epoch.policy.mode != executor.mode() {
+        if epoch.policy().mode != executor.mode() {
             return Err(RuntimeError::Conflict(
                 "executor mode does not match pinned policy mode",
             ));
@@ -190,11 +190,11 @@ impl Gateway {
     ) -> Result<(ObjectId, DecisionFrameV1, bool, Option<ObjectId>), RuntimeError> {
         let epoch = self.store.current_epoch()?;
         let hwm = self.store.clock_high_water()?;
-        let now = self.clock.sample_checked(hwm, epoch.policy.skew)?;
+        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
 
         let gw_kid = self.gateway_key.kid();
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
-        let verified: VerifiedAction = verify_action_submission(sub, &epoch, now, true)?;
+        let verified: VerifiedAction = verify_action_submission(sub, &epoch, now)?;
 
         let tx = self
             .store
@@ -204,9 +204,9 @@ impl Gateway {
 
         // Check/bind root grant for (deployment, root_kid, chain_id).
         let root_key = root_binding_key(
-            &epoch.policy.deployment,
-            &verified.chain.root_kid,
-            verified.chain.chain_id,
+            &epoch.policy().deployment,
+            &verified.chain().root_kid,
+            verified.chain().chain_id,
         );
         let hop0 = sub.chain().hops()[0].raw_signed();
         let existing_root: Option<Vec<u8>> = tx
@@ -232,7 +232,7 @@ impl Gateway {
         }
 
         // Check exact retry / ID reuse on (stream, action_id).
-        let sk = stream_db_key(&verified.stream);
+        let sk = stream_db_key(verified.stream());
         let existing_action: Option<(Vec<u8>, Vec<u8>)> = tx
             .query_row(
                 "SELECT submission_bytes, auth_record FROM action_ids WHERE stream_key = ?1 AND action_id = ?2",
@@ -266,7 +266,7 @@ impl Gateway {
             .unwrap_or(0);
 
         let mut state_revoked = false;
-        for t in &verified.chain.tombstones {
+        for t in &verified.chain().tombstones {
             let tk = tombstone_db_key(t);
             let hit: Option<i64> = tx
                 .query_row(
@@ -282,7 +282,7 @@ impl Gateway {
             }
         }
 
-        let eval_req = build_action_eval_envelope(sub, &verified, now, state_seq, state_revoked)?;
+        let eval_req = verified.build_eval_envelope(state_seq, state_revoked)?;
         let backend_res = self.backend.evaluate(&eval_req)?;
         let (_, dp) = decode_envelope(&backend_res.response_env)?;
         let dec = DecisionFrameV1::decode_exact(dp)?;
@@ -294,10 +294,10 @@ impl Gateway {
         let auth_receipt_id = random_object_id()?;
         let body = AuthRecordBody {
             common: RecordCommon {
-                deployment: epoch.policy.deployment.clone(),
+                deployment: epoch.policy().deployment.clone(),
                 log_index,
                 recorded_at: now,
-                policy_digest: *epoch.policy_digest.as_bytes(),
+                policy_digest: *epoch.policy_digest().as_bytes(),
                 signer_kid: gw_kid,
                 previous_record_hash: prev_hash,
             },
@@ -376,7 +376,7 @@ impl Gateway {
     ) -> Result<Option<AuthorizedInvocation>, RuntimeError> {
         let epoch = self.store.current_epoch()?;
         let hwm = self.store.clock_high_water()?;
-        let now = self.clock.sample_checked(hwm, epoch.policy.skew)?;
+        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
         let gw_kid = self.gateway_key.kid();
         let signer_ok = epoch
             .lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)
@@ -408,8 +408,8 @@ impl Gateway {
 
         // Recheck action authority, policy, freshness, grant windows, and tombstones.
         let mut eligible = true;
-        if let Ok(verified) = verify_action_submission(sub, &epoch, now, true) {
-            for t in &verified.chain.tombstones {
+        if let Ok(verified) = verify_action_submission(sub, &epoch, now) {
+            for t in &verified.chain().tombstones {
                 let tk = tombstone_db_key(t);
                 let hit: Option<i64> = tx
                     .query_row(
@@ -425,8 +425,7 @@ impl Gateway {
                 }
             }
             if eligible {
-                let check_env =
-                    build_action_eval_envelope(sub, &verified, now, sub.action().seq() - 1, false)?;
+                let check_env = verified.build_eval_envelope(sub.action().seq() - 1, false)?;
                 let (_, rp) = decode_envelope(&check_env)?;
                 let req = capgate_protocol::EvaluateActionRequestV1::decode_exact(rp)?;
                 if capgate_protocol::evaluate_action(&req).decision != DecisionKind::Allow {
@@ -446,10 +445,10 @@ impl Gateway {
         if !eligible {
             let body = ExecRecordBody {
                 common: RecordCommon {
-                    deployment: epoch.policy.deployment.clone(),
+                    deployment: epoch.policy().deployment.clone(),
                     log_index,
                     recorded_at: now,
-                    policy_digest: *epoch.policy_digest.as_bytes(),
+                    policy_digest: *epoch.policy_digest().as_bytes(),
                     signer_kid: gw_kid,
                     previous_record_hash: prev_hash,
                 },
@@ -488,10 +487,10 @@ impl Gateway {
 
         let body = DispatchRecordBody {
             common: RecordCommon {
-                deployment: epoch.policy.deployment.clone(),
+                deployment: epoch.policy().deployment.clone(),
                 log_index,
                 recorded_at: now,
-                policy_digest: *epoch.policy_digest.as_bytes(),
+                policy_digest: *epoch.policy_digest().as_bytes(),
                 signer_kid: gw_kid,
                 previous_record_hash: prev_hash,
             },
@@ -544,7 +543,7 @@ impl Gateway {
     ) -> Result<(), RuntimeError> {
         let epoch = self.store.current_epoch()?;
         let hwm = self.store.clock_high_water()?;
-        let now = self.clock.sample_checked(hwm, epoch.policy.skew)?;
+        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
         let gw_kid = self.gateway_key.kid();
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
 
@@ -577,10 +576,10 @@ impl Gateway {
             .ok_or_else(|| RuntimeError::State("log_index overflow".into()))?;
         let body = ExecRecordBody {
             common: RecordCommon {
-                deployment: epoch.policy.deployment.clone(),
+                deployment: epoch.policy().deployment.clone(),
                 log_index,
                 recorded_at: now,
-                policy_digest: *epoch.policy_digest.as_bytes(),
+                policy_digest: *epoch.policy_digest().as_bytes(),
                 signer_kid: gw_kid,
                 previous_record_hash: prev_hash,
             },
@@ -621,7 +620,7 @@ impl Gateway {
         let sub = RevokeSubmission::decode_exact(revoke_bytes)?;
         let epoch = self.store.current_epoch()?;
         let hwm = self.store.clock_high_water()?;
-        let now = self.clock.sample_checked(hwm, epoch.policy.skew)?;
+        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
         let gw_kid = self.gateway_key.kid();
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
 
@@ -632,7 +631,7 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
 
         // Check exact order replay FIRST (even after freshness expires per §4.A.4!).
-        let dep_bytes = epoch.policy.deployment.to_bytes();
+        let dep_bytes = epoch.policy().deployment.to_bytes();
         let existing_order: Option<(Vec<u8>, Vec<u8>)> = tx
             .query_row(
                 "SELECT submission_bytes, auth_record FROM order_ids WHERE deployment = ?1 AND issuer_kid = ?2 AND order_id = ?3",
@@ -664,9 +663,9 @@ impl Gateway {
             });
         }
 
-        let verified = verify_revoke_submission(&sub, &epoch, now, true)?;
-        if !verified.signed_by_root {
-            for t in &verified.issuer_prefix_tombstones {
+        let verified = verify_revoke_submission(&sub, &epoch, now)?;
+        if !verified.signed_by_root() {
+            for t in verified.issuer_prefix_tombstones() {
                 let tk = tombstone_db_key(t);
                 let hit: Option<i64> = tx
                     .query_row(
@@ -684,9 +683,9 @@ impl Gateway {
 
         // Bind root grant for (deployment, root_kid, chain_id).
         let root_key = root_binding_key(
-            &epoch.policy.deployment,
-            &verified.root_kid,
-            verified.chain_id,
+            &epoch.policy().deployment,
+            verified.root_kid(),
+            verified.chain_id(),
         );
         let hop0 = sub.target_chain().hops()[0].raw_signed();
         let existing_root: Option<Vec<u8>> = tx
@@ -711,7 +710,7 @@ impl Gateway {
             _ => {}
         }
 
-        let tk = tombstone_db_key(&verified.target_tombstone);
+        let tk = tombstone_db_key(verified.target_tombstone());
         let already_rev = tx
             .query_row(
                 "SELECT 1 FROM tombstones WHERE tombstone_key = ?1",
@@ -722,7 +721,7 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?
             .is_some();
 
-        let eval_req = build_revoke_eval_envelope(&verified, already_rev)?;
+        let eval_req = verified.build_eval_envelope(already_rev)?;
         let backend_res = self.backend.evaluate(&eval_req)?;
         let (_, dp) = decode_envelope(&backend_res.response_env)?;
         let dec = DecisionFrameV1::decode_exact(dp)?;
@@ -734,10 +733,10 @@ impl Gateway {
         let auth_receipt_id = random_object_id()?;
         let body = AuthRecordBody {
             common: RecordCommon {
-                deployment: epoch.policy.deployment.clone(),
+                deployment: epoch.policy().deployment.clone(),
                 log_index,
                 recorded_at: now,
-                policy_digest: *epoch.policy_digest.as_bytes(),
+                policy_digest: *epoch.policy_digest().as_bytes(),
                 signer_kid: gw_kid,
                 previous_record_hash: prev_hash,
             },
@@ -805,7 +804,7 @@ impl Gateway {
             if row.status == "PENDING" {
                 let epoch = self.store.current_epoch()?;
                 let hwm = self.store.clock_high_water()?;
-                let now = self.clock.sample_checked(hwm, epoch.policy.skew)?;
+                let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
                 let gw_kid = self.gateway_key.kid();
                 let tx = self
                     .store
@@ -818,10 +817,10 @@ impl Gateway {
                     .ok_or_else(|| RuntimeError::State("log_index overflow".into()))?;
                 let body = ExecRecordBody {
                     common: RecordCommon {
-                        deployment: epoch.policy.deployment.clone(),
+                        deployment: epoch.policy().deployment.clone(),
                         log_index,
                         recorded_at: now,
-                        policy_digest: *epoch.policy_digest.as_bytes(),
+                        policy_digest: *epoch.policy_digest().as_bytes(),
                         signer_kid: gw_kid,
                         previous_record_hash: prev_hash,
                     },
@@ -862,7 +861,7 @@ impl Gateway {
     pub fn append_checkpoint(&mut self) -> Result<(u64, [u8; 64]), RuntimeError> {
         let epoch = self.store.current_epoch()?;
         let hwm = self.store.clock_high_water()?;
-        let now = self.clock.sample_checked(hwm, epoch.policy.skew)?;
+        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
         let gw_kid = self.gateway_key.kid();
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
 
@@ -877,10 +876,10 @@ impl Gateway {
             .ok_or_else(|| RuntimeError::State("log_index overflow".into()))?;
         let body = CheckpointRecordBody {
             common: RecordCommon {
-                deployment: epoch.policy.deployment.clone(),
+                deployment: epoch.policy().deployment.clone(),
                 log_index,
                 recorded_at: now,
-                policy_digest: *epoch.policy_digest.as_bytes(),
+                policy_digest: *epoch.policy_digest().as_bytes(),
                 signer_kid: gw_kid,
                 previous_record_hash: prev_hash,
             },

@@ -5,25 +5,39 @@ use crate::{
     CryptoError, KeyPair, digest_slot, key_id, policy_digest, trust_digest, verify_domain,
 };
 use capgate_protocol::{
-    ActionRequestFields, ActionSubmission, AuthRecordBody, BackendId, CanonicalDigest64,
-    CheckpointRecordBody, DecisionKind, DelegationChain, Deployment, DispatchRecordBody, DomainId,
-    EncodedKey, EnvelopeKind, EvaluateActionRequestV1, ExecOutcome, ExecRecordBody,
-    HOST_FLAGS_ENFORCED_ALL, MAX_HOPS, ObjectId, ParsedRecord, PolicyRecord, ProtocolError,
-    ReasonCode, RecordDomain, RequestKind, RevokeRequestV1, RevokeSubmission, SCOPE_BYTES, SuiteId,
-    TrustBundle, TrustEntry, TrustRole, decode_envelope, evaluate_action, evaluate_revoke,
-    verify_decision_response,
+    ActionRequestFields, ActionSubmission, AuthRecordBody, BackendId, CallOperation,
+    CanonicalDigest64, CheckpointRecordBody, DecisionKind, DelegationChain, Deployment,
+    DispatchRecordBody, DomainId, EncodedKey, EvaluateActionRequestV1, ExecOutcome, ExecRecordBody,
+    HOST_FLAGS_ENFORCED_ALL, MAX_HOPS, ObjectId, ParsedRecord, PolicyRecord, ProtocolError, Reader,
+    RecordDomain, RequestKind, RevokeRequestV1, RevokeSubmission, SuiteId, TrustBundle, TrustEntry,
+    TrustRole, decode_envelope, evaluate_action, verify_decision_response,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A validated `(PolicyRecord, TrustBundle)` snapshot for a single epoch.
+/// Extract visible component public keys from an `EncodedKey` to detect RFC 10073 §9.3 reuse.
+fn component_keys(key: &EncodedKey) -> Vec<Vec<u8>> {
+    match key.suite {
+        SuiteId::HybridEd25519MlDsa65 => {
+            if key.raw.len() == 1952 + 32 {
+                let (ml, ed) = key.raw.split_at(1952);
+                vec![ml.to_vec(), ed.to_vec()]
+            } else {
+                vec![key.raw.clone()]
+            }
+        }
+        SuiteId::Cnsa2MlDsa87 | SuiteId::Ed25519Compat => vec![key.raw.clone()],
+    }
+}
+
+/// An immutable, validated `(PolicyRecord, TrustBundle)` snapshot for a single epoch.
 #[derive(Debug, Clone)]
 pub struct ValidatedEpoch {
-    pub policy: PolicyRecord,
-    pub policy_bytes: Vec<u8>,
-    pub policy_digest: CanonicalDigest64,
-    pub trust: TrustBundle,
-    pub trust_bytes: Vec<u8>,
-    pub trust_digest: CanonicalDigest64,
+    policy: PolicyRecord,
+    policy_bytes: Vec<u8>,
+    policy_digest: CanonicalDigest64,
+    trust: TrustBundle,
+    trust_bytes: Vec<u8>,
+    trust_digest: CanonicalDigest64,
     keys_by_kid: BTreeMap<[u8; 32], TrustEntry>,
 }
 
@@ -40,9 +54,10 @@ impl ValidatedEpoch {
             return Err(CryptoError::PolicyMismatch("trust_digest mismatch"));
         }
 
-        // Verify strict (role, kid) sort order, unique key IDs across all roles, and allowed suites.
+        // Verify strict (role, kid) sort order, unique key IDs, allowed suites, and component separation.
         let mut prev_sort_key: Option<(TrustRole, [u8; 32])> = None;
         let mut keys_by_kid = BTreeMap::new();
+        let mut seen_components = BTreeSet::new();
         for entry in &trust.entries {
             if !policy.profile.allows_suite(entry.key.suite) {
                 return Err(CryptoError::SuiteRejectedByProfile(entry.key.suite));
@@ -56,6 +71,13 @@ impl ValidatedEpoch {
             }
             if keys_by_kid.insert(kid, entry.clone()).is_some() {
                 return Err(CryptoError::AmbiguousKeyId);
+            }
+            for comp in component_keys(&entry.key) {
+                if !seen_components.insert(comp) {
+                    return Err(CryptoError::InvalidKeyEncoding(
+                        "component public key reused across trust entries (RFC 10073 §9.3)",
+                    ));
+                }
             }
             prev_sort_key = Some(sort_key);
         }
@@ -72,6 +94,25 @@ impl ValidatedEpoch {
             trust_digest: expected_trust_digest,
             keys_by_kid,
         })
+    }
+
+    pub const fn policy(&self) -> &PolicyRecord {
+        &self.policy
+    }
+    pub fn policy_bytes(&self) -> &[u8] {
+        &self.policy_bytes
+    }
+    pub const fn policy_digest(&self) -> CanonicalDigest64 {
+        self.policy_digest
+    }
+    pub const fn trust(&self) -> &TrustBundle {
+        &self.trust
+    }
+    pub fn trust_bytes(&self) -> &[u8] {
+        &self.trust_bytes
+    }
+    pub const fn trust_digest(&self) -> CanonicalDigest64 {
+        self.trust_digest
     }
 
     pub fn lookup_key(
@@ -178,6 +219,8 @@ pub fn verify_chain(
 
     let mut seen_kids = BTreeSet::new();
     seen_kids.insert(root_kid);
+    let mut seen_components: BTreeSet<Vec<u8>> =
+        component_keys(&root_entry.key).into_iter().collect();
     let mut seen_rev_ids = BTreeSet::new();
     let mut prev_issuer = root_entry.key.clone();
     let mut prev_kid = root_kid;
@@ -248,6 +291,13 @@ pub fn verify_chain(
                 "repeated key in delegation chain",
             ));
         }
+        for comp in component_keys(&h.child) {
+            if !seen_components.insert(comp) {
+                return Err(CryptoError::InvalidDelegation(
+                    "component public key reused in delegation chain (RFC 10073 §9.3)",
+                ));
+            }
+        }
 
         let domain = if i == 0 {
             DomainId::RootGrant
@@ -283,12 +333,70 @@ pub fn verify_chain(
     })
 }
 
-/// Verified `ActionSubmission`.
+/// Opaque, freshly verified `ActionSubmission` owning its exact signed bytes and evaluation time.
+/// Cannot be cross-paired with a different submission when constructing the CPGE frame.
 #[derive(Debug, Clone)]
 pub struct VerifiedAction {
-    pub chain: VerifiedChain,
-    pub stream: StreamKey,
-    pub action_digest: CanonicalDigest64,
+    submission: ActionSubmission,
+    evaluated_at: u64,
+    chain: VerifiedChain,
+    stream: StreamKey,
+    action_digest: CanonicalDigest64,
+}
+
+impl VerifiedAction {
+    pub const fn submission(&self) -> &ActionSubmission {
+        &self.submission
+    }
+    pub const fn evaluated_at(&self) -> u64 {
+        self.evaluated_at
+    }
+    pub const fn chain(&self) -> &VerifiedChain {
+        &self.chain
+    }
+    pub const fn stream(&self) -> &StreamKey {
+        &self.stream
+    }
+    pub const fn action_digest(&self) -> CanonicalDigest64 {
+        self.action_digest
+    }
+
+    /// Build the canonical `EvaluateActionRequestV1` CPGE bytes solely from this verified object.
+    pub fn build_eval_envelope(
+        &self,
+        state_seq: u64,
+        state_revoked: bool,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let hops = self.submission.chain().hops();
+        let mut hop_caps = [0u64; MAX_HOPS];
+        let mut hop_not_before = [0u64; MAX_HOPS];
+        let mut hop_exp_s = [0u64; MAX_HOPS];
+        let mut hop_scopes = core::array::from_fn(|_| None);
+        for (i, hop_rec) in hops.iter().enumerate() {
+            let h = hop_rec.body();
+            hop_caps[i] = h.mask;
+            hop_not_before[i] = h.not_before;
+            hop_exp_s[i] = h.exp;
+            hop_scopes[i] = Some(h.scope);
+        }
+        let req = EvaluateActionRequestV1::new(ActionRequestFields {
+            hop_count: hops.len() as u8,
+            hash_alg: self.chain.leaf_key.suite.hash_alg(),
+            now_unix_s: self.evaluated_at,
+            state_seq,
+            state_revoked,
+            action_seq: self.submission.action().seq(),
+            requested_caps: self.submission.action().call().operation.required_mask(),
+            req_resource: self.submission.action().call().resource,
+            hop_caps,
+            hop_not_before,
+            hop_exp_s,
+            hop_scopes,
+            action_digest: self.action_digest,
+            chain_digest: self.chain.chain_digest,
+        })?;
+        Ok(req.encode_envelope())
+    }
 }
 
 pub fn check_freshness(now: u64, issued_at: u64, skew: u64) -> Result<(), CryptoError> {
@@ -299,12 +407,11 @@ pub fn check_freshness(now: u64, issued_at: u64, skew: u64) -> Result<(), Crypto
     }
 }
 
-/// Authenticate an `ActionSubmission` against `epoch` at wall time `now`.
+/// Authenticate an `ActionSubmission` with mandatory freshness enforcement at `now`.
 pub fn verify_action_submission(
     sub: &ActionSubmission,
     epoch: &ValidatedEpoch,
     now: u64,
-    enforce_freshness: bool,
 ) -> Result<VerifiedAction, CryptoError> {
     let chain = verify_chain(sub.chain(), epoch, now)?;
     let a = sub.action();
@@ -323,9 +430,7 @@ pub fn verify_action_submission(
     if a.leaf_kid() != &chain.leaf_kid {
         return Err(CryptoError::BindingMismatch("action leaf_kid mismatch"));
     }
-    if enforce_freshness {
-        check_freshness(now, a.issued_at(), epoch.policy.skew)?;
-    }
+    check_freshness(now, a.issued_at(), epoch.policy.skew)?;
     verify_domain(
         &chain.leaf_key,
         DomainId::ActionPoP,
@@ -344,32 +449,76 @@ pub fn verify_action_submission(
         leaf_kid: chain.leaf_kid,
     };
     Ok(VerifiedAction {
+        submission: sub.clone(),
+        evaluated_at: now,
         chain,
         stream,
         action_digest,
     })
 }
 
-/// Authenticated `RevokeSubmission`.
+/// Opaque, freshly verified `RevokeSubmission` owning its exact signed bytes and evaluation time.
 #[derive(Debug, Clone)]
 pub struct VerifiedRevocation {
-    pub root_kid: [u8; 32],
-    pub chain_id: ObjectId,
-    pub issuer_kid: [u8; 32],
-    pub issuer_suite: SuiteId,
-    pub target_tombstone: TombstoneKey,
-    pub issuer_prefix_tombstones: Vec<TombstoneKey>,
-    pub target_digest: CanonicalDigest64,
-    pub target_chain_digest: CanonicalDigest64,
-    pub signed_by_root: bool,
+    submission: RevokeSubmission,
+    root_kid: [u8; 32],
+    chain_id: ObjectId,
+    issuer_kid: [u8; 32],
+    issuer_suite: SuiteId,
+    target_tombstone: TombstoneKey,
+    issuer_prefix_tombstones: Vec<TombstoneKey>,
+    target_digest: CanonicalDigest64,
+    target_chain_digest: CanonicalDigest64,
+    signed_by_root: bool,
 }
 
-/// Authenticate a `RevokeSubmission` against `epoch` at time `now` (§4.A.4).
+impl VerifiedRevocation {
+    pub const fn submission(&self) -> &RevokeSubmission {
+        &self.submission
+    }
+    pub const fn root_kid(&self) -> &[u8; 32] {
+        &self.root_kid
+    }
+    pub const fn chain_id(&self) -> ObjectId {
+        self.chain_id
+    }
+    pub const fn issuer_kid(&self) -> &[u8; 32] {
+        &self.issuer_kid
+    }
+    pub const fn issuer_suite(&self) -> SuiteId {
+        self.issuer_suite
+    }
+    pub const fn target_tombstone(&self) -> &TombstoneKey {
+        &self.target_tombstone
+    }
+    pub fn issuer_prefix_tombstones(&self) -> &[TombstoneKey] {
+        &self.issuer_prefix_tombstones
+    }
+    pub const fn signed_by_root(&self) -> bool {
+        self.signed_by_root
+    }
+
+    pub fn build_eval_envelope(
+        &self,
+        target_already_revoked: bool,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let req = RevokeRequestV1::new(
+            self.issuer_suite.hash_alg(),
+            target_already_revoked,
+            u64::from(target_already_revoked),
+            1,
+            self.target_digest,
+            self.target_chain_digest,
+        )?;
+        Ok(req.encode_envelope())
+    }
+}
+
+/// Authenticate a `RevokeSubmission` with mandatory freshness enforcement at `now` (§4.A.4).
 pub fn verify_revoke_submission(
     sub: &RevokeSubmission,
     epoch: &ValidatedEpoch,
     now: u64,
-    enforce_freshness: bool,
 ) -> Result<VerifiedRevocation, CryptoError> {
     let target_chain = sub.target_chain();
     let hops = target_chain.hops();
@@ -394,9 +543,7 @@ pub fn verify_revoke_submission(
     if o.revocation_id != target_hop.revocation_id {
         return Err(CryptoError::BindingMismatch("order revocation_id mismatch"));
     }
-    if enforce_freshness {
-        check_freshness(now, o.issued_at, epoch.policy.skew)?;
-    }
+    check_freshness(now, o.issued_at, epoch.policy.skew)?;
 
     let (issuer_key, signed_by_root) = if o.issuer_kid == prefix.root_kid {
         let entry = epoch.lookup_key(&prefix.root_kid, TrustRole::Root, now)?;
@@ -449,6 +596,7 @@ pub fn verify_revoke_submission(
     let issuer_prefix_tombstones = prefix.tombstones[..idx].to_vec();
 
     Ok(VerifiedRevocation {
+        submission: sub.clone(),
         root_kid: prefix.root_kid,
         chain_id: prefix.chain_id,
         issuer_kid: o.issuer_kid,
@@ -459,61 +607,6 @@ pub fn verify_revoke_submission(
         target_chain_digest: expected_tcd,
         signed_by_root,
     })
-}
-
-/// Build the canonical `EvaluateActionRequestV1` CPGE bytes from verified inputs & store state.
-pub fn build_action_eval_envelope(
-    sub: &ActionSubmission,
-    verified: &VerifiedAction,
-    now_unix_s: u64,
-    state_seq: u64,
-    state_revoked: bool,
-) -> Result<Vec<u8>, CryptoError> {
-    let hops = sub.chain().hops();
-    let mut hop_caps = [0u64; MAX_HOPS];
-    let mut hop_not_before = [0u64; MAX_HOPS];
-    let mut hop_exp_s = [0u64; MAX_HOPS];
-    let mut hop_scopes = core::array::from_fn(|_| None);
-    for (i, hop_rec) in hops.iter().enumerate() {
-        let h = hop_rec.body();
-        hop_caps[i] = h.mask;
-        hop_not_before[i] = h.not_before;
-        hop_exp_s[i] = h.exp;
-        hop_scopes[i] = Some(h.scope);
-    }
-    let req = EvaluateActionRequestV1::new(ActionRequestFields {
-        hop_count: hops.len() as u8,
-        hash_alg: verified.chain.leaf_key.suite.hash_alg(),
-        now_unix_s,
-        state_seq,
-        state_revoked,
-        action_seq: sub.action().seq(),
-        requested_caps: sub.action().call().operation.required_mask(),
-        req_resource: sub.action().call().resource,
-        hop_caps,
-        hop_not_before,
-        hop_exp_s,
-        hop_scopes,
-        action_digest: verified.action_digest,
-        chain_digest: verified.chain.chain_digest,
-    })?;
-    Ok(req.encode_envelope())
-}
-
-/// Build the canonical `RevokeRequestV1` CPGE bytes from verified inputs & tombstone latch state.
-pub fn build_revoke_eval_envelope(
-    verified: &VerifiedRevocation,
-    target_already_revoked: bool,
-) -> Result<Vec<u8>, CryptoError> {
-    let req = RevokeRequestV1::new(
-        verified.issuer_suite.hash_alg(),
-        target_already_revoked,
-        u64::from(target_already_revoked),
-        1,
-        verified.target_digest,
-        verified.target_chain_digest,
-    )?;
-    Ok(req.encode_envelope())
 }
 
 /// Sign a binary `Record = domain:u8 | Signed(gw_suite, domain, body)`.
@@ -535,7 +628,13 @@ pub fn compute_output_digest(suite: SuiteId, output_bytes: &[u8]) -> CanonicalDi
 
 /// Encode canonical directory listing bytes per Spec 0001 §4.D.3:
 /// `u32` entry count followed by bytewise-sorted unique `blob(name)` entries.
+/// Rejects empty names, `.`, `..`, `/`, and NUL bytes.
 pub fn encode_directory_output(mut names: Vec<Vec<u8>>) -> Result<Vec<u8>, ProtocolError> {
+    for n in &names {
+        if n.is_empty() || n == b"." || n == b".." || n.contains(&b'/') || n.contains(&0) {
+            return Err(ProtocolError::InvalidScope("invalid directory entry name"));
+        }
+    }
     names.sort();
     names.dedup();
     let count: u32 = names
@@ -550,6 +649,49 @@ pub fn encode_directory_output(mut names: Vec<Vec<u8>>) -> Result<Vec<u8>, Proto
     Ok(w.into_bytes())
 }
 
+fn validate_directory_output_bytes(bytes: &[u8]) -> Result<(), ProtocolError> {
+    let mut r = Reader::new(bytes);
+    let count = r.read_u32()? as usize;
+    let mut prev: Option<&[u8]> = None;
+    for _ in 0..count {
+        let name = r.read_blob(bytes.len(), "dirent.name")?;
+        if name.is_empty()
+            || name == b"."
+            || name == b".."
+            || name.contains(&b'/')
+            || name.contains(&0)
+        {
+            return Err(ProtocolError::InvalidScope("invalid directory entry name"));
+        }
+        if let Some(p) = prev
+            && name <= p
+        {
+            return Err(ProtocolError::InvalidScope(
+                "directory entries must be strictly sorted and unique",
+            ));
+        }
+        prev = Some(name);
+    }
+    r.finish()
+}
+
+/// Check that a key has not been retroactively revoked in ANY epoch in `history` at `at`.
+fn check_retroactive_revocations(
+    kid: &[u8; 32],
+    at: u64,
+    history: &BTreeMap<u64, ValidatedEpoch>,
+) -> Result<(), CryptoError> {
+    for ep in history.values() {
+        if let Some(entry) = ep.keys_by_kid.get(kid)
+            && entry.revoked_at != 0
+            && at >= entry.revoked_at
+        {
+            return Err(CryptoError::KeyRevoked { at });
+        }
+    }
+    Ok(())
+}
+
 /// Summary report returned by offline log verification (Spec 0001 §4.E).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditVerificationReport {
@@ -562,6 +704,7 @@ pub struct AuditVerificationReport {
     pub failed_count: u64,
     pub not_executed_count: u64,
     pub unknown_count: u64,
+    pub verified_output_ids: BTreeSet<ObjectId>,
     pub pending_auth_ids: Vec<ObjectId>,
     pub checkpoints_verified: u64,
     pub anchored: bool,
@@ -573,10 +716,13 @@ pub struct AuditVerificationReport {
 /// Options for offline genesis-to-head log verification.
 #[derive(Debug, Clone, Default)]
 pub struct VerifyOptions {
+    /// Fail closed until independently verified Stage 1 release manifest evidence is supplied.
     pub strict_verdict: bool,
     pub expected_checkpoint_index: Option<u64>,
     pub expected_checkpoint_hash: Option<[u8; 64]>,
     pub require_anchor: bool,
+    /// Require the trusted anchor to commit the FINAL record (`unanchored_suffix_records == 0`).
+    pub require_final_anchor: bool,
     pub supplied_outputs: BTreeMap<ObjectId, Vec<u8>>,
 }
 
@@ -587,17 +733,34 @@ pub fn verify_log_from_genesis(
     history: &BTreeMap<u64, ValidatedEpoch>,
     options: &VerifyOptions,
 ) -> Result<AuditVerificationReport, CryptoError> {
+    if options.strict_verdict {
+        return Err(CryptoError::LogVerificationFailed(
+            "strict_verdict requires Stage 1 verified Rattle release manifest evidence (not yet supported in v0.1)".into(),
+        ));
+    }
     if records.is_empty() {
         return Err(CryptoError::LogVerificationFailed("empty log".into()));
     }
     let mut policy_by_digest: BTreeMap<[u8; 64], &ValidatedEpoch> = BTreeMap::new();
-    for epoch in history.values() {
-        if &epoch.policy.deployment != deployment {
+    for (&map_epoch, epoch) in history {
+        if epoch.policy().epoch != map_epoch {
+            return Err(CryptoError::PolicyMismatch(
+                "history map key does not match epoch.policy.epoch",
+            ));
+        }
+        if &epoch.policy().deployment != deployment {
             return Err(CryptoError::PolicyMismatch(
                 "history entry deployment mismatch",
             ));
         }
-        policy_by_digest.insert(*epoch.policy_digest.as_bytes(), epoch);
+        if policy_by_digest
+            .insert(*epoch.policy_digest().as_bytes(), epoch)
+            .is_some()
+        {
+            return Err(CryptoError::PolicyMismatch(
+                "duplicate policy digest in history",
+            ));
+        }
     }
 
     let mut prev_hash = [0u8; 64];
@@ -611,6 +774,7 @@ pub fn verify_log_from_genesis(
     let mut order_ids: BTreeMap<(Vec<u8>, [u8; 32], ObjectId), Vec<u8>> = BTreeMap::new();
     let mut used_receipt_ids: BTreeSet<ObjectId> = BTreeSet::new();
     let mut used_attempt_ids: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut verified_output_ids: BTreeSet<ObjectId> = BTreeSet::new();
 
     #[derive(Clone)]
     struct PendingAllow {
@@ -672,18 +836,19 @@ pub fn verify_log_from_genesis(
                     "record {expected_index}: unknown policy_digest (missing trust history)"
                 ))
             })?;
-        if epoch.policy.epoch < last_epoch {
+        if epoch.policy().epoch < last_epoch {
             return Err(CryptoError::LogVerificationFailed(format!(
                 "record {expected_index}: policy epoch regressed"
             )));
         }
-        last_epoch = epoch.policy.epoch;
+        last_epoch = epoch.policy().epoch;
 
         let signer_entry = epoch.lookup_key(
             &common.signer_kid,
             TrustRole::ReceiptSigner,
             common.recorded_at,
         )?;
+        check_retroactive_revocations(&common.signer_kid, common.recorded_at, history)?;
         let signer_suite = signer_entry.key.suite;
         let parsed = ParsedRecord::finish_with_suite(raw, signer_suite)?;
         verify_domain(
@@ -703,11 +868,6 @@ pub fn verify_log_from_genesis(
                     )));
                 }
                 backends_seen.insert(auth.backend as u8);
-                if options.strict_verdict && auth.backend != BackendId::VerifiedRattleElf {
-                    return Err(CryptoError::LogVerificationFailed(format!(
-                        "record {expected_index}: strict verdict rejects reference-rust backend"
-                    )));
-                }
                 if auth.backend == BackendId::VerifiedRattleElf
                     && auth.host_flags != HOST_FLAGS_ENFORCED_ALL
                 {
@@ -723,12 +883,16 @@ pub fn verify_log_from_genesis(
                 match auth.request_kind {
                     RequestKind::Action => {
                         let sub = ActionSubmission::decode_exact(&auth.evidence)?;
-                        let verified =
-                            verify_action_submission(&sub, epoch, common.recorded_at, true)?;
+                        let verified = verify_action_submission(&sub, epoch, common.recorded_at)?;
+                        check_retroactive_revocations(
+                            &verified.chain().root_kid,
+                            common.recorded_at,
+                            history,
+                        )?;
                         let root_key = (
                             deployment.to_bytes(),
-                            verified.chain.root_kid,
-                            verified.chain.chain_id,
+                            verified.chain().root_kid,
+                            verified.chain().chain_id,
                         );
                         let hop0_bytes = sub.chain().hops()[0].raw_signed();
                         if let Some(existing) = root_bindings.get(&root_key) {
@@ -740,25 +904,20 @@ pub fn verify_log_from_genesis(
                         } else {
                             root_bindings.insert(root_key, hop0_bytes.to_vec());
                         }
-                        let aid_key = (verified.stream.clone(), sub.action().action_id());
+                        let aid_key = (verified.stream().clone(), sub.action().action_id());
                         if action_ids.contains_key(&aid_key) {
                             return Err(CryptoError::LogVerificationFailed(format!(
                                 "record {expected_index}: duplicate accepted action_id"
                             )));
                         }
-                        let state_seq = *streams.get(&verified.stream).unwrap_or(&0);
+                        let state_seq = *streams.get(verified.stream()).unwrap_or(&0);
                         let state_revoked = verified
-                            .chain
+                            .chain()
                             .tombstones
                             .iter()
                             .any(|t| tombstones.contains(t));
-                        let expected_req = build_action_eval_envelope(
-                            &sub,
-                            &verified,
-                            common.recorded_at,
-                            state_seq,
-                            state_revoked,
-                        )?;
+                        let expected_req =
+                            verified.build_eval_envelope(state_seq, state_revoked)?;
                         if auth.eval_request != expected_req {
                             return Err(CryptoError::LogVerificationFailed(format!(
                                 "record {expected_index}: reconstructed CPGE request bytes mismatch"
@@ -768,7 +927,7 @@ pub fn verify_log_from_genesis(
                         action_ids.insert(aid_key, raw.clone());
                         match dec.decision {
                             DecisionKind::Allow => {
-                                streams.insert(verified.stream.clone(), dec.next_seq);
+                                streams.insert(verified.stream().clone(), dec.next_seq);
                                 pending.insert(
                                     auth.receipt_id,
                                     PendingAllow {
@@ -792,10 +951,17 @@ pub fn verify_log_from_genesis(
                     }
                     RequestKind::Revoke => {
                         let sub = RevokeSubmission::decode_exact(&auth.evidence)?;
-                        let verified =
-                            verify_revoke_submission(&sub, epoch, common.recorded_at, true)?;
-                        let root_key =
-                            (deployment.to_bytes(), verified.root_kid, verified.chain_id);
+                        let verified = verify_revoke_submission(&sub, epoch, common.recorded_at)?;
+                        check_retroactive_revocations(
+                            verified.root_kid(),
+                            common.recorded_at,
+                            history,
+                        )?;
+                        let root_key = (
+                            deployment.to_bytes(),
+                            *verified.root_kid(),
+                            verified.chain_id(),
+                        );
                         let hop0_bytes = sub.target_chain().hops()[0].raw_signed();
                         if let Some(existing) = root_bindings.get(&root_key) {
                             if existing.as_slice() != hop0_bytes {
@@ -806,9 +972,9 @@ pub fn verify_log_from_genesis(
                         } else {
                             root_bindings.insert(root_key, hop0_bytes.to_vec());
                         }
-                        if !verified.signed_by_root
+                        if !verified.signed_by_root()
                             && verified
-                                .issuer_prefix_tombstones
+                                .issuer_prefix_tombstones()
                                 .iter()
                                 .any(|t| tombstones.contains(t))
                         {
@@ -818,7 +984,7 @@ pub fn verify_log_from_genesis(
                         }
                         let oid_key = (
                             deployment.to_bytes(),
-                            verified.issuer_kid,
+                            *verified.issuer_kid(),
                             sub.order().order_id,
                         );
                         if order_ids.contains_key(&oid_key) {
@@ -826,8 +992,8 @@ pub fn verify_log_from_genesis(
                                 "record {expected_index}: duplicate order_id"
                             )));
                         }
-                        let already_rev = tombstones.contains(&verified.target_tombstone);
-                        let expected_req = build_revoke_eval_envelope(&verified, already_rev)?;
+                        let already_rev = tombstones.contains(verified.target_tombstone());
+                        let expected_req = verified.build_eval_envelope(already_rev)?;
                         if auth.eval_request != expected_req {
                             return Err(CryptoError::LogVerificationFailed(format!(
                                 "record {expected_index}: reconstructed CPGE revoke mismatch"
@@ -840,7 +1006,7 @@ pub fn verify_log_from_genesis(
                             )));
                         }
                         order_ids.insert(oid_key, raw.clone());
-                        tombstones.insert(verified.target_tombstone);
+                        tombstones.insert(verified.target_tombstone().clone());
                         revoked_count += 1;
                     }
                 }
@@ -862,10 +1028,16 @@ pub fn verify_log_from_genesis(
                         "record {expected_index}: duplicate attempt_id"
                     )));
                 }
-                let _ = verify_action_submission(&entry.sub, epoch, common.recorded_at, true)?;
+                let disp_verified =
+                    verify_action_submission(&entry.sub, epoch, common.recorded_at)?;
+                check_retroactive_revocations(
+                    &disp_verified.chain().root_kid,
+                    common.recorded_at,
+                    history,
+                )?;
                 if entry
                     .verified
-                    .chain
+                    .chain()
                     .tombstones
                     .iter()
                     .any(|t| tombstones.contains(t))
@@ -874,13 +1046,8 @@ pub fn verify_log_from_genesis(
                         "record {expected_index}: Dispatch after target was revoked"
                     )));
                 }
-                let disp_req = build_action_eval_envelope(
-                    &entry.sub,
-                    &entry.verified,
-                    common.recorded_at,
-                    entry.sub.action().seq() - 1,
-                    false,
-                )?;
+                let disp_req =
+                    disp_verified.build_eval_envelope(entry.sub.action().seq() - 1, false)?;
                 let (_, rp) = decode_envelope(&disp_req)?;
                 let eval_req = EvaluateActionRequestV1::decode_exact(rp)?;
                 let disp_dec = evaluate_action(&eval_req);
@@ -924,14 +1091,37 @@ pub fn verify_log_from_genesis(
                                 "record {expected_index}: Exec fields mismatch Dispatch"
                             )));
                         }
-                        if outcome == ExecOutcome::Succeeded
-                            && let Some(output) = options.supplied_outputs.get(&e.auth_receipt_id)
-                        {
-                            let expected = compute_output_digest(signer_suite, output);
-                            if e.output_digest != *expected.as_bytes() {
-                                return Err(CryptoError::LogVerificationFailed(format!(
-                                    "record {expected_index}: supplied output digest mismatch"
-                                )));
+                        if outcome == ExecOutcome::Succeeded {
+                            match entry.sub.action().call().operation {
+                                CallOperation::WriteFile => {
+                                    let empty_hash = compute_output_digest(signer_suite, &[]);
+                                    if e.output_digest != *empty_hash.as_bytes() {
+                                        return Err(CryptoError::LogVerificationFailed(format!(
+                                            "record {expected_index}: write success must hash empty bytes"
+                                        )));
+                                    }
+                                }
+                                CallOperation::ListDirectory => {
+                                    if let Some(output) =
+                                        options.supplied_outputs.get(&e.auth_receipt_id)
+                                    {
+                                        validate_directory_output_bytes(output).map_err(|_| {
+                                            CryptoError::LogVerificationFailed(format!(
+                                                "record {expected_index}: invalid directory output encoding"
+                                            ))
+                                        })?;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if let Some(output) = options.supplied_outputs.get(&e.auth_receipt_id) {
+                                let expected = compute_output_digest(signer_suite, output);
+                                if e.output_digest != *expected.as_bytes() {
+                                    return Err(CryptoError::LogVerificationFailed(format!(
+                                        "record {expected_index}: supplied output digest mismatch"
+                                    )));
+                                }
+                                verified_output_ids.insert(e.auth_receipt_id);
                             }
                         }
                         match outcome {
@@ -969,6 +1159,15 @@ pub fn verify_log_from_genesis(
         prev_hash = record_hash;
     }
 
+    // Reject any supplied output that did not match a Succeeded Exec record.
+    for id in options.supplied_outputs.keys() {
+        if !verified_output_ids.contains(id) {
+            return Err(CryptoError::LogVerificationFailed(format!(
+                "supplied output for {id:?} did not match any Succeeded Exec record"
+            )));
+        }
+    }
+
     let anchored = match (
         options.expected_checkpoint_index,
         options.expected_checkpoint_hash,
@@ -982,7 +1181,7 @@ pub fn verify_log_from_genesis(
             true
         }
         (None, None) => {
-            if options.require_anchor {
+            if options.require_anchor || options.require_final_anchor {
                 return Err(CryptoError::LogVerificationFailed(
                     "trusted checkpoint anchor required".into(),
                 ));
@@ -998,13 +1197,11 @@ pub fn verify_log_from_genesis(
     let unanchored_suffix_records = anchor_seen_at
         .map(|i| records.len() as u64 - i)
         .unwrap_or(records.len() as u64);
-
-    let _ = (
-        SCOPE_BYTES,
-        EnvelopeKind::DecisionV1,
-        ReasonCode::Ok,
-        evaluate_revoke,
-    );
+    if options.require_final_anchor && unanchored_suffix_records != 0 {
+        return Err(CryptoError::LogVerificationFailed(format!(
+            "log has {unanchored_suffix_records} unanchored trailing record(s)"
+        )));
+    }
 
     Ok(AuditVerificationReport {
         record_count: records.len() as u64,
@@ -1016,6 +1213,7 @@ pub fn verify_log_from_genesis(
         failed_count,
         not_executed_count,
         unknown_count,
+        verified_output_ids,
         pending_auth_ids: pending.into_keys().collect(),
         checkpoints_verified,
         anchored,

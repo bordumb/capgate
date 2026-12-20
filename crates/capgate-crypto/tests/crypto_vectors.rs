@@ -127,7 +127,7 @@ fn full_v1_audit_log_replays_and_rejects_substituted_auth() {
         },
     )
     .unwrap_err();
-    assert!(strict_err.to_string().contains("strict verdict rejects"));
+    assert!(strict_err.to_string().contains("strict_verdict requires"));
 }
 
 #[test]
@@ -227,7 +227,7 @@ fn mixed_suite_cnsa2_to_hybrid_allowed_in_default_only() {
         trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &trust),
     };
     let epoch = ValidatedEpoch::validate(policy, trust).unwrap();
-    let _ = policy_digest(&epoch.policy);
+    let _ = policy_digest(epoch.policy());
 
     let hop0_body = HopBody {
         chain_id: ObjectId::from_bytes([8; 16]).unwrap(),
@@ -269,7 +269,7 @@ fn mixed_suite_cnsa2_to_hybrid_allowed_in_default_only() {
         }],
     };
     let cnsa_policy = PolicyRecord {
-        deployment: epoch.policy.deployment.clone(),
+        deployment: epoch.policy().deployment.clone(),
         profile: ProfileId::Cnsa2,
         mode: EnforcementMode::Enforced,
         epoch: 1,
@@ -291,10 +291,81 @@ fn non_canonical_edwards_y_is_rejected() {
         0xff, 0x7f,
     ];
     assert!(!is_canonical_edwards_y(&p));
-    // y = 0 with sign bit 1 (-0)
-    let mut neg_zero = [0u8; 32];
-    neg_zero[31] = 0x80;
-    assert!(!is_canonical_edwards_y(&neg_zero));
-    // y = 0 with sign bit 0 (+0) is canonical (though rejected as small-order by verify_strict)
+    // y = p - 1 is canonical
+    let mut p_minus_1 = p;
+    p_minus_1[0] -= 1;
+    assert!(is_canonical_edwards_y(&p_minus_1));
+    // y = 0 is canonical (negative-zero per RFC 8032 §5.1.3 concerns recovered x == 0, checked by dalek).
     assert!(is_canonical_edwards_y(&[0u8; 32]));
+}
+
+#[test]
+fn codex_b8bd602_security_regressions() {
+    let v = load_vectors();
+    let trust = TrustBundle::decode_exact(&from_hex(v["trust"].as_str().unwrap())).unwrap();
+    let policy = PolicyRecord::decode_exact(&from_hex(v["policy"].as_str().unwrap())).unwrap();
+    let deployment = policy.deployment.clone();
+    let epoch1 = ValidatedEpoch::validate(policy.clone(), trust.clone()).unwrap();
+    let records: Vec<Vec<u8>> = v["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| from_hex(x.as_str().unwrap()))
+        .collect();
+
+    // 1. Retroactive compromise cutoff in epoch 2 rejects epoch-1 records at 1000..=1005.
+    let mut rev_trust = trust.clone();
+    rev_trust.epoch = 2;
+    rev_trust.entries[1].revoked_at = 999; // receipt signer retroactively revoked
+    let mut rev_policy = policy.clone();
+    rev_policy.epoch = 2;
+    rev_policy.trust_digest = trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &rev_trust);
+    let epoch2 = ValidatedEpoch::validate(rev_policy, rev_trust).unwrap();
+    let mut history = BTreeMap::new();
+    history.insert(1, epoch1.clone());
+    history.insert(2, epoch2);
+    let err = verify_log_from_genesis(&records, &deployment, &history, &VerifyOptions::default())
+        .unwrap_err();
+    assert!(err.to_string().contains("revoked"));
+
+    // 2. Unmatched supplied output (for a denied or non-existent receipt ID) must fail.
+    let mut single_history = BTreeMap::new();
+    single_history.insert(1, epoch1);
+    let mut bad_outputs = BTreeMap::new();
+    bad_outputs.insert(ObjectId::from_bytes([0xee; 16]).unwrap(), b"bogus".to_vec());
+    let err = verify_log_from_genesis(
+        &records,
+        &deployment,
+        &single_history,
+        &VerifyOptions {
+            supplied_outputs: bad_outputs,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("did not match"));
+
+    // 3. Directory encoding rejects slashes, empty, `.`, `..`, and NUL.
+    for bad in [
+        b"foo/bar".as_slice(),
+        b"".as_slice(),
+        b".".as_slice(),
+        b"..".as_slice(),
+        b"a\0b".as_slice(),
+    ] {
+        assert!(capgate_crypto::encode_directory_output(vec![bad.to_vec()]).is_err());
+    }
+
+    // 4. strict_verdict always fails closed without Stage 1 manifest evidence.
+    let strict_err = verify_log_from_genesis(
+        &records,
+        &deployment,
+        &single_history,
+        &VerifyOptions {
+            strict_verdict: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(strict_err.to_string().contains("strict_verdict"));
 }

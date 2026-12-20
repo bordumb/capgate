@@ -208,7 +208,7 @@ fn end_to_end_gateway_scenario_and_offline_replay() {
         trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &trust),
     };
     let epoch = ValidatedEpoch::validate(policy, trust).unwrap();
-    let pol_digest = policy_digest(&epoch.policy).into_bytes();
+    let pol_digest = policy_digest(epoch.policy()).into_bytes();
 
     let db_path = dir.join("capgate.db");
     let store = StateStore::provision(&db_path, &epoch).unwrap();

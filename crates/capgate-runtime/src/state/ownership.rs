@@ -185,8 +185,8 @@ mod tests {
             .unwrap();
         let (id, _, retry) = gw.authorize_action_tx(&bytes).unwrap();
         assert!(!retry);
-        let parsed = ActionSubmission::decode_exact(&bytes).unwrap();
-        let owners = for_hops(gw.store.conn_mut(), parsed.chain().hops()).unwrap();
+        let parsed = crate::ParsedAction::parse(&bytes).unwrap();
+        let owners = for_hops(gw.store.conn_mut(), parsed.submission.chain().hops()).unwrap();
         assert_eq!(owners.len(), 1);
         gw.store
             .conn_mut()

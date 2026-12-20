@@ -33,8 +33,8 @@ use capgate_crypto::{
 use capgate_protocol::{
     ActionSubmission, AuthRecordBody, CanonicalName, CheckpointRecordBody, DecisionFrameV1,
     DecisionKind, Deployment, DispatchRecordBody, ExecOutcome, ExecRecordBody, ObjectId,
-    ProtocolError, RecordCommon, RecordDomain, RequestKind, RevokeSubmission, ToolCallRecord,
-    TrustRole, decode_envelope,
+    ProtocolError, RecordCommon, RecordDomain, RequestKind, RevokeSubmission, TrustRole,
+    decode_envelope,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
@@ -156,6 +156,22 @@ pub struct ActionResult {
     pub replayed: bool,
     pub outcome: Option<ExecOutcome>,
     pub output: Option<Vec<u8>>,
+}
+
+/// Keep exact evidence paired with the value parsed from it through both
+/// transactions. Dispatch still compares the persisted bytes before claiming.
+struct ParsedAction<'a> {
+    original: &'a [u8],
+    submission: ActionSubmission,
+}
+
+impl<'a> ParsedAction<'a> {
+    fn parse(original: &'a [u8]) -> Result<Self, RuntimeError> {
+        Ok(Self {
+            original,
+            submission: ActionSubmission::decode_exact(original)?,
+        })
+    }
 }
 
 fn next_record_common(
@@ -798,8 +814,8 @@ impl Gateway {
         peer_kid: &[u8; 32],
         submission_bytes: &[u8],
     ) -> Result<ActionResult, RuntimeError> {
-        let sub = ActionSubmission::decode_exact(submission_bytes)?;
-        if sub.action().leaf_kid() != peer_kid {
+        let sub = ParsedAction::parse(submission_bytes)?;
+        if sub.submission.action().leaf_kid() != peer_kid {
             return Err(RuntimeError::Conflict(
                 "authenticated peer does not match action leaf_kid",
             ));
@@ -811,12 +827,12 @@ impl Gateway {
     /// Transaction 1 + 2 + Execution + Transaction 3 for a signed `ActionSubmission`.
     pub fn submit_action(&mut self, submission_bytes: &[u8]) -> Result<ActionResult, RuntimeError> {
         self.ensure_admitting_and_catchup()?;
-        self.submit_parsed_action(&ActionSubmission::decode_exact(submission_bytes)?)
+        self.submit_parsed_action(&ParsedAction::parse(submission_bytes)?)
     }
 
     fn submit_parsed_action(
         &mut self,
-        sub: &ActionSubmission,
+        sub: &ParsedAction<'_>,
     ) -> Result<ActionResult, RuntimeError> {
         let (auth_receipt_id, decision, replayed) = self.authorize_parsed_action_tx(sub)?;
 
@@ -877,14 +893,15 @@ impl Gateway {
         submission_bytes: &[u8],
     ) -> Result<(ObjectId, DecisionFrameV1, bool), RuntimeError> {
         self.ensure_admitting_and_catchup()?;
-        self.authorize_parsed_action_tx(&ActionSubmission::decode_exact(submission_bytes)?)
+        self.authorize_parsed_action_tx(&ParsedAction::parse(submission_bytes)?)
     }
 
     fn authorize_parsed_action_tx(
         &mut self,
-        sub: &ActionSubmission,
+        input: &ParsedAction<'_>,
     ) -> Result<(ObjectId, DecisionFrameV1, bool), RuntimeError> {
-        let submission_bytes = sub.encode();
+        let sub = &input.submission;
+        let submission_bytes = input.original;
         let gw_kid = self.gateway_key.kid();
         let exec_mode = self.executor.mode();
 
@@ -1069,8 +1086,9 @@ impl Gateway {
     fn claim_dispatch_tx(
         &mut self,
         auth_receipt_id: ObjectId,
-        sub: &ActionSubmission,
+        input: &ParsedAction<'_>,
     ) -> Result<Option<AuthorizedInvocation>, RuntimeError> {
+        let sub = &input.submission;
         // Recheck workspace root identity before every dispatch (even with exports disabled).
         self.ensure_workspace_unmoved_and_outside(&[self.store.db_path()])?;
         let gw_kid = self.gateway_key.kid();
@@ -1100,7 +1118,7 @@ impl Gateway {
         let attempt_id = attempts::pending_id(
             &tx,
             auth_receipt_id,
-            &sub.encode(),
+            input.original,
             sub.action().call_bytes(),
         )?;
 
@@ -1229,7 +1247,7 @@ impl Gateway {
         commit_log_event(tx, &self.gateway_key, &epoch, now)?;
 
         // Build invocation strictly from the verified submission's immutable call.
-        let call = ToolCallRecord::decode_exact(sub.action().call_bytes())?;
+        let call = sub.action().call().clone();
         Ok(Some(AuthorizedInvocation::new(
             auth_receipt_id,
             attempt_id,

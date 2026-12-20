@@ -5,7 +5,7 @@ use crate::common::{build_action_submission, build_signed_hop};
 use capgate_crypto::{ValidatedEpoch, VerifyOptions, trust_digest, verify_log_from_genesis};
 use capgate_protocol::{
     CallOperation, DelegationChain, DomainId, EnforcementMode, HopBody, MatchMode, PolicyRecord,
-    ProfileId, ResourceScope, SCHEMA_VERSION, SuiteId, TrustBundle, TrustEntry,
+    ProfileId, ResourceScope, SCHEMA_VERSION, SuiteId, ToolCallRecord, TrustBundle, TrustEntry,
 };
 use std::{
     cell::Cell,
@@ -289,9 +289,9 @@ fn grant_expires_between_authorization_and_claim() {
     let (receipt, decision, replayed) = gw.authorize_action_tx(&sub).unwrap();
     assert_eq!(decision.decision, DecisionKind::Allow);
     assert!(!replayed);
-    let parsed = ActionSubmission::decode_exact(&sub).unwrap();
+    let parsed = ParsedAction::parse(&sub).unwrap();
     // Move only the test clock to the exclusive expiry, within allowed skew.
-    gw.clock = AnchoredClock::fixed_for_test(parsed.chain().hops()[0].body().exp);
+    gw.clock = AnchoredClock::fixed_for_test(parsed.submission.chain().hops()[0].body().exp);
     assert!(gw.claim_dispatch_tx(receipt, &parsed).unwrap().is_none());
     assert!(!dir.join("ws/output").exists());
     assert!(!gw.store().has_incomplete_attempts().unwrap());

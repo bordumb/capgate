@@ -8,16 +8,10 @@ use capgate_protocol::{
 };
 use serde_json::Value;
 
-fn from_hex(s: &str) -> Vec<u8> {
-    assert_eq!(s.len() % 2, 0);
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-        .collect()
-}
+use capgate_protocol::{parse_lower_hex, to_hex};
 
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+fn from_hex(s: &str) -> Vec<u8> {
+    parse_lower_hex(s).unwrap()
 }
 
 fn load_vectors() -> Value {
@@ -283,4 +277,16 @@ fn codex_review_regressions() {
     // version(2) + count(1) + body_len(4) + hop.version(2) + chain_id(16) + index(1)
     bad_chain[2 + 1 + 4 + 2 + 16] = 1;
     assert!(capgate_protocol::DelegationChain::decode_exact(&bad_chain).is_err());
+}
+
+#[test]
+fn lowercase_hex_is_canonical_for_all_bytes() {
+    let bytes: Vec<u8> = (0..=255).collect();
+    assert_eq!(to_hex(&[]), "");
+    assert_eq!(from_hex(""), Vec::<u8>::new());
+    assert_eq!(to_hex(&[0, 15, 16, 171, 255]), "000f10abff");
+    assert_eq!(from_hex(&to_hex(&bytes)), bytes);
+    for invalid in ["a", "AA", "1g", "é", " 1", "00\n"] {
+        assert!(capgate_protocol::parse_lower_hex(invalid).is_err());
+    }
 }

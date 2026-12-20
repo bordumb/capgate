@@ -101,8 +101,7 @@ impl StateStore {
                     });
                 }
             };
-            let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-            let exp_line = format!("{{\"record\":\"{hex}\"}}\n");
+            let exp_line = record_line(&raw);
             if line_str == exp_line {
                 i += 1;
                 continue;
@@ -332,10 +331,7 @@ impl StateStore {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
 
         let write_line = |f: &mut std::fs::File, raw: &[u8]| -> Result<(), RuntimeError> {
-            let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-            f.write_all(b"{\"record\":\"")
-                .and_then(|()| f.write_all(hex.as_bytes()))
-                .and_then(|()| f.write_all(b"\"}\n"))
+            f.write_all(record_line(raw).as_bytes())
                 .map_err(|e| RuntimeError::State(format!("write export: {e}")))
         };
 
@@ -383,8 +379,7 @@ impl StateStore {
                 }
                 let line_str = core::str::from_utf8(&line_buf)
                     .map_err(|_| RuntimeError::State("export contains non-UTF-8".into()))?;
-                let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-                let exp_line = format!("{{\"record\":\"{hex}\"}}\n");
+                let exp_line = record_line(&raw);
                 if line_str == exp_line {
                     cursor += n as u64;
                     continue;
@@ -509,4 +504,16 @@ fn open_private_regular_checked(
             .map_err(|e| RuntimeError::State(format!("truncate export file: {e}")))?;
     }
     Ok(f)
+}
+
+fn record_line(raw: &[u8]) -> String {
+    format!("{{\"record\":\"{}\"}}\n", capgate_protocol::to_hex(raw))
+}
+
+#[test]
+fn record_line_is_canonical_lowercase_jsonl() {
+    assert_eq!(
+        record_line(&[0, 15, 171, 255]),
+        "{\"record\":\"000fabff\"}\n"
+    );
 }

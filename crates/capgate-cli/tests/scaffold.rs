@@ -447,11 +447,8 @@ fn cli_scenario() -> CliScenario {
     let intervals_file = dir.join("intervals.txt");
     let policy_raw = std::fs::read(dir.join("policy.bin")).unwrap();
     let policy_rec = capgate_protocol::PolicyRecord::decode_exact(&policy_raw).unwrap();
-    let pol_hex: String = capgate_crypto::policy_digest(&policy_rec)
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let pol_hex: String =
+        capgate_protocol::to_hex(capgate_crypto::policy_digest(&policy_rec).as_bytes());
     std::fs::write(
         &intervals_file,
         format!("1 {pol_hex} {} {}\n", now - 600, now + 86_400),
@@ -2265,11 +2262,8 @@ fn split_gateway_and_leaf_adapter_end_to_end() {
     }
     let pol_rec =
         capgate_protocol::PolicyRecord::decode_exact(&std::fs::read(&pol).unwrap()).unwrap();
-    let pdig_hex: String = capgate_crypto::policy_digest(&pol_rec)
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let pdig_hex: String =
+        capgate_protocol::to_hex(capgate_crypto::policy_digest(&pol_rec).as_bytes());
     let iv_file = dir.join("intervals.txt");
     std::fs::write(
         &iv_file,

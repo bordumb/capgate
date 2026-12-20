@@ -706,21 +706,15 @@ fn classify_tool_args(
 /// Reconstruct a canonical downstream JSON-RPC `tools/call` payload strictly from a validated
 /// `TypedToolCall` (never forwarding original untrusted JSON).
 pub fn reconstruct_tools_call_json(id: &RpcId, call: &TypedToolCall) -> String {
-    let id_json = match id {
-        RpcId::Str(s) => json_escape(s),
-        RpcId::Int(n) => n.to_string(),
-    };
-    let path_json = json_escape(call.resource().path_str());
+    let id_json = rpc_id_json(id);
+    let path_json = json_str(call.resource().path_str());
     let args_json = match call.operation() {
         CallOperation::ReadFile | CallOperation::ListDirectory => {
             format!("{{\"path\":{path_json}}}")
         }
         CallOperation::WriteFile => {
             let content = call.content();
-            format!(
-                "{{\"path\":{path_json},\"content\":{}}}",
-                json_escape(content)
-            )
+            format!("{{\"path\":{path_json},\"content\":{}}}", json_str(content))
         }
     };
     format!(
@@ -741,7 +735,14 @@ const fn utf8_char_width(first: u8) -> usize {
     }
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn rpc_id_json(id: &RpcId) -> String {
+    match id {
+        RpcId::Str(s) => json_str(s),
+        RpcId::Int(n) => n.to_string(),
+    }
+}
+
+pub(crate) fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -759,4 +760,20 @@ fn json_escape(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[test]
+fn rpc_ids_and_text_round_trip_all_controls_and_unicode() {
+    let mut text: String = (0u8..32).map(char::from).collect();
+    text.push_str("\"\\é☃");
+    let encoded = json_str(&text);
+    assert_eq!(
+        parse_strict_json(encoded.as_bytes()).unwrap(),
+        JsonValue::String(text.clone())
+    );
+    assert_eq!(rpc_id_json(&RpcId::Str(text)), encoded);
+    assert_eq!(
+        rpc_id_json(&RpcId::Int(MAX_SAFE_INT)),
+        MAX_SAFE_INT.to_string()
+    );
 }

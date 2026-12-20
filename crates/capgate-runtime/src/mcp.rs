@@ -1,4 +1,5 @@
 //! Shared newline-framed JSON-RPC session for cooperative and split gateways.
+use crate::classifier::{json_str, rpc_id_json};
 use crate::files::{MAX_INPUT_BYTES, ensure_outside_workspace, read_bounded_regular_file};
 use crate::operations::{export, preflight, submit_and_publish};
 use crate::{
@@ -365,13 +366,6 @@ fn format_tool_output(op: CallOperation, bytes: &[u8]) -> Result<String, String>
     }
 }
 
-fn rpc_id_json(id: &RpcId) -> String {
-    match id {
-        RpcId::Str(s) => json_str(s),
-        RpcId::Int(n) => n.to_string(),
-    }
-}
-
 fn write_rpc_result(
     out: &mut impl Write,
     id: &RpcId,
@@ -467,24 +461,4 @@ fn write_error_data(
     )
     .and_then(|_| out.flush())
     .map_err(|e| Mcp(e.to_string()))
-}
-
-fn json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }

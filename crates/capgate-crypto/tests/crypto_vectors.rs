@@ -9,15 +9,10 @@ use capgate_protocol::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-fn from_hex(s: &str) -> Vec<u8> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-        .collect()
-}
+use capgate_protocol::{parse_lower_hex, to_hex};
 
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+fn from_hex(s: &str) -> Vec<u8> {
+    parse_lower_hex(s).unwrap()
 }
 
 fn load_vectors() -> Value {

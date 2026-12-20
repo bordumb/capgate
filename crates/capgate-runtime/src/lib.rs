@@ -588,6 +588,7 @@ impl Gateway {
 
         // Load all mutable inputs strictly AFTER acquiring BEGIN IMMEDIATE.
         let epoch = load_current_epoch(&tx)?;
+        let revs = load_historical_revocations(&tx)?;
         if epoch.policy().mode != exec_mode {
             return Err(RuntimeError::Conflict(
                 "executor mode does not match active policy mode",
@@ -596,7 +597,9 @@ impl Gateway {
         let hwm = load_clock_hwm(&tx)?;
         let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
+        ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
         let verified: VerifiedAction = verify_action_submission(&sub, &epoch, now)?;
+        ensure_not_retroactively_revoked(&revs, &verified.chain().root_kid, now)?;
 
         // Check/bind root grant for (deployment, root_kid, chain_id).
         let root_key = root_binding_key(
@@ -780,6 +783,7 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
 
         let epoch = load_current_epoch(&tx)?;
+        let revs = load_historical_revocations(&tx)?;
         if epoch.policy().mode != exec_mode {
             return Err(RuntimeError::Conflict(
                 "executor mode does not match active policy mode",
@@ -788,6 +792,7 @@ impl Gateway {
         let hwm = load_clock_hwm(&tx)?;
         let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
+        ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
 
         let (att_b, status, stored_sub, stored_call): (Vec<u8>, String, Vec<u8>, Vec<u8>) = tx
             .query_row(
@@ -811,6 +816,9 @@ impl Gateway {
 
         let mut eligible = true;
         if let Ok(verified) = verify_action_submission(sub, &epoch, now) {
+            if ensure_not_retroactively_revoked(&revs, &verified.chain().root_kid, now).is_err() {
+                eligible = false;
+            }
             for t in &verified.chain().tombstones {
                 let tk = tombstone_db_key(t);
                 let hit: Option<i64> = tx
@@ -948,9 +956,11 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
 
         let epoch = load_current_epoch(&tx)?;
+        let revs = load_historical_revocations(&tx)?;
         let hwm = load_clock_hwm(&tx)?;
         let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
+        ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
 
         let (att_b, stored_exec_id, started_at): (Vec<u8>, String, i64) = tx
             .query_row(
@@ -1028,9 +1038,11 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
 
         let epoch = load_current_epoch(&tx)?;
+        let revs = load_historical_revocations(&tx)?;
         let hwm = load_clock_hwm(&tx)?;
         let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
+        ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
 
         let dep_bytes = epoch.policy().deployment.to_bytes();
         let existing_order: Option<(Vec<u8>, Vec<u8>)> = tx
@@ -1065,6 +1077,8 @@ impl Gateway {
         }
 
         let verified = verify_revoke_submission(&sub, &epoch, now)?;
+        ensure_not_retroactively_revoked(&revs, verified.root_kid(), now)?;
+        ensure_not_retroactively_revoked(&revs, &sub.order().issuer_kid, now)?;
         if !verified.signed_by_root() {
             for t in verified.issuer_prefix_tombstones() {
                 let tk = tombstone_db_key(t);
@@ -1212,9 +1226,11 @@ impl Gateway {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| RuntimeError::State(e.to_string()))?;
             let epoch = load_current_epoch(&tx)?;
+            let revs = load_historical_revocations(&tx)?;
             let hwm = load_clock_hwm(&tx)?;
             let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
             epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
+            ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
 
             let cur: Option<(String, Option<String>, Option<i64>)> = tx
                 .query_row(
@@ -1328,9 +1344,11 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
 
         let epoch = load_current_epoch(&tx)?;
+        let revs = load_historical_revocations(&tx)?;
         let hwm = load_clock_hwm(&tx)?;
         let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
+        ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
 
         let (prev_idx, prev_hash) = log_head(&tx)?;
         let log_index = prev_idx

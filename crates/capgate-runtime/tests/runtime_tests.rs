@@ -2119,4 +2119,131 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         gw19_ok.export_bundle(&p19_j, &p19_s).unwrap();
         assert!(!gw19_ok.store().is_export_halted().unwrap());
     }
+
+    // 20. Final-review P0: epoch 2 cuts off a root or receipt key; epoch 3 resetting revoked_at to 0
+    // MUST be rejected on activate_epoch AND blocked on live transactions even if inserted directly.
+    {
+        for revoke_receipt in [false, true] {
+            let r_db = dir.join(if revoke_receipt {
+                "rev_receipt.db"
+            } else {
+                "rev_root.db"
+            });
+            let mut r_store = StateStore::provision_with_root(&r_db, &epoch1, &ws).unwrap();
+            let make_rev_epoch = |ep: u64, root_rev: u64, gw_rev: u64| {
+                let mut entries = vec![
+                    TrustEntry {
+                        role: TrustRole::Root,
+                        key: root_pub.clone(),
+                        valid_from: now - 3600,
+                        valid_until: now + 86_400,
+                        revoked_at: root_rev,
+                    },
+                    TrustEntry {
+                        role: TrustRole::ReceiptSigner,
+                        key: gw_pub.clone(),
+                        valid_from: now - 3600,
+                        valid_until: now + 86_400,
+                        revoked_at: gw_rev,
+                    },
+                ];
+                entries.sort_by_key(|e| (e.role, key_id(&e.key)));
+                let trust = TrustBundle { epoch: ep, entries };
+                let policy = PolicyRecord {
+                    deployment: deployment.clone(),
+                    profile: ProfileId::Ed25519Compat,
+                    mode: EnforcementMode::Cooperative,
+                    epoch: ep,
+                    ttl_limit: 86_400,
+                    skew: 30,
+                    schema: SCHEMA_VERSION,
+                    trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust),
+                };
+                ValidatedEpoch::validate(policy, trust).unwrap()
+            };
+            let ep2 = if revoke_receipt {
+                make_rev_epoch(2, 0, now - 10)
+            } else {
+                make_rev_epoch(2, now - 10, 0)
+            };
+            let ep3_unrevoked = make_rev_epoch(3, 0, 0);
+            r_store.activate_epoch(&ep2).unwrap();
+            assert!(
+                r_store.activate_epoch(&ep3_unrevoked).is_err(),
+                "activate_epoch must reject clearing historical revoked_at"
+            );
+            drop(r_store);
+
+            // Simulate direct DB injection bypassing activate_epoch: live paths must STILL fail closed.
+            {
+                let c = rusqlite::Connection::open(&r_db).unwrap();
+                c.execute(
+                    "INSERT INTO epochs (epoch, policy_bytes, trust_bytes, policy_digest) VALUES (3, ?1, ?2, ?3)",
+                    rusqlite::params![
+                        ep3_unrevoked.policy_bytes(),
+                        ep3_unrevoked.trust_bytes(),
+                        ep3_unrevoked.policy_digest().as_bytes().as_slice(),
+                    ],
+                )
+                .unwrap();
+                c.execute("UPDATE meta SET current_epoch = 3 WHERE id = 1", [])
+                    .unwrap();
+            }
+            let r_store2 = StateStore::open_existing(&r_db, &deployment).unwrap();
+            let r_exec2 =
+                WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+            let mut r_gw = Gateway::new(
+                r_store2,
+                EvaluatorBackend::ReferenceRust,
+                KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+                r_exec2,
+                AnchoredClock::from_system_checked(0).unwrap(),
+            )
+            .unwrap();
+            let sub_r = build_action_submission(
+                &chain_bytes,
+                &chain,
+                &leaf,
+                &deployment,
+                *ep3_unrevoked.policy_digest().as_bytes(),
+                chain_id,
+                1,
+                ObjectId::from_bytes([if revoke_receipt { 0x91 } else { 0x92 }; 16]).unwrap(),
+                now,
+                ToolCallRecord {
+                    schema: SCHEMA_VERSION,
+                    operation: CallOperation::ReadFile,
+                    resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                    content: Vec::new(),
+                },
+            );
+            let res = r_gw.submit_action(&sub_r);
+            assert!(
+                matches!(
+                    res,
+                    Err(capgate_runtime::RuntimeError::Crypto(
+                        capgate_crypto::CryptoError::KeyRevoked { .. }
+                    ))
+                ),
+                "revoked key must stay blocked in epoch 3, got: {res:?}"
+            );
+        }
+    }
+
+    // 21. Final-review P1-1: AnchoredClock preserves subsecond precision through addition so
+    // crossing a wall-second boundary advances mono_s accurately and avoids false zero-skew drift.
+    {
+        let start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let wait_ms = (1000 - start.subsec_millis()).saturating_add(20).min(1050);
+        let clock = AnchoredClock::from_system_checked(start.as_secs()).unwrap();
+        let target_s = start.as_secs() + 1;
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(wait_ms)));
+        let sampled = clock.sample_checked(0, 0).unwrap();
+        assert!(
+            sampled >= target_s,
+            "expected sampled >= {target_s} after crossing second boundary, got {sampled}"
+        );
+    }
 }

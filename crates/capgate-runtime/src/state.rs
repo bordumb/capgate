@@ -13,49 +13,49 @@ use capgate_protocol::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Monotonic-anchored wall clock rejecting backward jumps and excessive drift (§4.D.2 item 1).
+/// Preserves subsecond precision through anchor + elapsed addition, then floors once to seconds.
 #[derive(Debug, Clone)]
 pub struct AnchoredClock {
-    anchor_wall_s: u64,
+    anchor_wall: Duration,
     anchor_instant: Instant,
 }
 
 impl AnchoredClock {
     pub fn from_system_checked(high_water_s: u64) -> Result<Self, RuntimeError> {
-        let now_s = SystemTime::now()
+        let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
-            .as_secs();
-        if now_s < high_water_s {
+            .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?;
+        if now.as_secs() < high_water_s {
             return Err(RuntimeError::Clock(
                 "system clock is behind persisted high-water mark",
             ));
         }
         Ok(Self {
-            anchor_wall_s: now_s,
+            anchor_wall: now,
             anchor_instant: Instant::now(),
         })
     }
 
     pub fn fixed_for_test(now_s: u64) -> Self {
         Self {
-            anchor_wall_s: now_s,
+            anchor_wall: Duration::from_secs(now_s),
             anchor_instant: Instant::now(),
         }
     }
 
     pub fn sample_checked(&self, high_water_s: u64, max_skew_s: u64) -> Result<u64, RuntimeError> {
-        let mono_s = self
-            .anchor_wall_s
-            .checked_add(self.anchor_instant.elapsed().as_secs())
+        let mono = self
+            .anchor_wall
+            .checked_add(self.anchor_instant.elapsed())
             .ok_or(RuntimeError::Clock("clock overflow"))?;
-        let wall_s = SystemTime::now()
+        let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
-            .as_secs();
-        if wall_s.abs_diff(mono_s) > max_skew_s {
+            .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?;
+        let mono_s = mono.as_secs();
+        if wall.as_secs().abs_diff(mono_s) > max_skew_s {
             return Err(RuntimeError::Clock(
                 "wall clock drifted beyond policy skew vs monotonic anchor",
             ));
@@ -480,6 +480,18 @@ impl StateStore {
                 "new policy epoch must strictly increase".into(),
             ));
         }
+        // Reject clearing or relaxing any historical key revocation cutoff (§4.A.2).
+        let revs = load_historical_revocations(&tx)?;
+        for entry in &next.trust().entries {
+            let kid = capgate_crypto::key_id(&entry.key);
+            if let Some(&prev_cut) = revs.get(&kid)
+                && (entry.revoked_at == 0 || entry.revoked_at > prev_cut)
+            {
+                return Err(RuntimeError::State(
+                    "new epoch cannot clear or relax historical key revocation cutoff".into(),
+                ));
+            }
+        }
         tx.execute(
             "INSERT INTO epochs (epoch, policy_bytes, trust_bytes, policy_digest) VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -711,6 +723,48 @@ pub(crate) fn load_current_epoch(conn: &Connection) -> Result<ValidatedEpoch, Ru
     let p = PolicyRecord::decode_exact(&p_bytes)?;
     let t = TrustBundle::decode_exact(&t_bytes)?;
     Ok(ValidatedEpoch::validate(p, t)?)
+}
+
+/// Earliest nonzero `revoked_at` cutoff for every key ID across all stored epochs (§4.A.2).
+pub(crate) fn load_historical_revocations(
+    conn: &Connection,
+) -> Result<BTreeMap<[u8; 32], u64>, RuntimeError> {
+    let mut stmt = conn
+        .prepare("SELECT trust_bytes FROM epochs")
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let mut revs: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+    for r in rows {
+        let raw = r.map_err(|e| RuntimeError::State(e.to_string()))?;
+        let trust = TrustBundle::decode_exact(&raw)?;
+        for entry in &trust.entries {
+            if entry.revoked_at != 0 {
+                let kid = capgate_crypto::key_id(&entry.key);
+                revs.entry(kid)
+                    .and_modify(|cur| *cur = (*cur).min(entry.revoked_at))
+                    .or_insert(entry.revoked_at);
+            }
+        }
+    }
+    Ok(revs)
+}
+
+pub(crate) fn ensure_not_retroactively_revoked(
+    revs: &BTreeMap<[u8; 32], u64>,
+    kid: &[u8; 32],
+    at: u64,
+) -> Result<(), RuntimeError> {
+    if let Some(&cut) = revs.get(kid)
+        && cut != 0
+        && at >= cut
+    {
+        return Err(RuntimeError::Crypto(
+            capgate_crypto::CryptoError::KeyRevoked { at },
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn load_clock_hwm(conn: &Connection) -> Result<u64, RuntimeError> {

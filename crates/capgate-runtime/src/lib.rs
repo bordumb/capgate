@@ -344,7 +344,11 @@ impl Gateway {
         self.store.ensure_not_store_path(&canon_s)?;
         self.ensure_workspace_unmoved_and_outside(&[&canon_j, &canon_s])?;
         ensure_distinct_export_files(&canon_j, &canon_s)?;
-        self.store.preflight_jsonl_export(&canon_j)?;
+        self.store
+            .preflight_jsonl_export(&canon_j)
+            .map_err(ExportPreflightError::into_runtime)?;
+        self.store
+            .validate_existing_sidecar_for_deployment(&canon_s)?;
         let s_parent = canon_s.parent().unwrap_or_else(|| Path::new("."));
         let sp_meta = std::fs::symlink_metadata(s_parent)
             .map_err(|e| RuntimeError::State(format!("stat sidecar parent: {e}")))?;
@@ -400,6 +404,37 @@ impl Gateway {
             }
         }
         Ok(())
+    }
+
+    /// Validate export targets before recovery/dispatch, and if an existing JSONL export has a
+    /// confirmed prefix/content conflict, durably halt admissions and pin the destination pair
+    /// until reconciled (§4.D.2).
+    pub fn preflight_exports_or_halt(
+        &mut self,
+        jsonl_path: &Path,
+        sidecar_path: &Path,
+    ) -> Result<(), RuntimeError> {
+        self.store.ensure_not_store_path(jsonl_path)?;
+        self.store.ensure_not_store_path(sidecar_path)?;
+        self.ensure_workspace_unmoved_and_outside(&[jsonl_path, sidecar_path])?;
+        let canon_j = canonical_export_path(jsonl_path)?;
+        let canon_s = canonical_export_path(sidecar_path)?;
+        self.store.ensure_not_store_path(&canon_j)?;
+        self.store.ensure_not_store_path(&canon_s)?;
+        self.ensure_workspace_unmoved_and_outside(&[&canon_j, &canon_s])?;
+        ensure_distinct_export_files(&canon_j, &canon_s)?;
+        if let Err(err) = self.store.preflight_jsonl_export(&canon_j) {
+            match err {
+                ExportPreflightError::PrefixConflict(e) => {
+                    let cj_b = path_to_bytes(&canon_j);
+                    let cs_b = path_to_bytes(&canon_s);
+                    self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
+                    return Err(e);
+                }
+                ExportPreflightError::InvalidTarget(e) => return Err(e),
+            }
+        }
+        self.validate_export_targets(jsonl_path, sidecar_path)
     }
 
     pub fn sync_jsonl_export(&mut self, export_path: &Path) -> Result<u64, RuntimeError> {
@@ -1608,6 +1643,13 @@ impl Gateway {
                 self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
                 return Err(RuntimeError::State(format!("stat sidecar: {e}")));
             }
+        }
+        if let Err(e) = self
+            .store
+            .validate_existing_sidecar_for_deployment(&canon_sidecar)
+        {
+            self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
+            return Err(e);
         }
         let sidecar = match self.store.load_sidecar_bytes() {
             Ok(b) => b,

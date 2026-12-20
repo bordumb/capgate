@@ -193,6 +193,7 @@ impl StateStore {
         let canon_db = canonical_export_path(path)?;
         let conn = Connection::open(&canon_db).map_err(|e| RuntimeError::State(e.to_string()))?;
         verify_db_file_unchanged(&canon_db, db_identity)?;
+        verify_db_and_companions_private(&canon_db, &lock_path)?;
         configure_and_verify_pragmas(&conn)?;
         let row: Option<(Vec<u8>, i64)> = conn
             .query_row(
@@ -300,33 +301,52 @@ impl StateStore {
     /// Preflight JSONL destination before dispatch/recovery: verify parent is a directory,
     /// propagate non-`NotFound` errors (`ENOTDIR`, `ENAMETOOLONG`, etc.), and verify any existing
     /// file is a regular non-symlink, single-link, exact `0600` prefix of the authoritative log.
-    pub(crate) fn preflight_jsonl_export(&self, canon_export: &Path) -> Result<(), RuntimeError> {
+    /// Returns `ExportPreflightError::PrefixConflict` on confirmed content/prefix divergence so
+    /// admission can halt durably.
+    pub(crate) fn preflight_jsonl_export(
+        &self,
+        canon_export: &Path,
+    ) -> Result<(), ExportPreflightError> {
         use std::io::Read;
         let parent = canon_export.parent().unwrap_or_else(|| Path::new("."));
-        let pmeta = std::fs::symlink_metadata(parent)
-            .map_err(|e| RuntimeError::State(format!("stat export parent: {e}")))?;
+        let pmeta = std::fs::symlink_metadata(parent).map_err(|e| {
+            ExportPreflightError::InvalidTarget(RuntimeError::State(format!(
+                "stat export parent: {e}"
+            )))
+        })?;
         if !pmeta.file_type().is_dir() {
-            return Err(RuntimeError::State(
+            return Err(ExportPreflightError::InvalidTarget(RuntimeError::State(
                 "export parent path is not a directory".into(),
-            ));
+            )));
         }
         let meta = match std::fs::symlink_metadata(canon_export) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(RuntimeError::State(format!("stat export: {e}"))),
+            Err(e) => {
+                return Err(ExportPreflightError::InvalidTarget(RuntimeError::State(
+                    format!("stat export: {e}"),
+                )));
+            }
         };
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(RuntimeError::State(
+            return Err(ExportPreflightError::InvalidTarget(RuntimeError::State(
                 "export path must be an ordinary non-symlink file".into(),
-            ));
+            )));
         }
-        let mut f = open_private_regular_checked(canon_export, true, false, false)?;
+        let mut f = open_private_regular_checked(canon_export, true, false, false)
+            .map_err(ExportPreflightError::InvalidTarget)?;
         let mut existing = Vec::new();
-        f.read_to_end(&mut existing)
-            .map_err(|e| RuntimeError::State(format!("read export: {e}")))?;
-        let existing_str = core::str::from_utf8(&existing)
-            .map_err(|_| RuntimeError::State("export contains non-UTF-8".into()))?;
-        let records = self.load_log_records()?;
+        f.read_to_end(&mut existing).map_err(|e| {
+            ExportPreflightError::InvalidTarget(RuntimeError::State(format!("read export: {e}")))
+        })?;
+        let existing_str = core::str::from_utf8(&existing).map_err(|_| {
+            ExportPreflightError::PrefixConflict(RuntimeError::State(
+                "export contains non-UTF-8".into(),
+            ))
+        })?;
+        let records = self
+            .load_log_records()
+            .map_err(ExportPreflightError::InvalidTarget)?;
         let mut cursor = 0usize;
         for (i, raw) in records.iter().enumerate() {
             let rem = &existing_str[cursor..];
@@ -342,14 +362,94 @@ impl StateStore {
             if !rem.contains('\n') && exp_line.starts_with(rem) {
                 return Ok(());
             }
-            return Err(RuntimeError::State(format!(
-                "export conflict at record {}",
-                i + 1
+            return Err(ExportPreflightError::PrefixConflict(RuntimeError::State(
+                format!("export conflict at record {}", i + 1),
             )));
         }
         if cursor != existing_str.len() {
-            return Err(RuntimeError::State(
+            return Err(ExportPreflightError::PrefixConflict(RuntimeError::State(
                 "export contains extra records beyond authoritative log".into(),
+            )));
+        }
+        Ok(())
+    }
+
+    /// Reject overwriting an existing non-empty sidecar file unless it decodes cleanly as a
+    /// history sidecar belonging to THIS deployment (prevents clobbering unrelated 0600 files
+    /// such as issuer/leaf keys).
+    pub(crate) fn validate_existing_sidecar_for_deployment(
+        &self,
+        canon_sidecar: &Path,
+    ) -> Result<(), RuntimeError> {
+        use std::io::Read;
+        const MAX_SIDECAR_BYTES: u64 = 16 * 1024 * 1024;
+        let meta = match std::fs::symlink_metadata(canon_sidecar) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(RuntimeError::State(format!("stat sidecar: {e}"))),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(RuntimeError::State(
+                "sidecar destination must be an ordinary non-symlink file".into(),
+            ));
+        }
+        let f = open_private_regular_checked(canon_sidecar, true, false, false)?;
+        let mut buf = Vec::new();
+        f.take(MAX_SIDECAR_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| RuntimeError::State(format!("read existing sidecar: {e}")))?;
+        if buf.len() as u64 > MAX_SIDECAR_BYTES {
+            return Err(RuntimeError::State(
+                "existing sidecar exceeds 16 MiB limit; refusing overwrite".into(),
+            ));
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let expected_dep = self.current_epoch()?.policy().deployment.clone();
+        let mut r = capgate_protocol::Reader::new(&buf);
+        let mut count = 0usize;
+        while r.remaining() > 0 {
+            let p_bytes = r.read_blob(4096, "sidecar.policy").map_err(|_| {
+                RuntimeError::State(
+                    "existing sidecar file is not a valid history sidecar; refusing overwrite"
+                        .into(),
+                )
+            })?;
+            let t_bytes = r.read_blob(1_048_576, "sidecar.trust").map_err(|_| {
+                RuntimeError::State(
+                    "existing sidecar file is not a valid history sidecar; refusing overwrite"
+                        .into(),
+                )
+            })?;
+            let p = PolicyRecord::decode_exact(p_bytes).map_err(|_| {
+                RuntimeError::State(
+                    "existing sidecar file does not contain valid policy records; refusing overwrite"
+                        .into(),
+                )
+            })?;
+            let t = TrustBundle::decode_exact(t_bytes).map_err(|_| {
+                RuntimeError::State(
+                    "existing sidecar file does not contain valid trust bundles; refusing overwrite"
+                        .into(),
+                )
+            })?;
+            let ep = ValidatedEpoch::validate(p, t).map_err(|_| {
+                RuntimeError::State(
+                    "existing sidecar file failed epoch validation; refusing overwrite".into(),
+                )
+            })?;
+            if ep.policy().deployment != expected_dep {
+                return Err(RuntimeError::State(
+                    "existing sidecar file belongs to a different deployment; refusing overwrite"
+                        .into(),
+                ));
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return Err(RuntimeError::State(
+                "existing sidecar file contains no epoch entries; refusing overwrite".into(),
             ));
         }
         Ok(())
@@ -1381,6 +1481,7 @@ fn acquire_db_inode_lock(
             meta.nlink()
         )));
     }
+    verify_private_db_file(db_path, "database")?;
     let db_identity = (meta.dev(), meta.ino());
     let parent = db_path
         .parent()
@@ -2196,6 +2297,69 @@ pub(crate) fn matches_pinned_path(stored_pin: &[u8], requested_path: &Path) -> b
         return false;
     };
     canon_pin == canon_req
+}
+
+fn verify_private_db_file(path: &Path, label: &str) -> Result<(), RuntimeError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| RuntimeError::State(format!("stat {label} file: {e}")))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(RuntimeError::State(format!(
+                "{label} path must be an ordinary non-symlink file"
+            )));
+        }
+        if meta.nlink() != 1 {
+            return Err(RuntimeError::State(format!(
+                "{label} file must not have multiple hard links"
+            )));
+        }
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(RuntimeError::State(format!(
+                "{label} file must be owned by the current user"
+            )));
+        }
+        if (meta.permissions().mode() & 0o777) != 0o600 {
+            return Err(RuntimeError::State(format!(
+                "{label} file must have exact mode 0600"
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, label);
+    Ok(())
+}
+
+fn verify_db_and_companions_private(db_path: &Path, lock_path: &Path) -> Result<(), RuntimeError> {
+    verify_private_db_file(db_path, "database")?;
+    verify_private_db_file(lock_path, "lock")?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut s = db_path.as_os_str().to_os_string();
+        s.push(suffix);
+        let p = PathBuf::from(s);
+        if std::fs::symlink_metadata(&p).is_ok() {
+            verify_private_db_file(&p, "database companion")?;
+        }
+    }
+    Ok(())
+}
+
+/// Typed preflight failure distinguishing confirmed prefix conflicts (which halt admission)
+/// from invalid/unusable target paths.
+#[derive(Debug)]
+pub(crate) enum ExportPreflightError {
+    PrefixConflict(RuntimeError),
+    InvalidTarget(RuntimeError),
+}
+
+impl ExportPreflightError {
+    pub(crate) fn into_runtime(self) -> RuntimeError {
+        match self {
+            Self::PrefixConflict(e) | Self::InvalidTarget(e) => e,
+        }
+    }
 }
 
 /// Typed canonicalization failure preserving missing-dir vs changed-leaf vs unusable vs transient.

@@ -581,8 +581,84 @@ fn collect_opt_paths<'a>(
         .collect()
 }
 
+const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read a bounded regular non-symlink file without blocking on FIFOs/devices (`O_NONBLOCK`).
+fn read_bounded_regular_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts.open(path).map_err(|e| format!("open {label}: {e}"))?;
+    let meta = f.metadata().map_err(|e| format!("stat {label}: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{label} must be an ordinary non-symlink regular file"
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("{label} exceeds {max_bytes}-byte limit"));
+    }
+    let mut buf = Vec::new();
+    f.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {label}: {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("{label} exceeds {max_bytes}-byte limit"));
+    }
+    Ok(buf)
+}
+
+/// Reject overwriting an existing non-empty anchor file unless it already matches the canonical
+/// checkpoint anchor format `<u64> <128 lowercase hex chars>\n` (prevents destroying unrelated
+/// 0600 files such as issuer/leaf keys).
+fn validate_existing_anchor_file(path: &Path) -> Result<(), String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("stat --out-anchor: {e}")),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("--out-anchor must be an ordinary non-symlink regular file".into());
+    }
+    if meta.len() == 0 {
+        return Ok(());
+    }
+    let bytes = read_bounded_regular_file(path, 256, "--out-anchor")?;
+    let s = core::str::from_utf8(&bytes).map_err(
+        |_| "existing --out-anchor is not a valid checkpoint anchor; refusing overwrite",
+    )?;
+    let Some(trimmed) = s.strip_suffix('\n') else {
+        return Err(
+            "existing --out-anchor is not a valid checkpoint anchor; refusing overwrite".into(),
+        );
+    };
+    let Some((idx_s, hash_s)) = trimmed.split_once(' ') else {
+        return Err(
+            "existing --out-anchor is not a valid checkpoint anchor; refusing overwrite".into(),
+        );
+    };
+    if idx_s.is_empty()
+        || !idx_s.bytes().all(|b| b.is_ascii_digit())
+        || idx_s.parse::<u64>().is_err()
+        || hash_s.len() != 128
+        || !hash_s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(
+            "existing --out-anchor is not a valid checkpoint anchor; refusing overwrite".into(),
+        );
+    }
+    Ok(())
+}
+
 fn parse_sidecar(path: &Path) -> Result<(BTreeMap<u64, ValidatedEpoch>, Vec<u8>), String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = read_bounded_regular_file(path, MAX_INPUT_BYTES, "sidecar")?;
     let mut r = Reader::new(&bytes);
     let mut history = BTreeMap::new();
     let mut last_epoch: Option<u64> = None;
@@ -886,8 +962,11 @@ fn run(args: &[String]) -> Result<(), String> {
             )?;
             let parent_key =
                 load_secret_key(Path::new(p.req("--parent-key")?)).map_err(|e| e.to_string())?;
-            let parent_chain =
-                std::fs::read(p.req("--parent-chain")?).map_err(|e| e.to_string())?;
+            let parent_chain = read_bounded_regular_file(
+                Path::new(p.req("--parent-chain")?),
+                MAX_INPUT_BYTES,
+                "--parent-chain",
+            )?;
             let child_pub =
                 load_public_key(Path::new(p.req("--child-pub")?)).map_err(|e| e.to_string())?;
             let mode = parse_match_mode(p.req("--match")?)?;
@@ -936,14 +1015,22 @@ fn run(args: &[String]) -> Result<(), String> {
             )?;
             let issuer =
                 load_secret_key(Path::new(p.req("--issuer-key")?)).map_err(|e| e.to_string())?;
-            let chain_bytes = std::fs::read(p.req("--target-chain")?).map_err(|e| e.to_string())?;
+            let chain_bytes = read_bounded_regular_file(
+                Path::new(p.req("--target-chain")?),
+                MAX_INPUT_BYTES,
+                "--target-chain",
+            )?;
             let index_u64 = parse_u64(p.req("--index")?, "--index")?;
             let index = u8::try_from(index_u64)
                 .map_err(|_| format!("--index out of range (0..=7): {index_u64}"))?;
             if index as usize >= capgate_protocol::MAX_HOPS {
                 return Err(format!("--index out of range (0..=7): {index}"));
             }
-            let policy_bytes = std::fs::read(p.req("--policy")?).map_err(|e| e.to_string())?;
+            let policy_bytes = read_bounded_regular_file(
+                Path::new(p.req("--policy")?),
+                MAX_INPUT_BYTES,
+                "--policy",
+            )?;
             let policy = PolicyRecord::decode_exact(&policy_bytes).map_err(|e| e.to_string())?;
             let issued_at = p
                 .opt("--issued-at")
@@ -980,10 +1067,18 @@ fn run(args: &[String]) -> Result<(), String> {
                 ],
                 &[],
             )?;
-            let chain_bytes = std::fs::read(p.req("--chain")?).map_err(|e| e.to_string())?;
+            let chain_bytes = read_bounded_regular_file(
+                Path::new(p.req("--chain")?),
+                MAX_INPUT_BYTES,
+                "--chain",
+            )?;
             let leaf =
                 load_secret_key(Path::new(p.req("--leaf-key")?)).map_err(|e| e.to_string())?;
-            let policy_bytes = std::fs::read(p.req("--policy")?).map_err(|e| e.to_string())?;
+            let policy_bytes = read_bounded_regular_file(
+                Path::new(p.req("--policy")?),
+                MAX_INPUT_BYTES,
+                "--policy",
+            )?;
             let policy = PolicyRecord::decode_exact(&policy_bytes).map_err(|e| e.to_string())?;
             let seq = parse_u64(p.req("--seq")?, "--seq")?;
             let issued_at = p
@@ -1060,10 +1155,24 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--export-sidecar",
                 ],
             ))?;
+            // Read and bound submission BEFORE acquiring the sole gateway lock (prevents FIFO DoS).
+            let sub_bytes = read_bounded_regular_file(
+                Path::new(p.req("--submission")?),
+                MAX_INPUT_BYTES,
+                "--submission",
+            )?;
             let mut gw = open_gateway(&p)?;
-            validate_configured_exports(&gw, &p)?;
-            let sub_bytes = std::fs::read(p.req("--submission")?).map_err(|e| e.to_string())?;
+            validate_configured_exports(&mut gw, &p)?;
             let res = gw.submit_action(&sub_bytes).map_err(|e| e.to_string())?;
+            // Finalize a clean one-shot exit checkpoint before the final export (§4.D.3).
+            if gw
+                .store()
+                .non_checkpoint_since_last()
+                .map_err(|e| e.to_string())?
+                > 0
+            {
+                let _ = gw.append_checkpoint().map_err(|e| e.to_string())?;
+            }
             // Report committed receipt/outcome fallibly BEFORE post-commit export so a broken pipe
             // never panics or skips durable export / halt persistence.
             let line = format!(
@@ -1121,10 +1230,23 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--export-sidecar",
                 ],
             ))?;
+            // Read and bound revocation BEFORE acquiring the sole gateway lock (prevents FIFO DoS).
+            let rev_bytes = read_bounded_regular_file(
+                Path::new(p.req("--revocation")?),
+                MAX_INPUT_BYTES,
+                "--revocation",
+            )?;
             let mut gw = open_gateway(&p)?;
-            validate_configured_exports(&gw, &p)?;
-            let rev_bytes = std::fs::read(p.req("--revocation")?).map_err(|e| e.to_string())?;
+            validate_configured_exports(&mut gw, &p)?;
             let res = gw.submit_revoke(&rev_bytes).map_err(|e| e.to_string())?;
+            if gw
+                .store()
+                .non_checkpoint_since_last()
+                .map_err(|e| e.to_string())?
+                > 0
+            {
+                let _ = gw.append_checkpoint().map_err(|e| e.to_string())?;
+            }
             let line = format!(
                 "decision={:?} reason={:?} replayed={} receipt_id={}",
                 res.decision.decision,
@@ -1183,11 +1305,12 @@ fn run(args: &[String]) -> Result<(), String> {
                 reserved.reserve("--export-sidecar", Path::new(s), true, true)?;
             }
             if let Some(a) = p.opt("--out-anchor") {
+                validate_existing_anchor_file(Path::new(a))?;
                 reserved.reserve("--out-anchor", Path::new(a), true, true)?;
             }
             reserved.verify_not_db_companion(Path::new(p.req("--state")?))?;
             let mut gw = open_gateway(&p)?;
-            validate_configured_exports(&gw, &p)?;
+            validate_configured_exports(&mut gw, &p)?;
             let anchor_str = publish_checkpoint_and_anchor(&mut gw, &p, reserved, |_| Ok(()))?;
             print!("{anchor_str}");
             Ok(())
@@ -1229,7 +1352,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 Path::new(p.req("--workspace-dir")?),
             )?;
             let mut gw = open_gateway(&p)?;
-            validate_configured_exports(&gw, &p)?;
+            validate_configured_exports(&mut gw, &p)?;
             if gw
                 .store()
                 .current_epoch()
@@ -1243,7 +1366,11 @@ fn run(args: &[String]) -> Result<(), String> {
                         .into(),
                 );
             }
-            let chain_bytes = std::fs::read(p.req("--chain")?).map_err(|e| e.to_string())?;
+            let chain_bytes = read_bounded_regular_file(
+                Path::new(p.req("--chain")?),
+                MAX_INPUT_BYTES,
+                "--chain",
+            )?;
             let leaf =
                 load_secret_key(Path::new(p.req("--leaf-key")?)).map_err(|e| e.to_string())?;
             let mut seq = match p.opt("--start-seq") {
@@ -1325,7 +1452,7 @@ fn run(args: &[String]) -> Result<(), String> {
                             write_rpc_error(&mut out, &id, -32002, "server not initialized")?;
                             continue;
                         }
-                        if let Err(e) = validate_configured_exports(&gw, &p) {
+                        if let Err(e) = validate_configured_exports(&mut gw, &p) {
                             write_rpc_error(
                                 &mut out,
                                 &id,
@@ -1349,7 +1476,7 @@ fn run(args: &[String]) -> Result<(), String> {
                             write_rpc_error(&mut out, &id, -32002, "server not initialized")?;
                             continue;
                         }
-                        if let Err(e) = validate_configured_exports(&gw, &p) {
+                        if let Err(e) = validate_configured_exports(&mut gw, &p) {
                             write_rpc_error(
                                 &mut out,
                                 &id,
@@ -1618,7 +1745,7 @@ fn open_gateway(p: &ParsedArgs) -> Result<Gateway, String> {
     )
     .map_err(|e| e.to_string())?;
     // Validate configured export targets BEFORE crash recovery mutates the log.
-    validate_configured_exports(&gw, p)?;
+    validate_configured_exports(&mut gw, p)?;
     let _ = gw.recover_incomplete().map_err(|e| e.to_string())?;
     Ok(gw)
 }
@@ -1717,14 +1844,14 @@ fn ensure_not_db_companion(p: &ParsedArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_configured_exports(gw: &Gateway, p: &ParsedArgs) -> Result<(), String> {
+fn validate_configured_exports(gw: &mut Gateway, p: &ParsedArgs) -> Result<(), String> {
     if let (Some(jsonl), Some(sidecar)) = (p.opt("--export-jsonl"), p.opt("--export-sidecar")) {
         if let Some(ws) = p.opt("--workspace-dir") {
             let ws_path = Path::new(ws);
             ensure_outside_workspace("--export-jsonl", Path::new(jsonl), ws_path)?;
             ensure_outside_workspace("--export-sidecar", Path::new(sidecar), ws_path)?;
         }
-        gw.validate_export_targets(Path::new(jsonl), Path::new(sidecar))
+        gw.preflight_exports_or_halt(Path::new(jsonl), Path::new(sidecar))
             .map_err(|e| e.to_string())?;
     }
     Ok(())

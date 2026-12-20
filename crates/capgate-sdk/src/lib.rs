@@ -1,3 +1,276 @@
-//! Typed invocation SDK scaffold. See spec 0001 for planned behavior.
+//! Caller-side signing adapter and key-management helpers for `capgate` v1 (Spec 0001 §3–§4).
 
-pub use capgate_runtime::{CanonicalDigest64, SuiteId};
+use capgate_crypto::{CryptoError, KeyPair, digest_slot};
+use capgate_protocol::{
+    ActionBody, DelegationChain, Deployment, DomainId, EncodedKey, HopBody, PolicyRecord,
+    ProtocolError, ResourceScope, RevokeOrderBody, ToolCallRecord, Writer,
+};
+use capgate_runtime::{RuntimeError, random_object_id};
+use std::path::Path;
+
+#[derive(Debug)]
+pub enum SdkError {
+    Protocol(ProtocolError),
+    Crypto(CryptoError),
+    Runtime(RuntimeError),
+    Io(std::io::Error),
+    InvalidInput(&'static str),
+}
+
+impl From<ProtocolError> for SdkError {
+    fn from(e: ProtocolError) -> Self {
+        Self::Protocol(e)
+    }
+}
+impl From<CryptoError> for SdkError {
+    fn from(e: CryptoError) -> Self {
+        Self::Crypto(e)
+    }
+}
+impl From<RuntimeError> for SdkError {
+    fn from(e: RuntimeError) -> Self {
+        Self::Runtime(e)
+    }
+}
+impl From<std::io::Error> for SdkError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl core::fmt::Display for SdkError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Protocol(e) => write!(f, "{e}"),
+            Self::Crypto(e) => write!(f, "{e}"),
+            Self::Runtime(e) => write!(f, "{e}"),
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::InvalidInput(m) => write!(f, "invalid input: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for SdkError {}
+
+/// Parameters for minting a root or attenuated delegation hop.
+#[derive(Debug, Clone)]
+pub struct GrantParams {
+    pub scope: ResourceScope,
+    pub mask: u64,
+    pub can_delegate: bool,
+    pub not_before: u64,
+    pub exp: u64,
+}
+
+/// Write secret key material with owner-only `0600` permissions on Unix.
+pub fn save_secret_key(path: &Path, kp: &KeyPair) -> Result<(), SdkError> {
+    let bytes = kp.to_secret_bytes();
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, &bytes)?;
+        Ok(())
+    }
+}
+
+pub fn load_secret_key(path: &Path) -> Result<KeyPair, SdkError> {
+    let bytes = std::fs::read(path)?;
+    Ok(KeyPair::from_secret_bytes(&bytes)?)
+}
+
+pub fn save_public_key(path: &Path, key: &EncodedKey) -> Result<(), SdkError> {
+    std::fs::write(path, key.to_bytes())?;
+    Ok(())
+}
+
+pub fn load_public_key(path: &Path) -> Result<EncodedKey, SdkError> {
+    let bytes = std::fs::read(path)?;
+    let mut r = capgate_protocol::Reader::new(&bytes);
+    let key = EncodedKey::decode(&mut r)?;
+    r.finish()?;
+    Ok(key)
+}
+
+/// Mint a new single-hop root grant (`index = 0`).
+pub fn mint_root_grant(
+    root: &KeyPair,
+    child: &EncodedKey,
+    deployment: Deployment,
+    params: GrantParams,
+) -> Result<Vec<u8>, SdkError> {
+    let chain_id = random_object_id()?;
+    let revocation_id = random_object_id()?;
+    let body = HopBody {
+        chain_id,
+        index: 0,
+        revocation_id,
+        parent_kid: root.kid(),
+        parent_suite: root.suite(),
+        child: child.clone(),
+        deployment,
+        scope: params.scope,
+        mask: params.mask,
+        can_delegate: params.can_delegate,
+        not_before: params.not_before,
+        exp: params.exp,
+        previous: [0u8; 64],
+    };
+    let body_bytes = body.to_bytes();
+    let sig = root.sign_domain(DomainId::RootGrant, &body_bytes)?;
+    let mut w = Writer::new();
+    w.write_blob(&body_bytes);
+    w.write_bytes(&sig);
+    let chain_bytes = DelegationChain::encode_from_signed(&[w.into_bytes()])?;
+    let _ = DelegationChain::decode_exact(&chain_bytes)?;
+    Ok(chain_bytes)
+}
+
+/// Attenuate an existing delegation chain by appending one child hop signed by its leaf key.
+pub fn attenuate_grant(
+    parent_key: &KeyPair,
+    parent_chain_bytes: &[u8],
+    child: &EncodedKey,
+    params: GrantParams,
+) -> Result<Vec<u8>, SdkError> {
+    let parent_chain = DelegationChain::decode_exact(parent_chain_bytes)?;
+    let last = parent_chain
+        .hops()
+        .last()
+        .ok_or(SdkError::InvalidInput("empty parent chain"))?;
+    let last_body = last.body();
+    if !last_body.can_delegate {
+        return Err(SdkError::InvalidInput("parent hop lacks can_delegate"));
+    }
+    if parent_key.kid() != capgate_crypto::key_id(&last_body.child) {
+        return Err(SdkError::InvalidInput(
+            "parent key does not match chain leaf",
+        ));
+    }
+    let next_index = last_body
+        .index
+        .checked_add(1)
+        .ok_or(SdkError::InvalidInput("hop index overflow"))?;
+    let prev_digest =
+        digest_slot(parent_key.suite(), DomainId::HopDigest, last.raw_signed()).into_bytes();
+    let revocation_id = random_object_id()?;
+    let body = HopBody {
+        chain_id: last_body.chain_id,
+        index: next_index,
+        revocation_id,
+        parent_kid: parent_key.kid(),
+        parent_suite: parent_key.suite(),
+        child: child.clone(),
+        deployment: last_body.deployment.clone(),
+        scope: params.scope,
+        mask: params.mask,
+        can_delegate: params.can_delegate,
+        not_before: params.not_before,
+        exp: params.exp,
+        previous: prev_digest,
+    };
+    let body_bytes = body.to_bytes();
+    let sig = parent_key.sign_domain(DomainId::DelegationHop, &body_bytes)?;
+    let mut w = Writer::new();
+    w.write_blob(&body_bytes);
+    w.write_bytes(&sig);
+    let mut raw_hops: Vec<Vec<u8>> = parent_chain
+        .hops()
+        .iter()
+        .map(|h| h.raw_signed().to_vec())
+        .collect();
+    raw_hops.push(w.into_bytes());
+    let chain_bytes = DelegationChain::encode_from_signed(&raw_hops)?;
+    let _ = DelegationChain::decode_exact(&chain_bytes)?;
+    Ok(chain_bytes)
+}
+
+/// Sign an `ActionSubmission` with the caller's leaf key.
+pub fn sign_action_submission(
+    chain_bytes: &[u8],
+    leaf: &KeyPair,
+    policy: &PolicyRecord,
+    seq: u64,
+    issued_at: u64,
+    call: ToolCallRecord,
+) -> Result<Vec<u8>, SdkError> {
+    let chain = DelegationChain::decode_exact(chain_bytes)?;
+    let last = chain
+        .hops()
+        .last()
+        .ok_or(SdkError::InvalidInput("empty chain"))?;
+    let chain_digest = digest_slot(leaf.suite(), DomainId::ChainDigest, chain.raw());
+    let pol_digest = capgate_crypto::policy_digest(policy).into_bytes();
+    let action_id = random_object_id()?;
+    let action = ActionBody::new(
+        policy.deployment.clone(),
+        pol_digest,
+        last.body().chain_id,
+        chain_digest,
+        leaf.kid(),
+        seq,
+        action_id,
+        issued_at,
+        call,
+    )?;
+    let action_bytes = action.to_bytes();
+    let sig = leaf.sign_domain(DomainId::ActionPoP, &action_bytes)?;
+    let mut w = Writer::new();
+    w.write_blob(chain_bytes);
+    w.write_blob(&action_bytes);
+    w.write_bytes(&sig);
+    Ok(w.into_bytes())
+}
+
+/// Sign a `RevokeSubmission` targeting hop `index` (using the immediate issuer or root key).
+pub fn sign_revoke_submission(
+    full_chain_bytes: &[u8],
+    index: u8,
+    issuer: &KeyPair,
+    policy: &PolicyRecord,
+    issued_at: u64,
+) -> Result<Vec<u8>, SdkError> {
+    let full = DelegationChain::decode_exact(full_chain_bytes)?;
+    let idx = index as usize;
+    if idx >= full.hops().len() {
+        return Err(SdkError::InvalidInput("revoke index out of range"));
+    }
+    let prefix_hops: Vec<Vec<u8>> = full.hops()[..=idx]
+        .iter()
+        .map(|h| h.raw_signed().to_vec())
+        .collect();
+    let target_chain_bytes = DelegationChain::encode_from_signed(&prefix_hops)?;
+    let target_hop = full.hops()[idx].body();
+    let tcd = digest_slot(issuer.suite(), DomainId::ChainDigest, &target_chain_bytes).into_bytes();
+    let pol_digest = capgate_crypto::policy_digest(policy).into_bytes();
+    let order_id = random_object_id()?;
+    let order = RevokeOrderBody {
+        deployment: policy.deployment.clone(),
+        policy_digest: pol_digest,
+        chain_id: target_hop.chain_id,
+        index,
+        revocation_id: target_hop.revocation_id,
+        target_chain_digest: tcd,
+        issuer_kid: issuer.kid(),
+        order_id,
+        issued_at,
+    };
+    let ob = order.to_bytes();
+    let sig = issuer.sign_domain(DomainId::Revocation, &ob)?;
+    let mut w = Writer::new();
+    w.write_blob(&target_chain_bytes);
+    w.write_blob(&ob);
+    w.write_bytes(&sig);
+    Ok(w.into_bytes())
+}

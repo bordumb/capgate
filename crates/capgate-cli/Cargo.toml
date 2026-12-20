@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Capgate scaffold for the CLI and MCP entry point"
+description = "CLI and MCP proxy binary (`capgate`) for post-quantum, formally verified agent authorization"
 
 [[bin]]
 name = "capgate"
@@ -14,3 +14,4 @@ path = "src/main.rs"
 capgate-protocol = { version = "0.1.0", path = "../capgate-protocol" }
 capgate-crypto = { version = "0.1.0", path = "../capgate-crypto" }
 capgate-runtime = { version = "0.1.0", path = "../capgate-runtime" }
+capgate-sdk = { version = "0.1.0", path = "../capgate-sdk" }

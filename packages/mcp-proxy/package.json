@@ -3,6 +3,12 @@
   "version": "0.1.0",
   "license": "Apache-2.0",
   "type": "module",
-  "description": "Reserved Capgate mcp-proxy package. No runtime or verifier is implemented.",
-  "private": true
+  "description": "Drop-in Node wrapper launching `capgate mcp-proxy` over stdio.",
+  "private": true,
+  "bin": {
+    "capgate-mcp": "./src/cli.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
 }

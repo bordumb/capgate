@@ -1,16 +1,6 @@
 //! Path validation, durable export pins and publication of the audit pair.
 use super::*;
 
-fn check_sidecar(canon_s: &Path) -> Result<(), RuntimeError> {
-    match std::fs::symlink_metadata(canon_s) {
-        Ok(m) => crate::files::check_regular(&m, "sidecar destination", true)
-            .map_err(RuntimeError::Filesystem)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(RuntimeError::State(format!("stat sidecar: {e}"))),
-    }
-    Ok(())
-}
-
 impl Gateway {
     fn export_pair(
         &self,
@@ -204,7 +194,6 @@ impl Gateway {
                 "sidecar parent path is not a directory".into(),
             ));
         }
-        check_sidecar(canon_s)?;
         // Kernel create_new probe catches Unicode case-folding / NFC-NFD aliases (élog/Élog,
         // café0.db/CAFÉ0.DB-journal) and path errors (ENAMETOOLONG) before dispatch.
         probe_distinct_export_files(canon_j, canon_s, &self.store.reserved_companion_paths())
@@ -471,11 +460,6 @@ impl Gateway {
         // Re-check distinctness now that canon_jsonl exists on disk: on case-insensitive APFS,
         // sidecar "CASEBUNDLE" will now stat the same inode as "casebundle" BEFORE rename.
         if let Err(e) = ensure_distinct_export_files(&canon_jsonl, &canon_sidecar) {
-            self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
-            return Err(e);
-        }
-        // Check existing sidecar destination mode/type/nlink before renaming over it; halt on failure!
-        if let Err(e) = check_sidecar(&canon_sidecar) {
             self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
             return Err(e);
         }

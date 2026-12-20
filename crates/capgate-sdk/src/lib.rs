@@ -22,6 +22,15 @@ pub enum SdkError {
     InvalidInput(&'static str),
 }
 
+impl From<capgate_files::InputError> for SdkError {
+    fn from(error: capgate_files::InputError) -> Self {
+        match error {
+            capgate_files::InputError::Io(error) => Self::Io(error),
+            capgate_files::InputError::Invalid(reason) => Self::InvalidInput(reason),
+        }
+    }
+}
+
 impl From<ProtocolError> for SdkError {
     fn from(e: ProtocolError) -> Self {
         Self::Protocol(e)
@@ -183,40 +192,9 @@ pub fn save_keypair_exclusive(
 /// Load a secret key from a single non-blocking descriptor, rejecting symlinks, special files
 /// (such as FIFOs without a writer), and any mode other than exact `0600` on Unix.
 pub fn load_secret_key(path: &Path) -> Result<KeyPair, SdkError> {
-    use std::io::Read;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(SdkError::InvalidInput(
-            "secret key path must be a regular file",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if meta.nlink() != 1 {
-            return Err(SdkError::InvalidInput(
-                "secret key file must not have multiple hard links",
-            ));
-        }
-        if (meta.permissions().mode() & 0o777) != 0o600 {
-            return Err(SdkError::InvalidInput(
-                "secret key file must be owner-only (mode 0600)",
-            ));
-        }
-    }
-    let mut bytes = Vec::with_capacity(65);
-    file.take(129).read_to_end(&mut bytes)?;
-    if bytes.len() > 128 {
-        return Err(SdkError::InvalidInput("secret key file exceeds size bound"));
-    }
+    let file = capgate_files::open_regular(path)?;
+    capgate_files::check_single_link(&file.metadata()?, true).map_err(SdkError::InvalidInput)?;
+    let bytes = capgate_files::read_bounded(file, 128)?;
     Ok(KeyPair::from_secret_bytes(&bytes)?)
 }
 

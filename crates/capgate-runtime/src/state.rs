@@ -374,18 +374,7 @@ fn acquire_db_inode_lock(
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let meta = std::fs::symlink_metadata(db_path)
         .map_err(|e| RuntimeError::State(format!("stat db for lock: {e}")))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(RuntimeError::State(
-            "database path must be an ordinary non-symlink file".into(),
-        ));
-    }
-    if meta.nlink() != 1 {
-        return Err(RuntimeError::State(format!(
-            "database file must not have multiple hard links (nlink={})",
-            meta.nlink()
-        )));
-    }
-    verify_private_db_file(db_path, "database")?;
+    check_db_metadata(&meta, "database")?;
     let db_identity = (meta.dev(), meta.ino());
     let parent = db_path
         .parent()
@@ -393,7 +382,7 @@ fn acquire_db_inode_lock(
         .unwrap_or_else(|| Path::new("."));
     let canon_parent = std::fs::canonicalize(parent)
         .map_err(|e| RuntimeError::State(format!("canonicalize db parent: {e}")))?;
-    let lock_path = canon_parent.join(format!(".capgate-lock-{}-{}", meta.dev(), meta.ino()));
+    let lock_path = database_lock_path(&canon_parent, &meta);
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -416,13 +405,10 @@ fn verify_db_file_unchanged(db_path: &Path, expected_id: (u64, u64)) -> Result<(
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(db_path)
         .map_err(|e| RuntimeError::State(format!("re-stat db: {e}")))?;
-    if meta.file_type().is_symlink()
-        || !meta.file_type().is_file()
-        || meta.nlink() != 1
-        || (meta.dev(), meta.ino()) != expected_id
-    {
+    check_db_metadata(&meta, "database")?;
+    if (meta.dev(), meta.ino()) != expected_id {
         return Err(RuntimeError::State(
-            "database file changed identity or gained hard links during open".into(),
+            "database file changed identity during open".into(),
         ));
     }
     Ok(())
@@ -450,33 +436,24 @@ fn configure_and_verify_pragmas(conn: &Connection) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn check_db_metadata(meta: &std::fs::Metadata, label: &str) -> Result<(), RuntimeError> {
+    use std::os::unix::fs::MetadataExt;
+    crate::files::check_regular(meta, label, true).map_err(RuntimeError::State)?;
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(RuntimeError::State(format!(
+            "{label} file must be owned by the current user"
+        )));
+    }
+    Ok(())
+}
+
 fn verify_private_db_file(path: &Path, label: &str) -> Result<(), RuntimeError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let meta = std::fs::symlink_metadata(path)
             .map_err(|e| RuntimeError::State(format!("stat {label} file: {e}")))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(RuntimeError::State(format!(
-                "{label} path must be an ordinary non-symlink file"
-            )));
-        }
-        if meta.nlink() != 1 {
-            return Err(RuntimeError::State(format!(
-                "{label} file must not have multiple hard links"
-            )));
-        }
-        let euid = unsafe { libc::geteuid() };
-        if meta.uid() != euid {
-            return Err(RuntimeError::State(format!(
-                "{label} file must be owned by the current user"
-            )));
-        }
-        if (meta.permissions().mode() & 0o777) != 0o600 {
-            return Err(RuntimeError::State(format!(
-                "{label} file must have exact mode 0600"
-            )));
-        }
+        check_db_metadata(&meta, label)?;
     }
     #[cfg(not(unix))]
     let _ = (path, label);

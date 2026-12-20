@@ -63,6 +63,7 @@ See [operations](docs/operations.md) for recovery and Linux isolation.
 
 | Component | Responsibility |
 | --- | --- |
+| [Files](crates/capgate-files) | Bounded input reads and shared file metadata checks |
 | [Protocol](crates/capgate-protocol) | Canonical codecs, resource scopes and the pure Rust evaluator |
 | [Crypto](crates/capgate-crypto) | Hybrid ML-DSA-65 + Ed25519 by default, ML-DSA-87 and Ed25519 compatibility profiles, signed log replay and [interop fixtures](docs/vectors/README.md) |
 | [SDK](crates/capgate-sdk) | Caller keys, provisioning inputs, delegation, signed submissions and offline verification |

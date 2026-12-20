@@ -722,6 +722,12 @@ pub(crate) fn path_to_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn database_lock_path(parent: &Path, meta: &std::fs::Metadata) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    parent.join(format!(".capgate-lock-{}-{}", meta.dev(), meta.ino()))
+}
+
 pub(crate) fn database_paths(db: &Path) -> Vec<PathBuf> {
     let mut paths = vec![db.to_owned()];
     for suffix in ["-wal", "-shm", "-journal"] {

@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Strict MCP classifier, durable SQLite WAL state, bound executor, containment driver, and gateway for capgate"
 
 [dependencies]
+capgate-files = { version = "0.1.0", path = "../capgate-files" }
 capgate-crypto = { version = "0.1.0", path = "../capgate-crypto" }
 capgate-protocol = { version = "0.1.0", path = "../capgate-protocol" }
 getrandom = "0.4"

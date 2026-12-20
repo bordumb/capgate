@@ -380,40 +380,16 @@ fn ensure_distinct_paths(entries: &[(&str, &Path)]) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) use capgate_files::MAX_INPUT_BYTES;
 
-/// Read a bounded regular non-symlink file without blocking on FIFOs/devices (`O_NONBLOCK`).
 pub(crate) fn read_bounded_regular_file(
     path: &Path,
     max_bytes: u64,
     label: &str,
 ) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let f = opts.open(path).map_err(|e| format!("open {label}: {e}"))?;
-    let meta = f.metadata().map_err(|e| format!("stat {label}: {e}"))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "{label} must be an ordinary non-symlink regular file"
-        ));
-    }
-    if meta.len() > max_bytes {
-        return Err(format!("{label} exceeds {max_bytes}-byte limit"));
-    }
-    let mut buf = Vec::new();
-    f.take(max_bytes + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("read {label}: {e}"))?;
-    if buf.len() as u64 > max_bytes {
-        return Err(format!("{label} exceeds {max_bytes}-byte limit"));
-    }
-    Ok(buf)
+    capgate_files::open_regular(path)
+        .and_then(|file| capgate_files::read_bounded(file, max_bytes))
+        .map_err(|error| format!("read {label}: {error}"))
 }
 
 /// Reject overwriting an existing non-empty anchor file unless it already matches the canonical
@@ -509,9 +485,8 @@ fn state_paths(state: &Path) -> Result<Vec<PathBuf>, String> {
     let mut reserved = crate::state::database_paths(&canon_db);
     #[cfg(unix)]
     if let Ok(m) = std::fs::symlink_metadata(&canon_db) {
-        use std::os::unix::fs::MetadataExt;
         let parent = canon_db.parent().unwrap_or_else(|| Path::new("."));
-        reserved.push(parent.join(format!(".capgate-lock-{}-{}", m.dev(), m.ino())));
+        reserved.push(crate::state::database_lock_path(parent, &m));
     }
 
     Ok(reserved)
@@ -578,20 +553,5 @@ pub(crate) fn check_regular(
     label: &str,
     private: bool,
 ) -> Result<(), String> {
-    if !meta.file_type().is_file() {
-        return Err(format!("{label} must be a regular non-symlink file"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() != 1 {
-            return Err(format!("{label} must not have multiple hard links"));
-        }
-        if private && meta.mode() & 0o777 != 0o600 {
-            return Err(format!("{label} must have exact mode 0600"));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = private;
-    Ok(())
+    capgate_files::check_single_link(meta, private).map_err(|reason| format!("{label} {reason}"))
 }

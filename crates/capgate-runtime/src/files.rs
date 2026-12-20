@@ -505,25 +505,13 @@ pub(crate) fn check_state_paths(state: &Path, paths: &[(&str, &Path)]) -> Result
     for &(label, path) in paths {
         ensure_not_dir_target(label, path)?;
         let canon = canonical_path_no_follow(path)?;
-        let cp = canon.parent();
-        let cn_low = canon
-            .file_name()
-            .map(|n| n.to_string_lossy().to_ascii_lowercase());
         for r in &reserved {
             if &canon == r {
                 return Err(format!(
                     "{label} must not target database, WAL, SHM, journal, or lock file"
                 ));
             }
-            if let (Some(p1), Some(p2), Some(n1), Some(n2)) = (
-                cp,
-                r.parent(),
-                cn_low.as_deref(),
-                r.file_name()
-                    .map(|n| n.to_string_lossy().to_ascii_lowercase()),
-            ) && p1 == p2
-                && n1 == n2
-            {
+            if crate::state::same_folded_name(&canon, r) {
                 return Err(format!(
                     "{label} collides (case-insensitively) with database, WAL, SHM, journal, or lock file"
                 ));
@@ -550,13 +538,7 @@ pub(crate) fn check_state_paths(state: &Path, paths: &[(&str, &Path)]) -> Result
 
 fn state_paths(state: &Path) -> Result<Vec<PathBuf>, String> {
     let canon_db = canonical_path_no_follow(state)?;
-    let db_os = canon_db.as_os_str().to_string_lossy();
-    let mut reserved = vec![
-        canon_db.clone(),
-        PathBuf::from(format!("{db_os}-wal")),
-        PathBuf::from(format!("{db_os}-shm")),
-        PathBuf::from(format!("{db_os}-journal")),
-    ];
+    let mut reserved = crate::state::database_paths(&canon_db);
     #[cfg(unix)]
     if let Ok(m) = std::fs::symlink_metadata(&canon_db) {
         use std::os::unix::fs::MetadataExt;
@@ -565,4 +547,58 @@ fn state_paths(state: &Path) -> Result<Vec<PathBuf>, String> {
     }
 
     Ok(reserved)
+}
+
+fn create_temp(
+    label: &str,
+    parent: &Path,
+) -> Result<(std::path::PathBuf, std::fs::File), RuntimeError> {
+    for _ in 0..16 {
+        let id_hex = capgate_protocol::to_hex(crate::random_object_id()?.as_bytes());
+        let tmp_path = parent.join(format!(
+            ".capgate-{label}-{}-{id_hex}.tmp",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&tmp_path) {
+            Ok(f) => return Ok((tmp_path, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(RuntimeError::State(format!("create {label} temp: {e}"))),
+        }
+    }
+    Err(RuntimeError::State(
+        "exhausted retries creating unique sidecar temp file".into(),
+    ))
+}
+
+pub(crate) fn publish_atomic(
+    label: &str,
+    path: &Path,
+    bytes: &[u8],
+    before_rename: impl FnOnce() -> Result<(), RuntimeError>,
+) -> Result<(), RuntimeError> {
+    let parent = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (tmp, mut file) = create_temp(label, parent)?;
+    let io = |e| RuntimeError::Filesystem(format!("publish {label} atomically: {e}"));
+    let result = (|| {
+        file.write_all(bytes).map_err(io)?;
+        file.sync_all().map_err(io)?;
+        drop(file);
+        before_rename()?;
+        std::fs::rename(&tmp, path).map_err(io)
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    crate::state::sync_dir_fsync(parent).map_err(io)
 }

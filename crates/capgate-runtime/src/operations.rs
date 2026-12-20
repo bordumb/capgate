@@ -11,7 +11,7 @@ use crate::{
 use RuntimeError::Filesystem;
 use capgate_crypto::{EpochInterval, KeyPair, ValidatedEpoch};
 use capgate_protocol::{Deployment, RequestKind, to_hex};
-use std::{fmt::Display, io::Write, path::Path};
+use std::{fmt::Display, path::Path};
 
 /// Optional input paths protect the source public keys against output aliasing.
 /// Omit them when the keys were supplied in memory.
@@ -121,12 +121,21 @@ pub(crate) fn submit_and_publish(
     paths: Option<ExportPaths<'_>>,
     submit: impl FnOnce(&mut Gateway) -> Result<ActionResult, RuntimeError>,
 ) -> Result<PublishedSubmission, RuntimeError> {
-    preflight(gw, paths).map_err(|e| RuntimeError::ExportPreflight(Box::new(e)))?;
+    let (report, ()) = publish_submission(gw, paths, submit, |_, _| ())?;
+    Ok(report)
+}
+
+fn publish_submission<T>(
+    gw: &mut Gateway,
+    paths: Option<ExportPaths<'_>>,
+    submit: impl FnOnce(&mut Gateway) -> Result<ActionResult, RuntimeError>,
+    after_commit: impl FnOnce(&mut Gateway, &ActionResult) -> T,
+) -> Result<(PublishedSubmission, T), RuntimeError> {
+    preflight(gw, paths)?;
     let receipt = submit(gw)?;
-    Ok(PublishedSubmission {
-        receipt,
-        export: export(gw, paths),
-    })
+    let finalization = after_commit(gw, &receipt);
+    let export = export(gw, paths);
+    Ok((PublishedSubmission { receipt, export }, finalization))
 }
 
 /// Never retry an effect based on a post-commit publication error.
@@ -204,14 +213,19 @@ impl GatewayConfig<'_> {
         let bytes =
             read_bounded_regular_file(input, MAX_INPUT_BYTES, "submission").map_err(Filesystem)?;
         let mut gw = self.open(load_key)?;
-        preflight(&mut gw, self.exports)?;
-        let receipt = match kind {
-            RequestKind::Action => gw.submit_action(&bytes)?,
-            RequestKind::Revoke => gw.submit_revoke(&bytes)?,
-        };
-        let checkpoint = gw.finalize_checkpoint_or_halt();
-        committed(&receipt);
-        let export = export(&mut gw, self.exports);
+        let (PublishedSubmission { receipt, export }, checkpoint) = publish_submission(
+            &mut gw,
+            self.exports,
+            |gw| match kind {
+                RequestKind::Action => gw.submit_action(&bytes),
+                RequestKind::Revoke => gw.submit_revoke(&bytes),
+            },
+            |gw, receipt| {
+                let checkpoint = gw.finalize_checkpoint_or_halt();
+                committed(receipt);
+                checkpoint
+            },
+        )?;
         Ok(SubmissionReport {
             receipt,
             checkpoint,
@@ -293,7 +307,8 @@ pub(crate) fn preflight(
     paths: Option<ExportPaths<'_>>,
 ) -> Result<(), RuntimeError> {
     if let Some(paths) = paths {
-        gw.preflight_exports_or_halt(paths.jsonl, paths.sidecar)?;
+        gw.preflight_exports_or_halt(paths.jsonl, paths.sidecar)
+            .map_err(|e| RuntimeError::ExportPreflight(Box::new(e)))?;
     }
     Ok(())
 }
@@ -345,50 +360,10 @@ fn publish_anchor(
     // atomically via temp file + sync_all + rename + parent fsync so EFBIG or write errors
     // never truncate or corrupt the prior valid anchor (P1-6).
     reserved.verify_still_linked("anchor")?;
-    let parent = anchor_path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut tmp_opts = std::fs::OpenOptions::new();
-    tmp_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        tmp_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = parent.join(format!(".capgate-anchor-{pid}-{nanos}.tmp"));
-    let mut tmp_file = tmp_opts
-        .open(&tmp_path)
-        .map_err(|e| format!("create anchor temp file: {e}"))?;
-    let write_res = tmp_file
-        .write_all(anchor_str.as_bytes())
-        .and_then(|()| tmp_file.sync_all())
-        .and_then(|()| {
-            drop(tmp_file);
-            reserved
-                .verify_still_linked("anchor")
-                .map_err(|msg| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))
-        })
-        .and_then(|()| std::fs::rename(&tmp_path, anchor_path))
-        .and_then(|()| {
-            #[cfg(unix)]
-            {
-                std::fs::File::open(parent).and_then(|d| d.sync_all())
-            }
-            #[cfg(not(unix))]
-            {
-                Ok(())
-            }
-        });
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("publish anchor atomically: {e}"));
-    }
+    crate::files::publish_atomic("anchor", anchor_path, anchor_str.as_bytes(), || {
+        reserved.verify_still_linked("anchor").map_err(Filesystem)
+    })
+    .map_err(|e| e.to_string())?;
     reserved.release_cleanup("anchor");
 
     Ok(())

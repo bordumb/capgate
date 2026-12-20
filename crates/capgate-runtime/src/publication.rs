@@ -1,7 +1,74 @@
 //! Path validation, durable export pins and publication of the audit pair.
 use super::*;
 
+fn check_sidecar(canon_s: &Path) -> Result<(), RuntimeError> {
+    match std::fs::symlink_metadata(canon_s) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.file_type().is_file() {
+                return Err(RuntimeError::State(
+                    "sidecar destination must be an ordinary non-symlink file".into(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if m.nlink() != 1 {
+                    return Err(RuntimeError::State(
+                        "sidecar destination must not have multiple hard links".into(),
+                    ));
+                }
+                if (m.permissions().mode() & 0o777) != 0o600 {
+                    return Err(RuntimeError::State(
+                        "sidecar destination must have exact mode 0600".into(),
+                    ));
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(RuntimeError::State(format!("stat sidecar: {e}"))),
+    }
+    Ok(())
+}
+
 impl Gateway {
+    fn export_pair(
+        &self,
+        jsonl_path: &Path,
+        sidecar_path: &Path,
+    ) -> Result<(std::path::PathBuf, std::path::PathBuf), RuntimeError> {
+        self.store.ensure_not_store_path(jsonl_path)?;
+        self.store.ensure_not_store_path(sidecar_path)?;
+        self.ensure_workspace_unmoved_and_outside(&[jsonl_path, sidecar_path])?;
+        let canon_j = canonical_export_path(jsonl_path)?;
+        let canon_s = canonical_export_path(sidecar_path)?;
+        self.store.ensure_not_store_path(&canon_j)?;
+        self.store.ensure_not_store_path(&canon_s)?;
+        self.ensure_workspace_unmoved_and_outside(&[&canon_j, &canon_s])?;
+        ensure_distinct_export_files(&canon_j, &canon_s)?;
+        Ok((canon_j, canon_s))
+    }
+
+    fn check_export_pins(&self, jsonl: &Path, sidecar: Option<&Path>) -> Result<(), RuntimeError> {
+        if self.export_failed || self.store.is_export_halted()? {
+            let (pin_j, pin_s) = self.store.pinned_export_paths()?;
+            if let Some(pj) = pin_j
+                && !matches_pinned_path(&pj, jsonl)
+            {
+                return Err(RuntimeError::State(
+                    "halted export recovery must reconcile the original pinned JSONL path".into(),
+                ));
+            }
+            if let (Some(ps), Some(path)) = (pin_s, sidecar)
+                && !matches_pinned_path(&ps, path)
+            {
+                return Err(RuntimeError::State(
+                    "halted export recovery must reconcile the original pinned sidecar path".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Reconcile stored export pins on a halted store before accepting recovery:
     /// - Verifies every pinned path stays outside the store and bound workspace BEFORE probing
     ///   (preserving original pins on redirection).
@@ -138,20 +205,16 @@ impl Gateway {
         jsonl_path: &Path,
         sidecar_path: &Path,
     ) -> Result<(), RuntimeError> {
-        self.store.ensure_not_store_path(jsonl_path)?;
-        self.store.ensure_not_store_path(sidecar_path)?;
-        self.ensure_workspace_unmoved_and_outside(&[jsonl_path, sidecar_path])?;
-        let canon_j = canonical_export_path(jsonl_path)?;
-        let canon_s = canonical_export_path(sidecar_path)?;
-        self.store.ensure_not_store_path(&canon_j)?;
-        self.store.ensure_not_store_path(&canon_s)?;
-        self.ensure_workspace_unmoved_and_outside(&[&canon_j, &canon_s])?;
-        ensure_distinct_export_files(&canon_j, &canon_s)?;
+        let (canon_j, canon_s) = self.export_pair(jsonl_path, sidecar_path)?;
         self.store
             .preflight_jsonl_export(&canon_j)
             .map_err(ExportPreflightError::into_runtime)?;
+        self.validate_sidecar_pair(&canon_j, &canon_s)
+    }
+
+    fn validate_sidecar_pair(&self, canon_j: &Path, canon_s: &Path) -> Result<(), RuntimeError> {
         self.store
-            .validate_existing_sidecar_for_deployment(&canon_s)?;
+            .validate_existing_sidecar_for_deployment(canon_s)?;
         let s_parent = canon_s.parent().unwrap_or_else(|| Path::new("."));
         let sp_meta = std::fs::symlink_metadata(s_parent)
             .map_err(|e| RuntimeError::State(format!("stat sidecar parent: {e}")))?;
@@ -160,52 +223,12 @@ impl Gateway {
                 "sidecar parent path is not a directory".into(),
             ));
         }
-        match std::fs::symlink_metadata(&canon_s) {
-            Ok(m) => {
-                if m.file_type().is_symlink() || !m.file_type().is_file() {
-                    return Err(RuntimeError::State(
-                        "sidecar destination must be an ordinary non-symlink file".into(),
-                    ));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                    if m.nlink() != 1 {
-                        return Err(RuntimeError::State(
-                            "sidecar destination must not have multiple hard links".into(),
-                        ));
-                    }
-                    if (m.permissions().mode() & 0o777) != 0o600 {
-                        return Err(RuntimeError::State(
-                            "sidecar destination must have exact mode 0600".into(),
-                        ));
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(RuntimeError::State(format!("stat sidecar: {e}"))),
-        }
+        check_sidecar(canon_s)?;
         // Kernel create_new probe catches Unicode case-folding / NFC-NFD aliases (élog/Élog,
         // café0.db/CAFÉ0.DB-journal) and path errors (ENAMETOOLONG) before dispatch.
-        probe_distinct_export_files(&canon_j, &canon_s, &self.store.reserved_companion_paths())
+        probe_distinct_export_files(canon_j, canon_s, &self.store.reserved_companion_paths())
             .map_err(ProbeError::into_runtime)?;
-        if self.export_failed || self.store.is_export_halted()? {
-            let (pin_j, pin_s) = self.store.pinned_export_paths()?;
-            if let Some(ref pj) = pin_j
-                && !matches_pinned_path(pj, &canon_j)
-            {
-                return Err(RuntimeError::State(
-                    "halted export recovery must reconcile the original pinned JSONL path".into(),
-                ));
-            }
-            if let Some(ref ps) = pin_s
-                && !matches_pinned_path(ps, &canon_s)
-            {
-                return Err(RuntimeError::State(
-                    "halted export recovery must reconcile the original pinned sidecar path".into(),
-                ));
-            }
-        }
+        self.check_export_pins(canon_j, Some(canon_s))?;
         Ok(())
     }
 
@@ -217,37 +240,13 @@ impl Gateway {
         jsonl_path: &Path,
         sidecar_path: &Path,
     ) -> Result<(), RuntimeError> {
-        self.store.ensure_not_store_path(jsonl_path)?;
-        self.store.ensure_not_store_path(sidecar_path)?;
-        self.ensure_workspace_unmoved_and_outside(&[jsonl_path, sidecar_path])?;
-        let canon_j = canonical_export_path(jsonl_path)?;
-        let canon_s = canonical_export_path(sidecar_path)?;
-        self.store.ensure_not_store_path(&canon_j)?;
-        self.store.ensure_not_store_path(&canon_s)?;
-        self.ensure_workspace_unmoved_and_outside(&[&canon_j, &canon_s])?;
-        ensure_distinct_export_files(&canon_j, &canon_s)?;
+        let (canon_j, canon_s) = self.export_pair(jsonl_path, sidecar_path)?;
         if let Err(err) = self.store.preflight_jsonl_export(&canon_j) {
             match err {
                 ExportPreflightError::PrefixConflict(e) => {
                     // Check existing pins FIRST before halting so a failed preflight(B, other)
                     // on a JSONL-only halt for A never fills an empty sidecar slot!
-                    if self.export_failed || self.store.is_export_halted()? {
-                        let (pin_j, pin_s) = self.store.pinned_export_paths()?;
-                        if let Some(ref pj) = pin_j
-                            && !matches_pinned_path(pj, &canon_j)
-                        {
-                            return Err(RuntimeError::State(
-                                "halted export recovery must reconcile the original pinned JSONL path".into(),
-                            ));
-                        }
-                        if let Some(ref ps) = pin_s
-                            && !matches_pinned_path(ps, &canon_s)
-                        {
-                            return Err(RuntimeError::State(
-                                "halted export recovery must reconcile the original pinned sidecar path".into(),
-                            ));
-                        }
-                    }
+                    self.check_export_pins(&canon_j, Some(&canon_s))?;
                     let cj_b = path_to_bytes(&canon_j);
                     let cs_b = path_to_bytes(&canon_s);
                     let sidecar_pin = if self
@@ -265,7 +264,7 @@ impl Gateway {
                 ExportPreflightError::InvalidTarget(e) => return Err(e),
             }
         }
-        self.validate_export_targets(jsonl_path, sidecar_path)
+        self.validate_sidecar_pair(&canon_j, &canon_s)
     }
 
     pub fn sync_jsonl_export(&mut self, export_path: &Path) -> Result<u64, RuntimeError> {
@@ -275,16 +274,7 @@ impl Gateway {
         let norm_j = normalize_export_path_lossless(export_path)?;
         let norm_j_b = path_to_bytes(&norm_j);
         // Check existing pins BEFORE halting or updating any pin.
-        if self.export_failed || self.store.is_export_halted()? {
-            let (pin_j, _) = self.store.pinned_export_paths()?;
-            if let Some(ref pj) = pin_j
-                && !matches_pinned_path(pj, &norm_j)
-            {
-                return Err(RuntimeError::State(
-                    "halted export recovery must reconcile the original pinned JSONL path".into(),
-                ));
-            }
-        }
+        self.check_export_pins(&norm_j, None)?;
         // Classify the ORIGINAL path first so final symlinks are never followed by normalization.
         let canon = match canonical_export_path_classified(export_path) {
             Ok(p) => p,
@@ -318,16 +308,7 @@ impl Gateway {
                 }
             }
         }
-        if self.export_failed || self.store.is_export_halted()? {
-            let (pin_j, _) = self.store.pinned_export_paths()?;
-            if let Some(ref pj) = pin_j
-                && !matches_pinned_path(pj, &canon)
-            {
-                return Err(RuntimeError::State(
-                    "halted export recovery must reconcile the original pinned JSONL path".into(),
-                ));
-            }
-        }
+        self.check_export_pins(&canon, None)?;
         match self.store.sync_jsonl_export(&canon) {
             Ok(count) => Ok(count),
             Err(e) => {
@@ -363,7 +344,6 @@ impl Gateway {
             std::fs::create_dir(sidecar_path).unwrap();
         }
 
-        use std::io::Write;
         self.store.ensure_not_store_path(jsonl_path)?;
         self.store.ensure_not_store_path(sidecar_path)?;
         // Reject paths inside the workspace (including missing descendants) BEFORE pinning.
@@ -375,23 +355,7 @@ impl Gateway {
         let norm_s_b = path_to_bytes(&norm_s);
         // Check existing pins FIRST before ANY alias check or pin mutation so an unrelated
         // export_bundle(B, B) cannot populate an empty sidecar slot after a JSONL-only halt!
-        if self.export_failed || self.store.is_export_halted()? {
-            let (pin_j, pin_s) = self.store.pinned_export_paths()?;
-            if let Some(ref pj) = pin_j
-                && !matches_pinned_path(pj, &norm_j)
-            {
-                return Err(RuntimeError::State(
-                    "halted export recovery must reconcile the original pinned JSONL path".into(),
-                ));
-            }
-            if let Some(ref ps) = pin_s
-                && !matches_pinned_path(ps, &norm_s)
-            {
-                return Err(RuntimeError::State(
-                    "halted export recovery must reconcile the original pinned sidecar path".into(),
-                ));
-            }
-        }
+        self.check_export_pins(&norm_j, Some(&norm_s))?;
         // When JSONL and sidecar alias each other (e.g. export_bundle(A, A) or casebundle/CASEBUNDLE),
         // validate A before pinning: pin ONLY the JSONL path if A is usable (or recoverable missing dir /
         // transient I/O) so admission stays halted while allowing recovery with (A, A.sidecar).
@@ -514,23 +478,7 @@ impl Gateway {
             return Err(e);
         }
 
-        if self.export_failed || self.store.is_export_halted()? {
-            let (pin_j, pin_s) = self.store.pinned_export_paths()?;
-            if let Some(ref pj) = pin_j
-                && !matches_pinned_path(pj, &canon_jsonl)
-            {
-                return Err(RuntimeError::State(
-                    "halted export recovery must reconcile the original pinned JSONL path".into(),
-                ));
-            }
-            if let Some(ref ps) = pin_s
-                && !matches_pinned_path(ps, &canon_sidecar)
-            {
-                return Err(RuntimeError::State(
-                    "halted export recovery must reconcile the original pinned sidecar path".into(),
-                ));
-            }
-        }
+        self.check_export_pins(&canon_jsonl, Some(&canon_sidecar))?;
 
         let count = match self.store.sync_jsonl_export(&canon_jsonl) {
             Ok(c) => c,
@@ -546,37 +494,9 @@ impl Gateway {
             return Err(e);
         }
         // Check existing sidecar destination mode/type/nlink before renaming over it; halt on failure!
-        match std::fs::symlink_metadata(&canon_sidecar) {
-            Ok(m) => {
-                let bad = if m.file_type().is_symlink() || !m.file_type().is_file() {
-                    Some("sidecar destination must be an ordinary non-symlink file")
-                } else {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                        if m.nlink() != 1 {
-                            Some("sidecar destination must not have multiple hard links")
-                        } else if (m.permissions().mode() & 0o777) != 0o600 {
-                            Some("sidecar destination must have exact mode 0600")
-                        } else {
-                            None
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        None
-                    }
-                };
-                if let Some(msg) = bad {
-                    self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
-                    return Err(RuntimeError::State(msg.into()));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
-                return Err(RuntimeError::State(format!("stat sidecar: {e}")));
-            }
+        if let Err(e) = check_sidecar(&canon_sidecar) {
+            self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
+            return Err(e);
         }
         if let Err(e) = self
             .store
@@ -597,35 +517,21 @@ impl Gateway {
 
         let sidecar_parent = canon_sidecar.parent().unwrap_or_else(|| Path::new("."));
         let jsonl_parent = canon_jsonl.parent().unwrap_or_else(|| Path::new("."));
-        let (tmp_path, mut tmp_file) = match create_unique_sidecar_temp(sidecar_parent) {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
-                return Err(e);
+        let res = crate::files::publish_atomic("sidecar", &canon_sidecar, &sidecar, || {
+            #[cfg(test)]
+            recovery_tests::boundary("sidecar");
+            Ok(())
+        })
+        .and_then(|()| {
+            if jsonl_parent != sidecar_parent {
+                sync_dir_fsync(jsonl_parent)
+                    .map_err(|e| RuntimeError::State(format!("sync JSONL directory: {e}")))?;
             }
-        };
-        // Only unlink tmp_path now that create_new succeeded for THIS invocation.
-        let res = tmp_file
-            .write_all(&sidecar)
-            .and_then(|()| tmp_file.sync_all())
-            .and_then(|()| {
-                drop(tmp_file);
-                #[cfg(test)]
-                recovery_tests::boundary("sidecar");
-                std::fs::rename(&tmp_path, &canon_sidecar)
-            })
-            .and_then(|()| sync_dir_fsync(sidecar_parent))
-            .and_then(|()| {
-                if jsonl_parent != sidecar_parent {
-                    sync_dir_fsync(jsonl_parent)
-                } else {
-                    Ok(())
-                }
-            });
+            Ok(())
+        });
         if let Err(e) = res {
-            let _ = std::fs::remove_file(&tmp_path);
             self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
-            return Err(RuntimeError::State(format!("write sidecar: {e}")));
+            return Err(e);
         }
         if let Err(e) = ensure_distinct_export_files(&canon_jsonl, &canon_sidecar) {
             self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
@@ -635,34 +541,4 @@ impl Gateway {
         self.export_failed = false;
         Ok(count)
     }
-}
-fn create_unique_sidecar_temp(
-    parent: &Path,
-) -> Result<(std::path::PathBuf, std::fs::File), RuntimeError> {
-    for _ in 0..16 {
-        let id_hex: String = random_object_id()?
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let tmp_path = parent.join(format!(
-            ".capgate-sidecar-{}-{id_hex}.tmp",
-            std::process::id()
-        ));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        match opts.open(&tmp_path) {
-            Ok(f) => return Ok((tmp_path, f)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(RuntimeError::State(format!("create sidecar temp: {e}"))),
-        }
-    }
-    Err(RuntimeError::State(
-        "exhausted retries creating unique sidecar temp file".into(),
-    ))
 }

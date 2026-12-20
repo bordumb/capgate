@@ -5,45 +5,22 @@ impl StateStore {
     /// Reject export targets that match the SQLite DB, WAL, SHM, journal, or lockfile
     /// (by canonical path, ASCII case-folded companion name in DB dir, or existing inode).
     pub(crate) fn reserved_companion_paths(&self) -> Vec<PathBuf> {
-        let db_os = self.db_path.as_os_str().to_string_lossy();
-        vec![
-            self.db_path.clone(),
-            PathBuf::from(format!("{db_os}-wal")),
-            PathBuf::from(format!("{db_os}-shm")),
-            PathBuf::from(format!("{db_os}-journal")),
-            self.lock_path.clone(),
-        ]
+        let mut reserved = database_paths(&self.db_path);
+        reserved.push(self.lock_path.clone());
+        reserved
     }
 
     pub(crate) fn ensure_not_store_path(&self, candidate: &Path) -> Result<(), RuntimeError> {
-        let mut reserved = vec![self.db_path.clone(), self.lock_path.clone()];
-        let db_os = self.db_path.as_os_str().to_string_lossy();
-        reserved.push(PathBuf::from(format!("{db_os}-wal")));
-        reserved.push(PathBuf::from(format!("{db_os}-shm")));
-        reserved.push(PathBuf::from(format!("{db_os}-journal")));
-
+        let reserved = self.reserved_companion_paths();
         let cand_abs =
             normalize_export_path_lossless(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-        let cand_parent = cand_abs.parent();
-        let cand_name_low = cand_abs
-            .file_name()
-            .map(|n| n.to_string_lossy().to_ascii_lowercase());
-
         for r in &reserved {
             if candidate == r || cand_abs == *r {
                 return Err(RuntimeError::State(
                     "export path must not target database, WAL, SHM, journal, or lock file".into(),
                 ));
             }
-            if let (Some(cp), Some(rp), Some(cn), Some(rn)) = (
-                cand_parent,
-                r.parent(),
-                cand_name_low.as_deref(),
-                r.file_name()
-                    .map(|n| n.to_string_lossy().to_ascii_lowercase()),
-            ) && cp == rp
-                && cn == rn
-            {
+            if same_folded_name(&cand_abs, r) {
                 return Err(RuntimeError::State(
                     "export path collides (case-insensitively) with database, WAL, SHM, journal, or lock file".into(),
                 ));
@@ -453,16 +430,7 @@ pub(crate) fn ensure_distinct_export_files(a: &Path, b: &Path) -> Result<(), Run
             "JSONL and sidecar export paths must be distinct".into(),
         ));
     }
-    if let (Some(ap), Some(bp), Some(an), Some(bn)) = (
-        a.parent(),
-        b.parent(),
-        a.file_name()
-            .map(|n| n.to_string_lossy().to_ascii_lowercase()),
-        b.file_name()
-            .map(|n| n.to_string_lossy().to_ascii_lowercase()),
-    ) && ap == bp
-        && an == bn
-    {
+    if same_folded_name(a, b) {
         return Err(RuntimeError::State(
             "JSONL and sidecar export paths collide case-insensitively in the same directory"
                 .into(),
@@ -751,5 +719,42 @@ pub(crate) fn path_to_bytes(path: &Path) -> Vec<u8> {
     #[cfg(not(unix))]
     {
         path.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+pub(crate) fn database_paths(db: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![db.to_owned()];
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut path = db.as_os_str().to_owned();
+        path.push(suffix);
+        paths.push(PathBuf::from(path));
+    }
+    paths
+}
+
+pub(crate) fn same_folded_name(a: &Path, b: &Path) -> bool {
+    a.parent() == b.parent()
+        && a.file_name()
+            .zip(b.file_name())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+    #[test]
+    fn database_companions_preserve_non_utf8_names() {
+        let db = Path::new(std::ffi::OsStr::from_bytes(b"state-\xff"));
+        let paths = database_paths(db);
+        assert_eq!(paths[1].as_os_str().as_bytes(), b"state-\xff-wal");
+        assert!(same_folded_name(
+            &paths[2],
+            Path::new(std::ffi::OsStr::from_bytes(b"STATE-\xff-SHM"))
+        ));
+        assert!(!same_folded_name(
+            &paths[2],
+            Path::new(std::ffi::OsStr::from_bytes(b"state-\xfe-shm"))
+        ));
     }
 }

@@ -160,10 +160,7 @@ impl StateStore {
         }
         // Reject ANY pre-existing SQLite companion (-wal, -shm, -journal) before opening SQLite
         // so fresh provisioning can never delete or consume an existing sentinel file (even 0600).
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let mut s = path.as_os_str().to_os_string();
-            s.push(suffix);
-            let comp = PathBuf::from(s);
+        for comp in database_paths(path).into_iter().skip(1) {
             match std::fs::symlink_metadata(&comp) {
                 Ok(_) => {
                     return Err(RuntimeError::State(format!(
@@ -483,10 +480,7 @@ fn verify_private_db_file(path: &Path, label: &str) -> Result<(), RuntimeError> 
 fn verify_db_and_companions_private(db_path: &Path, lock_path: &Path) -> Result<(), RuntimeError> {
     verify_private_db_file(db_path, "database")?;
     verify_private_db_file(lock_path, "lock")?;
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut s = db_path.as_os_str().to_os_string();
-        s.push(suffix);
-        let p = PathBuf::from(s);
+    for p in database_paths(db_path).into_iter().skip(1) {
         match std::fs::symlink_metadata(&p) {
             Ok(_) => verify_private_db_file(&p, "database companion")?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

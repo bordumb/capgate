@@ -194,8 +194,57 @@ impl AttemptError {
     }
 }
 
+/// A nonempty sidecar must contain complete epoch pairs for this deployment.
+#[derive(Debug, Clone)]
+pub enum SidecarError {
+    Truncated,
+    Oversized { length: u32, limit: u32 },
+    Policy(ProtocolError),
+    Trust(ProtocolError),
+    Epoch(CryptoError),
+    DeploymentMismatch,
+    Empty,
+    Read(Arc<std::io::Error>),
+}
+
+impl core::fmt::Display for SidecarError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("truncated epoch pair"),
+            Self::Oversized { length, limit } => write!(f, "blob length {length} exceeds {limit}"),
+            Self::Policy(e) => write!(f, "invalid policy: {e}"),
+            Self::Trust(e) => write!(f, "invalid trust bundle: {e}"),
+            Self::Epoch(e) => write!(f, "invalid epoch: {e}"),
+            Self::DeploymentMismatch => f.write_str("different deployment"),
+            Self::Empty => f.write_str("missing epoch entries"),
+            Self::Read(e) => write!(f, "read failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SidecarError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Policy(e) | Self::Trust(e) => Some(e),
+            Self::Epoch(e) => Some(e),
+            Self::Read(e) => Some(e.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl From<SidecarError> for RuntimeError {
+    fn from(reason: SidecarError) -> Self {
+        Self::Sidecar(reason)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum RuntimeError {
+    Sidecar(SidecarError),
+    ExportConflict {
+        record: u64,
+    },
     Epoch(EpochError),
     Attempt(AttemptError),
     Replay(CryptoError),
@@ -261,7 +310,7 @@ impl RuntimeError {
             Self::Protocol(_) => ErrorCode::Protocol,
             Self::Crypto(_) => ErrorCode::Crypto,
             Self::Json(_) => ErrorCode::Json,
-            Self::State(_) => ErrorCode::State,
+            Self::State(_) | Self::Sidecar(_) | Self::ExportConflict { .. } => ErrorCode::State,
             Self::Filesystem(_) => ErrorCode::Filesystem,
             Self::Mcp(_) => ErrorCode::Mcp,
             Self::Clock(_) => ErrorCode::Clock,
@@ -341,6 +390,8 @@ impl core::fmt::Display for RuntimeError {
                 f,
                 "checkpoint {index} committed (exports published={exports_published}): {source}"
             ),
+            Self::Sidecar(reason) => write!(f, "cannot overwrite existing sidecar: {reason}"),
+            Self::ExportConflict { record } => write!(f, "export conflict at record {record}"),
             Self::State(m) => write!(f, "state error: {m}"),
             Self::Clock(m) => write!(f, "clock error: {m}"),
             Self::Backend(m) => write!(f, "backend error: {m}"),
@@ -358,6 +409,7 @@ impl core::fmt::Display for RuntimeError {
 impl std::error::Error for RuntimeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Sidecar(reason) => Some(reason),
             Self::Protocol(e) => Some(e),
             Self::Crypto(e) | Self::Replay(e) => Some(e),
             Self::Json(e) => Some(e),

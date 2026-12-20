@@ -239,9 +239,12 @@ fn lost_reply_ends_mcp_session_without_repeating_write() {
             .unwrap()
             .run(WRITE, &mut out, sign)
     });
-    assert!(matches!(result, Err(RuntimeError::SubmissionUncertain(_))));
+    let Err(RuntimeError::SubmissionUncertain(source)) = result else {
+        panic!("{result:?}")
+    };
     let response = String::from_utf8(out).unwrap();
     assert!(response.contains(r#""submission":"unknown""#));
+    assert!(response.contains(&format!(r#""cause_code":{}"#, source.code() as u8)));
     assert!(!response.contains("receipt_id"));
     check_recovery(&dir, None);
 }

@@ -18,7 +18,7 @@ mod worker;
 
 use authorization::ParsedAction;
 use checkpoint::{commit_log_event, next_record_common};
-pub use error::{AttemptError, EpochError, ErrorCode, RuntimeError};
+pub use error::{AttemptError, EpochError, ErrorCode, RuntimeError, SidecarError};
 use worker::{AuthJob, run_auth_job};
 pub mod classifier;
 pub mod executor;

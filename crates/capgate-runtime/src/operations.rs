@@ -329,7 +329,7 @@ fn publish_checkpoint_and_anchor(
     paths: Option<ExportPaths<'_>>,
     anchor: Option<&Path>,
     mut reserved: ReservedOutputs,
-    before_anchor: impl FnOnce(&ReservedOutputs) -> Result<(), String>,
+    before_anchor: impl FnOnce(&ReservedOutputs) -> Result<(), RuntimeError>,
 ) -> Result<Checkpoint, RuntimeError> {
     let (idx, hash) = gw.append_checkpoint()?;
     let failed = |exports_published, source| RuntimeError::Publication {
@@ -345,7 +345,7 @@ fn publish_checkpoint_and_anchor(
     if let Some(path) = anchor {
         before_anchor(&reserved)
             .and_then(|()| publish_anchor(&mut reserved, path, idx, &hash))
-            .map_err(|msg| failed(paths.is_some(), RuntimeError::Filesystem(msg)))?;
+            .map_err(|source| failed(paths.is_some(), source))?;
     }
     reserved.commit();
     Ok(Checkpoint { index: idx, hash })
@@ -356,16 +356,15 @@ fn publish_anchor(
     anchor_path: &Path,
     idx: u64,
     hash: &[u8; 64],
-) -> Result<(), String> {
+) -> Result<(), RuntimeError> {
     let anchor_str = format!("{idx} {}\n", to_hex(hash));
     // Verify existing anchor descriptor hasn't drifted (mode/nlink/inode), then publish
     // atomically via temp file + sync_all + rename + parent fsync so EFBIG or write errors
     // never truncate or corrupt the prior valid anchor (P1-6).
-    reserved.verify_still_linked("anchor")?;
+    reserved.verify_still_linked("anchor").map_err(Filesystem)?;
     crate::files::publish_atomic("anchor", anchor_path, anchor_str.as_bytes(), || {
         reserved.verify_still_linked("anchor").map_err(Filesystem)
-    })
-    .map_err(|e| e.to_string())?;
+    })?;
     reserved.release_cleanup("anchor");
 
     Ok(())
@@ -480,7 +479,7 @@ mod tests {
                 "anchor cleanup must remain active until commit"
             );
             std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o644))
-                .map_err(|e| e.to_string())
+                .map_err(|e| Filesystem(e.to_string()))
         });
         let err = res.expect_err("expected anchor 0644 drift to fail checkpoint");
         assert!(

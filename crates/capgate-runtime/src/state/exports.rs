@@ -1,5 +1,6 @@
 //! Audit projections, prefix comparison and durable recovery pins.
 use super::*;
+use crate::SidecarError;
 
 use sha2::{Digest, Sha256};
 use std::{
@@ -143,8 +144,9 @@ impl StateStore {
                 break;
             }
             let mismatch = |audit_like: bool| {
-                let error =
-                    RuntimeError::State(format!("export conflict at record {}", cursor.count + 1));
+                let error = RuntimeError::ExportConflict {
+                    record: cursor.count + 1,
+                };
                 if cursor.count > 0 || audit_like {
                     ExportPreflightError::PrefixConflict(error)
                 } else {
@@ -234,74 +236,20 @@ impl StateStore {
         }
         let expected_dep = self.current_epoch()?.policy().deployment.clone();
         let mut r = BufReader::new(f);
-        let mut count = 0usize;
-        let read_blob_stream = |rdr: &mut BufReader<std::fs::File>,
-                                max_len: usize,
-                                eof_ok: bool|
-         -> Result<Option<Vec<u8>>, RuntimeError> {
-            let mut len_buf = [0u8; 4];
-            let mut got = 0usize;
-            while got < 4 {
-                let n = rdr
-                    .read(&mut len_buf[got..])
-                    .map_err(|e| RuntimeError::State(format!("read existing sidecar: {e}")))?;
-                if n == 0 {
-                    if got == 0 && eof_ok {
-                        return Ok(None);
-                    }
-                    return Err(RuntimeError::State(
-                        "existing sidecar file is truncated or invalid; refusing overwrite".into(),
-                    ));
-                }
-                got += n;
+        let mut seen = false;
+        while !r.fill_buf().map_err(sidecar_read)?.is_empty() {
+            let policy = read_sidecar_blob(&mut r, 4096)?;
+            let trust = read_sidecar_blob(&mut r, 1_048_576)?;
+            let policy = PolicyRecord::decode_exact(&policy).map_err(SidecarError::Policy)?;
+            let trust = TrustBundle::decode_exact(&trust).map_err(SidecarError::Trust)?;
+            let epoch = ValidatedEpoch::validate(policy, trust).map_err(SidecarError::Epoch)?;
+            if epoch.policy().deployment != expected_dep {
+                return Err(SidecarError::DeploymentMismatch.into());
             }
-            let len = u32::from_le_bytes(len_buf) as usize;
-            if len > max_len {
-                return Err(RuntimeError::State(
-                    "existing sidecar file is not a valid history sidecar; refusing overwrite"
-                        .into(),
-                ));
-            }
-            let mut buf = vec![0u8; len];
-            rdr.read_exact(&mut buf).map_err(|_| {
-                RuntimeError::State(
-                    "existing sidecar file is truncated or invalid; refusing overwrite".into(),
-                )
-            })?;
-            Ok(Some(buf))
-        };
-        while let Some(p_bytes) = read_blob_stream(&mut r, 4096, true)? {
-            let t_bytes = read_blob_stream(&mut r, 1_048_576, false)?
-                .expect("eof_ok=false never returns None");
-            let p = PolicyRecord::decode_exact(&p_bytes).map_err(|_| {
-                RuntimeError::State(
-                    "existing sidecar file does not contain valid policy records; refusing overwrite"
-                        .into(),
-                )
-            })?;
-            let t = TrustBundle::decode_exact(&t_bytes).map_err(|_| {
-                RuntimeError::State(
-                    "existing sidecar file does not contain valid trust bundles; refusing overwrite"
-                        .into(),
-                )
-            })?;
-            let ep = ValidatedEpoch::validate(p, t).map_err(|_| {
-                RuntimeError::State(
-                    "existing sidecar file failed epoch validation; refusing overwrite".into(),
-                )
-            })?;
-            if ep.policy().deployment != expected_dep {
-                return Err(RuntimeError::State(
-                    "existing sidecar file belongs to a different deployment; refusing overwrite"
-                        .into(),
-                ));
-            }
-            count += 1;
+            seen = true;
         }
-        if count == 0 {
-            return Err(RuntimeError::State(
-                "existing sidecar file contains no epoch entries; refusing overwrite".into(),
-            ));
+        if !seen {
+            return Err(SidecarError::Empty.into());
         }
         Ok(())
     }
@@ -424,6 +372,25 @@ impl StateStore {
     }
 }
 
+fn sidecar_read(error: std::io::Error) -> SidecarError {
+    match error.kind() {
+        std::io::ErrorKind::UnexpectedEof => SidecarError::Truncated,
+        _ => SidecarError::Read(Arc::new(error)),
+    }
+}
+
+fn read_sidecar_blob(reader: &mut impl Read, limit: u32) -> Result<Vec<u8>, SidecarError> {
+    let mut header = [0; 4];
+    reader.read_exact(&mut header).map_err(sidecar_read)?;
+    let length = u32::from_le_bytes(header);
+    if length > limit {
+        return Err(SidecarError::Oversized { length, limit });
+    }
+    let mut bytes = vec![0; length as usize];
+    reader.read_exact(&mut bytes).map_err(sidecar_read)?;
+    Ok(bytes)
+}
+
 const LOG_SUFFIX: &str = "SELECT record_bytes FROM log WHERE log_index > ?1 ORDER BY log_index";
 
 fn open_private_regular_checked(path: &Path, create: bool) -> Result<File, RuntimeError> {
@@ -475,6 +442,58 @@ mod tests {
         run(&mut gateway, &log, &side);
         drop(gateway);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_sidecars_preserve_typed_causes_and_original_bytes() {
+        use std::error::Error;
+        with_export(|gw, log, side| {
+            let epoch = gw.store().current_epoch().unwrap();
+            let mut policy = epoch.policy().clone();
+            let encode = |policy: &[u8], trust: &[u8]| {
+                let mut w = capgate_protocol::Writer::new();
+                w.write_blob(policy);
+                w.write_blob(trust);
+                w.into_bytes()
+            };
+            let reject = |bytes: &[u8]| {
+                fs::write(side, bytes).unwrap();
+                let error = gw.validate_export_targets(log, side).unwrap_err();
+                assert_eq!(error.code(), crate::ErrorCode::State);
+                assert_eq!(fs::read(side).unwrap(), bytes);
+                let RuntimeError::Sidecar(reason) = error else {
+                    panic!("{error}")
+                };
+                reason
+            };
+            assert!(matches!(reject(&[1, 0]), SidecarError::Truncated));
+            assert!(matches!(
+                reject(&4097u32.to_le_bytes()),
+                SidecarError::Oversized { limit: 4096, .. }
+            ));
+            let bad = reject(&encode(&[], epoch.trust_bytes()));
+            assert!(matches!(bad, SidecarError::Policy(_)));
+            assert!(
+                bad.source()
+                    .unwrap()
+                    .is::<capgate_protocol::ProtocolError>()
+            );
+            assert!(matches!(
+                reject(&encode(epoch.policy_bytes(), &[])),
+                SidecarError::Trust(_)
+            ));
+            policy.epoch += 1;
+            assert!(matches!(
+                reject(&encode(&policy.to_bytes(), epoch.trust_bytes())),
+                SidecarError::Epoch(_)
+            ));
+            policy.epoch -= 1;
+            policy.deployment.audience = capgate_protocol::CanonicalName::parse("other").unwrap();
+            assert!(matches!(
+                reject(&encode(&policy.to_bytes(), epoch.trust_bytes())),
+                SidecarError::DeploymentMismatch
+            ));
+        });
     }
 
     #[test]

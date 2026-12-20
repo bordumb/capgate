@@ -424,7 +424,14 @@ fn submission_error(
             ),
             true,
         ),
-        RuntimeError::SubmissionUncertain(_) => (-32006, r#""submission":"unknown""#.into(), true),
+        RuntimeError::SubmissionUncertain(source) => (
+            -32006,
+            format!(
+                r#""submission":"unknown","cause_code":{}"#,
+                source.code() as u8
+            ),
+            true,
+        ),
         RuntimeError::ExportPreflight(source) => (
             -32005,
             format!(

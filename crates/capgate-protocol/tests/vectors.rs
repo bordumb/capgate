@@ -1,8 +1,9 @@
 use capgate_protocol::{
-    ActionSubmission, CallOperation, DecisionFrameV1, DomainId, ENVELOPE_HEADER_BYTES,
-    EnvelopeKind, EvaluateActionRequestV1, MatchMode, PolicyRecord, ProtocolError, ReasonCode,
-    ResourceScope, RevokeRequestV1, RevokeSubmission, SuiteId, ToolCallRecord, TrustBundle,
-    build_transcript, decode_envelope, evaluate_envelope, validate_fs_path,
+    ActionRequestFields, ActionSubmission, AuthRecordBody, CallOperation, CanonicalDigest64,
+    CheckpointRecordBody, DecisionFrameV1, DomainId, ENVELOPE_HEADER_BYTES, EnvelopeKind,
+    EvaluateActionRequestV1, HashAlgId, MatchMode, ParsedRecord, PolicyRecord, ProtocolError,
+    ReasonCode, ResourceScope, RevokeRequestV1, RevokeSubmission, SuiteId, ToolCallRecord,
+    TrustBundle, build_transcript, decode_envelope, evaluate_envelope, validate_fs_path,
     verify_decision_response,
 };
 use serde_json::Value;
@@ -46,32 +47,32 @@ fn all_v1_fixture_codecs_round_trip_byte_for_byte() {
     let submission_bytes = from_hex(v["submission"].as_str().unwrap());
     let submission = ActionSubmission::decode_exact(&submission_bytes).unwrap();
     assert_eq!(submission.encode(), submission_bytes);
-    assert_eq!(submission.chain.hops.len(), 2);
+    assert_eq!(submission.chain().hops().len(), 2);
 
     let expected_transcript = from_hex(v["actionTranscript"].as_str().unwrap());
     let got_transcript = build_transcript(
         SuiteId::Ed25519Compat,
         DomainId::ActionPoP,
-        &submission.action_bytes,
+        submission.action_bytes(),
     );
     assert_eq!(got_transcript, expected_transcript);
 
     let revoke_sub_bytes = from_hex(v["revocation"].as_str().unwrap());
     let revoke_sub = RevokeSubmission::decode_exact(&revoke_sub_bytes).unwrap();
     assert_eq!(revoke_sub.encode(), revoke_sub_bytes);
-    assert_eq!(revoke_sub.order.index, 1);
+    assert_eq!(revoke_sub.order().index, 1);
 
     let req_env = from_hex(v["request"].as_str().unwrap());
     let (kind, payload) = decode_envelope(&req_env).unwrap();
     assert_eq!(kind, EnvelopeKind::EvaluateActionV1);
     let req = EvaluateActionRequestV1::decode_exact(payload).unwrap();
-    assert_eq!(req.encode_envelope().unwrap(), req_env);
+    assert_eq!(req.encode_envelope(), req_env);
 
     let rev_env = from_hex(v["revoke"].as_str().unwrap());
     let (rkind, rpayload) = decode_envelope(&rev_env).unwrap();
     assert_eq!(rkind, EnvelopeKind::RevokeV1);
     let rev = RevokeRequestV1::decode_exact(rpayload).unwrap();
-    assert_eq!(rev.encode_envelope().unwrap(), rev_env);
+    assert_eq!(rev.encode_envelope(), rev_env);
 
     let allow_env = from_hex(v["allow"].as_str().unwrap());
     let (_, apayload) = decode_envelope(&allow_env).unwrap();
@@ -189,4 +190,94 @@ fn scope_grammar_and_containment_laws() {
     assert_eq!(m[6], 0);
     assert_eq!(m[7], ReasonCode::Malformed as u8);
     assert!(m[8..].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn codex_review_regressions() {
+    let v = load_vectors();
+
+    // 1. Structurally invalid ActionRequestFields and RevokeRequestV1 cannot be constructed.
+    let req_env = from_hex(v["request"].as_str().unwrap());
+    let (_, rp) = decode_envelope(&req_env).unwrap();
+    let base = EvaluateActionRequestV1::decode_exact(rp).unwrap();
+    assert!(
+        EvaluateActionRequestV1::new(ActionRequestFields {
+            hop_count: base.hop_count(),
+            hash_alg: base.hash_alg(),
+            now_unix_s: base.now_unix_s(),
+            state_seq: base.state_seq(),
+            state_revoked: base.state_revoked(),
+            action_seq: base.action_seq(),
+            requested_caps: 0,
+            req_resource: *base.req_resource(),
+            hop_caps: *base.hop_caps(),
+            hop_not_before: *base.hop_not_before(),
+            hop_exp_s: *base.hop_exp_s(),
+            hop_scopes: *base.hop_scopes(),
+            action_digest: base.action_digest(),
+            chain_digest: base.chain_digest(),
+        })
+        .is_err()
+    );
+    assert!(
+        EvaluateActionRequestV1::new(ActionRequestFields {
+            hop_count: 9,
+            hash_alg: base.hash_alg(),
+            now_unix_s: base.now_unix_s(),
+            state_seq: base.state_seq(),
+            state_revoked: base.state_revoked(),
+            action_seq: base.action_seq(),
+            requested_caps: base.requested_caps(),
+            req_resource: *base.req_resource(),
+            hop_caps: *base.hop_caps(),
+            hop_not_before: *base.hop_not_before(),
+            hop_exp_s: *base.hop_exp_s(),
+            hop_scopes: *base.hop_scopes(),
+            action_digest: base.action_digest(),
+            chain_digest: base.chain_digest(),
+        })
+        .is_err()
+    );
+    assert!(
+        RevokeRequestV1::new(
+            HashAlgId::Sha512,
+            false,
+            0,
+            0,
+            CanonicalDigest64::zero(HashAlgId::Sha512),
+            CanonicalDigest64::zero(HashAlgId::Sha512),
+        )
+        .is_err()
+    );
+
+    // 2. Checkpoint record_count = u64::MAX must return Err, never panic in debug or release.
+    let records = v["records"].as_array().unwrap();
+    let cp_raw = from_hex(records[5].as_str().unwrap());
+    let (_, mut cp_body, _) = ParsedRecord::peek_header(&cp_raw).unwrap();
+    let count_off = cp_body.len() - 64 - 8;
+    cp_body[count_off..count_off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(CheckpointRecordBody::decode_exact(&cp_body).is_err());
+
+    // 3. substitutedAuth passes isolated policy replay but its frame path != signed call path.
+    let sub_raw = from_hex(v["substitutedAuth"].as_str().unwrap());
+    let (_, sub_body, _) = ParsedRecord::peek_header(&sub_raw).unwrap();
+    let auth = AuthRecordBody::decode_exact(&sub_body).unwrap();
+    verify_decision_response(&auth.eval_request, &auth.decision).unwrap();
+    let ev = ActionSubmission::decode_exact(&auth.evidence).unwrap();
+    let (_, sub_req_payload) = decode_envelope(&auth.eval_request).unwrap();
+    let frame_req = EvaluateActionRequestV1::decode_exact(sub_req_payload).unwrap();
+    assert_eq!(ev.action().call().resource.path_str(), "src/auth/login.rs");
+    assert_eq!(frame_req.req_resource().path_str(), "src/auth/login.rS");
+    assert_ne!(ev.action().call().resource, *frame_req.req_resource());
+
+    // 4. Auth with empty evidence must fail structural decode.
+    let mut bad_auth = auth.clone();
+    bad_auth.evidence.clear();
+    assert!(AuthRecordBody::decode_exact(&bad_auth.to_bytes()).is_err());
+
+    // 5. Chain with hop 0 marked index 1 must fail decode.
+    let mut bad_chain = from_hex(v["chain"].as_str().unwrap());
+    // version(2) + count(1) + body_len(4) + hop.version(2) + chain_id(16) + index(1)
+    bad_chain[2 + 1 + 4 + 2 + 16] = 1;
+    assert!(capgate_protocol::DelegationChain::decode_exact(&bad_chain).is_err());
 }

@@ -788,25 +788,44 @@ impl HopBody {
     }
 }
 
-/// Decoded hop paired with its exact signed representation for digest & signature checks.
+/// Immutable decoded hop paired with its exact signed representation for digest & signature checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSignedHop {
-    pub body: HopBody,
-    pub body_bytes: Vec<u8>,
-    pub signature: Vec<u8>,
-    pub raw_signed: Vec<u8>,
+    body: HopBody,
+    body_bytes: Vec<u8>,
+    signature: Vec<u8>,
+    raw_signed: Vec<u8>,
 }
 
-/// `Chain = version:u16 | count:u8 | signed_hop[count]`.
-/// Because each hop's signature length depends on its parent's suite (known only after decoding
-/// the previous hop body's `parent_suite`), parsing peeks `parent_suite` safely inside the hop body.
+impl ParsedSignedHop {
+    pub const fn body(&self) -> &HopBody {
+        &self.body
+    }
+    pub fn body_bytes(&self) -> &[u8] {
+        &self.body_bytes
+    }
+    pub fn signature(&self) -> &[u8] {
+        &self.signature
+    }
+    pub fn raw_signed(&self) -> &[u8] {
+        &self.raw_signed
+    }
+}
+
+/// Immutable `Chain = version:u16 | count:u8 | signed_hop[count]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelegationChain {
-    pub hops: Vec<ParsedSignedHop>,
-    pub raw: Vec<u8>,
+    hops: Vec<ParsedSignedHop>,
+    raw: Vec<u8>,
 }
 
 impl DelegationChain {
+    pub fn hops(&self) -> &[ParsedSignedHop] {
+        &self.hops
+    }
+    pub fn raw(&self) -> &[u8] {
+        &self.raw
+    }
     pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
         if bytes.len() > MAX_CHAIN_BYTES {
             return Err(ProtocolError::LengthOutOfBounds {
@@ -824,10 +843,18 @@ impl DelegationChain {
             });
         }
         let mut hops = Vec::with_capacity(count);
-        for _ in 0..count {
+        for i in 0..count {
             let start = r.position();
             let body_slice = r.read_blob(MAX_CHAIN_BYTES, "hop.body")?;
             let body = HopBody::decode_exact(body_slice)?;
+            if body.index as usize != i {
+                return Err(ProtocolError::InvalidPolicy(
+                    "hop index must match position",
+                ));
+            }
+            if i == 0 && body.previous != [0u8; 64] {
+                return Err(ProtocolError::NonZeroReserved);
+            }
             let sig_len = body.parent_suite.signature_len();
             let signature = r.read_exact(sig_len)?.to_vec();
             let end = r.position();
@@ -953,22 +980,80 @@ impl ToolCallRecord {
     }
 }
 
-/// `Action = version:u16 | deployment | policy_digest:b64 | chain_id:id | chain_digest:b64 | leaf_kid:b32 | seq:u64 | action_id:id | issued_at:time | call:blob(Call)`.
+/// Immutable parsed `Action = version:u16 | deployment | policy_digest:b64 | chain_id:id | chain_digest:b64 | leaf_kid:b32 | seq:u64 | action_id:id | issued_at:time | call:blob(Call)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionBody {
-    pub deployment: Deployment,
-    pub policy_digest: [u8; 64],
-    pub chain_id: ObjectId,
-    pub chain_digest: CanonicalDigest64,
-    pub leaf_kid: [u8; 32],
-    pub seq: u64,
-    pub action_id: ObjectId,
-    pub issued_at: u64,
-    pub call: ToolCallRecord,
-    pub call_bytes: Vec<u8>,
+    deployment: Deployment,
+    policy_digest: [u8; 64],
+    chain_id: ObjectId,
+    chain_digest: CanonicalDigest64,
+    leaf_kid: [u8; 32],
+    seq: u64,
+    action_id: ObjectId,
+    issued_at: u64,
+    call: ToolCallRecord,
+    call_bytes: Vec<u8>,
 }
 
 impl ActionBody {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        deployment: Deployment,
+        policy_digest: [u8; 64],
+        chain_id: ObjectId,
+        chain_digest: CanonicalDigest64,
+        leaf_kid: [u8; 32],
+        seq: u64,
+        action_id: ObjectId,
+        issued_at: u64,
+        call: ToolCallRecord,
+    ) -> Result<Self, ProtocolError> {
+        let call_bytes = call.to_bytes()?;
+        let _ = ToolCallRecord::decode_exact(&call_bytes)?;
+        Ok(Self {
+            deployment,
+            policy_digest,
+            chain_id,
+            chain_digest,
+            leaf_kid,
+            seq,
+            action_id,
+            issued_at,
+            call,
+            call_bytes,
+        })
+    }
+
+    pub const fn deployment(&self) -> &Deployment {
+        &self.deployment
+    }
+    pub const fn policy_digest(&self) -> &[u8; 64] {
+        &self.policy_digest
+    }
+    pub const fn chain_id(&self) -> ObjectId {
+        self.chain_id
+    }
+    pub const fn chain_digest(&self) -> CanonicalDigest64 {
+        self.chain_digest
+    }
+    pub const fn leaf_kid(&self) -> &[u8; 32] {
+        &self.leaf_kid
+    }
+    pub const fn seq(&self) -> u64 {
+        self.seq
+    }
+    pub const fn action_id(&self) -> ObjectId {
+        self.action_id
+    }
+    pub const fn issued_at(&self) -> u64 {
+        self.issued_at
+    }
+    pub const fn call(&self) -> &ToolCallRecord {
+        &self.call
+    }
+    pub fn call_bytes(&self) -> &[u8] {
+        &self.call_bytes
+    }
     pub fn decode_exact(bytes: &[u8], leaf_suite: SuiteId) -> Result<Self, ProtocolError> {
         let mut r = Reader::new(bytes);
         r.read_version()?;
@@ -1019,17 +1104,32 @@ impl ActionBody {
     }
 }
 
-/// `Submission = blob(Chain) | Signed(leaf_suite, 4, Action)`.
+/// Immutable `Submission = blob(Chain) | Signed(leaf_suite, 4, Action)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionSubmission {
-    pub chain: DelegationChain,
-    pub action: ActionBody,
-    pub action_bytes: Vec<u8>,
-    pub signature: Vec<u8>,
-    pub raw_signed_action: Vec<u8>,
+    chain: DelegationChain,
+    action: ActionBody,
+    action_bytes: Vec<u8>,
+    signature: Vec<u8>,
+    raw_signed_action: Vec<u8>,
 }
 
 impl ActionSubmission {
+    pub const fn chain(&self) -> &DelegationChain {
+        &self.chain
+    }
+    pub const fn action(&self) -> &ActionBody {
+        &self.action
+    }
+    pub fn action_bytes(&self) -> &[u8] {
+        &self.action_bytes
+    }
+    pub fn signature(&self) -> &[u8] {
+        &self.signature
+    }
+    pub fn raw_signed_action(&self) -> &[u8] {
+        &self.raw_signed_action
+    }
     pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
         let mut r = Reader::new(bytes);
         let chain_bytes = r.read_blob(MAX_CHAIN_BYTES, "submission.chain")?;
@@ -1129,18 +1229,33 @@ impl RevokeOrderBody {
     }
 }
 
-/// `RevokeSubmission = blob(target_chain) | Signed(issuer_suite, 5, Order)`.
+/// Immutable `RevokeSubmission = blob(target_chain) | Signed(issuer_suite, 5, Order)`.
 /// `issuer_suite` is verified against the target hop's parent or the chain's root anchor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevokeSubmission {
-    pub target_chain: DelegationChain,
-    pub order: RevokeOrderBody,
-    pub order_bytes: Vec<u8>,
-    pub signature: Vec<u8>,
-    pub raw_signed_order: Vec<u8>,
+    target_chain: DelegationChain,
+    order: RevokeOrderBody,
+    order_bytes: Vec<u8>,
+    signature: Vec<u8>,
+    raw_signed_order: Vec<u8>,
 }
 
 impl RevokeSubmission {
+    pub const fn target_chain(&self) -> &DelegationChain {
+        &self.target_chain
+    }
+    pub const fn order(&self) -> &RevokeOrderBody {
+        &self.order
+    }
+    pub fn order_bytes(&self) -> &[u8] {
+        &self.order_bytes
+    }
+    pub fn signature(&self) -> &[u8] {
+        &self.signature
+    }
+    pub fn raw_signed_order(&self) -> &[u8] {
+        &self.raw_signed_order
+    }
     pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
         let mut r = Reader::new(bytes);
         let chain_bytes = r.read_blob(MAX_CHAIN_BYTES, "revoke.target_chain")?;
@@ -1257,8 +1372,30 @@ impl AuthRecordBody {
             value: kind_raw,
         })?;
         let evidence = r.read_blob(MAX_RECORD_BYTES, "auth.evidence")?.to_vec();
+        if evidence.is_empty() {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "auth.evidence",
+                len: 0,
+            });
+        }
         let eval_request = r.read_blob(2048, "auth.eval_request")?.to_vec();
+        let (req_kind, _) = crate::decode_envelope(&eval_request)?;
+        let expected_env_kind = match request_kind {
+            RequestKind::Action => crate::EnvelopeKind::EvaluateActionV1,
+            RequestKind::Revoke => crate::EnvelopeKind::RevokeV1,
+        };
+        if req_kind != expected_env_kind {
+            return Err(ProtocolError::InvalidEnvelope(
+                "auth.eval_request kind does not match request_kind",
+            ));
+        }
         let decision = r.read_blob(256, "auth.decision")?.to_vec();
+        let (dec_kind, _) = crate::decode_envelope(&decision)?;
+        if dec_kind != crate::EnvelopeKind::DecisionV1 {
+            return Err(ProtocolError::InvalidEnvelope(
+                "auth.decision must be DecisionV1",
+            ));
+        }
         let backend_raw = r.read_u8()?;
         let backend = BackendId::from_u8(backend_raw).ok_or(ProtocolError::InvalidEnum {
             field: "auth.backend",
@@ -1431,7 +1568,8 @@ impl CheckpointRecordBody {
         let record_count = r.read_u64()?;
         let head_record_hash = r.read_array::<64>()?;
         r.finish()?;
-        if record_count + 1 != common.log_index {
+        // `common.log_index >= 1` is enforced by `RecordCommon::decode`.
+        if record_count != common.log_index - 1 {
             return Err(ProtocolError::InvalidPolicy(
                 "checkpoint record_count must equal log_index - 1",
             ));

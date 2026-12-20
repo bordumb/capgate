@@ -1,4 +1,7 @@
-//! CPGE transport envelope and fixed-layout v1 evaluator request/response frames (§4.B).
+//! CPGE transport envelope and validated fixed-layout v1 evaluator frames (§4.B).
+//!
+//! Fields of `EvaluateActionRequestV1` and `RevokeRequestV1` are private so callers cannot
+//! construct structurally invalid frames that bypass decoding checks.
 
 use crate::{
     ACTION_BYTES, CanonicalDigest64, DECISION_BYTES, DecisionKind, ENVELOPE_HEADER_BYTES,
@@ -87,9 +90,9 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<(EnvelopeKind, &[u8]), ProtocolEr
     Ok((header.kind, &bytes[ENVELOPE_HEADER_BYTES..]))
 }
 
-/// Canonical `EvaluateActionRequestV1` (1,584-byte payload).
+/// Validated inputs for constructing an [`EvaluateActionRequestV1`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EvaluateActionRequestV1 {
+pub struct ActionRequestFields {
     pub hop_count: u8,
     pub hash_alg: HashAlgId,
     pub now_unix_s: u64,
@@ -106,7 +109,126 @@ pub struct EvaluateActionRequestV1 {
     pub chain_digest: CanonicalDigest64,
 }
 
+/// Canonical, structurally validated `EvaluateActionRequestV1` (1,584-byte payload).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluateActionRequestV1 {
+    hop_count: u8,
+    hash_alg: HashAlgId,
+    now_unix_s: u64,
+    state_seq: u64,
+    state_revoked: bool,
+    action_seq: u64,
+    requested_caps: u64,
+    req_resource: ResourceScope,
+    hop_caps: [u64; MAX_HOPS],
+    hop_not_before: [u64; MAX_HOPS],
+    hop_exp_s: [u64; MAX_HOPS],
+    hop_scopes: [Option<ResourceScope>; MAX_HOPS],
+    action_digest: CanonicalDigest64,
+    chain_digest: CanonicalDigest64,
+}
+
 impl EvaluateActionRequestV1 {
+    /// Construct and validate an `EvaluateActionRequestV1` using the exact same checks as decoding.
+    pub fn new(fields: ActionRequestFields) -> Result<Self, ProtocolError> {
+        let active = fields.hop_count as usize;
+        if active == 0 || active > MAX_HOPS {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "hop_count",
+                len: active,
+            });
+        }
+        if fields.requested_caps == 0 || (fields.requested_caps & !KNOWN_CAPS_MASK) != 0 {
+            return Err(ProtocolError::InvalidMask);
+        }
+        if fields.req_resource.match_mode() != MatchMode::Exact {
+            return Err(ProtocolError::InvalidScope("req_resource must be Exact"));
+        }
+        for i in 0..MAX_HOPS {
+            if i < active {
+                if fields.hop_caps[i] == 0 || (fields.hop_caps[i] & !KNOWN_CAPS_MASK) != 0 {
+                    return Err(ProtocolError::InvalidMask);
+                }
+                if fields.hop_exp_s[i] <= fields.hop_not_before[i] {
+                    return Err(ProtocolError::InvalidWindow);
+                }
+                if fields.hop_scopes[i].is_none() {
+                    return Err(ProtocolError::InvalidScope("missing active hop scope"));
+                }
+            } else if fields.hop_caps[i] != 0
+                || fields.hop_not_before[i] != 0
+                || fields.hop_exp_s[i] != 0
+                || fields.hop_scopes[i].is_some()
+            {
+                return Err(ProtocolError::NonZeroReserved);
+            }
+        }
+        if fields.action_digest.algorithm() != fields.hash_alg
+            || fields.chain_digest.algorithm() != fields.hash_alg
+        {
+            return Err(ProtocolError::InvalidPadding);
+        }
+        Ok(Self {
+            hop_count: fields.hop_count,
+            hash_alg: fields.hash_alg,
+            now_unix_s: fields.now_unix_s,
+            state_seq: fields.state_seq,
+            state_revoked: fields.state_revoked,
+            action_seq: fields.action_seq,
+            requested_caps: fields.requested_caps,
+            req_resource: fields.req_resource,
+            hop_caps: fields.hop_caps,
+            hop_not_before: fields.hop_not_before,
+            hop_exp_s: fields.hop_exp_s,
+            hop_scopes: fields.hop_scopes,
+            action_digest: fields.action_digest,
+            chain_digest: fields.chain_digest,
+        })
+    }
+
+    pub const fn hop_count(&self) -> u8 {
+        self.hop_count
+    }
+    pub const fn hash_alg(&self) -> HashAlgId {
+        self.hash_alg
+    }
+    pub const fn now_unix_s(&self) -> u64 {
+        self.now_unix_s
+    }
+    pub const fn state_seq(&self) -> u64 {
+        self.state_seq
+    }
+    pub const fn state_revoked(&self) -> bool {
+        self.state_revoked
+    }
+    pub const fn action_seq(&self) -> u64 {
+        self.action_seq
+    }
+    pub const fn requested_caps(&self) -> u64 {
+        self.requested_caps
+    }
+    pub const fn req_resource(&self) -> &ResourceScope {
+        &self.req_resource
+    }
+    pub const fn hop_caps(&self) -> &[u64; MAX_HOPS] {
+        &self.hop_caps
+    }
+    pub const fn hop_not_before(&self) -> &[u64; MAX_HOPS] {
+        &self.hop_not_before
+    }
+    pub const fn hop_exp_s(&self) -> &[u64; MAX_HOPS] {
+        &self.hop_exp_s
+    }
+    pub const fn hop_scopes(&self) -> &[Option<ResourceScope>; MAX_HOPS] {
+        &self.hop_scopes
+    }
+    pub const fn action_digest(&self) -> CanonicalDigest64 {
+        self.action_digest
+    }
+    pub const fn chain_digest(&self) -> CanonicalDigest64 {
+        self.chain_digest
+    }
+
     pub fn decode_exact(payload: &[u8]) -> Result<Self, ProtocolError> {
         if payload.len() != ACTION_BYTES {
             return Err(ProtocolError::LengthOutOfBounds {
@@ -137,46 +259,20 @@ impl EvaluateActionRequestV1 {
         r.read_zeros(7)?;
         let action_seq = r.read_u64()?;
         let requested_caps = r.read_u64()?;
-        if requested_caps == 0 || (requested_caps & !KNOWN_CAPS_MASK) != 0 {
-            return Err(ProtocolError::InvalidMask);
-        }
         let req_resource = ResourceScope::decode(&mut r)?;
-        if req_resource.match_mode() != MatchMode::Exact {
-            return Err(ProtocolError::InvalidScope("req_resource must be Exact"));
-        }
 
         let active = hop_count as usize;
         let mut hop_caps = [0u64; MAX_HOPS];
-        for (i, slot) in hop_caps.iter_mut().enumerate() {
-            let v = r.read_u64()?;
-            if i < active {
-                if v == 0 || (v & !KNOWN_CAPS_MASK) != 0 {
-                    return Err(ProtocolError::InvalidMask);
-                }
-            } else if v != 0 {
-                return Err(ProtocolError::NonZeroReserved);
-            }
-            *slot = v;
+        for slot in &mut hop_caps {
+            *slot = r.read_u64()?;
         }
         let mut hop_not_before = [0u64; MAX_HOPS];
-        for (i, slot) in hop_not_before.iter_mut().enumerate() {
-            let v = r.read_u64()?;
-            if i >= active && v != 0 {
-                return Err(ProtocolError::NonZeroReserved);
-            }
-            *slot = v;
+        for slot in &mut hop_not_before {
+            *slot = r.read_u64()?;
         }
         let mut hop_exp_s = [0u64; MAX_HOPS];
-        for (i, slot) in hop_exp_s.iter_mut().enumerate() {
-            let v = r.read_u64()?;
-            if i < active {
-                if v <= hop_not_before[i] {
-                    return Err(ProtocolError::InvalidWindow);
-                }
-            } else if v != 0 {
-                return Err(ProtocolError::NonZeroReserved);
-            }
-            *slot = v;
+        for slot in &mut hop_exp_s {
+            *slot = r.read_u64()?;
         }
         let mut hop_scopes: [Option<ResourceScope>; MAX_HOPS] = core::array::from_fn(|_| None);
         for (i, slot) in hop_scopes.iter_mut().enumerate() {
@@ -193,7 +289,7 @@ impl EvaluateActionRequestV1 {
             .ok_or(ProtocolError::InvalidPadding)?;
         r.finish()?;
 
-        Ok(Self {
+        Self::new(ActionRequestFields {
             hop_count,
             hash_alg,
             now_unix_s,
@@ -211,14 +307,7 @@ impl EvaluateActionRequestV1 {
         })
     }
 
-    pub fn encode_payload(&self) -> Result<[u8; ACTION_BYTES], ProtocolError> {
-        let active = self.hop_count as usize;
-        if active == 0 || active > MAX_HOPS {
-            return Err(ProtocolError::LengthOutOfBounds {
-                field: "hop_count",
-                len: active,
-            });
-        }
+    pub fn encode_payload(&self) -> [u8; ACTION_BYTES] {
         let mut w = Writer::with_capacity(ACTION_BYTES);
         w.write_bytes(CPGA_MAGIC);
         w.write_u16(PROTOCOL_VERSION);
@@ -240,45 +329,88 @@ impl EvaluateActionRequestV1 {
         for &exp in &self.hop_exp_s {
             w.write_u64(exp);
         }
-        for (i, scope) in self.hop_scopes.iter().enumerate() {
-            match (i < active, scope) {
-                (true, Some(s)) => s.encode(&mut w),
-                (false, None) => w.write_zeros(SCOPE_BYTES),
-                _ => return Err(ProtocolError::NonZeroReserved),
+        for scope in &self.hop_scopes {
+            match scope {
+                Some(s) => s.encode(&mut w),
+                None => w.write_zeros(SCOPE_BYTES),
             }
         }
         w.write_zeros(28);
-        if self.action_digest.algorithm() != self.hash_alg
-            || self.chain_digest.algorithm() != self.hash_alg
-        {
-            return Err(ProtocolError::InvalidPadding);
-        }
         w.write_bytes(self.action_digest.as_bytes());
         w.write_bytes(self.chain_digest.as_bytes());
         let bytes = w.into_bytes();
         let mut out = [0u8; ACTION_BYTES];
         out.copy_from_slice(&bytes);
-        Ok(out)
+        out
     }
 
-    pub fn encode_envelope(&self) -> Result<Vec<u8>, ProtocolError> {
-        let payload = self.encode_payload()?;
+    pub fn encode_envelope(&self) -> Vec<u8> {
+        let payload = self.encode_payload();
         encode_envelope(EnvelopeKind::EvaluateActionV1, &payload)
+            .expect("EvaluateActionRequestV1 has fixed valid size")
     }
 }
 
-/// Canonical `RevokeRequestV1` (160-byte payload).
+/// Canonical, structurally validated `RevokeRequestV1` (160-byte payload).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevokeRequestV1 {
-    pub hash_alg: HashAlgId,
-    pub state_revoked: bool,
-    pub state_seq: u64,
-    pub revoke_seq: u64,
-    pub target_digest: CanonicalDigest64,
-    pub chain_digest: CanonicalDigest64,
+    hash_alg: HashAlgId,
+    state_revoked: bool,
+    state_seq: u64,
+    revoke_seq: u64,
+    target_digest: CanonicalDigest64,
+    chain_digest: CanonicalDigest64,
 }
 
 impl RevokeRequestV1 {
+    pub fn new(
+        hash_alg: HashAlgId,
+        state_revoked: bool,
+        state_seq: u64,
+        revoke_seq: u64,
+        target_digest: CanonicalDigest64,
+        chain_digest: CanonicalDigest64,
+    ) -> Result<Self, ProtocolError> {
+        if state_seq != u64::from(state_revoked) {
+            return Err(ProtocolError::InvalidPolicy(
+                "revoke state_seq must equal state_revoked",
+            ));
+        }
+        if revoke_seq != 1 {
+            return Err(ProtocolError::InvalidPolicy("revoke_seq must be 1"));
+        }
+        if target_digest.algorithm() != hash_alg || chain_digest.algorithm() != hash_alg {
+            return Err(ProtocolError::InvalidPadding);
+        }
+        Ok(Self {
+            hash_alg,
+            state_revoked,
+            state_seq,
+            revoke_seq,
+            target_digest,
+            chain_digest,
+        })
+    }
+
+    pub const fn hash_alg(&self) -> HashAlgId {
+        self.hash_alg
+    }
+    pub const fn state_revoked(&self) -> bool {
+        self.state_revoked
+    }
+    pub const fn state_seq(&self) -> u64 {
+        self.state_seq
+    }
+    pub const fn revoke_seq(&self) -> u64 {
+        self.revoke_seq
+    }
+    pub const fn target_digest(&self) -> CanonicalDigest64 {
+        self.target_digest
+    }
+    pub const fn chain_digest(&self) -> CanonicalDigest64 {
+        self.chain_digest
+    }
+
     pub fn decode_exact(payload: &[u8]) -> Result<Self, ProtocolError> {
         if payload.len() != REVOKE_BYTES {
             return Err(ProtocolError::LengthOutOfBounds {
@@ -299,39 +431,23 @@ impl RevokeRequestV1 {
         let state_revoked = r.read_bool()?;
         let state_seq = r.read_u64()?;
         let revoke_seq = r.read_u64()?;
-        if state_seq != u64::from(state_revoked) {
-            return Err(ProtocolError::InvalidPolicy(
-                "revoke state_seq must equal state_revoked",
-            ));
-        }
-        if revoke_seq != 1 {
-            return Err(ProtocolError::InvalidPolicy("revoke_seq must be 1"));
-        }
         r.read_zeros(8)?;
         let target_digest = CanonicalDigest64::from_slot(hash_alg, r.read_array::<64>()?)
             .ok_or(ProtocolError::InvalidPadding)?;
         let chain_digest = CanonicalDigest64::from_slot(hash_alg, r.read_array::<64>()?)
             .ok_or(ProtocolError::InvalidPadding)?;
         r.finish()?;
-        Ok(Self {
+        Self::new(
             hash_alg,
             state_revoked,
             state_seq,
             revoke_seq,
             target_digest,
             chain_digest,
-        })
+        )
     }
 
-    pub fn encode_payload(&self) -> Result<[u8; REVOKE_BYTES], ProtocolError> {
-        if self.state_seq != u64::from(self.state_revoked) || self.revoke_seq != 1 {
-            return Err(ProtocolError::InvalidPolicy("invalid revoke latch state"));
-        }
-        if self.target_digest.algorithm() != self.hash_alg
-            || self.chain_digest.algorithm() != self.hash_alg
-        {
-            return Err(ProtocolError::InvalidPadding);
-        }
+    pub fn encode_payload(&self) -> [u8; REVOKE_BYTES] {
         let mut w = Writer::with_capacity(REVOKE_BYTES);
         w.write_bytes(CPGR_MAGIC);
         w.write_u16(PROTOCOL_VERSION);
@@ -345,12 +461,13 @@ impl RevokeRequestV1 {
         let bytes = w.into_bytes();
         let mut out = [0u8; REVOKE_BYTES];
         out.copy_from_slice(&bytes);
-        Ok(out)
+        out
     }
 
-    pub fn encode_envelope(&self) -> Result<Vec<u8>, ProtocolError> {
-        let payload = self.encode_payload()?;
+    pub fn encode_envelope(&self) -> Vec<u8> {
+        let payload = self.encode_payload();
         encode_envelope(EnvelopeKind::RevokeV1, &payload)
+            .expect("RevokeRequestV1 has fixed valid size")
     }
 }
 
@@ -440,7 +557,6 @@ impl DecisionFrameV1 {
         r.read_zeros(32)?;
         r.finish()?;
 
-        // Check structural decision/reason/field invariants (§4.C.1).
         match decision {
             DecisionKind::Allow => {
                 if reason != ReasonCode::Ok

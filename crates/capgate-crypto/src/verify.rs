@@ -5,12 +5,13 @@ use crate::{
     CryptoError, KeyPair, digest_slot, key_id, policy_digest, trust_digest, verify_domain,
 };
 use capgate_protocol::{
-    ActionSubmission, AuthRecordBody, BackendId, CanonicalDigest64, CheckpointRecordBody,
-    DecisionKind, DelegationChain, Deployment, DispatchRecordBody, DomainId, EncodedKey,
-    EnvelopeKind, EvaluateActionRequestV1, ExecOutcome, ExecRecordBody, HOST_FLAGS_ENFORCED_ALL,
-    MAX_HOPS, ObjectId, ParsedRecord, PolicyRecord, ProtocolError, ReasonCode, RecordDomain,
-    RequestKind, RevokeRequestV1, RevokeSubmission, SCOPE_BYTES, SuiteId, TrustBundle, TrustEntry,
-    TrustRole, decode_envelope, evaluate_action, evaluate_revoke, verify_decision_response,
+    ActionRequestFields, ActionSubmission, AuthRecordBody, BackendId, CanonicalDigest64,
+    CheckpointRecordBody, DecisionKind, DelegationChain, Deployment, DispatchRecordBody, DomainId,
+    EncodedKey, EnvelopeKind, EvaluateActionRequestV1, ExecOutcome, ExecRecordBody,
+    HOST_FLAGS_ENFORCED_ALL, MAX_HOPS, ObjectId, ParsedRecord, PolicyRecord, ProtocolError,
+    ReasonCode, RecordDomain, RequestKind, RevokeRequestV1, RevokeSubmission, SCOPE_BYTES, SuiteId,
+    TrustBundle, TrustEntry, TrustRole, decode_envelope, evaluate_action, evaluate_revoke,
+    verify_decision_response,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -157,10 +158,11 @@ pub fn verify_chain(
     epoch: &ValidatedEpoch,
     at: u64,
 ) -> Result<VerifiedChain, CryptoError> {
-    if chain.hops.is_empty() || chain.hops.len() > MAX_HOPS {
+    let hops = chain.hops();
+    if hops.is_empty() || hops.len() > MAX_HOPS {
         return Err(CryptoError::InvalidDelegation("hop count must be 1..=8"));
     }
-    let root_hop = &chain.hops[0].body;
+    let root_hop = hops[0].body();
     let root_entry = epoch.lookup_key(&root_hop.parent_kid, TrustRole::Root, at)?;
     let root_kid = root_hop.parent_kid;
     let root_suite = root_entry.key.suite;
@@ -180,11 +182,11 @@ pub fn verify_chain(
     let mut prev_issuer = root_entry.key.clone();
     let mut prev_kid = root_kid;
     let mut prev_digest = [0u8; 64];
-    let mut hop_kids = Vec::with_capacity(chain.hops.len());
-    let mut tombstones = Vec::with_capacity(chain.hops.len());
+    let mut hop_kids = Vec::with_capacity(hops.len());
+    let mut tombstones = Vec::with_capacity(hops.len());
 
-    for (i, hop_rec) in chain.hops.iter().enumerate() {
-        let h = &hop_rec.body;
+    for (i, hop_rec) in hops.iter().enumerate() {
+        let h = hop_rec.body();
         if h.index as usize != i {
             return Err(CryptoError::InvalidDelegation("hop index mismatch"));
         }
@@ -217,7 +219,7 @@ pub fn verify_chain(
                 child: h.child.suite,
             });
         }
-        if i > 0 && !chain.hops[i - 1].body.can_delegate {
+        if i > 0 && !hops[i - 1].body().can_delegate {
             return Err(CryptoError::InvalidDelegation("parent lacks can_delegate"));
         }
         if h.previous != prev_digest {
@@ -225,7 +227,6 @@ pub fn verify_chain(
                 "previous hop digest mismatch",
             ));
         }
-        // Grant window must fit within root's validity interval and ttl_limit.
         if h.not_before < root_entry.valid_from || h.exp > root_entry.valid_until {
             return Err(CryptoError::InvalidDelegation(
                 "grant exceeds root validity interval",
@@ -256,12 +257,12 @@ pub fn verify_chain(
         verify_domain(
             &prev_issuer,
             domain,
-            &hop_rec.body_bytes,
-            &hop_rec.signature,
+            hop_rec.body_bytes(),
+            hop_rec.signature(),
         )?;
 
         prev_digest =
-            digest_slot(prev_issuer.suite, DomainId::HopDigest, &hop_rec.raw_signed).into_bytes();
+            digest_slot(prev_issuer.suite, DomainId::HopDigest, hop_rec.raw_signed()).into_bytes();
         prev_issuer = h.child.clone();
         prev_kid = child_kid;
         hop_kids.push(child_kid);
@@ -269,7 +270,7 @@ pub fn verify_chain(
     }
 
     let leaf_suite = prev_issuer.suite;
-    let chain_digest = digest_slot(leaf_suite, DomainId::ChainDigest, &chain.raw);
+    let chain_digest = digest_slot(leaf_suite, DomainId::ChainDigest, chain.raw());
     Ok(VerifiedChain {
         root_kid,
         root_suite,
@@ -305,33 +306,37 @@ pub fn verify_action_submission(
     now: u64,
     enforce_freshness: bool,
 ) -> Result<VerifiedAction, CryptoError> {
-    let chain = verify_chain(&sub.chain, epoch, now)?;
-    let a = &sub.action;
-    if a.deployment != epoch.policy.deployment {
+    let chain = verify_chain(sub.chain(), epoch, now)?;
+    let a = sub.action();
+    if a.deployment() != &epoch.policy.deployment {
         return Err(CryptoError::BindingMismatch("action deployment mismatch"));
     }
-    if a.policy_digest != *epoch.policy_digest.as_bytes() {
+    if a.policy_digest() != epoch.policy_digest.as_bytes() {
         return Err(CryptoError::PolicyMismatch("action policy_digest mismatch"));
     }
-    if a.chain_id != chain.chain_id {
+    if a.chain_id() != chain.chain_id {
         return Err(CryptoError::BindingMismatch("action chain_id mismatch"));
     }
-    if a.chain_digest != chain.chain_digest {
+    if a.chain_digest() != chain.chain_digest {
         return Err(CryptoError::BindingMismatch("action chain_digest mismatch"));
     }
-    if a.leaf_kid != chain.leaf_kid {
+    if a.leaf_kid() != &chain.leaf_kid {
         return Err(CryptoError::BindingMismatch("action leaf_kid mismatch"));
     }
     if enforce_freshness {
-        check_freshness(now, a.issued_at, epoch.policy.skew)?;
+        check_freshness(now, a.issued_at(), epoch.policy.skew)?;
     }
     verify_domain(
         &chain.leaf_key,
         DomainId::ActionPoP,
-        &sub.action_bytes,
-        &sub.signature,
+        sub.action_bytes(),
+        sub.signature(),
     )?;
-    let action_digest = digest_slot(chain.leaf_key.suite, DomainId::ActionPoP, &sub.action_bytes);
+    let action_digest = digest_slot(
+        chain.leaf_key.suite,
+        DomainId::ActionPoP,
+        sub.action_bytes(),
+    );
     let stream = StreamKey {
         deployment_bytes: epoch.policy.deployment.to_bytes(),
         root_kid: chain.root_kid,
@@ -360,15 +365,16 @@ pub struct VerifiedRevocation {
 }
 
 /// Authenticate a `RevokeSubmission` against `epoch` at time `now` (§4.A.4).
-/// Note: caller/store/verifier checks `issuer_prefix_tombstones` are not revoked when issuer is not root.
 pub fn verify_revoke_submission(
     sub: &RevokeSubmission,
     epoch: &ValidatedEpoch,
     now: u64,
     enforce_freshness: bool,
 ) -> Result<VerifiedRevocation, CryptoError> {
-    let prefix = verify_chain(&sub.target_chain, epoch, now)?;
-    let o = &sub.order;
+    let target_chain = sub.target_chain();
+    let hops = target_chain.hops();
+    let prefix = verify_chain(target_chain, epoch, now)?;
+    let o = sub.order();
     if o.deployment != epoch.policy.deployment {
         return Err(CryptoError::BindingMismatch("order deployment mismatch"));
     }
@@ -379,12 +385,12 @@ pub fn verify_revoke_submission(
         return Err(CryptoError::BindingMismatch("order chain_id mismatch"));
     }
     let idx = o.index as usize;
-    if idx + 1 != sub.target_chain.hops.len() {
+    if idx + 1 != hops.len() {
         return Err(CryptoError::InvalidDelegation(
             "revoke target_chain length mismatch",
         ));
     }
-    let target_hop = &sub.target_chain.hops[idx].body;
+    let target_hop = hops[idx].body();
     if o.revocation_id != target_hop.revocation_id {
         return Err(CryptoError::BindingMismatch("order revocation_id mismatch"));
     }
@@ -396,13 +402,12 @@ pub fn verify_revoke_submission(
         let entry = epoch.lookup_key(&prefix.root_kid, TrustRole::Root, now)?;
         (entry.key.clone(), true)
     } else if idx > 0 && o.issuer_kid == target_hop.parent_kid {
-        // Intermediate issuer must have a valid, narrowing issuing prefix with can_delegate.
-        let mut eff_caps = sub.target_chain.hops[0].body.mask;
-        let mut max_nb = sub.target_chain.hops[0].body.not_before;
-        let mut min_exp = sub.target_chain.hops[0].body.exp;
-        let mut parent_scope = sub.target_chain.hops[0].body.scope;
-        for h_idx in 1..idx {
-            let h = &sub.target_chain.hops[h_idx].body;
+        let mut eff_caps = hops[0].body().mask;
+        let mut max_nb = hops[0].body().not_before;
+        let mut min_exp = hops[0].body().exp;
+        let mut parent_scope = hops[0].body().scope;
+        for hop in &hops[1..idx] {
+            let h = hop.body();
             if (h.mask & !eff_caps) != 0
                 || h.not_before < max_nb
                 || h.exp > min_exp
@@ -415,13 +420,13 @@ pub fn verify_revoke_submission(
             min_exp = h.exp;
             parent_scope = h.scope;
         }
-        if !sub.target_chain.hops[idx - 1].body.can_delegate {
+        if !hops[idx - 1].body().can_delegate {
             return Err(CryptoError::InvalidDelegation("issuer lacks can_delegate"));
         }
         if now < max_nb || now >= min_exp {
             return Err(CryptoError::KeyNotValidAt { at: now });
         }
-        (sub.target_chain.hops[idx - 1].body.child.clone(), false)
+        (hops[idx - 1].body().child.clone(), false)
     } else {
         return Err(CryptoError::InvalidDelegation(
             "order issuer is neither root nor immediate parent",
@@ -429,17 +434,17 @@ pub fn verify_revoke_submission(
     };
 
     let issuer_suite = issuer_key.suite;
-    let expected_tcd = digest_slot(issuer_suite, DomainId::ChainDigest, &sub.target_chain.raw);
+    let expected_tcd = digest_slot(issuer_suite, DomainId::ChainDigest, target_chain.raw());
     if o.target_chain_digest != *expected_tcd.as_bytes() {
         return Err(CryptoError::BindingMismatch("target_chain_digest mismatch"));
     }
     verify_domain(
         &issuer_key,
         DomainId::Revocation,
-        &sub.order_bytes,
-        &sub.signature,
+        sub.order_bytes(),
+        sub.signature(),
     )?;
-    let target_digest = digest_slot(issuer_suite, DomainId::OrderDigest, &sub.raw_signed_order);
+    let target_digest = digest_slot(issuer_suite, DomainId::OrderDigest, sub.raw_signed_order());
     let target_tombstone = prefix.tombstones[idx].clone();
     let issuer_prefix_tombstones = prefix.tombstones[..idx].to_vec();
 
@@ -464,33 +469,35 @@ pub fn build_action_eval_envelope(
     state_seq: u64,
     state_revoked: bool,
 ) -> Result<Vec<u8>, CryptoError> {
+    let hops = sub.chain().hops();
     let mut hop_caps = [0u64; MAX_HOPS];
     let mut hop_not_before = [0u64; MAX_HOPS];
     let mut hop_exp_s = [0u64; MAX_HOPS];
     let mut hop_scopes = core::array::from_fn(|_| None);
-    for (i, hop_rec) in sub.chain.hops.iter().enumerate() {
-        hop_caps[i] = hop_rec.body.mask;
-        hop_not_before[i] = hop_rec.body.not_before;
-        hop_exp_s[i] = hop_rec.body.exp;
-        hop_scopes[i] = Some(hop_rec.body.scope);
+    for (i, hop_rec) in hops.iter().enumerate() {
+        let h = hop_rec.body();
+        hop_caps[i] = h.mask;
+        hop_not_before[i] = h.not_before;
+        hop_exp_s[i] = h.exp;
+        hop_scopes[i] = Some(h.scope);
     }
-    let req = EvaluateActionRequestV1 {
-        hop_count: sub.chain.hops.len() as u8,
+    let req = EvaluateActionRequestV1::new(ActionRequestFields {
+        hop_count: hops.len() as u8,
         hash_alg: verified.chain.leaf_key.suite.hash_alg(),
         now_unix_s,
         state_seq,
         state_revoked,
-        action_seq: sub.action.seq,
-        requested_caps: sub.action.call.operation.required_mask(),
-        req_resource: sub.action.call.resource,
+        action_seq: sub.action().seq(),
+        requested_caps: sub.action().call().operation.required_mask(),
+        req_resource: sub.action().call().resource,
         hop_caps,
         hop_not_before,
         hop_exp_s,
         hop_scopes,
         action_digest: verified.action_digest,
         chain_digest: verified.chain.chain_digest,
-    };
-    Ok(req.encode_envelope()?)
+    })?;
+    Ok(req.encode_envelope())
 }
 
 /// Build the canonical `RevokeRequestV1` CPGE bytes from verified inputs & tombstone latch state.
@@ -498,15 +505,15 @@ pub fn build_revoke_eval_envelope(
     verified: &VerifiedRevocation,
     target_already_revoked: bool,
 ) -> Result<Vec<u8>, CryptoError> {
-    let req = RevokeRequestV1 {
-        hash_alg: verified.issuer_suite.hash_alg(),
-        state_revoked: target_already_revoked,
-        state_seq: u64::from(target_already_revoked),
-        revoke_seq: 1,
-        target_digest: verified.target_digest,
-        chain_digest: verified.target_chain_digest,
-    };
-    Ok(req.encode_envelope()?)
+    let req = RevokeRequestV1::new(
+        verified.issuer_suite.hash_alg(),
+        target_already_revoked,
+        u64::from(target_already_revoked),
+        1,
+        verified.target_digest,
+        verified.target_chain_digest,
+    )?;
+    Ok(req.encode_envelope())
 }
 
 /// Sign a binary `Record = domain:u8 | Signed(gw_suite, domain, body)`.
@@ -610,7 +617,7 @@ pub fn verify_log_from_genesis(
         sub: ActionSubmission,
         verified: VerifiedAction,
         attempt_id: Option<ObjectId>,
-        dispatched: Option<(ObjectId, u64, String)>, // (attempt_id, dispatch_time, executor_id)
+        dispatched: Option<(ObjectId, u64, String)>,
     }
     let mut pending: BTreeMap<ObjectId, PendingAllow> = BTreeMap::new();
 
@@ -718,30 +725,27 @@ pub fn verify_log_from_genesis(
                         let sub = ActionSubmission::decode_exact(&auth.evidence)?;
                         let verified =
                             verify_action_submission(&sub, epoch, common.recorded_at, true)?;
-                        // Bind root grant for (deployment, root_kid, chain_id).
                         let root_key = (
                             deployment.to_bytes(),
                             verified.chain.root_kid,
                             verified.chain.chain_id,
                         );
-                        let hop0_bytes = &sub.chain.hops[0].raw_signed;
+                        let hop0_bytes = sub.chain().hops()[0].raw_signed();
                         if let Some(existing) = root_bindings.get(&root_key) {
-                            if existing != hop0_bytes {
+                            if existing.as_slice() != hop0_bytes {
                                 return Err(CryptoError::LogVerificationFailed(format!(
                                     "record {expected_index}: conflicting root grant for lineage"
                                 )));
                             }
                         } else {
-                            root_bindings.insert(root_key, hop0_bytes.clone());
+                            root_bindings.insert(root_key, hop0_bytes.to_vec());
                         }
-                        // Check unique (stream, action_id).
-                        let aid_key = (verified.stream.clone(), sub.action.action_id);
+                        let aid_key = (verified.stream.clone(), sub.action().action_id());
                         if action_ids.contains_key(&aid_key) {
                             return Err(CryptoError::LogVerificationFailed(format!(
                                 "record {expected_index}: duplicate accepted action_id"
                             )));
                         }
-                        // Rebuild exact CPGE request from original evidence and derived state.
                         let state_seq = *streams.get(&verified.stream).unwrap_or(&0);
                         let state_revoked = verified
                             .chain
@@ -792,15 +796,15 @@ pub fn verify_log_from_genesis(
                             verify_revoke_submission(&sub, epoch, common.recorded_at, true)?;
                         let root_key =
                             (deployment.to_bytes(), verified.root_kid, verified.chain_id);
-                        let hop0_bytes = &sub.target_chain.hops[0].raw_signed;
+                        let hop0_bytes = sub.target_chain().hops()[0].raw_signed();
                         if let Some(existing) = root_bindings.get(&root_key) {
-                            if existing != hop0_bytes {
+                            if existing.as_slice() != hop0_bytes {
                                 return Err(CryptoError::LogVerificationFailed(format!(
                                     "record {expected_index}: conflicting root grant in revoke"
                                 )));
                             }
                         } else {
-                            root_bindings.insert(root_key, hop0_bytes.clone());
+                            root_bindings.insert(root_key, hop0_bytes.to_vec());
                         }
                         if !verified.signed_by_root
                             && verified
@@ -815,7 +819,7 @@ pub fn verify_log_from_genesis(
                         let oid_key = (
                             deployment.to_bytes(),
                             verified.issuer_kid,
-                            sub.order.order_id,
+                            sub.order().order_id,
                         );
                         if order_ids.contains_key(&oid_key) {
                             return Err(CryptoError::LogVerificationFailed(format!(
@@ -858,7 +862,6 @@ pub fn verify_log_from_genesis(
                         "record {expected_index}: duplicate attempt_id"
                     )));
                 }
-                // Recheck eligibility at dispatch time (expiry, trust, tombstones).
                 let _ = verify_action_submission(&entry.sub, epoch, common.recorded_at, true)?;
                 if entry
                     .verified
@@ -871,12 +874,11 @@ pub fn verify_log_from_genesis(
                         "record {expected_index}: Dispatch after target was revoked"
                     )));
                 }
-                // Re-evaluate window at dispatch time.
                 let disp_req = build_action_eval_envelope(
                     &entry.sub,
                     &entry.verified,
                     common.recorded_at,
-                    entry.sub.action.seq - 1,
+                    entry.sub.action().seq() - 1,
                     false,
                 )?;
                 let (_, rp) = decode_envelope(&disp_req)?;
@@ -997,7 +999,6 @@ pub fn verify_log_from_genesis(
         .map(|i| records.len() as u64 - i)
         .unwrap_or(records.len() as u64);
 
-    // Silence unused imports warning if refactored.
     let _ = (
         SCOPE_BYTES,
         EnvelopeKind::DecisionV1,

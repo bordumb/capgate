@@ -1,41 +1,49 @@
 //! Pure total policy evaluator matching Spec 0001 §4.C.1 bit-for-bit.
+//!
+//! Only structurally validated [`EvaluateActionRequestV1`] and [`RevokeRequestV1`] values
+//! can be passed here, eliminating out-of-bounds panics and malformed-field bypasses.
 
 use crate::{
     DecisionFrameV1, EnvelopeKind, EvaluateActionRequestV1, ProtocolError, ReasonCode,
     RevokeRequestV1, decode_envelope,
 };
 
-/// Evaluate a canonical `EvaluateActionRequestV1` using the exact precedence order in §4.C.1.
+/// Evaluate a validated `EvaluateActionRequestV1` using the exact precedence order in §4.C.1.
 pub fn evaluate_action(req: &EvaluateActionRequestV1) -> DecisionFrameV1 {
     // 1. Revoked
-    if req.state_revoked {
-        return DecisionFrameV1::deny(ReasonCode::Revoked, req.state_seq, true);
+    if req.state_revoked() {
+        return DecisionFrameV1::deny(ReasonCode::Revoked, req.state_seq(), true);
     }
 
     // 2. Sequence exhaustion or non-consecutive action_seq
-    let expected_next = match req.state_seq.checked_add(1) {
+    let expected_next = match req.state_seq().checked_add(1) {
         Some(n) => n,
-        None => return DecisionFrameV1::deny(ReasonCode::Replay, req.state_seq, false),
+        None => return DecisionFrameV1::deny(ReasonCode::Replay, req.state_seq(), false),
     };
-    if req.action_seq != expected_next {
-        return DecisionFrameV1::deny(ReasonCode::Replay, req.state_seq, false);
+    if req.action_seq() != expected_next {
+        return DecisionFrameV1::deny(ReasonCode::Replay, req.state_seq(), false);
     }
 
     // 3. Monotonic narrowing across every hop edge (caps, not_before, exp, scope)
-    let active = req.hop_count as usize;
-    let mut eff_caps = req.hop_caps[0];
-    let mut max_nb = req.hop_not_before[0];
-    let mut min_exp = req.hop_exp_s[0];
-    let mut parent_scope = match req.hop_scopes[0] {
+    let active = req.hop_count() as usize;
+    let hop_caps = req.hop_caps();
+    let hop_nb = req.hop_not_before();
+    let hop_exp = req.hop_exp_s();
+    let hop_scopes = req.hop_scopes();
+
+    let mut eff_caps = hop_caps[0];
+    let mut max_nb = hop_nb[0];
+    let mut min_exp = hop_exp[0];
+    let mut parent_scope = match hop_scopes[0] {
         Some(s) => s,
         None => return DecisionFrameV1::malformed(),
     };
 
     for i in 1..active {
-        let child_caps = req.hop_caps[i];
-        let child_nb = req.hop_not_before[i];
-        let child_exp = req.hop_exp_s[i];
-        let child_scope = match req.hop_scopes[i] {
+        let child_caps = hop_caps[i];
+        let child_nb = hop_nb[i];
+        let child_exp = hop_exp[i];
+        let child_scope = match hop_scopes[i] {
             Some(s) => s,
             None => return DecisionFrameV1::malformed(),
         };
@@ -44,7 +52,7 @@ pub fn evaluate_action(req: &EvaluateActionRequestV1) -> DecisionFrameV1 {
             || child_exp > min_exp
             || !parent_scope.contains(&child_scope)
         {
-            return DecisionFrameV1::deny(ReasonCode::Escalation, req.state_seq, false);
+            return DecisionFrameV1::deny(ReasonCode::Escalation, req.state_seq(), false);
         }
         eff_caps &= child_caps;
         max_nb = child_nb;
@@ -53,32 +61,32 @@ pub fn evaluate_action(req: &EvaluateActionRequestV1) -> DecisionFrameV1 {
     }
 
     // 4. Not yet valid (now < max active not_before)
-    if req.now_unix_s < max_nb {
-        return DecisionFrameV1::deny(ReasonCode::NotYetValid, req.state_seq, false);
+    if req.now_unix_s() < max_nb {
+        return DecisionFrameV1::deny(ReasonCode::NotYetValid, req.state_seq(), false);
     }
 
     // 5. Expired (now >= min active exp)
-    if req.now_unix_s >= min_exp {
-        return DecisionFrameV1::deny(ReasonCode::Expired, req.state_seq, false);
+    if req.now_unix_s() >= min_exp {
+        return DecisionFrameV1::deny(ReasonCode::Expired, req.state_seq(), false);
     }
 
     // 6. Requested capability bits outside active intersection
-    if (req.requested_caps & !eff_caps) != 0 {
-        return DecisionFrameV1::deny(ReasonCode::CapDenied, req.state_seq, false);
+    if (req.requested_caps() & !eff_caps) != 0 {
+        return DecisionFrameV1::deny(ReasonCode::CapDenied, req.state_seq(), false);
     }
 
     // 7. Leaf scope does not contain exact requested resource
-    if !parent_scope.contains(&req.req_resource) {
-        return DecisionFrameV1::deny(ReasonCode::ResourceDenied, req.state_seq, false);
+    if !parent_scope.contains(req.req_resource()) {
+        return DecisionFrameV1::deny(ReasonCode::ResourceDenied, req.state_seq(), false);
     }
 
     // 8. Allow
-    DecisionFrameV1::allow(req.action_seq, eff_caps, req.action_digest.into_bytes())
+    DecisionFrameV1::allow(req.action_seq(), eff_caps, req.action_digest().into_bytes())
 }
 
-/// Evaluate a canonical `RevokeRequestV1` (per-target 0→1 latch, never returns `Allow`).
+/// Evaluate a validated `RevokeRequestV1` (per-target 0→1 latch, never returns `Allow`).
 pub fn evaluate_revoke(req: &RevokeRequestV1) -> DecisionFrameV1 {
-    DecisionFrameV1::revoked_ack(req.target_digest.into_bytes())
+    DecisionFrameV1::revoked_ack(req.target_digest().into_bytes())
 }
 
 /// Evaluate a framed CPGE request envelope.

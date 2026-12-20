@@ -513,6 +513,8 @@ impl StateStore {
         self.ensure_not_store_path(export_path)?;
         let canon_export = canonical_export_path(export_path)?;
         self.ensure_not_store_path(&canon_export)?;
+        // Kernel companion check catches Unicode/NFC-NFD aliases (CAFÉ0.DB-journal) before writing.
+        probe_single_not_companion(&canon_export, &self.reserved_companion_paths())?;
         let export_parent = canon_export.parent().unwrap_or_else(|| Path::new("."));
 
         let records = self.load_log_records()?;
@@ -1494,6 +1496,88 @@ pub(crate) fn normalize_export_path_lossless(path: &Path) -> Result<PathBuf, Run
 /// Probe creating absent file(s) exclusively (`create_new` + `O_NOFOLLOW` + `0600`) so the kernel
 /// catches Unicode case-folding/NFC-NFD collisions (`élog`/`Élog`) and path errors (`ENAMETOOLONG`,
 /// `ENOTDIR`) before dispatch, removing only files created by this probe (verifying inode match).
+/// Kernel-authoritative check for a single export target against DB/`-wal`/`-shm`/`-journal`/lock
+/// (probes absent file via `create_new` + `O_NOFOLLOW` + `0600` and checks its inode against every
+/// companion entry, catching Unicode case-folding and NFC/NFD aliases before writing).
+pub(crate) fn probe_single_not_companion(
+    canon_path: &Path,
+    reserved_companions: &[PathBuf],
+) -> Result<(), RuntimeError> {
+    let mut created: Option<(PathBuf, Option<(u64, u64)>)> = None;
+    let target_id: Option<(u64, u64)> = match std::fs::symlink_metadata(canon_path) {
+        Ok(m) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                Some((m.dev(), m.ino()))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = m;
+                None
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let f = opts
+                .open(canon_path)
+                .map_err(|oe| RuntimeError::State(format!("probe export target: {oe}")))?;
+            #[cfg(unix)]
+            let id = {
+                use std::os::unix::fs::MetadataExt;
+                let m = f
+                    .metadata()
+                    .map_err(|oe| RuntimeError::State(format!("stat probe target: {oe}")))?;
+                Some((m.dev(), m.ino()))
+            };
+            #[cfg(not(unix))]
+            let id: Option<(u64, u64)> = None;
+            created = Some((canon_path.to_path_buf(), id));
+            id
+        }
+        Err(e) => return Err(RuntimeError::State(format!("stat export target: {e}"))),
+    };
+    let mut res = Ok(());
+    #[cfg(unix)]
+    if let Some(tid) = target_id {
+        for comp in reserved_companions {
+            let Ok(cm) = std::fs::symlink_metadata(comp) else {
+                continue;
+            };
+            use std::os::unix::fs::MetadataExt;
+            if (cm.dev(), cm.ino()) == tid {
+                res = Err(RuntimeError::State(format!(
+                    "export target aliases reserved database/companion/lock entry ({})",
+                    comp.display()
+                )));
+                break;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (target_id, reserved_companions);
+    #[cfg(unix)]
+    if let Some((p, Some(expected_id))) = created {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = std::fs::symlink_metadata(&p)
+            && (m.dev(), m.ino()) == expected_id
+        {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    #[cfg(not(unix))]
+    if let Some((p, _)) = created {
+        let _ = std::fs::remove_file(&p);
+    }
+    res
+}
+
 pub(crate) fn probe_distinct_export_files(
     canon_j: &Path,
     canon_s: &Path,

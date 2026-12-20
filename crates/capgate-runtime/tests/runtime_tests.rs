@@ -1420,5 +1420,64 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             prev_gw.export_bundle(&prev_j, &prev_sc).unwrap();
             assert!(!prev_gw.store().is_export_halted().unwrap());
         }
+
+        // 13. Codex 0d6a5de regressions:
+        // 13a. Standalone Gateway::sync_jsonl_export rejects CAFÉ0.DB-journal on APFS.
+        let cu2_db = dir.join("café2.db");
+        let cu2_store = StateStore::provision_with_root(&cu2_db, &epoch1, &ws).unwrap();
+        let cu2_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut cu2_gw = Gateway::new(
+            cu2_store,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+            cu2_exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            cu2_gw
+                .sync_jsonl_export(&dir.join("CAFÉ2.DB-journal"))
+                .is_err()
+        );
+        // Unusable target (companion alias) MUST NOT pin jsonl_pin!
+        let (p2j, p2s) = cu2_gw.store().pinned_export_paths().unwrap();
+        assert!(p2j.is_none() && p2s.is_none());
+        // Valid replacement recovers cleanly and clears the halt!
+        cu2_gw
+            .export_bundle(&dir.join("cu2_ok.jsonl"), &dir.join("cu2_ok.sc"))
+            .unwrap();
+        assert!(!cu2_gw.store().is_export_halted().unwrap());
+
+        // 13b. export_bundle with 360-char JSONL basename halts WITHOUT pinning the unusable name.
+        assert!(
+            cu2_gw
+                .export_bundle(&dir.join("z".repeat(360)), &dir.join("cu2_ok2.sc"))
+                .is_err()
+        );
+        assert!(cu2_gw.store().is_export_halted().unwrap());
+        let (p3j, _) = cu2_gw.store().pinned_export_paths().unwrap();
+        assert!(p3j.is_none());
+        cu2_gw
+            .export_bundle(&dir.join("cu2_ok2.jsonl"), &dir.join("cu2_ok2.sc"))
+            .unwrap();
+        assert!(!cu2_gw.store().is_export_halted().unwrap());
+
+        // 13c. Missing parent with Unicode alias (missing/élog, missing/Élog): once dir exists,
+        // retrying the pinned alias clears ONLY sidecar_pin so (missing/élog, missing/side.sc) recovers!
+        let mdir = dir.join("m_unicode");
+        let mj = mdir.join("élog");
+        let ms_bad = mdir.join("Élog");
+        let ms_good = mdir.join("side.sc");
+        assert!(cu2_gw.export_bundle(&mj, &ms_bad).is_err());
+        assert!(cu2_gw.store().is_export_halted().unwrap());
+        std::fs::create_dir_all(&mdir).unwrap();
+        assert!(cu2_gw.export_bundle(&mj, &ms_bad).is_err());
+        let (mpj, mps) = cu2_gw.store().pinned_export_paths().unwrap();
+        assert!(
+            mpj.is_some() && mps.is_none(),
+            "expected sidecar pin cleared"
+        );
+        cu2_gw.export_bundle(&mj, &ms_good).unwrap();
+        assert!(!cu2_gw.store().is_export_halted().unwrap());
     }
 }

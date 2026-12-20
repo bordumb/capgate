@@ -83,8 +83,8 @@ fn parse_lower_hex(s: &str) -> Result<Vec<u8>, String> {
     if !s.is_ascii() {
         return Err("hex string must be ASCII".into());
     }
-    let bytes = s.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
+    let (pairs, remainder) = s.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
         return Err("hex string must have even length".into());
     }
     let hex_val = |b: u8| -> Result<u8, String> {
@@ -94,9 +94,9 @@ fn parse_lower_hex(s: &str) -> Result<Vec<u8>, String> {
             _ => Err(format!("invalid lowercase hex byte: 0x{b:02x}")),
         }
     };
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        out.push((hex_val(pair[0])? << 4) | hex_val(pair[1])?);
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[high, low] in pairs {
+        out.push((hex_val(high)? << 4) | hex_val(low)?);
     }
     Ok(out)
 }

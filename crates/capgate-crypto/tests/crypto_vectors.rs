@@ -368,4 +368,15 @@ fn codex_b8bd602_security_regressions() {
     )
     .unwrap_err();
     assert!(strict_err.to_string().contains("strict_verdict"));
+
+    // 5. ValidatedEpoch::validate enforces canonical policy bounds (e.g. skew <= 30).
+    let mut bad_policy = policy.clone();
+    bad_policy.skew = 31;
+    assert!(ValidatedEpoch::validate(bad_policy, trust).is_err());
+
+    // 6. KeyPair::from_secret_bytes rejects identical hybrid component seeds (RFC 10073 §9.3).
+    let mut bad_secret = vec![SuiteId::HybridEd25519MlDsa65.as_u8()];
+    bad_secret.extend_from_slice(&[0x42; 32]);
+    bad_secret.extend_from_slice(&[0x42; 32]);
+    assert!(KeyPair::from_secret_bytes(&bad_secret).is_err());
 }

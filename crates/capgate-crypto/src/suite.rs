@@ -46,7 +46,6 @@ pub fn composite_message_rep(message: &[u8], ctx: &[u8]) -> Result<Vec<u8>, Cryp
 /// which is enforced during point decompression in `ed25519-dalek::VerifyingKey::from_bytes` /
 /// `verify_strict` (along with small-order rejection).
 pub fn is_canonical_edwards_y(bytes: &[u8; 32]) -> bool {
-    // Field prime p = 2^255 - 19 in little-endian bytes (ignoring sign bit 255).
     const P: [u8; 32] = [
         0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -65,8 +64,6 @@ pub fn is_canonical_edwards_y(bytes: &[u8; 32]) -> bool {
     false
 }
 
-/// Verify an Ed25519 signature strictly per RFC 8032 §5.1.7 (canonical A/R/S, no small-order A/R,
-/// uncofactored verification equation).
 fn verify_ed25519_strict(
     pk_bytes: &[u8],
     message: &[u8],
@@ -119,7 +116,6 @@ pub fn verify_domain(
             let (ml_sig_bytes, ed_sig_bytes) = signature.split_at(MLDSA65_SIG_LEN);
             let m_prime = composite_message_rep(&transcript, &ctx)?;
 
-            // Both components MUST verify.
             let ml_pk_enc = ml_pk_bytes
                 .try_into()
                 .map_err(|_| CryptoError::InvalidKeyEncoding("mldsa65 pk length"))?;
@@ -161,9 +157,7 @@ pub fn verify_domain(
     }
 }
 
-/// Private key material for signing under a closed `SuiteId`.
-/// Hybrid keys always hold independent ML-DSA-65 and Ed25519 seeds (RFC 10073 §9.3).
-pub enum KeyPair {
+enum KeyPairInner {
     HybridEd25519MlDsa65 {
         mldsa_seed: [u8; 32],
         ed_seed: [u8; 32],
@@ -176,18 +170,22 @@ pub enum KeyPair {
     },
 }
 
+/// Opaque private key material enforcing independent component seeds (RFC 10073 §9.3)
+/// and zeroizing secrets on drop.
+pub struct KeyPair(KeyPairInner);
+
 impl Drop for KeyPair {
     fn drop(&mut self) {
-        match self {
-            Self::HybridEd25519MlDsa65 {
+        match &mut self.0 {
+            KeyPairInner::HybridEd25519MlDsa65 {
                 mldsa_seed,
                 ed_seed,
             } => {
                 mldsa_seed.zeroize();
                 ed_seed.zeroize();
             }
-            Self::Cnsa2MlDsa87 { mldsa_seed } => mldsa_seed.zeroize(),
-            Self::Ed25519Compat { ed_seed } => ed_seed.zeroize(),
+            KeyPairInner::Cnsa2MlDsa87 { mldsa_seed } => mldsa_seed.zeroize(),
+            KeyPairInner::Ed25519Compat { ed_seed } => ed_seed.zeroize(),
         }
     }
 }
@@ -201,29 +199,32 @@ impl KeyPair {
                 let mut ed_seed = [0u8; 32];
                 getrandom::fill(&mut mldsa_seed).map_err(|_| CryptoError::RandomFailure)?;
                 getrandom::fill(&mut ed_seed).map_err(|_| CryptoError::RandomFailure)?;
-                Ok(Self::HybridEd25519MlDsa65 {
+                if mldsa_seed == ed_seed {
+                    return Err(CryptoError::RandomFailure);
+                }
+                Ok(Self(KeyPairInner::HybridEd25519MlDsa65 {
                     mldsa_seed,
                     ed_seed,
-                })
+                }))
             }
             SuiteId::Cnsa2MlDsa87 => {
                 let mut mldsa_seed = [0u8; 32];
                 getrandom::fill(&mut mldsa_seed).map_err(|_| CryptoError::RandomFailure)?;
-                Ok(Self::Cnsa2MlDsa87 { mldsa_seed })
+                Ok(Self(KeyPairInner::Cnsa2MlDsa87 { mldsa_seed }))
             }
             SuiteId::Ed25519Compat => {
                 let mut ed_seed = [0u8; 32];
                 getrandom::fill(&mut ed_seed).map_err(|_| CryptoError::RandomFailure)?;
-                Ok(Self::Ed25519Compat { ed_seed })
+                Ok(Self(KeyPairInner::Ed25519Compat { ed_seed }))
             }
         }
     }
 
     pub const fn suite(&self) -> SuiteId {
-        match self {
-            Self::HybridEd25519MlDsa65 { .. } => SuiteId::HybridEd25519MlDsa65,
-            Self::Cnsa2MlDsa87 { .. } => SuiteId::Cnsa2MlDsa87,
-            Self::Ed25519Compat { .. } => SuiteId::Ed25519Compat,
+        match &self.0 {
+            KeyPairInner::HybridEd25519MlDsa65 { .. } => SuiteId::HybridEd25519MlDsa65,
+            KeyPairInner::Cnsa2MlDsa87 { .. } => SuiteId::Cnsa2MlDsa87,
+            KeyPairInner::Ed25519Compat { .. } => SuiteId::Ed25519Compat,
         }
     }
 
@@ -231,21 +232,21 @@ impl KeyPair {
     pub fn to_secret_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(65);
         out.push(self.suite().as_u8());
-        match self {
-            Self::HybridEd25519MlDsa65 {
+        match &self.0 {
+            KeyPairInner::HybridEd25519MlDsa65 {
                 mldsa_seed,
                 ed_seed,
             } => {
                 out.extend_from_slice(mldsa_seed);
                 out.extend_from_slice(ed_seed);
             }
-            Self::Cnsa2MlDsa87 { mldsa_seed } => out.extend_from_slice(mldsa_seed),
-            Self::Ed25519Compat { ed_seed } => out.extend_from_slice(ed_seed),
+            KeyPairInner::Cnsa2MlDsa87 { mldsa_seed } => out.extend_from_slice(mldsa_seed),
+            KeyPairInner::Ed25519Compat { ed_seed } => out.extend_from_slice(ed_seed),
         }
         out
     }
 
-    /// Deserialize secret seed material.
+    /// Deserialize secret seed material, enforcing independent hybrid seeds.
     pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
         if bytes.is_empty() {
             return Err(CryptoError::InvalidKeyEncoding("empty secret key"));
@@ -269,30 +270,30 @@ impl KeyPair {
                         "hybrid component seeds must be independent (RFC 10073 §9.3)",
                     ));
                 }
-                Ok(Self::HybridEd25519MlDsa65 {
+                Ok(Self(KeyPairInner::HybridEd25519MlDsa65 {
                     mldsa_seed,
                     ed_seed,
-                })
+                }))
             }
             SuiteId::Cnsa2MlDsa87 => {
                 let mldsa_seed: [u8; 32] = rest.try_into().map_err(|_| {
                     CryptoError::InvalidKeyEncoding("mldsa87 secret must be 33 bytes")
                 })?;
-                Ok(Self::Cnsa2MlDsa87 { mldsa_seed })
+                Ok(Self(KeyPairInner::Cnsa2MlDsa87 { mldsa_seed }))
             }
             SuiteId::Ed25519Compat => {
                 let ed_seed: [u8; 32] = rest.try_into().map_err(|_| {
                     CryptoError::InvalidKeyEncoding("ed25519 secret must be 33 bytes")
                 })?;
-                Ok(Self::Ed25519Compat { ed_seed })
+                Ok(Self(KeyPairInner::Ed25519Compat { ed_seed }))
             }
         }
     }
 
     /// Derive the public `EncodedKey` (ML-DSA first for composite Suite 1).
     pub fn public_key(&self) -> EncodedKey {
-        match self {
-            Self::HybridEd25519MlDsa65 {
+        match &self.0 {
+            KeyPairInner::HybridEd25519MlDsa65 {
                 mldsa_seed,
                 ed_seed,
             } => {
@@ -303,13 +304,13 @@ impl KeyPair {
                 raw.extend_from_slice(ed_sk.verifying_key().as_bytes());
                 EncodedKey::new(SuiteId::HybridEd25519MlDsa65, raw).expect("exact hybrid pk len")
             }
-            Self::Cnsa2MlDsa87 { mldsa_seed } => {
+            KeyPairInner::Cnsa2MlDsa87 { mldsa_seed } => {
                 let ml_sk = MlSk::<MlDsa87>::from_seed(mldsa_seed.into());
                 let raw = ml_sk.verifying_key().encode().as_slice().to_vec();
                 debug_assert_eq!(raw.len(), MLDSA87_PK_LEN);
                 EncodedKey::new(SuiteId::Cnsa2MlDsa87, raw).expect("exact mldsa87 pk len")
             }
-            Self::Ed25519Compat { ed_seed } => {
+            KeyPairInner::Ed25519Compat { ed_seed } => {
                 let ed_sk = EdSk::from_bytes(ed_seed);
                 let raw = ed_sk.verifying_key().as_bytes().to_vec();
                 EncodedKey::new(SuiteId::Ed25519Compat, raw).expect("exact ed25519 pk len")
@@ -326,8 +327,8 @@ impl KeyPair {
         let suite = self.suite();
         let transcript = build_transcript(suite, domain, payload);
         let ctx = domain.context_bytes();
-        match self {
-            Self::HybridEd25519MlDsa65 {
+        match &self.0 {
+            KeyPairInner::HybridEd25519MlDsa65 {
                 mldsa_seed,
                 ed_seed,
             } => {
@@ -344,7 +345,7 @@ impl KeyPair {
                 sig.extend_from_slice(&ed_sig.to_bytes());
                 Ok(sig)
             }
-            Self::Cnsa2MlDsa87 { mldsa_seed } => {
+            KeyPairInner::Cnsa2MlDsa87 { mldsa_seed } => {
                 let ml_sk = MlSk::<MlDsa87>::from_seed(mldsa_seed.into());
                 let ml_sig = ml_sk
                     .expanded_key()
@@ -354,7 +355,7 @@ impl KeyPair {
                 debug_assert_eq!(sig.len(), MLDSA87_SIG_LEN);
                 Ok(sig)
             }
-            Self::Ed25519Compat { ed_seed } => {
+            KeyPairInner::Ed25519Compat { ed_seed } => {
                 let digest = digest_slot(SuiteId::Ed25519Compat, domain, payload);
                 let ed_sk = EdSk::from_bytes(ed_seed);
                 Ok(ed_sk.sign(digest.as_bytes()).to_bytes().to_vec())

@@ -43,6 +43,13 @@ pub struct ValidatedEpoch {
 
 impl ValidatedEpoch {
     pub fn validate(policy: PolicyRecord, trust: TrustBundle) -> Result<Self, CryptoError> {
+        // Re-decode canonical bytes so public struct inputs cannot bypass TTL, skew, schema,
+        // entry count, key length, or validity-window checks.
+        let policy_bytes = policy.to_bytes();
+        let policy = PolicyRecord::decode_exact(&policy_bytes)?;
+        let trust_bytes = trust.to_bytes();
+        let trust = TrustBundle::decode_exact(&trust_bytes)?;
+
         if policy.epoch != trust.epoch {
             return Err(CryptoError::PolicyMismatch(
                 "policy and trust epochs disagree",
@@ -82,9 +89,7 @@ impl ValidatedEpoch {
             prev_sort_key = Some(sort_key);
         }
 
-        let policy_bytes = policy.to_bytes();
         let policy_digest_val = policy_digest(&policy);
-        let trust_bytes = trust.to_bytes();
         Ok(Self {
             policy,
             policy_bytes,
@@ -219,8 +224,12 @@ pub fn verify_chain(
 
     let mut seen_kids = BTreeSet::new();
     seen_kids.insert(root_kid);
-    let mut seen_components: BTreeSet<Vec<u8>> =
-        component_keys(&root_entry.key).into_iter().collect();
+    // Seed component separation set from EVERY trusted entry (root + receipt signers).
+    let mut seen_components: BTreeSet<Vec<u8>> = epoch
+        .entries()
+        .iter()
+        .flat_map(|e| component_keys(&e.key))
+        .collect();
     let mut seen_rev_ids = BTreeSet::new();
     let mut prev_issuer = root_entry.key.clone();
     let mut prev_kid = root_kid;

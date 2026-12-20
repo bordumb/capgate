@@ -86,6 +86,16 @@ pub fn save_secret_key(path: &Path, kp: &KeyPair) -> Result<(), SdkError> {
 }
 
 pub fn load_secret_key(path: &Path) -> Result<KeyPair, SdkError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode();
+        if (mode & 0o077) != 0 {
+            return Err(SdkError::InvalidInput(
+                "secret key file must be owner-only (mode 0600)",
+            ));
+        }
+    }
     let bytes = std::fs::read(path)?;
     Ok(KeyPair::from_secret_bytes(&bytes)?)
 }
@@ -158,12 +168,26 @@ pub fn attenuate_grant(
             "parent key does not match chain leaf",
         ));
     }
+    if (params.mask & !last_body.mask) != 0
+        || params.not_before < last_body.not_before
+        || params.exp > last_body.exp
+        || !last_body.scope.contains(&params.scope)
+    {
+        return Err(SdkError::InvalidInput(
+            "child grant must strictly narrow parent mask, window, and scope",
+        ));
+    }
     let next_index = last_body
         .index
         .checked_add(1)
         .ok_or(SdkError::InvalidInput("hop index overflow"))?;
-    let prev_digest =
-        digest_slot(parent_key.suite(), DomainId::HopDigest, last.raw_signed()).into_bytes();
+    // Per Spec 0001 §4.A.3: `previous = D(previous_issuer_suite, 9, previous_signed_hop)`.
+    let prev_digest = digest_slot(
+        last_body.parent_suite,
+        DomainId::HopDigest,
+        last.raw_signed(),
+    )
+    .into_bytes();
     let revocation_id = random_object_id()?;
     let body = HopBody {
         chain_id: last_body.chain_id,

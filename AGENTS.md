@@ -13,6 +13,15 @@ Read [0001](docs/specs/0001_initial_spec.md), [0002](docs/specs/0002_rattle_migr
 - Include implementation details only when they explain a decision the diff cannot convey. Avoid inventories of files, functions or modules, routine test commands and CI logs.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md) for verification, provenance and license disclosures. Summarize test coverage and platforms briefly, and include required disclosures even if they exceed the word target.
 
+## Maintainability
+
+- **Single responsibility.** Keep related logic together. Before extending a function or module, separate responsibilities that change for different reasons.
+- **Separation of concerns.** Give each business rule one owner. Keep adapters thin and preserve independent verification. Extract abstractions only for concrete shared behavior.
+- **Domain modeling.** Use enums, newtypes and private constructors to make invalid states unrepresentable. Keep transaction boundaries and state transitions explicit.
+- **Structured errors.** Preserve error variants, causes and partial outcomes across API and transport boundaries. Callers should never need to parse error messages.
+- **Hot paths.** Check how work scales with input size and history. Avoid repeated scans and redundant serialization. Benchmark representative workloads before and after performance changes.
+- **Test isolation.** Give each behavior an independently runnable test. Share setup through fixtures and reserve end-to-end tests for interactions across components.
+
 ## Architectural Rules
 
 1. **Parse, don't validate (Type-Driven Development)**

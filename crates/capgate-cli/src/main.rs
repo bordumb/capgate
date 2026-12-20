@@ -300,7 +300,40 @@ fn submit(rest: &[String], kind: RequestKind) -> CliResult<()> {
     Ok(())
 }
 
+const HELP: &str = "Capgate — signed filesystem grants and offline receipt verification
+
+Usage: capgate <command> [flags]
+
+Setup      keygen, provision, migrate-epoch-windows
+Delegate   grant, attenuate, revoke
+Gateway    serve, checkpoint
+Caller     mcp-proxy, sign-action, submit, submit-revoke
+Evidence   verify-receipt
+
+Split caller
+  capgate mcp-proxy --socket PATH --gateway-pub PATH --chain PATH --leaf-key PATH
+
+Verify a complete log
+  capgate verify-receipt --audience NAME --workspace ID --jsonl PATH --sidecar PATH
+    --trusted-history PATH --effective-intervals PATH --anchor PATH --require-final-anchor
+
+The Rust backend is experimental. Cooperative mode permits independent file access.
+Examples and deployment instructions: https://github.com/bordumb/capgate";
+
 fn run(args: &[String]) -> CliResult<()> {
+    if let [flag] = args {
+        match flag.as_str() {
+            "--version" | "-V" => {
+                return Ok(writeln!(
+                    std::io::stdout().lock(),
+                    "capgate {}",
+                    env!("CARGO_PKG_VERSION")
+                )?);
+            }
+            "--help" | "-h" => return Ok(writeln!(std::io::stdout().lock(), "{HELP}")?),
+            _ => {}
+        }
+    }
     let cmd = args.first().map(String::as_str).ok_or(
         "usage: capgate <keygen|provision|migrate-epoch-windows|serve|grant|attenuate|revoke|sign-action|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt> [flags]",
     )?;

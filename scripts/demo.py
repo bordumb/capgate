@@ -1,4 +1,5 @@
 """Run a disposable, cooperative Capgate demo with the actual Node MCP adapter."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -9,10 +10,10 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-ADAPTER = ROOT / "packages/mcp-proxy/src/cli.mjs"
+ADAPTER = Path(os.environ.get("CAPGATE_ADAPTER", ROOT / "packages/mcp-proxy/src/cli.mjs")).resolve()
 
 
-def demo(directory, binary):
+def provision(directory, binary, mask="1", lifetime=120):
     def run(*args):
         return subprocess.run(
             [binary, *args], cwd=directory, text=True, stdout=subprocess.PIPE,
@@ -46,11 +47,66 @@ def demo(directory, binary):
             history.write(struct.pack("<I", len(data)) + data)
 
     run("grant", *deployment, "--root-key", "root.key", "--child-pub", "issuer.pub",
-        "--scope", "src", "--match", "prefix", "--mask", "1", "--can-delegate",
+        "--scope", "src", "--match", "prefix", "--mask", mask, "--can-delegate",
         "--not-before", start, "--exp", str(now + 600), "--out", "parent.cap")
     run("attenuate", "--parent-key", "issuer.key", "--parent-chain", "parent.cap",
-        "--child-pub", "leaf.pub", "--scope", "src/auth", "--match", "prefix", "--mask", "1",
-        "--not-before", str(now - 30), "--exp", str(now + 120), "--out", "leaf.cap")
+        "--child-pub", "leaf.pub", "--scope", "src/auth", "--match", "prefix", "--mask", mask,
+        "--not-before", str(now - 30), "--exp", str(now + lifetime), "--out", "leaf.cap")
+
+    def revoke():
+        run("revoke", "--issuer-key", "issuer.key", "--target-chain", "leaf.cap",
+            "--index", "1", "--policy", "policy", "--out", "revoke.bin")
+        run("submit-revoke", *caller, "--issuer-key", "issuer.key", "--revocation", "revoke.bin")
+
+    def verify():
+        run("checkpoint", *gateway, "--out-anchor", "anchor", "--export-jsonl", "audit.jsonl",
+            "--export-sidecar", "audit.sidecar")
+        return run("verify-receipt", *deployment, "--jsonl", "audit.jsonl", "--sidecar", "audit.sidecar",
+                   "--trusted-history", "history", "--effective-intervals", "intervals",
+                   "--anchor", "anchor", "--require-final-anchor")
+
+    return gateway + socket, caller + ["--leaf-key", "leaf.key", "--chain", "leaf.cap"], revoke, verify
+
+
+@contextmanager
+def serve(directory, binary, server_args):
+    server = subprocess.Popen([binary, "serve", *server_args], cwd=directory)
+    try:
+        for _ in range(250):
+            if (directory / "gateway.sock").is_socket():
+                break
+            if server.poll() is not None:
+                raise RuntimeError("gateway exited during startup")
+            time.sleep(0.02)
+        else:
+            raise TimeoutError("gateway did not start")
+
+        yield server
+    finally:
+        if server.poll() is None:
+            server.terminate()
+            server.wait(timeout=10)
+
+
+def client_server(directory, binary, proxy_args):
+    return dict(command=str(binary), args=["mcp-proxy"] + [
+        arg if arg.startswith("--") else str(directory / arg) for arg in proxy_args])
+
+
+def client_command(client, server):
+    if client == "codex":
+        flags = [
+            arg
+            for k, v in server.items()
+            for arg in ("-c", f"mcp_servers.capgate.{k}={json.dumps(v)}")
+        ]
+        return [client, *flags, "--sandbox", "read-only"]
+    config = json.dumps({"mcpServers": {"capgate": server}})
+    return [client, "--strict-mcp-config", "--mcp-config", config, "--tools", ""]
+
+
+def demo(directory, binary):
+    server_args, proxy_args, revoke, verify = provision(directory, binary)
 
     def read(*paths):
         messages = [
@@ -63,7 +119,7 @@ def demo(directory, binary):
                                  params=dict(name="read_file", arguments=dict(path=path))))
         lines = "".join(json.dumps(dict(jsonrpc="2.0", **m)) + "\n" for m in messages)
         proc = subprocess.run(
-            ["node", ADAPTER, *caller, "--leaf-key", "leaf.key", "--chain", "leaf.cap"],
+            ["node", ADAPTER, *proxy_args],
             cwd=directory, env=dict(os.environ, CAPGATE_BIN=str(binary)), input=lines,
             text=True, stdout=subprocess.PIPE, timeout=30, check=True,
         )
@@ -73,17 +129,7 @@ def demo(directory, binary):
         return responses[1:]
 
     # Two sequence queries, three tool calls and one revocation.
-    server = subprocess.Popen([binary, "serve", *gateway, *socket, "--max-requests", "6"], cwd=directory)
-    try:
-        for _ in range(250):
-            if (directory / "gateway.sock").is_socket():
-                break
-            if server.poll() is not None:
-                raise RuntimeError("gateway exited during startup")
-            time.sleep(0.02)
-        else:
-            raise TimeoutError("gateway did not start")
-
+    with serve(directory, binary, [*server_args, "--max-requests", "6"]) as server:
         path = "src/auth/login.rs"
         allowed, denied = read(path, "src/private.rs")
         text = allowed["result"]["content"][0]["text"]
@@ -91,24 +137,13 @@ def demo(directory, binary):
             raise RuntimeError("unexpected read result")
         print(f"ALLOW  {path}  {text.strip()}")
         print("DENY   src/private.rs  ResourceDenied")
-        run("revoke", "--issuer-key", "issuer.key", "--target-chain", "leaf.cap",
-            "--index", "1", "--policy", "policy", "--out", "revoke.bin")
-        run("submit-revoke", *caller, "--issuer-key", "issuer.key", "--revocation", "revoke.bin")
+        revoke()
         if "Revoked" not in read(path)[0]["error"]["message"]:
             raise RuntimeError("expected a revoked grant")
         print(f"DENY   {path}  Revoked")
         if server.wait(timeout=10) != 0:
             raise RuntimeError("gateway failed during shutdown")
-    finally:
-        if server.poll() is None:
-            server.terminate()
-            server.wait(timeout=10)
-
-    run("checkpoint", *gateway, "--out-anchor", "anchor", "--export-jsonl", "audit.jsonl",
-        "--export-sidecar", "audit.sidecar")
-    print(run("verify-receipt", *deployment, "--jsonl", "audit.jsonl", "--sidecar", "audit.sidecar",
-              "--trusted-history", "history", "--effective-intervals", "intervals",
-              "--anchor", "anchor", "--require-final-anchor"))
+    print(verify())
 
 
 if __name__ == "__main__":

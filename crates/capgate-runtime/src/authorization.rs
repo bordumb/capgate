@@ -33,9 +33,13 @@ impl Gateway {
         if replayed || decision.decision != DecisionKind::Allow {
             return Ok(ActionResult {
                 auth_receipt_id,
-                decision,
                 replayed,
-                outcome: None,
+                outcome: if replayed && decision.decision == DecisionKind::Allow {
+                    Some(self.store.terminal_outcome(auth_receipt_id)?)
+                } else {
+                    None
+                },
+                decision,
                 output: None,
             });
         }

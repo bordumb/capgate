@@ -4,7 +4,7 @@ use capgate_protocol::{
     CallOperation, DecisionKind, ExecOutcome, MatchMode, PolicyRecord, RequestKind, ResourceScope,
     TypedToolCall, to_hex,
 };
-use capgate_runtime::{ActionResult, Artifact, McpSession};
+use capgate_runtime::{ActionResult, Artifact, McpSession, PublishedSubmission, RuntimeError};
 use capgate_sdk::{load_public_key, load_secret_key, read_input, sign_typed_action};
 use std::io::Write;
 
@@ -56,7 +56,7 @@ pub(super) fn submit(rest: &[String], kind: RequestKind) -> CliResult<()> {
         ],
         &[],
     )?;
-    let res = if p.opt("--socket").is_some() {
+    let (report, checkpoint, printed) = if p.opt("--socket").is_some() {
         #[cfg(not(unix))]
         return Err("remote --socket submission requires Unix".into());
         #[cfg(unix)]
@@ -72,9 +72,7 @@ pub(super) fn submit(rest: &[String], kind: RequestKind) -> CliResult<()> {
                 RequestKind::Revoke => client.submit_revoke_report(&bytes)?,
             };
             let printed = print_receipt(kind, &report.receipt);
-            let receipt = report.into_receipt()?;
-            printed?;
-            receipt
+            (report, Ok(()), printed)
         }
     } else {
         for flag in ["--gateway-pub", principal] {
@@ -88,20 +86,51 @@ pub(super) fn submit(rest: &[String], kind: RequestKind) -> CliResult<()> {
                 .submit_file(kind, p.path(input)?, load_secret_key, |receipt| {
                     printed = print_receipt(kind, receipt)
                 })?;
-        report.export?;
-        report.checkpoint?;
-        printed?;
-        report.receipt
+        (
+            PublishedSubmission {
+                receipt: report.receipt,
+                export: report.export,
+            },
+            report.checkpoint,
+            printed,
+        )
     };
+    finish_submission(kind, report, checkpoint, printed)
+}
+
+// The one-shot observer prints before publication. A remote caller receives the
+// same receipt after publication. Preserve all independent post-commit failures.
+fn finish_submission(
+    kind: RequestKind,
+    report: PublishedSubmission,
+    checkpoint: Result<(), RuntimeError>,
+    printed: CliResult<()>,
+) -> CliResult<()> {
+    let res = report.receipt;
+    let mut errors = Vec::new();
+    if let Err(e) = report.export {
+        errors.push(format!("export failed: {e}"));
+    }
+    if let Err(e) = checkpoint {
+        errors.push(format!("checkpoint failed: {e}"));
+    }
+    if let Err(e) = printed {
+        errors.push(e.to_string());
+    }
+    if !errors.is_empty() {
+        return Err(format!(
+            "committed receipt_id={} but {}",
+            to_hex(res.auth_receipt_id.as_bytes()),
+            errors.join(", ")
+        )
+        .into());
+    }
     if kind == RequestKind::Action {
         if res.decision.decision != DecisionKind::Allow {
             return Err(format!("denied: {:?}", res.decision.reason).into());
         }
         if res.replayed {
-            return Err(
-                    "replayed exact ALLOW receipt without re-executing (check audit log for original outcome)"
-                        .into(),
-                );
+            return Err("replayed exact ALLOW receipt without re-executing".into());
         }
         if res.outcome != Some(ExecOutcome::Succeeded) {
             return Err(format!("execution failed: {:?}", res.outcome).into());
@@ -202,4 +231,40 @@ pub(super) fn mcp_proxy(rest: &[String]) -> CliResult<()> {
         std::io::stdout().lock(),
         sign_typed_action,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capgate_protocol::{DecisionFrameV1, ObjectId};
+
+    #[test]
+    fn committed_receipt_reports_every_publication_and_output_failure() {
+        let report = PublishedSubmission {
+            receipt: ActionResult {
+                auth_receipt_id: ObjectId::from_bytes([1; 16]).unwrap(),
+                decision: DecisionFrameV1::malformed(),
+                replayed: false,
+                outcome: None,
+                output: None,
+            },
+            export: Err(RuntimeError::AuditHalted),
+        };
+        let msg = finish_submission(
+            RequestKind::Action,
+            report,
+            Err(RuntimeError::CheckpointRequired),
+            Err("stdout write failed".into()),
+        )
+        .unwrap_err()
+        .to_string();
+        for field in [
+            "receipt_id=01010101010101010101010101010101",
+            "export failed",
+            "checkpoint failed",
+            "stdout write failed",
+        ] {
+            assert!(msg.contains(field), "{msg}");
+        }
+    }
 }

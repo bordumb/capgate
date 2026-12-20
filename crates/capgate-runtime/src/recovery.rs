@@ -70,11 +70,7 @@ impl Gateway {
                 &rec_bytes,
                 rec_hash.as_bytes(),
             )?;
-            tx.execute(
-                "UPDATE attempts SET status = 'TERMINAL' WHERE auth_receipt_id = ?1",
-                params![row.auth_receipt_id.as_bytes().as_slice()],
-            )
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
+            attempts::finish(&tx, row.auth_receipt_id, outcome)?;
             tx.execute(
                 "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
                 params![now as i64],

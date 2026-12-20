@@ -1,6 +1,6 @@
 //! Live incomplete attempts. Offline log replay derives its own expected rows.
 use super::{AttemptRow, StateStore};
-use crate::{CanonicalName, ObjectId, RuntimeError};
+use crate::{CanonicalName, ExecOutcome, ObjectId, RuntimeError};
 use rusqlite::{Connection, Row};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -184,5 +184,59 @@ impl StateStore {
             });
         }
         Ok(out)
+    }
+}
+
+// Only terminal outcomes are replayable. Output bytes never enter this projection.
+pub(super) fn init_outcomes(conn: &Connection) -> Result<(), RuntimeError> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE receipt_outcomes (
+        receipt BLOB PRIMARY KEY, outcome INTEGER NOT NULL CHECK(outcome BETWEEN 1 AND 5)
+    ) WITHOUT ROWID",
+    )
+    .map_err(storage)
+}
+
+pub(super) fn record_outcome(
+    conn: &Connection,
+    id: ObjectId,
+    outcome: ExecOutcome,
+) -> Result<(), RuntimeError> {
+    conn.execute(
+        "INSERT INTO temp.receipt_outcomes VALUES (?1,?2)",
+        rusqlite::params![id.as_bytes().as_slice(), outcome as u8],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
+pub(crate) fn finish(
+    tx: &rusqlite::Transaction<'_>,
+    id: ObjectId,
+    outcome: ExecOutcome,
+) -> Result<(), RuntimeError> {
+    let changed=tx.execute(
+        "UPDATE attempts SET status = 'TERMINAL' WHERE auth_receipt_id = ?1 AND status IN ('PENDING','CLAIMED')",
+        [id.as_bytes().as_slice()],
+    ).map_err(storage)?;
+    if changed != 1 {
+        return Err(RuntimeError::State("missing incomplete attempt".into()));
+    }
+    record_outcome(tx, id, outcome)
+}
+
+impl StateStore {
+    pub(crate) fn terminal_outcome(&self, id: ObjectId) -> Result<ExecOutcome, RuntimeError> {
+        let value: u8 = self
+            .conn
+            .query_row(
+                "SELECT outcome FROM temp.receipt_outcomes JOIN attempts ON auth_receipt_id=receipt
+             WHERE receipt=?1 AND status='TERMINAL'",
+                [id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        ExecOutcome::from_u8(value)
+            .ok_or_else(|| RuntimeError::State("invalid stored outcome".into()))
     }
 }

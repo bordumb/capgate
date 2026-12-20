@@ -626,7 +626,10 @@ fn encode_legacy_reply(
         RuntimeError::ExportPreflight(source) => *source,
         other => other,
     })?;
-    let res = report.receipt;
+    let mut res = report.receipt;
+    if res.replayed {
+        res.outcome = None;
+    }
     if let Err(e) = report.export {
         let detail = if method == METHOD_SUBMIT_ACTION {
             format!(" outcome={:?}", res.outcome)
@@ -672,7 +675,10 @@ fn encode_report(
             write_receipt(&mut w, &receipt);
         }
         Err(e) => failure(&mut w, 4, &e),
-        Ok(report) => {
+        Ok(mut report) => {
+            if version == 1 && report.receipt.replayed {
+                report.receipt.outcome = None;
+            }
             match report.export {
                 Ok(None) => w.write_u8(0),
                 Ok(Some(count)) => {

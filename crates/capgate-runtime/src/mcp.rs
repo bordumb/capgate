@@ -273,6 +273,15 @@ impl<'a> McpSession<'a> {
                     Err(err) => return submission_error(out, &id, err),
                 };
                 let allowed = res.decision.decision == DecisionKind::Allow;
+                if allowed && res.replayed {
+                    return write_error_data(
+                        out,
+                        Some(&id),
+                        -32003,
+                        "replayed receipt without new execution or output",
+                        Some(&receipt_fields(&res, publication)),
+                    );
+                }
                 if allowed {
                     self.seq = res.decision.next_seq.checked_add(1);
                 }

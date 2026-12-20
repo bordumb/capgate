@@ -267,6 +267,8 @@ pub(super) fn verify_log_consistency(
             }
             RecordDomain::Exec => {
                 let exec = ExecRecordBody::decode_exact(&body)?;
+                // Populate only from signed evidence. A failed reconciliation drops this connection.
+                attempts::record_outcome(conn, exec.auth_receipt_id, exec.outcome)?;
                 let att = expected_attempts
                     .get_mut(exec.auth_receipt_id.as_bytes().as_slice())
                     .ok_or_else(|| {

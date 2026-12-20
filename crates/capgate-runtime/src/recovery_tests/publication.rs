@@ -26,6 +26,8 @@ fn check_recovery(dir: &Path, receipt: Option<&ActionResult>) {
         .submit_action(&fs::read(dir.join("request")).unwrap())
         .unwrap();
     assert!(retry.replayed);
+    assert_eq!(retry.outcome, Some(ExecOutcome::Succeeded));
+    assert!(retry.output.is_none());
     if let Some(receipt) = receipt {
         assert_eq!(receipt.decision.decision, DecisionKind::Allow);
         assert_eq!(receipt.outcome, Some(ExecOutcome::Succeeded));
@@ -323,6 +325,7 @@ fn outcome_storage_failure_preserves_authorization_and_never_repeats_write() {
     gw.finalize_checkpoint_or_halt().unwrap();
     let replay = gw.submit_action(&sub).unwrap();
     assert!(replay.replayed);
+    assert_eq!(replay.outcome, Some(ExecOutcome::Unknown));
     assert_eq!(replay.auth_receipt_id, receipt_id);
     assert_eq!(fs::read(dir.join("ws/output")).unwrap(), b"sentinel");
     drop(gw);
@@ -362,6 +365,7 @@ fn socket_preserves_authorization_on_interrupted_outcome() {
     let retry = gw.submit_action(&sub).unwrap();
     assert_eq!(retry.auth_receipt_id, receipt.auth_receipt_id);
     assert!(retry.replayed);
+    assert_eq!(retry.outcome, Some(ExecOutcome::Unknown));
     assert_eq!(fs::read(dir.join("ws/output")).unwrap(), b"sentinel");
     drop(gw);
     fs::remove_dir_all(dir).unwrap();
@@ -502,5 +506,49 @@ fn revocation_denial_and_exact_retries_match_across_transports() {
     for d in [dir, other] {
         assert!(!d.join("ws/output").exists());
         fs::remove_dir_all(d).unwrap();
+    }
+}
+
+#[test]
+fn terminal_retries_preserve_outcome_but_never_output_or_effects() {
+    let _guard = SPAWN_OR_REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+    for expected in [ExecOutcome::Succeeded, ExecOutcome::Failed] {
+        let dir = private_dir();
+        let (_, sub) = setup(&dir, 300);
+        let output = dir.join("ws/output");
+        if expected == ExecOutcome::Failed {
+            fs::create_dir(&output).unwrap();
+        }
+        let mut gw = open(&dir);
+        let first = gw.submit_action(&sub).unwrap();
+        assert_eq!(first.outcome, Some(expected));
+        if output.is_dir() {
+            fs::remove_dir(&output).unwrap();
+        }
+        fs::write(&output, b"replacement").unwrap();
+        let check = |result: ActionResult| {
+            assert!(result.replayed);
+            assert_eq!(result.auth_receipt_id, first.auth_receipt_id);
+            assert_eq!(result.outcome, Some(expected));
+            assert!(result.output.is_none());
+            assert_eq!(fs::read(&output).unwrap(), b"replacement");
+        };
+        check(gw.submit_action(&sub).unwrap());
+        gw.shutdown().unwrap();
+        check(socket_request(&dir, Fault::None, |s, g, l| {
+            GatewayClient::connect(s, g, l)
+                .unwrap()
+                .submit_action(&sub)
+                .unwrap()
+        }));
+        let mut gw = open(&dir);
+        gw.store
+            .conn_mut()
+            .execute("DELETE FROM temp.receipt_outcomes", [])
+            .unwrap();
+        assert!(gw.submit_action(&sub).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"replacement");
+        drop(gw);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

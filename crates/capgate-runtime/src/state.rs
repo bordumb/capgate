@@ -234,6 +234,7 @@ impl StateStore {
         .map_err(|e| RuntimeError::State(e.to_string()))?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
+        attempts::init_outcomes(&conn)?;
         ownership::rebuild(&conn)?;
         prepare_lookup_indexes(&conn)?;
         Ok(Self {
@@ -300,6 +301,7 @@ impl StateStore {
                 "store deployment mismatch or unprovisioned".into(),
             ));
         }
+        attempts::init_outcomes(&conn)?;
         if let Some(intervals) = migration {
             // A legacy Capgate database is already in WAL mode. Refuse to change
             // journal mode on an unverified database during migration.

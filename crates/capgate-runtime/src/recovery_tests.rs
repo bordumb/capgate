@@ -237,6 +237,12 @@ fn process_exit_at_commit_and_export_boundaries() {
         gw.finalize_checkpoint_or_halt().unwrap();
         let retry = gw.submit_action(&sub).unwrap();
         assert_eq!(retry.replayed, count != 0);
+        let expected = match recovered {
+            (1, 0) => ExecOutcome::NotExecuted,
+            (0, 1) => ExecOutcome::Unknown,
+            _ => ExecOutcome::Succeeded,
+        };
+        assert_eq!(retry.outcome, Some(expected), "{stop}");
         assert_eq!(
             fs::read(&path).unwrap(),
             if count == 0 {

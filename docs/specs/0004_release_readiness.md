@@ -1,0 +1,116 @@
+# Spec 0004 — v0.1 release readiness
+
+**Local candidate for an experimental Rust release.** This checklist tracks
+[0001 §7](0001_initial_spec.md#7-release-gates). Preserve the [SDK boundaries](0003_cli_sdk_boundaries.md)
+and [Rattle gates](0002_rattle_migration.md). The three filesystem operations,
+signed bytes, algorithms and evaluator semantics are unchanged. No verified
+Rattle backend or production isolation claim is part of this release.
+
+## 1. Start with the client
+
+- [x] Discover exactly three tools from both installed clients. Read and list
+  within a child grant, write and independently check the resulting file.
+- [x] Deny a sibling path. Revoke the child and repeat the allowed read before
+  ending the client session. Restart the client and require another denial.
+- [x] Checkpoint and replay against separately retained provisioning inputs.
+  Each client produced 14 records, three successful executions, three denials,
+  one revocation, no pending or uncertain outcomes and a final anchor.
+- [x] Provide [Codex](../../integrations/codex/README.md) and
+  [Claude Code](../../integrations/claude-code/README.md) examples with session-only
+  configuration. Client arguments contain a public gateway key, socket, chain and
+  caller key path. They contain no gateway signing key or state path.
+
+Run from the repository root with the client executables installed.
+
+```sh
+cargo build --locked -p capgate-cli
+python3 scripts/client-acceptance.py codex claude
+```
+
+Tested on macOS ARM64 with Codex CLI 0.157.1 and Claude Code 2.1.334.
+The [client harness](../../scripts/client-acceptance.py) drives the real MCP
+clients deterministically. It uses Codex app-server tool calls and a loopback
+Messages API fixture for Claude Code. This checks the client protocol and
+tool results. It does not evaluate a model's choices. The interactive commands
+are available separately through [try-client.py](../../scripts/try-client.py).
+
+Newer clients offer 2025-06-18 or 2025-11-25. Capgate negotiates its implemented
+2025-03-26 subset. The [adapter contract](0001_initial_spec.md#d1-ingress-and-execution)
+lists the allowed transport metadata. The classifier discards those fields
+before constructing the signed call. Unknown fields remain errors.
+
+## 2. Release acceptance evidence
+
+Run `cargo test --locked --workspace` with `CAPGATE_TEST_NODE_PROXY=1` to include
+the Node wrapper. Run again with `--release`. All 37 tests passed on macOS ARM64 in both profiles and on Linux ARM64 in release mode.
+The following tests exercise the v0.1 requirements.
+
+| Requirement | Evidence |
+| --- | --- |
+| Hybrid grants, narrowing, sibling access after revocation, both denied paths and independent verification | [Runtime scenario](../../crates/capgate-runtime/tests/runtime_tests.rs) and [split CLI](../../crates/capgate-cli/tests/scaffold.rs) |
+| Key, branch and signature substitution, independent framing and interop | [Crypto tests](../../crates/capgate-crypto/tests/crypto_vectors.rs), [concurrent branches](../../crates/capgate-runtime/tests/acceptance.rs) and [fixtures](../vectors/README.md) |
+| Same sequence competition, sibling concurrency, issuer-scoped revocation and order IDs, unauthorized and repeated orders | [Concurrent sibling test](../../crates/capgate-runtime/tests/acceptance.rs) |
+| Exact denial retry after revocation and restart, conflicting action and order IDs, stale sequence | [Concurrent sibling test](../../crates/capgate-runtime/tests/acceptance.rs) |
+| Exclusivity of expiration, rollback at restart, active epoch windows and key cutoffs | [Dispatch tests](../../crates/capgate-runtime/src/recovery_tests.rs) and [store regressions](../../crates/capgate-runtime/tests/runtime_tests.rs) |
+| Counter exhaustion, malformed frames, error precedence and canonical path boundaries | [Protocol tests](../../crates/capgate-protocol/tests/vectors.rs) |
+| Unsupported MCP methods, metadata constraints, duplicate keys and tool argument types | [Classifier tests](../../crates/capgate-runtime/tests/runtime_tests.rs) and [metadata tests](../../crates/capgate-runtime/tests/acceptance.rs) |
+| Signed but substituted authorization, truncated anchors, missing history and invalid schedules | [Replay tests](../../crates/capgate-crypto/tests/crypto_vectors.rs), [CLI scenarios](../../crates/capgate-cli/tests/scaffold.rs) and [SDK parity](../../crates/capgate-cli/tests/library_workflow.rs) |
+| Torn JSONL, failed publication, uncommitted SQLite transactions and interruption during export | [Store tests](../../crates/capgate-runtime/tests/runtime_tests.rs), [publication test](../../crates/capgate-runtime/src/operations.rs) and [process exits](../../crates/capgate-runtime/src/recovery_tests.rs) |
+
+There is no separate static chain cache to invalidate. The same-session and
+post-restart checks require current revocation state even for previously valid
+grants. Exact signed retries can retrieve a historical receipt without a new
+execution. Fresh requests are evaluated against current state.
+
+### Process exit matrix
+
+The test executable stops without running destructors at 12 points. Each
+run reopens SQLite, recovers twice, retries the exact submission, checks for
+a second filesystem write using a sentinel, exports and verifies the log.
+
+| Last durable state | Required result |
+| --- | --- |
+| No committed authorization | No effect. A later fresh attempt can execute once. |
+| Authorized, no claim | NotExecuted. No write on retry. |
+| Claim without outcome, including after the write | Unknown. Never dispatch that authorization again. |
+| Terminal outcome | Preserve it and return a receipt on retry. |
+| Revocation, checkpoint or export interrupted | Reconcile the committed prefix and finish publication without another effect. |
+
+These tests cover process exit at commit boundaries. Hardware power loss and
+rollback of the complete host remain outside the evidence.
+
+### Linux isolation
+
+- [x] Run [test-linux-isolation.sh](../../scripts/test-linux-isolation.sh) as
+  root **only in a disposable Linux VM or container**. Give the gateway and
+  caller distinct UIDs and share the mode 0660 socket via a dedicated test group.
+  Check that the caller cannot read the workspace, signer, store or independent
+  witness files. Require mediated ALLOW, ResourceDenied and Revoked. Recheck
+  eight records from the witness account against the final checkpoint.
+- [x] Run the release tests on Linux ARM64. The local run used a networkless
+  Alpine VM with kernel 6.18.60 and the unpacked musl CLI for isolation.
+  The client demos on macOS remain cooperative. These separate tests do not
+  certify the isolation of another deployment.
+
+## 3. Local distribution and release decision
+
+- [x] Build the five Cargo packages in a fresh target directory. Install the
+  private npm tarball offline outside the checkout. Exercise the demo using
+  both the packaged CLI and the extracted release binary.
+- [x] Prepare macOS and Linux ARM64 CLI previews with SHA-256 checksums, build
+  metadata, dependency inventories, bundled license texts and [operations](../operations.md).
+- [x] Check formatting, strict Clippy, locked Rust tests, SDK dependency separation,
+  all enabled suite vectors, Node syntax, OpenSSL interop and dependency licenses.
+- [ ] Run the [hosted jobs](../../.github/workflows/ci.yml) on the final revision
+  when pushing is authorized. The local Linux run does not cover the hosted x86-64 image.
+- [ ] Complete the [maintainer review](../../compliance/README.md) for the exact
+  release revision. Review native code and notices, record exceptions, verify
+  provenance and rebuild from a clean tree. Obtain explicit publication approval.
+
+To build locally, install stable Rust including rust-docs, Node 22+, Python
+3.12+ and a C compiler. Populate the Cargo cache with `cargo fetch --locked`,
+then run `python3 scripts/package-preview.py`. The output directory contains
+`SHA256SUMS`. Cross builds take `--target`, use the configured compiler and
+linker and require target-side execution. For musl set `MUSL_COPYRIGHT` to
+the corresponding license file. The script never pushes, tags or publishes.
+A preview built from a modified tree is marked as such in `build.json`.

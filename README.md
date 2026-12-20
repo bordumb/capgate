@@ -23,6 +23,25 @@ DENY   src/auth/login.rs  Revoked
 
 The last line starts with `VERIFIED` and includes `pending=0`, `anchored=true` and `unanchored_suffix=0`. The demo checks the returned text, keeps the provisioned trust history separate from the log export, then removes its temporary directory. Its checkpoint lives on the same host. Protect checkpoints independently in a real deployment.
 
+## Try a real client
+
+After building, choose [Codex](integrations/codex/README.md) or
+[Claude Code](integrations/claude-code/README.md). The launcher prints a
+session-only command for a second terminal. Use your normal account there.
+Return to the first terminal to revoke the grant while the client stays open.
+
+```sh
+python3 scripts/try-client.py codex
+# Or
+python3 scripts/try-client.py claude
+```
+
+For a deterministic check with the installed clients and no model calls,
+run `python3 scripts/client-acceptance.py codex claude`. You can also pass one
+client name. Each run exercises all three tools and verifies 14 records.
+The checks use synthetic files, a temporary gateway and local test inputs.
+See [operations](docs/operations.md) for recovery and Linux isolation.
+
 ## Deployment boundaries
 
 - **Cooperative mode** runs on macOS and Linux. The demo uses this mode. A caller with independent filesystem access can bypass the gateway.
@@ -64,7 +83,8 @@ Legacy stores halted with `export_halted = 1` and no pins require `capgate check
 
 - [Spec 0001 — Protocol, authorization semantics, evidence and acceptance tests](docs/specs/0001_initial_spec.md)
 - [Spec 0002 — Rattle migration, proof obligations and release gates](docs/specs/0002_rattle_migration.md)
-- [Spec 0003 — Proposed CLI and SDK boundaries](docs/specs/0003_cli_sdk_boundaries.md)
+- [Spec 0003 — CLI and SDK boundaries](docs/specs/0003_cli_sdk_boundaries.md)
+- [Spec 0004 — Release readiness and test evidence](docs/specs/0004_release_readiness.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)
 
@@ -89,7 +109,7 @@ For Rattle development only, `python3 scripts/check-toolchain.py` checks the sib
 ## Contributing
 
 See [SECURITY.md](SECURITY.md) for private reporting guidance.
-Read [CONTRIBUTING.md](CONTRIBUTING.md) for DCO sign-off and license checks.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and license checks.
 The [release checklist](compliance/README.md) covers attribution and provenance.
 
 [Apache-2.0](LICENSE)

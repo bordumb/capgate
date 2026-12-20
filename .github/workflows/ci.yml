@@ -44,6 +44,38 @@ jobs:
       - run: node --check packages/mcp-proxy/src/cli.mjs
       - run: cargo build --locked -p capgate-cli && python3 scripts/demo.py
 
+  packaged-cli:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-docs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo fetch --locked
+      - run: python3 scripts/package-preview.py
+      - name: Exercise Linux gateway with distinct caller and gateway accounts
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p target/unpacked
+          tar -xzf target/preview/*/capgate-*.tar.gz -C target/unpacked
+          binary=$(realpath target/unpacked/capgate-*/capgate)
+          timeout 120 docker run --rm --network none \
+            -v "$binary:/capgate:ro" -e CAPGATE_BIN=/capgate \
+            -v "$PWD/scripts/test-linux-isolation.sh:/test.sh:ro" ubuntu:24.04 sh /test.sh
+
   openssl-interop:
     runs-on: ubuntu-latest
     timeout-minutes: 15

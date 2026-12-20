@@ -2592,9 +2592,12 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
                 revoked_at: 0,
             },
         ]);
+        let promote_err = s24_rot
+            .activate_epoch(&ep2_promote_leaf)
+            .expect_err("P1-C: promoting recorded leaf into Root must fail");
         assert!(
-            s24_rot.activate_epoch(&ep2_promote_leaf).is_err(),
-            "P1-C: promoting recorded leaf into Root must fail"
+            promote_err.to_string().contains("delegated/leaf"),
+            "expected delegated/leaf error, got: {promote_err}"
         );
         // 24b (P1-D): swapping root and receipt signer roles across epochs must fail.
         let ep2_swap_roles = make_ep2(vec![
@@ -2613,9 +2616,12 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
                 revoked_at: 0,
             },
         ]);
+        let swap_err = s24_rot
+            .activate_epoch(&ep2_swap_roles)
+            .expect_err("P1-D: swapping trust roles for existing kids must fail");
         assert!(
-            s24_rot.activate_epoch(&ep2_swap_roles).is_err(),
-            "P1-D: swapping trust roles for existing kids must fail"
+            swap_err.to_string().contains("trust role"),
+            "expected trust role error, got: {swap_err}"
         );
         assert_eq!(s24_rot.current_epoch().unwrap().policy().epoch, 1);
         assert_eq!(s24_rot.load_log_records().unwrap().len(), log_len24);
@@ -2748,6 +2754,39 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
                 valid_until: u64::MAX,
             },
         ];
+        // Also verify P1-3c: same-second epoch-1 + epoch-2 log MUST fail store reconciliation!
+        let ep1_cp = gw25_r.store().load_log_records().unwrap()[0].clone();
+        let ep1_hash =
+            capgate_crypto::digest_slot(SuiteId::Ed25519Compat, DomainId::RecordDigest, &ep1_cp)
+                .into_bytes();
+        let bad_ep2_body = capgate_protocol::CheckpointRecordBody {
+            common: capgate_protocol::RecordCommon {
+                deployment: deployment.clone(),
+                log_index: 2,
+                recorded_at: t1,
+                policy_digest: *epoch2.policy_digest().as_bytes(),
+                signer_kid: key_id(&gw_pub),
+                previous_record_hash: ep1_hash,
+            },
+            record_count: 1,
+            head_record_hash: ep1_hash,
+        };
+        let mut bw = capgate_protocol::Writer::new();
+        bad_ep2_body.encode(&mut bw);
+        let (bad_ep2_rec, _) = capgate_crypto::sign_log_record(
+            &KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            capgate_protocol::RecordDomain::Checkpoint,
+            &bw.into_bytes(),
+        )
+        .unwrap();
+        let bad_recs = vec![ep1_cp, bad_ep2_rec];
+        assert!(
+            capgate_crypto::verify_log_for_store_reconciliation(&bad_recs, &deployment, &hist)
+                .unwrap_err()
+                .to_string()
+                .contains("same recorded_at"),
+            "P1-3c: same-second epoch advance must fail reconciliation"
+        );
         verify_log_from_genesis(
             &recs,
             &deployment,

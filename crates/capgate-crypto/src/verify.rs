@@ -855,16 +855,31 @@ pub fn verify_log_from_genesis(
     verify_log_inner(records, deployment, history, options)
 }
 
-/// Internal durable-store startup reconciliation helper (does NOT substitute for external
-/// effective-interval verification; callers performing offline audit MUST use
-/// `verify_log_from_genesis` with explicit `effective_intervals`).
+/// Narrow result returned by internal durable-store startup reconciliation (contains counts only;
+/// NOT an externally verified `AuditVerificationReport` and carries no anchor/host assertions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciliationSummary {
+    pub record_count: u64,
+    pub allowed_count: u64,
+    pub denied_count: u64,
+    pub revoked_count: u64,
+}
+
+/// Internal durable-store startup reconciliation helper (accepts NO `VerifyOptions` and returns
+/// counts only; callers performing offline audit MUST use `verify_log_from_genesis` with explicit
+/// `effective_intervals`).
 pub fn verify_log_for_store_reconciliation(
     records: &[Vec<u8>],
     deployment: &Deployment,
     history: &BTreeMap<u64, ValidatedEpoch>,
-    options: &VerifyOptions,
-) -> Result<AuditVerificationReport, CryptoError> {
-    verify_log_inner(records, deployment, history, options)
+) -> Result<ReconciliationSummary, CryptoError> {
+    let report = verify_log_inner(records, deployment, history, &VerifyOptions::default())?;
+    Ok(ReconciliationSummary {
+        record_count: report.record_count,
+        allowed_count: report.allowed_count,
+        denied_count: report.denied_count,
+        revoked_count: report.revoked_count,
+    })
 }
 
 fn verify_log_inner(
@@ -1027,6 +1042,7 @@ fn verify_log_inner(
                 "record {expected_index}: non-monotone recorded_at"
             )));
         }
+        let prev_recorded_at = last_recorded_at;
         last_recorded_at = common.recorded_at;
 
         if common.previous_record_hash != prev_hash {
@@ -1046,6 +1062,17 @@ fn verify_log_inner(
         if epoch.policy().epoch < last_epoch {
             return Err(CryptoError::LogVerificationFailed(format!(
                 "record {expected_index}: policy epoch regressed"
+            )));
+        }
+        // Reject advancing policy epoch at the exact same recorded_at second (P1-3c): no valid
+        // half-open [valid_from, valid_until) interval schedule can ever verify it.
+        if last_epoch != 0
+            && epoch.policy().epoch > last_epoch
+            && common.recorded_at <= prev_recorded_at
+        {
+            return Err(CryptoError::LogVerificationFailed(format!(
+                "record {expected_index}: epoch advanced from {last_epoch} to {} at same recorded_at {prev_recorded_at}",
+                epoch.policy().epoch
             )));
         }
         if let Some(ref intervals) = options.effective_intervals {

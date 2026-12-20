@@ -3,8 +3,7 @@
 
 use crate::RuntimeError;
 use capgate_crypto::{
-    StreamKey, TombstoneKey, ValidatedEpoch, VerifyOptions, digest_slot,
-    verify_log_for_store_reconciliation,
+    StreamKey, TombstoneKey, ValidatedEpoch, digest_slot, verify_log_for_store_reconciliation,
 };
 use capgate_protocol::{
     ActionSubmission, AuthRecordBody, DecisionFrameV1, DecisionKind, Deployment,
@@ -1461,13 +1460,8 @@ fn verify_log_consistency(
         }
     }
     let records: Vec<Vec<u8>> = log_rows.iter().map(|(_, _, b, _)| b.clone()).collect();
-    let report = verify_log_for_store_reconciliation(
-        &records,
-        expected_deployment,
-        &history,
-        &VerifyOptions::default(),
-    )
-    .map_err(|e| RuntimeError::State(format!("startup log replay failed: {e}")))?;
+    let report = verify_log_for_store_reconciliation(&records, expected_deployment, &history)
+        .map_err(|e| RuntimeError::State(format!("startup log replay failed: {e}")))?;
 
     let policy_by_digest: BTreeMap<[u8; 64], &ValidatedEpoch> = history
         .values()

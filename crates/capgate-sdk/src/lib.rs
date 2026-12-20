@@ -62,7 +62,7 @@ pub struct GrantParams {
     pub exp: u64,
 }
 
-/// Write secret key material with owner-only `0600` permissions on Unix.
+/// Write secret key material with owner-only `0600` permissions on Unix (never overwriting).
 pub fn save_secret_key(path: &Path, kp: &KeyPair) -> Result<(), SdkError> {
     let bytes = kp.to_secret_bytes();
     #[cfg(unix)]
@@ -73,6 +73,7 @@ pub fn save_secret_key(path: &Path, kp: &KeyPair) -> Result<(), SdkError> {
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
@@ -85,9 +86,98 @@ pub fn save_secret_key(path: &Path, kp: &KeyPair) -> Result<(), SdkError> {
     }
 }
 
+/// Atomically reserve BOTH key output paths with exclusive creation before writing either file.
+/// Cleans up only the file(s) created by this call on failure.
+pub fn save_keypair_exclusive(
+    secret_path: &Path,
+    pub_path: &Path,
+    kp: &KeyPair,
+) -> Result<(), SdkError> {
+    let secret_bytes = kp.to_secret_bytes();
+    let pub_bytes = kp.public_key().to_bytes();
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut sec_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(secret_path)?;
+        let mut pub_file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(pub_path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                drop(sec_file);
+                let _ = std::fs::remove_file(secret_path);
+                return Err(e.into());
+            }
+        };
+        let write_res = sec_file
+            .write_all(&secret_bytes)
+            .and_then(|()| sec_file.sync_all())
+            .and_then(|()| pub_file.write_all(&pub_bytes))
+            .and_then(|()| pub_file.sync_all());
+        if let Err(e) = write_res {
+            drop(sec_file);
+            drop(pub_file);
+            let _ = std::fs::remove_file(secret_path);
+            let _ = std::fs::remove_file(pub_path);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let mut sec_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(secret_path)?;
+        let mut pub_file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(pub_path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                drop(sec_file);
+                let _ = std::fs::remove_file(secret_path);
+                return Err(e.into());
+            }
+        };
+        use std::io::Write;
+        if let Err(e) = sec_file
+            .write_all(&secret_bytes)
+            .and_then(|()| pub_file.write_all(&pub_bytes))
+        {
+            drop(sec_file);
+            drop(pub_file);
+            let _ = std::fs::remove_file(secret_path);
+            let _ = std::fs::remove_file(pub_path);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+}
+
+/// Load a secret key from a single non-blocking descriptor, rejecting symlinks, special files
+/// (such as FIFOs without a writer), and any mode other than exact `0600` on Unix.
 pub fn load_secret_key(path: &Path) -> Result<KeyPair, SdkError> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(SdkError::InvalidInput(
@@ -97,7 +187,7 @@ pub fn load_secret_key(path: &Path) -> Result<KeyPair, SdkError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if (meta.permissions().mode() & 0o077) != 0 {
+        if (meta.permissions().mode() & 0o777) != 0o600 {
             return Err(SdkError::InvalidInput(
                 "secret key file must be owner-only (mode 0600)",
             ));
@@ -112,7 +202,17 @@ pub fn load_secret_key(path: &Path) -> Result<KeyPair, SdkError> {
 }
 
 pub fn save_public_key(path: &Path, key: &EncodedKey) -> Result<(), SdkError> {
-    std::fs::write(path, key.to_bytes())?;
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(&key.to_bytes())?;
+    f.sync_all()?;
     Ok(())
 }
 

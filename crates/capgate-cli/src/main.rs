@@ -7,12 +7,12 @@ use capgate_protocol::{
     TrustBundle, TrustEntry, TrustRole,
 };
 use capgate_runtime::{
-    AnchoredClock, EvaluatorBackend, Gateway, MAX_MCP_MESSAGE_BYTES, McpMessage, RpcId, StateStore,
-    WorkspaceExecutor, classify_mcp_message,
+    AnchoredClock, EvaluatorBackend, Gateway, JsonError, MAX_MCP_MESSAGE_BYTES, McpMessage, RpcId,
+    StateStore, WorkspaceExecutor, classify_mcp_message_with_id,
 };
 use capgate_sdk::{
     GrantParams, attenuate_grant, load_public_key, load_secret_key, mint_root_grant,
-    save_public_key, save_secret_key, sign_action_submission, sign_revoke_submission,
+    save_keypair_exclusive, sign_action_submission, sign_revoke_submission,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
@@ -152,16 +152,84 @@ fn parse_u64(s: &str, label: &str) -> Result<u64, String> {
 
 fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String> {
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut f = opts.open(path).map_err(|e| e.to_string())?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("output path must be a regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o077) != 0 {
+            return Err(
+                "output file must not be group/world accessible (require mode 0600)".into(),
+            );
+        }
+    }
+    f.set_len(0).map_err(|e| e.to_string())?;
     f.write_all(data)
         .and_then(|_| f.sync_all())
         .map_err(|e| e.to_string())
+}
+
+fn canonical_path_no_follow(path: &Path) -> Result<PathBuf, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("symlink path rejected: {}", path.display()));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_parent = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("path missing file name: {}", path.display()))?;
+    Ok(canon_parent.join(file_name))
+}
+
+fn ensure_distinct_paths(entries: &[(&str, &Path)]) -> Result<(), String> {
+    let mut resolved: Vec<(&str, PathBuf)> = Vec::with_capacity(entries.len());
+    for (flag, path) in entries {
+        let canon = canonical_path_no_follow(path)?;
+        for (prev_flag, prev_canon) in &resolved {
+            if prev_canon == &canon {
+                return Err(format!("{prev_flag} and {flag} must be distinct paths"));
+            }
+            #[cfg(unix)]
+            if let (Ok(ma), Ok(mb)) = (
+                std::fs::symlink_metadata(prev_canon),
+                std::fs::symlink_metadata(&canon),
+            ) {
+                use std::os::unix::fs::MetadataExt;
+                if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                    return Err(format!(
+                        "{prev_flag} and {flag} resolve to the same file inode"
+                    ));
+                }
+            }
+        }
+        resolved.push((flag, canon));
+    }
+    Ok(())
+}
+
+fn collect_opt_paths<'a>(
+    p: &'a ParsedArgs,
+    flags: &[&'static str],
+) -> Vec<(&'static str, &'a Path)> {
+    flags
+        .iter()
+        .filter_map(|&f| p.opt(f).map(|v| (f, Path::new(v))))
+        .collect()
 }
 
 fn parse_sidecar(path: &Path) -> Result<(BTreeMap<u64, ValidatedEpoch>, Vec<u8>), String> {
@@ -262,15 +330,9 @@ fn run(args: &[String]) -> Result<(), String> {
             let suite = parse_suite(p.req("--suite")?)?;
             let out_key = Path::new(p.req("--out-key")?);
             let out_pub = Path::new(p.req("--out-pub")?);
-            if out_key == out_pub {
-                return Err("--out-key and --out-pub must be distinct paths".into());
-            }
-            if out_key.exists() || out_pub.exists() {
-                return Err("key output path already exists; refusing overwrite".into());
-            }
+            ensure_distinct_paths(&[("--out-key", out_key), ("--out-pub", out_pub)])?;
             let kp = KeyPair::generate(suite).map_err(|e| e.to_string())?;
-            save_secret_key(out_key, &kp).map_err(|e| e.to_string())?;
-            save_public_key(out_pub, &kp.public_key()).map_err(|e| e.to_string())?;
+            save_keypair_exclusive(out_key, out_pub, &kp).map_err(|e| e.to_string())?;
             println!("generated {:?} keypair kid={}", suite, to_hex(&kp.kid()));
             Ok(())
         }
@@ -355,6 +417,10 @@ fn run(args: &[String]) -> Result<(), String> {
             };
             let validated = ValidatedEpoch::validate(policy, trust).map_err(|e| e.to_string())?;
             let workspace_dir = p.req("--workspace-dir")?;
+            ensure_distinct_paths(&collect_opt_paths(
+                &p,
+                &["--state", "--workspace-dir", "--out-policy", "--out-trust"],
+            ))?;
             let _ =
                 StateStore::provision_with_root(&state_path, &validated, Path::new(workspace_dir))
                     .map_err(|e| e.to_string())?;
@@ -493,7 +559,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 .unwrap_or(now_unix_s()?);
             let bytes = sign_revoke_submission(&chain_bytes, index, &issuer, &policy, issued_at)
                 .map_err(|e| e.to_string())?;
-            std::fs::write(p.req("--out")?, bytes).map_err(|e| e.to_string())?;
+            write_private_file(Path::new(p.req("--out")?), &bytes)?;
             Ok(())
         }
         "sign-action" => {
@@ -572,6 +638,16 @@ fn run(args: &[String]) -> Result<(), String> {
                 &[],
             )?;
             validate_export_pair(&p)?;
+            ensure_distinct_paths(&collect_opt_paths(
+                &p,
+                &[
+                    "--state",
+                    "--gateway-key",
+                    "--submission",
+                    "--export-jsonl",
+                    "--export-sidecar",
+                ],
+            ))?;
             let mut gw = open_gateway(&p)?;
             let sub_bytes = std::fs::read(p.req("--submission")?).map_err(|e| e.to_string())?;
             let res = gw.submit_action(&sub_bytes).map_err(|e| e.to_string())?;
@@ -614,6 +690,16 @@ fn run(args: &[String]) -> Result<(), String> {
                 &[],
             )?;
             validate_export_pair(&p)?;
+            ensure_distinct_paths(&collect_opt_paths(
+                &p,
+                &[
+                    "--state",
+                    "--gateway-key",
+                    "--revocation",
+                    "--export-jsonl",
+                    "--export-sidecar",
+                ],
+            ))?;
             let mut gw = open_gateway(&p)?;
             let rev_bytes = std::fs::read(p.req("--revocation")?).map_err(|e| e.to_string())?;
             let res = gw.submit_revoke(&rev_bytes).map_err(|e| e.to_string())?;
@@ -643,6 +729,16 @@ fn run(args: &[String]) -> Result<(), String> {
                 &[],
             )?;
             validate_export_pair(&p)?;
+            ensure_distinct_paths(&collect_opt_paths(
+                &p,
+                &[
+                    "--state",
+                    "--gateway-key",
+                    "--export-jsonl",
+                    "--export-sidecar",
+                    "--out-anchor",
+                ],
+            ))?;
             let mut gw = open_gateway(&p)?;
             let (idx, hash) = gw.append_checkpoint().map_err(|e| e.to_string())?;
             maybe_export(&mut gw, &p)?;
@@ -672,6 +768,17 @@ fn run(args: &[String]) -> Result<(), String> {
                 &[],
             )?;
             validate_export_pair(&p)?;
+            ensure_distinct_paths(&collect_opt_paths(
+                &p,
+                &[
+                    "--state",
+                    "--gateway-key",
+                    "--chain",
+                    "--leaf-key",
+                    "--export-jsonl",
+                    "--export-sidecar",
+                ],
+            ))?;
             let mut gw = open_gateway(&p)?;
             if gw
                 .store()
@@ -689,11 +796,13 @@ fn run(args: &[String]) -> Result<(), String> {
             let chain_bytes = std::fs::read(p.req("--chain")?).map_err(|e| e.to_string())?;
             let leaf =
                 load_secret_key(Path::new(p.req("--leaf-key")?)).map_err(|e| e.to_string())?;
-            let mut seq = p
-                .opt("--start-seq")
-                .map(|v| parse_u64(v, "--start-seq"))
-                .transpose()?
-                .unwrap_or(1);
+            let mut seq = match p.opt("--start-seq") {
+                Some(v) => parse_u64(v, "--start-seq")?,
+                None => gw
+                    .store()
+                    .next_seq_for_stream(&chain_bytes, &leaf.kid())
+                    .map_err(|e| e.to_string())?,
+            };
             #[derive(PartialEq, Eq)]
             enum ProxyState {
                 Uninitialized,
@@ -710,12 +819,20 @@ fn run(args: &[String]) -> Result<(), String> {
                 if raw_line.iter().all(|b| b.is_ascii_whitespace()) {
                     continue;
                 }
-                let msg = match classify_mcp_message(&raw_line) {
+                let msg = match classify_mcp_message_with_id(&raw_line) {
                     Ok(m) => m,
-                    Err(e) => {
+                    Err((maybe_id, e)) => {
+                        let code = match e {
+                            JsonError::UnsupportedMethod(_) => -32601,
+                            _ => -32600,
+                        };
+                        let id_json = maybe_id
+                            .as_ref()
+                            .map(rpc_id_json)
+                            .unwrap_or_else(|| "null".into());
                         writeln!(
                             out,
-                            "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32600,\"message\":{}}}}}",
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":{code},\"message\":{}}}}}",
                             json_str(&e.to_string())
                         )
                         .map_err(|io| io.to_string())?;
@@ -731,6 +848,10 @@ fn run(args: &[String]) -> Result<(), String> {
                     }
                     McpMessage::IgnoredNotification => {}
                     McpMessage::Initialize { id } => {
+                        if state == ProxyState::Ready {
+                            write_rpc_error(&mut out, &id, -32600, "server already initialized")?;
+                            continue;
+                        }
                         state = ProxyState::Initializing;
                         write_rpc_result(
                             &mut out,
@@ -917,7 +1038,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let report = verify_log_from_genesis(&records, &deployment, &trusted_hist, &opts)
                 .map_err(|e| e.to_string())?;
             println!(
-                "VERIFIED records={} allowed={} denied={} revoked={} succeeded={} failed={} not_executed={} unknown={} pending={} verified_outputs={} checkpoints={} anchored={} unanchored_suffix={} backends={:?} head={}",
+                "VERIFIED records={} allowed={} denied={} revoked={} succeeded={} failed={} not_executed={} unknown={} pending={} verified_outputs={} checkpoints={} anchored={} unanchored_suffix={} effective_intervals=unchecked_v0_1 backends={:?} head={}",
                 report.record_count,
                 report.allowed_count,
                 report.denied_count,

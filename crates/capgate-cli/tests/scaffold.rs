@@ -74,6 +74,7 @@ fn full_cli_acceptance_workflow() {
 
     let db = dir.join("capgate.db");
     let pol = dir.join("policy.bin");
+    let trust = dir.join("trust.bin");
     let st = capgate()
         .args([
             "provision",
@@ -101,10 +102,24 @@ fn full_cli_acceptance_workflow() {
             ws.to_str().unwrap(),
             "--out-policy",
             pol.to_str().unwrap(),
+            "--out-trust",
+            trust.to_str().unwrap(),
         ])
         .status()
         .unwrap();
     assert!(st.success(), "provision");
+    // Build an independent trusted-history sidecar from provisioned policy/trust files.
+    let trusted_hist = dir.join("trusted_history.bin");
+    {
+        let p_bytes = std::fs::read(&pol).unwrap();
+        let t_bytes = std::fs::read(&trust).unwrap();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(p_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&p_bytes);
+        buf.extend_from_slice(&(t_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&t_bytes);
+        std::fs::write(&trusted_hist, buf).unwrap();
+    }
 
     // Grant src -> attenuate src/auth
     let session = dir.join("session.cap");
@@ -357,7 +372,7 @@ fn full_cli_acceptance_workflow() {
             "--sidecar",
             sidecar.to_str().unwrap(),
             "--trusted-history",
-            sidecar.to_str().unwrap(),
+            trusted_hist.to_str().unwrap(),
             "--anchor",
             anchor.to_str().unwrap(),
             "--require-anchor",
@@ -378,6 +393,10 @@ fn full_cli_acceptance_workflow() {
     );
     assert!(stdout.contains("anchored=true"), "got: {stdout}");
     assert!(stdout.contains("unanchored_suffix=0"), "got: {stdout}");
+    assert!(
+        stdout.contains("effective_intervals=unchecked_v0_1"),
+        "got: {stdout}"
+    );
 
     // Negative CLI checks from Codex review:
     // 1. revoke --index 256 must fail (no silent u64 -> u8 truncation to 0)
@@ -596,4 +615,260 @@ fn full_cli_acceptance_workflow() {
             .code(),
         Some(2)
     );
+    // 9. Codex 44404da regressions:
+    // 9a. Aliased keygen paths (new.key vs ws/../new.key) rejected without creating either.
+    let alias_k = dir.join("alias.key");
+    let alias_k2 = ws.join("..").join("alias.key");
+    assert_eq!(
+        capgate()
+            .args([
+                "keygen",
+                "--suite",
+                "hybrid",
+                "--out-key",
+                alias_k.to_str().unwrap(),
+                "--out-pub",
+                alias_k2.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    assert!(!alias_k.exists());
+
+    // 9b. checkpoint --out-anchor == --export-jsonl rejected before mutation.
+    let before_jsonl = std::fs::read_to_string(&jsonl).unwrap();
+    assert_eq!(
+        capgate()
+            .args([
+                "checkpoint",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--export-jsonl",
+                jsonl.to_str().unwrap(),
+                "--export-sidecar",
+                sidecar.to_str().unwrap(),
+                "--out-anchor",
+                jsonl.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    assert_eq!(std::fs::read_to_string(&jsonl).unwrap(), before_jsonl);
+
+    // 9c. Revocation file created with mode 0600, and 0700 secret key rejected.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&rev).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let key_0700 = dir.join("k700.key");
+        std::fs::copy(dir.join("leaf.key"), &key_0700).unwrap();
+        std::fs::set_permissions(&key_0700, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            capgate()
+                .args([
+                    "sign-action",
+                    "--chain",
+                    child.to_str().unwrap(),
+                    "--leaf-key",
+                    key_0700.to_str().unwrap(),
+                    "--policy",
+                    pol.to_str().unwrap(),
+                    "--seq",
+                    "9",
+                    "--tool",
+                    "read_file",
+                    "--path",
+                    "src/auth/login.rs",
+                    "--out",
+                    dir.join("should_not_exist.bin").to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .code(),
+            Some(2)
+        );
+        // Pre-existing 0644 export path rejected without overwriting.
+        let unsafe_anchor = dir.join("unsafe_anchor.txt");
+        std::fs::write(&unsafe_anchor, "keepme").unwrap();
+        std::fs::set_permissions(&unsafe_anchor, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            capgate()
+                .args([
+                    "checkpoint",
+                    "--audience",
+                    aud,
+                    "--workspace",
+                    ws_hex,
+                    "--state",
+                    db.to_str().unwrap(),
+                    "--gateway-key",
+                    dir.join("gw.key").to_str().unwrap(),
+                    "--workspace-dir",
+                    ws.to_str().unwrap(),
+                    "--out-anchor",
+                    unsafe_anchor.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .code(),
+            Some(2)
+        );
+        assert_eq!(std::fs::read_to_string(&unsafe_anchor).unwrap(), "keepme");
+    }
+
+    // 9d. mcp-proxy preserves request id=3 & returns -32601 for unknown method, rejects duplicate
+    // initialize while Ready without resetting state, and auto-resumes stream seq on restart.
+    let mut proxy_child = capgate()
+        .args([
+            "mcp-proxy",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--state",
+            db.to_str().unwrap(),
+            "--gateway-key",
+            dir.join("gw.key").to_str().unwrap(),
+            "--workspace-dir",
+            ws.to_str().unwrap(),
+            "--chain",
+            child.to_str().unwrap(),
+            "--leaf-key",
+            dir.join("leaf.key").to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let stdin = proxy_child.stdin.as_mut().unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-03-26","capabilities":{{}},"clientInfo":{{"name":"t","version":"1"}}}}}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+        )
+        .unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"initialize","params":{{"protocolVersion":"2025-03-26","capabilities":{{}},"clientInfo":{{"name":"t","version":"1"}}}}}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"resources/list"}}"#
+        )
+        .unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":4,"method":"tools/list"}}"#).unwrap();
+    }
+    let proxy_out = proxy_child.wait_with_output().unwrap();
+    assert!(proxy_out.status.success());
+    let lines: Vec<&str> = core::str::from_utf8(&proxy_out.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(lines.len(), 4, "got: {lines:?}");
+    assert!(lines[1].contains("\"id\":2") && lines[1].contains("already initialized"));
+    assert!(lines[2].contains("\"id\":3") && lines[2].contains("-32601"));
+    assert!(lines[3].contains("\"id\":4") && lines[3].contains("\"result\""));
+
+    // 9e. Durable seq resume on mcp-proxy restart (fresh grant, 1st run consumes seq=1, 2nd run resumes seq=2).
+    let live_chain = dir.join("live.cap");
+    let live_leaf_k = dir.join("live_leaf.key");
+    let live_leaf_p = dir.join("live_leaf.pub");
+    assert!(
+        capgate()
+            .args([
+                "keygen",
+                "--suite",
+                "hybrid",
+                "--out-key",
+                live_leaf_k.to_str().unwrap(),
+                "--out-pub",
+                live_leaf_p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "attenuate",
+                "--parent-key",
+                dir.join("issuer.key").to_str().unwrap(),
+                "--parent-chain",
+                session.to_str().unwrap(),
+                "--child-pub",
+                live_leaf_p.to_str().unwrap(),
+                "--match",
+                "prefix",
+                "--scope",
+                "src/auth",
+                "--mask",
+                "1",
+                "--not-before",
+                &(now - 30).to_string(),
+                "--exp",
+                &(now + 120).to_string(),
+                "--out",
+                live_chain.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let run_one_read = || {
+        let mut c = capgate()
+            .args([
+                "mcp-proxy",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--chain",
+                live_chain.to_str().unwrap(),
+                "--leaf-key",
+                live_leaf_k.to_str().unwrap(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let s = c.stdin.as_mut().unwrap();
+            writeln!(s, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-03-26","capabilities":{{}},"clientInfo":{{"name":"t","version":"1"}}}}}}"#).unwrap();
+            writeln!(
+                s,
+                r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+            )
+            .unwrap();
+            writeln!(s, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"read_file","arguments":{{"path":"src/auth/login.rs"}}}}}}"#).unwrap();
+        }
+        let o = c.wait_with_output().unwrap();
+        assert!(o.status.success());
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let r1 = run_one_read();
+    let r2 = run_one_read();
+    assert!(r1.contains("\"text\":\"ok\""), "run1: {r1}");
+    assert!(r2.contains("\"text\":\"ok\""), "run2 (resumed seq=2): {r2}");
 }

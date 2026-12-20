@@ -38,6 +38,7 @@ dependencies = [
  "capgate-protocol",
  "capgate-runtime",
  "capgate-sdk",
+ "libc",
 ]
 
 [[package]]
@@ -79,6 +80,7 @@ dependencies = [
  "capgate-crypto",
  "capgate-protocol",
  "capgate-runtime",
+ "libc",
 ]
 
 [[package]]

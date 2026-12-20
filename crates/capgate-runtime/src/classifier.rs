@@ -368,21 +368,36 @@ fn find_field<'a>(obj: &'a [(String, JsonValue)], name: &str) -> Option<&'a Json
 
 /// Classify a single newline-delimited MCP JSON-RPC 2.0 message.
 pub fn classify_mcp_message(raw: &[u8]) -> Result<McpMessage, JsonError> {
-    let val = parse_strict_json(raw)?;
-    let obj = val.as_object().ok_or(JsonError::InvalidRequest(
-        "batches and non-objects rejected",
+    classify_mcp_message_with_id(raw).map_err(|(_, e)| e)
+}
+
+/// Classify a single newline-delimited MCP JSON-RPC 2.0 message, preserving any valid request
+/// `id` on error so callers can emit standards-compliant JSON-RPC `-32600` / `-32601` replies.
+pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<RpcId>, JsonError)> {
+    let val = parse_strict_json(raw).map_err(|e| (None, e))?;
+    let obj = val.as_object().ok_or((
+        None,
+        JsonError::InvalidRequest("batches and non-objects rejected"),
     ))?;
+
+    let valid_id = find_field(obj, "id").and_then(|v| parse_rpc_id(v).ok());
 
     let jsonrpc = find_field(obj, "jsonrpc")
         .and_then(JsonValue::as_str)
-        .ok_or(JsonError::InvalidRequest("missing jsonrpc field"))?;
+        .ok_or((
+            valid_id.clone(),
+            JsonError::InvalidRequest("missing jsonrpc field"),
+        ))?;
     if jsonrpc != "2.0" {
-        return Err(JsonError::InvalidRequest("jsonrpc must be '2.0'"));
+        return Err((valid_id, JsonError::InvalidRequest("jsonrpc must be '2.0'")));
     }
 
     let method = find_field(obj, "method")
         .and_then(JsonValue::as_str)
-        .ok_or(JsonError::InvalidRequest("missing method field"))?;
+        .ok_or((
+            valid_id.clone(),
+            JsonError::InvalidRequest("missing method field"),
+        ))?;
 
     let id_opt = find_field(obj, "id");
     let params_opt = find_field(obj, "params");
@@ -390,7 +405,10 @@ pub fn classify_mcp_message(raw: &[u8]) -> Result<McpMessage, JsonError> {
     // Reject extra top-level keys outside {jsonrpc, id, method, params}.
     for (k, _) in obj {
         if !matches!(k.as_str(), "jsonrpc" | "id" | "method" | "params") {
-            return Err(JsonError::InvalidRequest("unexpected top-level field"));
+            return Err((
+                valid_id,
+                JsonError::InvalidRequest("unexpected top-level field"),
+            ));
         }
     }
 
@@ -398,12 +416,14 @@ pub fn classify_mcp_message(raw: &[u8]) -> Result<McpMessage, JsonError> {
         None => {
             if method == "notifications/initialized" {
                 if let Some(p) = params_opt {
-                    let po = p.as_object().ok_or(JsonError::InvalidRequest(
-                        "initialized params must be object",
+                    let po = p.as_object().ok_or((
+                        None,
+                        JsonError::InvalidRequest("initialized params must be object"),
                     ))?;
                     if !po.is_empty() {
-                        return Err(JsonError::InvalidRequest(
-                            "initialized params must be empty",
+                        return Err((
+                            None,
+                            JsonError::InvalidRequest("initialized params must be empty"),
                         ));
                     }
                 }
@@ -413,60 +433,79 @@ pub fn classify_mcp_message(raw: &[u8]) -> Result<McpMessage, JsonError> {
             }
         }
         Some(id_val) => {
-            let id = parse_rpc_id(id_val)?;
+            let id = parse_rpc_id(id_val).map_err(|e| (None, e))?;
             match method {
                 "initialize" => {
-                    let p = params_opt.and_then(JsonValue::as_object).ok_or(
+                    let p = params_opt.and_then(JsonValue::as_object).ok_or((
+                        Some(id.clone()),
                         JsonError::InvalidRequest("initialize requires params object"),
-                    )?;
-                    validate_initialize_params(p)?;
+                    ))?;
+                    validate_initialize_params(p).map_err(|e| (Some(id.clone()), e))?;
                     Ok(McpMessage::Initialize { id })
                 }
                 "ping" => {
                     if let Some(p) = params_opt {
-                        let po = p
-                            .as_object()
-                            .ok_or(JsonError::InvalidRequest("ping params must be object"))?;
+                        let po = p.as_object().ok_or((
+                            Some(id.clone()),
+                            JsonError::InvalidRequest("ping params must be object"),
+                        ))?;
                         if !po.is_empty() {
-                            return Err(JsonError::InvalidRequest("ping params must be empty"));
+                            return Err((
+                                Some(id.clone()),
+                                JsonError::InvalidRequest("ping params must be empty"),
+                            ));
                         }
                     }
                     Ok(McpMessage::Ping { id })
                 }
                 "tools/list" => {
                     if let Some(p) = params_opt {
-                        let po = p.as_object().ok_or(JsonError::InvalidRequest(
-                            "tools/list params must be object",
+                        let po = p.as_object().ok_or((
+                            Some(id.clone()),
+                            JsonError::InvalidRequest("tools/list params must be object"),
                         ))?;
                         if !po.is_empty() {
-                            return Err(JsonError::InvalidRequest(
-                                "tools/list params must be empty",
+                            return Err((
+                                Some(id.clone()),
+                                JsonError::InvalidRequest("tools/list params must be empty"),
                             ));
                         }
                     }
                     Ok(McpMessage::ToolsList { id })
                 }
                 "tools/call" => {
-                    let params = params_opt.and_then(JsonValue::as_object).ok_or(
+                    let params = params_opt.and_then(JsonValue::as_object).ok_or((
+                        Some(id.clone()),
                         JsonError::InvalidRequest("tools/call requires params object"),
-                    )?;
+                    ))?;
                     if params.len() != 2 {
-                        return Err(JsonError::InvalidRequest(
-                            "tools/call params must contain exactly name and arguments",
+                        return Err((
+                            Some(id.clone()),
+                            JsonError::InvalidRequest(
+                                "tools/call params must contain exactly name and arguments",
+                            ),
                         ));
                     }
                     let tool_name = find_field(params, "name")
                         .and_then(JsonValue::as_str)
-                        .ok_or(JsonError::InvalidRequest("missing string name"))?;
-                    let op = CallOperation::from_tool_name(tool_name)
-                        .ok_or_else(|| JsonError::UnsupportedMethod(tool_name.to_string()))?;
+                        .ok_or((
+                            Some(id.clone()),
+                            JsonError::InvalidRequest("missing string name"),
+                        ))?;
+                    let op = CallOperation::from_tool_name(tool_name).ok_or((
+                        Some(id.clone()),
+                        JsonError::UnsupportedMethod(tool_name.to_string()),
+                    ))?;
                     let args = find_field(params, "arguments")
                         .and_then(JsonValue::as_object)
-                        .ok_or(JsonError::InvalidRequest("missing arguments object"))?;
-                    let call = classify_tool_args(op, args)?;
+                        .ok_or((
+                            Some(id.clone()),
+                            JsonError::InvalidRequest("missing arguments object"),
+                        ))?;
+                    let call = classify_tool_args(op, args).map_err(|e| (Some(id.clone()), e))?;
                     Ok(McpMessage::ToolsCall { id, call })
                 }
-                other => Err(JsonError::UnsupportedMethod(other.to_string())),
+                other => Err((Some(id), JsonError::UnsupportedMethod(other.to_string()))),
             }
         }
     }

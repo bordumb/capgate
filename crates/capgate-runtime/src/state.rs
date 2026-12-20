@@ -256,6 +256,41 @@ impl StateStore {
         load_clock_hwm(&self.conn)
     }
 
+    /// Return the next unused action sequence (`last_seq + 1`, or `1` if unseen) for the given
+    /// delegation chain and leaf key id. Enables durable resume across `mcp-proxy` restarts.
+    pub fn next_seq_for_stream(
+        &self,
+        chain_bytes: &[u8],
+        leaf_kid: &[u8; 32],
+    ) -> Result<u64, RuntimeError> {
+        let chain = capgate_protocol::DelegationChain::decode_exact(chain_bytes)?;
+        let hop0 = chain
+            .hops()
+            .first()
+            .ok_or_else(|| RuntimeError::State("empty delegation chain".into()))?;
+        let epoch = self.current_epoch()?;
+        let sk = stream_db_key(&StreamKey {
+            deployment_bytes: epoch.policy().deployment.to_bytes(),
+            root_kid: hop0.body().parent_kid,
+            chain_id: hop0.body().chain_id,
+            leaf_kid: *leaf_kid,
+        });
+        let seq: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT seq FROM streams WHERE stream_key = ?1",
+                params![sk],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let next = seq
+            .map(|v| (v as u64).checked_add(1))
+            .unwrap_or(Some(1))
+            .ok_or_else(|| RuntimeError::State("stream sequence exhausted".into()))?;
+        Ok(next)
+    }
+
     pub fn current_epoch(&self) -> Result<ValidatedEpoch, RuntimeError> {
         load_current_epoch(&self.conn)
     }
@@ -322,7 +357,10 @@ impl StateStore {
                     "export path must be an ordinary non-symlink file".into(),
                 ));
             }
-            let existing = std::fs::read(export_path)
+            let mut f = open_private_regular_checked(export_path, true, false, false)?;
+            use std::io::Read;
+            let mut existing = Vec::new();
+            f.read_to_end(&mut existing)
                 .map_err(|e| RuntimeError::State(format!("read export: {e}")))?;
             let existing_str = core::str::from_utf8(&existing)
                 .map_err(|_| RuntimeError::State("export contains non-UTF-8".into()))?;
@@ -334,7 +372,10 @@ impl StateStore {
                     for line in &expected_lines[i..] {
                         append.push_str(line);
                     }
-                    append_and_fsync(export_path, append.as_bytes())?;
+                    f.seek(SeekFrom::End(0))
+                        .and_then(|_| f.write_all(append.as_bytes()))
+                        .and_then(|_| f.sync_all())
+                        .map_err(|e| RuntimeError::State(format!("fsync export append: {e}")))?;
                     return Ok(records.len() as u64);
                 }
                 if rem.starts_with(exp_line.as_str()) {
@@ -346,10 +387,6 @@ impl StateStore {
                     for line in &expected_lines[i + 1..] {
                         tail.push_str(line);
                     }
-                    let mut f = std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(export_path)
-                        .map_err(|e| RuntimeError::State(format!("open export repair: {e}")))?;
                     f.seek(SeekFrom::Start((cursor + rem.len()) as u64))
                         .and_then(|_| f.write_all(tail.as_bytes()))
                         .and_then(|_| f.sync_all())
@@ -1292,32 +1329,55 @@ fn configure_and_verify_pragmas(conn: &Connection) -> Result<(), RuntimeError> {
     Ok(())
 }
 
-fn write_and_fsync(path: &Path, data: &[u8]) -> Result<(), RuntimeError> {
-    use std::io::Write;
+/// Open a regular, non-symlink, owner-only (`0600`) file without following links or blocking
+/// on FIFOs, verifying permissions on the opened descriptor before any truncation/write.
+fn open_private_regular_checked(
+    path: &Path,
+    read: bool,
+    create: bool,
+    truncate: bool,
+) -> Result<std::fs::File, RuntimeError> {
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.read(read).write(true).create(create);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut f = opts
+    let f = opts
         .open(path)
-        .map_err(|e| RuntimeError::State(format!("create export: {e}")))?;
+        .map_err(|e| RuntimeError::State(format!("open private file: {e}")))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| RuntimeError::State(format!("fstat private file: {e}")))?;
+    if !meta.file_type().is_file() {
+        return Err(RuntimeError::State(
+            "export destination must be a regular file".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o077) != 0 {
+            return Err(RuntimeError::State(
+                "export destination must not be group/world accessible (require mode 0600)".into(),
+            ));
+        }
+    }
+    if truncate {
+        f.set_len(0)
+            .map_err(|e| RuntimeError::State(format!("truncate export file: {e}")))?;
+    }
+    Ok(f)
+}
+
+fn write_and_fsync(path: &Path, data: &[u8]) -> Result<(), RuntimeError> {
+    use std::io::Write;
+    let mut f = open_private_regular_checked(path, false, true, true)?;
     f.write_all(data)
         .and_then(|_| f.sync_all())
         .map_err(|e| RuntimeError::State(format!("fsync export: {e}")))
-}
-
-fn append_and_fsync(path: &Path, data: &[u8]) -> Result<(), RuntimeError> {
-    use std::io::Write;
-    let mut f = std::fs::OpenOptions::new()
-        .append(true)
-        .open(path)
-        .map_err(|e| RuntimeError::State(format!("open export append: {e}")))?;
-    f.write_all(data)
-        .and_then(|_| f.sync_all())
-        .map_err(|e| RuntimeError::State(format!("fsync export append: {e}")))
 }
 
 const SCHEMA_SQL: &str = r#"

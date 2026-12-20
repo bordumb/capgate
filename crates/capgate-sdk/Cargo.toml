@@ -10,3 +10,6 @@ description = "Capgate scaffold for typed invocation SDK"
 capgate-protocol = { version = "0.1.0", path = "../capgate-protocol" }
 capgate-crypto = { version = "0.1.0", path = "../capgate-crypto" }
 capgate-runtime = { version = "0.1.0", path = "../capgate-runtime" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -95,6 +95,40 @@ pub struct ExportPaths<'a> {
     pub sidecar: &'a Path,
 }
 
+/// A long-lived gateway publishes after submission and checkpoints independently.
+#[derive(Debug)]
+#[must_use]
+pub struct PublishedSubmission {
+    pub receipt: ActionResult,
+    /// None means no export was requested.
+    pub export: Result<Option<u64>, RuntimeError>,
+}
+
+impl PublishedSubmission {
+    pub fn into_receipt(self) -> Result<ActionResult, RuntimeError> {
+        match self.export {
+            Ok(_) => Ok(self.receipt),
+            Err(source) => Err(RuntimeError::CommittedExport {
+                receipt: Box::new(self.receipt),
+                source: Box::new(source),
+            }),
+        }
+    }
+}
+
+pub(crate) fn submit_and_publish(
+    gw: &mut Gateway,
+    paths: Option<ExportPaths<'_>>,
+    submit: impl FnOnce(&mut Gateway) -> Result<ActionResult, RuntimeError>,
+) -> Result<PublishedSubmission, RuntimeError> {
+    preflight(gw, paths).map_err(|e| RuntimeError::ExportPreflight(Box::new(e)))?;
+    let receipt = submit(gw)?;
+    Ok(PublishedSubmission {
+        receipt,
+        export: export(gw, paths),
+    })
+}
+
 /// Never retry an effect based on a post-commit publication error.
 #[derive(Debug)]
 #[must_use]

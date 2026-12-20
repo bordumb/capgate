@@ -53,6 +53,9 @@ pub enum RuntimeError {
     State(String),
     Filesystem(String),
     Mcp(String),
+    ExportPreflight(Box<RuntimeError>),
+    /// The request may have reached the gateway, but no trustworthy result arrived.
+    SubmissionUncertain(Box<RuntimeError>),
     CommittedExport {
         receipt: Box<ActionResult>,
         source: Box<RuntimeError>,
@@ -95,6 +98,11 @@ impl core::fmt::Display for RuntimeError {
             Self::Crypto(e) => write!(f, "crypto error: {e}"),
             Self::Json(e) => write!(f, "json error: {e}"),
             Self::Mcp(m) => f.write_str(m),
+            Self::ExportPreflight(source) => write!(f, "export preflight failed: {source}"),
+            Self::SubmissionUncertain(source) => write!(
+                f,
+                "submission outcome unknown, reconcile before retrying: {source}"
+            ),
             Self::CommittedExport { receipt, source } => write!(
                 f,
                 "committed receipt_id={} but export failed: {source}",
@@ -124,7 +132,16 @@ impl core::fmt::Display for RuntimeError {
     }
 }
 
-impl std::error::Error for RuntimeError {}
+impl std::error::Error for RuntimeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ExportPreflight(source)
+            | Self::SubmissionUncertain(source)
+            | Self::CommittedExport { source, .. } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 /// Compatibility entry point for existing gateway consumers.
 pub fn random_object_id() -> Result<ObjectId, RuntimeError> {
@@ -1700,6 +1717,11 @@ impl Gateway {
         jsonl_path: &Path,
         sidecar_path: &Path,
     ) -> Result<u64, RuntimeError> {
+        #[cfg(test)]
+        if recovery_tests::publication::BREAK_EXPORT.replace(false) {
+            std::fs::create_dir(sidecar_path).unwrap();
+        }
+
         use std::io::Write;
         self.store.ensure_not_store_path(jsonl_path)?;
         self.store.ensure_not_store_path(sidecar_path)?;

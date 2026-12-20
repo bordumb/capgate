@@ -1,4 +1,5 @@
 //! Process-level recovery tests. No fault injection is compiled into gateway binaries.
+pub(crate) mod publication;
 use super::*;
 use crate::common::{build_action_submission, build_signed_hop};
 use capgate_crypto::{ValidatedEpoch, VerifyOptions, trust_digest, verify_log_from_genesis};
@@ -119,6 +120,8 @@ fn setup(dir: &Path, lifetime: u64) -> (ValidatedEpoch, Vec<u8>) {
         },
     );
     fs::create_dir(dir.join("ws")).unwrap();
+    fs::write(dir.join("leaf"), leaf.to_secret_bytes()).unwrap();
+    fs::write(dir.join("chain"), &raw).unwrap();
     fs::write(dir.join("key"), signer.to_secret_bytes()).unwrap();
     fs::write(dir.join("request"), &sub).unwrap();
     let revoke = crate::common::build_revoke_submission(

@@ -259,12 +259,14 @@ fn submit(rest: &[String], kind: RequestKind) -> CliResult<()> {
             let key = load_secret_key(p.path(principal)?)?;
             let mut client =
                 capgate_runtime::GatewayClient::connect(p.path("--socket")?, &gateway, &key)?;
-            let res = match kind {
-                RequestKind::Action => client.submit_action(&bytes)?,
-                RequestKind::Revoke => client.submit_revoke(&bytes)?,
+            let report = match kind {
+                RequestKind::Action => client.submit_action_report(&bytes)?,
+                RequestKind::Revoke => client.submit_revoke_report(&bytes)?,
             };
-            print_receipt(kind, &res)?;
-            res
+            let printed = print_receipt(kind, &report.receipt);
+            let receipt = report.into_receipt()?;
+            printed?;
+            receipt
         }
     } else {
         for flag in ["--gateway-pub", principal] {

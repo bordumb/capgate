@@ -1,6 +1,6 @@
 //! Shared newline-framed JSON-RPC session for cooperative and split gateways.
 use crate::files::{MAX_INPUT_BYTES, ensure_outside_workspace, read_bounded_regular_file};
-use crate::operations::{export, preflight};
+use crate::operations::{export, preflight, submit_and_publish};
 use crate::{
     ExportPaths, Gateway, GatewayConfig, JsonError, MAX_MCP_MESSAGE_BYTES, McpMessage, RpcId,
     RuntimeError, classify_mcp_message_with_id,
@@ -98,7 +98,7 @@ impl<'a> McpSession<'a> {
         check_deployment(&chain, epoch.policy())?;
         let seq = match start_seq {
             Some(seq) => seq,
-            None => gw.store().next_seq_for_stream(chain.raw(), &leaf.kid())?,
+            None => gw.store().next_seq_for_chain(&chain, &leaf.kid())?,
         };
         Ok(Self {
             endpoint: Endpoint::Local {
@@ -244,18 +244,13 @@ impl<'a> McpSession<'a> {
                 let op = call.operation;
                 let submit = match &mut self.endpoint {
                     Endpoint::Local { gw, leaf, exports } => {
-                        if let Err(e) = preflight(gw, *exports) {
-                            return write_rpc_error(
-                                out,
-                                &id,
-                                -32005,
-                                &format!("export preflight failed: {e}"),
-                            );
-                        }
-                        let epoch = gw.store().current_epoch()?;
-                        let sub = sign(&self.chain, leaf, epoch.policy(), seq, now, call)
-                            .map_err(|e| Mcp(e.to_string()))?;
-                        gw.submit_action(&sub)
+                        submit_and_publish(gw, *exports, |gw| {
+                            let epoch = gw.store().current_epoch()?;
+                            let sub = sign(&self.chain, leaf, epoch.policy(), seq, now, call)
+                                .map_err(|e| Mcp(e.to_string()))?;
+                            gw.submit_action(&sub)
+                        })
+                        .and_then(crate::PublishedSubmission::into_receipt)
                     }
                     #[cfg(unix)]
                     Endpoint::Remote { client, leaf } => {
@@ -266,34 +261,11 @@ impl<'a> McpSession<'a> {
                 };
                 let res = match submit {
                     Ok(result) => result,
-                    Err(e) => return write_rpc_error(out, &id, -32002, &e.to_string()),
+                    Err(e) => return submission_error(out, &id, e),
                 };
                 let allowed = res.decision.decision == DecisionKind::Allow;
                 if allowed {
                     self.seq = res.decision.next_seq.checked_add(1);
-                }
-                if let Endpoint::Local { gw, exports, .. } = &mut self.endpoint
-                    && let Err(source) = export(gw, *exports)
-                {
-                    let detail = if allowed {
-                        format!("outcome={:?}", res.outcome)
-                    } else {
-                        format!("reason={:?}", res.decision.reason)
-                    };
-                    let _ = write_rpc_error(
-                        out,
-                        &id,
-                        -32005,
-                        &format!(
-                            "committed receipt_id={} decision={:?} {detail} but export failed: {source}",
-                            to_hex(res.auth_receipt_id.as_bytes()),
-                            res.decision.decision
-                        ),
-                    );
-                    return Err(RuntimeError::CommittedExport {
-                        receipt: Box::new(res),
-                        source: Box::new(source),
-                    });
                 }
                 if !allowed {
                     return write_rpc_error(
@@ -406,6 +378,48 @@ fn write_rpc_result(
     )
     .map_err(|e| Mcp(e.to_string()))?;
     out.flush().map_err(|e| Mcp(e.to_string()))
+}
+
+fn submission_error(
+    out: &mut impl Write,
+    id: &RpcId,
+    err: RuntimeError,
+) -> Result<(), RuntimeError> {
+    let (code, data) = match &err {
+        RuntimeError::CommittedExport { receipt, .. } => {
+            let outcome = receipt
+                .outcome
+                .map_or_else(|| "null".into(), |o| json_str(&format!("{o:?}")));
+            (
+                -32005,
+                format!(
+                    r#"{{"receipt_id":"{}","decision":"{:?}","reason":"{:?}","outcome":{outcome},"replayed":{},"export":"failed"}}"#,
+                    to_hex(receipt.auth_receipt_id.as_bytes()),
+                    receipt.decision.decision,
+                    receipt.decision.reason,
+                    receipt.replayed
+                ),
+            )
+        }
+        RuntimeError::SubmissionUncertain(_) => (-32006, r#"{"submission":"unknown"}"#.into()),
+        RuntimeError::ExportPreflight(_) => (
+            -32005,
+            r#"{"submission":"rejected","export":"preflight_failed"}"#.into(),
+        ),
+        _ => return write_rpc_error(out, id, -32002, &err.to_string()),
+    };
+    let sent = writeln!(
+        out,
+        r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":{code},"message":{},"data":{data}}}}}"#,
+        rpc_id_json(id),
+        json_str(&err.to_string())
+    )
+    .and_then(|_| out.flush());
+    if matches!(err, RuntimeError::ExportPreflight(_)) {
+        return sent.map_err(|e| Mcp(e.to_string()));
+    }
+    // Stop the session even if the caller disconnected while we sent the error.
+    Err(err)
 }
 
 fn write_rpc_error<'id>(

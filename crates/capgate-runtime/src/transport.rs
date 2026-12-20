@@ -1121,7 +1121,8 @@ mod tests {
     #[test]
     fn malformed_error_and_response_envelopes_are_uncertain_for_reports() {
         let mut valid_err = header(KIND_ERROR);
-        valid_err.write_blob(b"unsupported IPC method");
+        let diagnostic = "peer supplied a diagnostic";
+        valid_err.write_blob(diagnostic.as_bytes());
         let valid_err = valid_err.into_bytes();
 
         let mut bad_magic_err = valid_err.clone();
@@ -1141,7 +1142,7 @@ mod tests {
         for method in [METHOD_ACTION_REPORT, METHOD_REVOKE_REPORT] {
             assert!(matches!(
                 decode_method_body(method, &valid_err),
-                Err(RuntimeError::State(msg)) if msg == "unsupported IPC method"
+                Err(RuntimeError::State(msg)) if msg == diagnostic
             ));
             for malformed in [
                 &bad_magic_err[..],

@@ -174,3 +174,13 @@ fn socket_commands_reject_local_gateway_options_before_io() {
         }
     }
 }
+
+#[test]
+fn exports_require_a_pair() {
+    for flag in ["--export-jsonl", "--export-sidecar"] {
+        rejects_before_opening_inputs(
+            &["checkpoint", flag, "unused"],
+            "--export-jsonl and --export-sidecar must be supplied together",
+        );
+    }
+}

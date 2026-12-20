@@ -1,44 +1,98 @@
 use super::*;
 
+#[cfg(unix)]
+fn reject_secret_mode(mode: u32, args: &[&str]) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("secret-mode");
+    keypair(&dir, "signer");
+    let key = dir.join("signer.key");
+    capgate_sdk::load_secret_key(&key).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+    // Signing reads the chain bytes before loading the key and decodes them afterwards.
+    std::fs::write(dir.join("chain"), []).unwrap();
+    let error = capgate_sdk::load_secret_key(&key)
+        .err()
+        .expect("unsafe key mode");
+    assert!(matches!(error, capgate_sdk::SdkError::InvalidInput(_)));
+    let result = capgate()
+        .current_dir(&dir)
+        .args(args)
+        .args(["--out", "result"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&result.stderr).trim(),
+        format!("error: {error}")
+    );
+    assert!(!dir.join("result").exists());
+}
+
+#[cfg(unix)]
 #[test]
 fn secret_key_rejects_group_access() {
-    let CliScenario {
-        dir, pol, child, ..
-    } = granted();
-    // Secret key with group/world-readable mode 0644 rejected
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let loose_key = dir.join("loose.key");
-        std::fs::copy(dir.join("issuer.key"), &loose_key).unwrap();
-        std::fs::set_permissions(&loose_key, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(
-            capgate()
-                .args([
-                    "revoke",
-                    "--issuer-key",
-                    loose_key.to_str().unwrap(),
-                    "--target-chain",
-                    child.to_str().unwrap(),
-                    "--index",
-                    "1",
-                    "--policy",
-                    pol.to_str().unwrap(),
-                    "--out",
-                    dir.join("loose_rev.bin").to_str().unwrap(),
-                ])
-                .status()
-                .unwrap()
-                .code(),
-            Some(2)
-        );
-    }
+    reject_secret_mode(
+        0o644,
+        &["revoke", "--issuer-key", "signer.key", "--index", "1"],
+    );
 }
+
+#[cfg(unix)]
+#[test]
+fn signing_rejects_executable_secret() {
+    reject_secret_mode(
+        0o700,
+        &[
+            "sign-action",
+            "--chain",
+            "chain",
+            "--leaf-key",
+            "signer.key",
+            "--seq",
+            "9",
+            "--tool",
+            "read_file",
+            "--path",
+            "src/auth/login.rs",
+        ],
+    );
+}
+
+fn checkpoint_export() -> CliScenario {
+    let fixture = provisioned();
+    let result = capgate()
+        .args([
+            "checkpoint",
+            "--audience",
+            fixture.aud,
+            "--workspace",
+            fixture.ws_hex,
+        ])
+        .arg("--state")
+        .arg(&fixture.db)
+        .arg("--gateway-key")
+        .arg(fixture.dir.join("gw.key"))
+        .arg("--workspace-dir")
+        .arg(&fixture.ws)
+        .arg("--export-jsonl")
+        .arg(&fixture.jsonl)
+        .arg("--export-sidecar")
+        .arg(&fixture.sidecar)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    fixture
+}
+
 #[cfg(unix)]
 #[test]
 fn exported_files_are_private() {
     use std::os::unix::fs::PermissionsExt;
-    let CliScenario { jsonl, sidecar, .. } = exported();
+    let CliScenario { jsonl, sidecar, .. } = checkpoint_export();
     {
         // Exported files created with owner-only permissions (0600)
         assert_eq!(
@@ -74,42 +128,6 @@ fn keygen_rejects_identical_paths() {
         Some(2)
     );
     assert!(!dup_k.exists());
-}
-
-#[test]
-fn exports_require_a_pair() {
-    let CliScenario {
-        aud,
-        ws_hex,
-        dir,
-        ws,
-        db,
-        jsonl,
-        ..
-    } = provisioned();
-    // Unpaired --export-jsonl rejected
-    assert_eq!(
-        capgate()
-            .args([
-                "checkpoint",
-                "--audience",
-                aud,
-                "--workspace",
-                ws_hex,
-                "--state",
-                db.to_str().unwrap(),
-                "--gateway-key",
-                dir.join("gw.key").to_str().unwrap(),
-                "--workspace-dir",
-                ws.to_str().unwrap(),
-                "--export-jsonl",
-                jsonl.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap()
-            .code(),
-        Some(2)
-    );
 }
 
 #[test]
@@ -150,7 +168,7 @@ fn anchor_cannot_alias_audit_log() {
         jsonl,
         sidecar,
         ..
-    } = exported();
+    } = checkpoint_export();
     // checkpoint --out-anchor == --export-jsonl rejected before mutation.
     let before_jsonl = std::fs::read_to_string(&jsonl).unwrap();
     assert_eq!(
@@ -192,42 +210,6 @@ fn private_artifacts_require_exact_modes() {
     assert_eq!(
         std::fs::metadata(&rev).unwrap().permissions().mode() & 0o777,
         0o600
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn signing_rejects_executable_secret() {
-    let CliScenario {
-        dir, pol, child, ..
-    } = granted();
-    use std::os::unix::fs::PermissionsExt;
-    let key_0700 = dir.join("k700.key");
-    std::fs::copy(dir.join("leaf.key"), &key_0700).unwrap();
-    std::fs::set_permissions(&key_0700, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(
-        capgate()
-            .args([
-                "sign-action",
-                "--chain",
-                child.to_str().unwrap(),
-                "--leaf-key",
-                key_0700.to_str().unwrap(),
-                "--policy",
-                pol.to_str().unwrap(),
-                "--seq",
-                "9",
-                "--tool",
-                "read_file",
-                "--path",
-                "src/auth/login.rs",
-                "--out",
-                dir.join("should_not_exist.bin").to_str().unwrap(),
-            ])
-            .status()
-            .unwrap()
-            .code(),
-        Some(2)
     );
 }
 
@@ -843,6 +825,8 @@ fn exports_reject_directory_sidecar() {
         db,
         ..
     } = provisioned();
+    let side = dir.join("directory");
+    std::fs::create_dir(&side).unwrap();
     assert_eq!(
         capgate()
             .args([
@@ -860,7 +844,7 @@ fn exports_reject_directory_sidecar() {
                 "--export-jsonl",
                 dir.join("j_ok.jsonl").to_str().unwrap(),
                 "--export-sidecar",
-                ws.to_str().unwrap(),
+                side.to_str().unwrap(),
             ])
             .status()
             .unwrap()

@@ -625,8 +625,12 @@ fn local_mcp_tools_list_reports_structured_preflight_failure() {
     assert!(line.contains(r#""runtime_code":19"#), "{line}");
     assert!(line.contains(r#""export":"preflight_failed""#), "{line}");
     assert!(
-        !line.contains("export preflight failed: export preflight failed:"),
+        line.contains(&format!(r#""cause_code":{}"#, ErrorCode::State as u8)),
         "{line}"
     );
+    let expected = crate::operations::preflight(&mut open(&dir), config.exports).unwrap_err();
+    let message = crate::classifier::json_str(&expected.to_string());
+    assert!(line.contains(&format!(r#""message":{message}"#)), "{line}");
+    assert!(!line.contains("receipt_id"), "{line}");
     fs::remove_dir_all(dir).unwrap();
 }

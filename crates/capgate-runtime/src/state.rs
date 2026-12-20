@@ -2069,9 +2069,9 @@ pub(crate) fn is_unusable_path_io_error(e: &std::io::Error) -> bool {
     matches!(e.kind(), std::io::ErrorKind::InvalidInput)
 }
 
-/// Reject if any existing parent component of `path` is a symlink (detects parent-directory
-/// redirection on pinned export paths even when the target is outside the workspace/store).
-pub(crate) fn ensure_no_parent_symlink(path: &Path) -> Result<(), RuntimeError> {
+/// Reject if any existing parent component of `path` is a symlink or non-directory (detects
+/// parent-directory redirection or temporary replacement with a regular file on pinned exports).
+pub(crate) fn ensure_no_parent_symlink_or_nondir(path: &Path) -> Result<(), RuntimeError> {
     let mut cur = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => return Ok(()),
@@ -2083,6 +2083,11 @@ pub(crate) fn ensure_no_parent_symlink(path: &Path) -> Result<(), RuntimeError> 
                     "pinned export parent path was redirected through a symlink",
                 ));
             }
+            Ok(m) if !m.file_type().is_dir() => {
+                return Err(RuntimeError::Conflict(
+                    "pinned export parent path is not a directory",
+                ));
+            }
             Ok(_) | Err(_) => {
                 if !cur.pop() || cur.as_os_str().is_empty() {
                     break;
@@ -2091,6 +2096,52 @@ pub(crate) fn ensure_no_parent_symlink(path: &Path) -> Result<(), RuntimeError> 
         }
     }
     Ok(())
+}
+
+/// Reject if `path` exists as a regular file with multiple hard links (`nlink != 1`), preventing
+/// temporary hard-link aliases from erasing a pinned export slot during reconciliation.
+pub(crate) fn ensure_single_link_if_exists(path: &Path) -> Result<(), RuntimeError> {
+    #[cfg(unix)]
+    if let Ok(m) = std::fs::symlink_metadata(path)
+        && m.file_type().is_file()
+    {
+        use std::os::unix::fs::MetadataExt;
+        if m.nlink() != 1 {
+            return Err(RuntimeError::Conflict(
+                "pinned export path has multiple hard links",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Compare a stored pinned path against a requested normalized path: exact byte match OR
+/// (for APFS case-folded/NFC-NFD on-disk spellings) the exact same single-link, non-symlink
+/// entry inside the same non-symlinked directory. Original stored bytes remain unchanged.
+pub(crate) fn matches_pinned_path(stored_pin: &[u8], requested_path: &Path) -> bool {
+    if stored_pin == path_to_bytes(requested_path).as_slice() {
+        return true;
+    }
+    let pin_path = bytes_to_path(stored_pin);
+    if ensure_no_parent_symlink_or_nondir(&pin_path).is_err()
+        || ensure_no_parent_symlink_or_nondir(requested_path).is_err()
+    {
+        return false;
+    }
+    if ensure_single_link_if_exists(&pin_path).is_err()
+        || ensure_single_link_if_exists(requested_path).is_err()
+    {
+        return false;
+    }
+    let (Ok(canon_pin), Ok(canon_req)) = (
+        canonical_export_path_classified(&pin_path),
+        canonical_export_path_classified(requested_path),
+    ) else {
+        return false;
+    };
+    canon_pin == canon_req
 }
 
 /// Typed canonicalization failure preserving missing-dir vs changed-leaf vs unusable vs transient.

@@ -175,7 +175,8 @@ impl Gateway {
                 let jp = bytes_to_path(&pj);
                 self.store.ensure_not_store_path(&jp)?;
                 self.ensure_workspace_unmoved_and_outside(&[&jp])?;
-                ensure_no_parent_symlink(&jp)?;
+                ensure_no_parent_symlink_or_nondir(&jp)?;
+                ensure_single_link_if_exists(&jp)?;
                 match canonical_export_path_classified(&jp) {
                     Ok(cj) => {
                         self.store.ensure_not_store_path(&cj)?;
@@ -200,7 +201,8 @@ impl Gateway {
                 let sp = bytes_to_path(&ps);
                 self.store.ensure_not_store_path(&sp)?;
                 self.ensure_workspace_unmoved_and_outside(&[&sp])?;
-                ensure_no_parent_symlink(&sp)?;
+                ensure_no_parent_symlink_or_nondir(&sp)?;
+                ensure_single_link_if_exists(&sp)?;
                 match canonical_export_path_classified(&sp) {
                     Ok(cs) => {
                         self.store.ensure_not_store_path(&cs)?;
@@ -227,8 +229,10 @@ impl Gateway {
                 self.store.ensure_not_store_path(&jp)?;
                 self.store.ensure_not_store_path(&sp)?;
                 self.ensure_workspace_unmoved_and_outside(&[&jp, &sp])?;
-                ensure_no_parent_symlink(&jp)?;
-                ensure_no_parent_symlink(&sp)?;
+                ensure_no_parent_symlink_or_nondir(&jp)?;
+                ensure_no_parent_symlink_or_nondir(&sp)?;
+                ensure_single_link_if_exists(&jp)?;
+                ensure_single_link_if_exists(&sp)?;
                 let res_j = canonical_export_path_classified(&jp);
                 let res_s = canonical_export_path_classified(&sp);
                 if let Ok(ref cj) = res_j {
@@ -380,17 +384,15 @@ impl Gateway {
             .map_err(ProbeError::into_runtime)?;
         if self.export_failed || self.store.is_export_halted()? {
             let (pin_j, pin_s) = self.store.pinned_export_paths()?;
-            let cj_b = path_to_bytes(&canon_j);
-            let cs_b = path_to_bytes(&canon_s);
             if let Some(ref pj) = pin_j
-                && pj != &cj_b
+                && !matches_pinned_path(pj, &canon_j)
             {
                 return Err(RuntimeError::State(
                     "halted export recovery must reconcile the original pinned JSONL path".into(),
                 ));
             }
             if let Some(ref ps) = pin_s
-                && ps != &cs_b
+                && !matches_pinned_path(ps, &canon_s)
             {
                 return Err(RuntimeError::State(
                     "halted export recovery must reconcile the original pinned sidecar path".into(),
@@ -410,7 +412,7 @@ impl Gateway {
         if self.export_failed || self.store.is_export_halted()? {
             let (pin_j, _) = self.store.pinned_export_paths()?;
             if let Some(ref pj) = pin_j
-                && pj != &norm_j_b
+                && !matches_pinned_path(pj, &norm_j)
             {
                 return Err(RuntimeError::State(
                     "halted export recovery must reconcile the original pinned JSONL path".into(),
@@ -453,7 +455,7 @@ impl Gateway {
         if self.export_failed || self.store.is_export_halted()? {
             let (pin_j, _) = self.store.pinned_export_paths()?;
             if let Some(ref pj) = pin_j
-                && pj != &canon_b
+                && !matches_pinned_path(pj, &canon)
             {
                 return Err(RuntimeError::State(
                     "halted export recovery must reconcile the original pinned JSONL path".into(),
@@ -1389,14 +1391,14 @@ impl Gateway {
         if self.export_failed || self.store.is_export_halted()? {
             let (pin_j, pin_s) = self.store.pinned_export_paths()?;
             if let Some(ref pj) = pin_j
-                && pj != &norm_j_b
+                && !matches_pinned_path(pj, &norm_j)
             {
                 return Err(RuntimeError::State(
                     "halted export recovery must reconcile the original pinned JSONL path".into(),
                 ));
             }
             if let Some(ref ps) = pin_s
-                && ps != &norm_s_b
+                && !matches_pinned_path(ps, &norm_s)
             {
                 return Err(RuntimeError::State(
                     "halted export recovery must reconcile the original pinned sidecar path".into(),
@@ -1528,14 +1530,14 @@ impl Gateway {
         if self.export_failed || self.store.is_export_halted()? {
             let (pin_j, pin_s) = self.store.pinned_export_paths()?;
             if let Some(ref pj) = pin_j
-                && pj != &cj_b
+                && !matches_pinned_path(pj, &canon_jsonl)
             {
                 return Err(RuntimeError::State(
                     "halted export recovery must reconcile the original pinned JSONL path".into(),
                 ));
             }
             if let Some(ref ps) = pin_s
-                && ps != &cs_b
+                && !matches_pinned_path(ps, &canon_sidecar)
             {
                 return Err(RuntimeError::State(
                     "halted export recovery must reconcile the original pinned sidecar path".into(),

@@ -1582,6 +1582,39 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         );
         e15_gw2.export_bundle(&m15_j, &m15_s_good).unwrap();
         assert!(!e15_gw2.store().is_export_halted().unwrap());
+
+        // Codex cf1570f P2: APFS on-disk spelling Élog when original pin was élog:
+        // original pin bytes remain élog, and recovery with (élog, side.sc) succeeds!
+        let m15u_dir = dir.join("m15_upper");
+        let m15u_j = m15u_dir.join("élog");
+        let m15u_s_bad = m15u_dir.join("Élog");
+        let m15u_s_good = m15u_dir.join("side.sc");
+        assert!(e15_gw2.export_bundle(&m15u_j, &m15u_s_bad).is_err());
+        let orig_u_pin_j = e15_gw2.store().pinned_export_paths().unwrap().0.unwrap();
+        drop(e15_gw2);
+        std::fs::create_dir_all(&m15u_dir).unwrap();
+        std::fs::write(&m15u_s_bad, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&m15u_s_bad, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let e15u_store = StateStore::open_existing(&e15_db, &deployment).unwrap();
+        let e15u_exec =
+            WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut e15u_gw = Gateway::new(
+            e15u_store,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e15u_exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        let (pj_u, ps_u) = e15u_gw.store().pinned_export_paths().unwrap();
+        assert_eq!(pj_u.as_deref(), Some(orig_u_pin_j.as_slice()));
+        assert!(ps_u.is_none());
+        e15u_gw.export_bundle(&m15u_j, &m15u_s_good).unwrap();
+        assert!(!e15u_gw.store().is_export_halted().unwrap());
     }
 
     // 15a (platform-independent, outside is_unicode_ci):
@@ -1997,5 +2030,93 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
                 .export_bundle(&dir.join("unrel18.jsonl"), &conf_s)
                 .is_err()
         );
+        drop(sym_gw3);
+
+        // 19. Codex cf1570f P1-1 & P1-2:
+        // 19a. Replacing a pinned parent directory with a regular file (ENOTDIR) returns Conflict
+        // and preserves both pins.
+        let p19_dir = dir.join("p19_dir");
+        let p19_dir_bak = dir.join("p19_dir_bak");
+        std::fs::create_dir_all(&p19_dir).unwrap();
+        let p19_j = p19_dir.join("conf.jsonl");
+        let p19_s = p19_dir.join("conf.bin");
+        std::fs::write(&p19_j, "{\"bad\":1}\n").unwrap();
+        std::fs::set_permissions(&p19_j, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let db19 = dir.join("p19.db");
+        let s19 = StateStore::provision_with_root(&db19, &epoch1, &ws).unwrap();
+        let e19 = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw19 = Gateway::new(
+            s19,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e19,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        assert!(gw19.export_bundle(&p19_j, &p19_s).is_err());
+        let pins19 = gw19.store().pinned_export_paths().unwrap();
+        assert!(pins19.0.is_some() && pins19.1.is_some());
+        drop(gw19);
+
+        std::fs::rename(&p19_dir, &p19_dir_bak).unwrap();
+        std::fs::write(&p19_dir, b"not-a-dir").unwrap();
+        let s19_nd = StateStore::open_existing(&db19, &deployment).unwrap();
+        let e19_nd = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let nd_err = Gateway::new(
+            s19_nd,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e19_nd,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        );
+        assert!(matches!(
+            nd_err,
+            Err(capgate_runtime::RuntimeError::Conflict(_))
+        ));
+        let s19_chk = StateStore::open_existing(&db19, &deployment).unwrap();
+        assert_eq!(s19_chk.pinned_export_paths().unwrap(), pins19);
+        drop(s19_chk);
+        std::fs::remove_file(&p19_dir).unwrap();
+        std::fs::rename(&p19_dir_bak, &p19_dir).unwrap();
+
+        // 19b. Temporary hard link from sidecar name to pinned JSONL returns Conflict and preserves
+        // both pins instead of classifying as PairAlias.
+        std::fs::hard_link(&p19_j, &p19_s).unwrap();
+        let s19_hl = StateStore::open_existing(&db19, &deployment).unwrap();
+        let e19_hl = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let hl_err = Gateway::new(
+            s19_hl,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e19_hl,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        );
+        assert!(matches!(
+            hl_err,
+            Err(capgate_runtime::RuntimeError::Conflict(_))
+        ));
+        let s19_chk2 = StateStore::open_existing(&db19, &deployment).unwrap();
+        assert_eq!(s19_chk2.pinned_export_paths().unwrap(), pins19);
+        drop(s19_chk2);
+        std::fs::remove_file(&p19_s).unwrap();
+        std::fs::write(&p19_j, "").unwrap();
+        let s19_ok = StateStore::open_existing(&db19, &deployment).unwrap();
+        let e19_ok = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw19_ok = Gateway::new(
+            s19_ok,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e19_ok,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            gw19_ok
+                .export_bundle(&p19_j, &dir.join("unrel19.bin"))
+                .is_err(),
+            "unrelated sidecar must still be refused after hard-link removal"
+        );
+        gw19_ok.export_bundle(&p19_j, &p19_s).unwrap();
+        assert!(!gw19_ok.store().is_export_halted().unwrap());
     }
 }

@@ -56,11 +56,10 @@ fn file_write_distinguishes_preflight_and_failed_publication() {
         }),
     };
     fs::create_dir(dir.join("side")).unwrap();
-    assert!(
-        config
-            .submit_file(RequestKind::Action, &dir.join("request"), key, |_| panic!())
-            .is_err()
-    );
+    assert!(matches!(
+        config.submit_file(RequestKind::Action, &dir.join("request"), key, |_| panic!()),
+        Err(RuntimeError::ExportPreflight(_))
+    ));
     assert!(!dir.join("ws/output").exists());
     fs::remove_dir(dir.join("side")).unwrap();
     let report = config
@@ -78,6 +77,7 @@ enum Fault {
     Publication,
     Loss,
     OldServer,
+    InterruptedOutcome,
     Preflight,
     None,
 }
@@ -88,6 +88,9 @@ fn socket_request<T>(
     invoke: impl FnOnce(&Path, &capgate_protocol::EncodedKey, &KeyPair) -> T,
 ) -> T {
     let mut gw = open(dir);
+    if matches!(fault, Fault::InterruptedOutcome) {
+        interrupt_outcome(&mut gw);
+    }
     let socket = dir.join("s");
     let server = GatewayServer::bind(
         &gw,
@@ -237,7 +240,7 @@ fn identical_write_matches_local_legacy_and_report_methods() {
     let dir = private_dir();
     let (epoch, sub) = setup(&dir, 300);
     let local = open(&dir).submit_action(&sub).unwrap();
-    for legacy in [true, false] {
+    for version in 0..=2 {
         let other = private_dir();
         fs::create_dir(other.join("ws")).unwrap();
         for name in ["key", "leaf", "request"] {
@@ -246,8 +249,10 @@ fn identical_write_matches_local_legacy_and_report_methods() {
         StateStore::provision_with_root(&other.join("db"), &epoch, &other.join("ws")).unwrap();
         let remote = socket_request(&other, Fault::None, |s, g, l| {
             let mut client = GatewayClient::connect(s, g, l).unwrap();
-            if legacy {
+            if version == 0 {
                 client.legacy_action(&sub).unwrap()
+            } else if version == 1 {
+                client.prior_action(&sub).unwrap()
             } else {
                 let report = client.submit_action_report(&sub).unwrap();
                 assert_eq!(report.export.unwrap(), Some(3));
@@ -302,14 +307,7 @@ fn outcome_storage_failure_preserves_authorization_and_never_repeats_write() {
     let dir = private_dir();
     let (_, sub) = setup(&dir, 300);
     let mut gw = open(&dir);
-    gw.store
-        .conn_mut()
-        .execute_batch(
-            "CREATE TEMP TRIGGER interrupt_outcome
-        BEFORE UPDATE OF status ON attempts WHEN NEW.status='TERMINAL'
-        BEGIN SELECT RAISE(ABORT,'interrupted outcome'); END;",
-        )
-        .unwrap();
+    interrupt_outcome(&mut gw);
     let error = gw.submit_action(&sub).unwrap_err();
     let RuntimeError::ExecutionUncertain { receipt, source } = error else {
         panic!("{error:?}")
@@ -334,4 +332,105 @@ fn outcome_storage_failure_preserves_authorization_and_never_repeats_write() {
     assert_eq!(fs::read(dir.join("ws/output")).unwrap(), b"sentinel");
     drop(gw);
     fs::remove_dir_all(dir).unwrap();
+}
+
+fn interrupt_outcome(gw: &mut Gateway) {
+    gw.store
+        .conn_mut()
+        .execute_batch(
+            "CREATE TEMP TRIGGER interrupt_outcome
+        BEFORE UPDATE OF status ON attempts WHEN NEW.status='TERMINAL'
+        BEGIN SELECT RAISE(ABORT,'interrupted outcome'); END;",
+        )
+        .unwrap();
+}
+
+#[test]
+fn socket_preserves_authorization_on_interrupted_outcome() {
+    let _guard = SPAWN_OR_REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = private_dir();
+    let (_, sub) = setup(&dir, 300);
+    let error = socket_request(&dir, Fault::InterruptedOutcome, |s, g, l| {
+        GatewayClient::connect(s, g, l).unwrap().submit_action(&sub)
+    })
+    .unwrap_err();
+    let RuntimeError::ExecutionUncertain { receipt, source } = error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(source.code(), ErrorCode::State);
+    assert!(receipt.outcome.is_none());
+    assert_eq!(fs::read(dir.join("ws/output")).unwrap(), b"effect");
+    fs::write(dir.join("ws/output"), b"sentinel").unwrap();
+    let mut gw = open(&dir);
+    assert_eq!(gw.recover_incomplete().unwrap(), (0, 1));
+    gw.finalize_checkpoint_or_halt().unwrap();
+    let retry = gw.submit_action(&sub).unwrap();
+    assert_eq!(retry.auth_receipt_id, receipt.auth_receipt_id);
+    assert!(retry.replayed);
+    assert_eq!(fs::read(dir.join("ws/output")).unwrap(), b"sentinel");
+    drop(gw);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mcp_distinguishes_denial_from_failed_execution() {
+    let _guard = SPAWN_OR_REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+    for (path, decision, outcome, code) in [
+        ("other", "Deny", "null", -32001),
+        ("output", "Allow", r#""Failed""#, -32003),
+    ] {
+        let dir = private_dir();
+        setup(&dir, 300);
+        fs::create_dir(dir.join("ws/output")).unwrap();
+        let input = std::str::from_utf8(WRITE).unwrap().replace("output", path);
+        let mut out = Vec::new();
+        socket_request(&dir, Fault::None, |s, g, l| {
+            let chain =
+                DelegationChain::decode_exact(&fs::read(dir.join("chain")).unwrap()).unwrap();
+            McpSession::remote(s, g, l, chain, Some(1))
+                .unwrap()
+                .run(input.as_bytes(), &mut out, sign)
+                .unwrap()
+        });
+        let response = String::from_utf8(out).unwrap();
+        for field in [
+            format!(r#""decision":"{decision}""#),
+            format!(r#""outcome":{outcome}"#),
+            format!(r#""code":{code}"#),
+            r#""export":"published""#.into(),
+            r#""receipt_id":""#.into(),
+        ] {
+            assert!(response.contains(&field), "{response}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn socket_and_library_preserve_same_malformed_submission_category() {
+    let _guard = SPAWN_OR_REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+    for revoke in [false, true] {
+        let dir = private_dir();
+        setup(&dir, 300);
+        let mut gw = open(&dir);
+        let local = if revoke {
+            gw.submit_revoke(&[])
+        } else {
+            gw.submit_action(&[])
+        }
+        .unwrap_err();
+        drop(gw);
+        let remote = socket_request(&dir, Fault::None, |s, g, l| {
+            let mut client = GatewayClient::connect(s, g, l).unwrap();
+            if revoke {
+                client.submit_revoke(&[])
+            } else {
+                client.submit_action(&[])
+            }
+        })
+        .unwrap_err();
+        assert_eq!(remote.code(), local.code());
+        assert_eq!(remote.code(), ErrorCode::Protocol);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

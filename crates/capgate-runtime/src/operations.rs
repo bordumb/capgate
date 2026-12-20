@@ -168,17 +168,20 @@ impl GatewayConfig<'_> {
         ensure_outside_workspace("state", self.state, self.workspace).map_err(Filesystem)?;
         ensure_outside_workspace("gateway key", self.gateway_key, self.workspace)
             .map_err(Filesystem)?;
+        paths.extend_from_slice(extra);
+        check_state_paths(self.state, &paths).map_err(Filesystem)?;
         if let Some(exports) = self.exports {
+            let rejected = |msg| RuntimeError::ExportPreflight(Box::new(Filesystem(msg)));
             for (name, path) in [
                 ("export jsonl", exports.jsonl),
                 ("export sidecar", exports.sidecar),
             ] {
-                ensure_outside_workspace(name, path, self.workspace).map_err(Filesystem)?;
+                ensure_outside_workspace(name, path, self.workspace).map_err(rejected)?;
                 paths.push((name, path));
             }
+            check_state_paths(self.state, &paths).map_err(rejected)?;
         }
-        paths.extend_from_slice(extra);
-        check_state_paths(self.state, &paths).map_err(Filesystem)
+        Ok(())
     }
 
     /// Supply the SDK key loader so secrets are read only after path checks.

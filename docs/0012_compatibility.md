@@ -21,3 +21,24 @@ call constructors. Update exhaustive runtime error matches and callers of
 JSON reconstruction to accept the validated type. MCP error data is
 additive. Keep old error numbers and normal command output. Rebuild clients
 when changing Rust library versions. Rollback needs no data conversion.
+
+## Rust migration and diagnostic fields
+
+- Call `StateStore::incomplete_attempts` and match `AttemptPhase`. The old
+  `list_incomplete_attempts` row shape remains available for existing readers.
+- `ActionBody::call` and classified MCP requests now expose `TypedToolCall`.
+  Replace field reads with `operation()`, `resource()` and `content()`.
+  For construction pass `None` on reads and lists, or `Some(text)` on
+  writes. Use `try_into()` on a raw `ToolCallRecord` before passing it to
+  `sign_typed_action` or JSON reconstruction. The byte-oriented SDK signing
+  entry and `ActionBody::new` still accept the old record.
+- Use `RuntimeError::code()` locally and remotely. An authenticated
+  `Remote` error carries a category and display diagnostic. Match
+  `ExecutionUncertain` to retain an authorization receipt without
+  assuming the write completed. A lost reply has no confirmed receipt.
+  Match `CommittedExport` for an already recorded result.
+- MCP `error.data.runtime_code` and nested `cause_code` are numeric
+  [ErrorCode](../crates/capgate-runtime/src/error.rs) values. For a policy
+  denial or an execution result, use the RPC code and the receipt's
+  decision, reason and outcome directly. `outcome: null` means no confirmed
+  outcome is supplied. Never infer a successful effect from an allow.

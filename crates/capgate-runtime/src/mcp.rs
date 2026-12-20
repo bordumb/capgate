@@ -250,39 +250,39 @@ impl<'a> McpSession<'a> {
                                 .map_err(|e| Mcp(e.to_string()))?;
                             gw.submit_action(&sub)
                         })
-                        .and_then(crate::PublishedSubmission::into_receipt)
                     }
                     #[cfg(unix)]
                     Endpoint::Remote { client, leaf } => {
-                        let sub = sign(&self.chain, leaf, client.policy(), seq, now, call)
-                            .map_err(|e| Mcp(e.to_string()))?;
-                        client.submit_action(&sub)
+                        sign(&self.chain, leaf, client.policy(), seq, now, call)
+                            .map_err(|e| Mcp(e.to_string()))
+                            .and_then(|sub| client.submit_action_report(&sub))
                     }
                 };
-                let res = match submit {
+                let report = match submit {
                     Ok(result) => result,
                     Err(e) => return submission_error(out, &id, e),
+                };
+                let publication = if matches!(&report.export, Ok(Some(_))) {
+                    "published"
+                } else {
+                    "disabled"
+                };
+                let res = match report.into_receipt() {
+                    Ok(receipt) => receipt,
+                    Err(err) => return submission_error(out, &id, err),
                 };
                 let allowed = res.decision.decision == DecisionKind::Allow;
                 if allowed {
                     self.seq = res.decision.next_seq.checked_add(1);
                 }
-                if !allowed {
-                    return write_rpc_error(
-                        out,
-                        &id,
-                        -32001,
-                        &format!("denied: {:?}", res.decision.reason),
-                    );
-                }
-                if res.outcome != Some(ExecOutcome::Succeeded) {
-                    write_rpc_error(
-                        out,
-                        &id,
-                        -32003,
-                        &format!("execution failed: {:?}", res.outcome),
-                    )?;
-                    return Ok(());
+                if !allowed || res.outcome != Some(ExecOutcome::Succeeded) {
+                    let (code, msg) = if allowed {
+                        (-32003, format!("execution failed: {:?}", res.outcome))
+                    } else {
+                        (-32001, format!("denied: {:?}", res.decision.reason))
+                    };
+                    let fields = receipt_fields(&res, publication);
+                    return write_error_data(out, Some(&id), code, &msg, Some(&fields));
                 }
                 let out_bytes = res.output.as_deref().unwrap_or(&[]);
                 match format_tool_output(op, out_bytes) {
@@ -297,7 +297,13 @@ impl<'a> McpSession<'a> {
                         )?;
                     }
                     Err(err_msg) => {
-                        write_rpc_error(out, &id, -32004, &err_msg)?;
+                        write_error_data(
+                            out,
+                            Some(&id),
+                            -32004,
+                            &err_msg,
+                            Some(&receipt_fields(&res, publication)),
+                        )?;
                     }
                 }
             }
@@ -380,46 +386,58 @@ fn write_rpc_result(
     out.flush().map_err(|e| Mcp(e.to_string()))
 }
 
+fn receipt_fields(receipt: &crate::ActionResult, export: &str) -> String {
+    let outcome = receipt
+        .outcome
+        .map_or_else(|| "null".into(), |o| json_str(&format!("{o:?}")));
+    format!(
+        r#""receipt_id":"{}","decision":"{:?}","reason":"{:?}","outcome":{outcome},"replayed":{},"export":"{export}""#,
+        to_hex(receipt.auth_receipt_id.as_bytes()),
+        receipt.decision.decision,
+        receipt.decision.reason,
+        receipt.replayed
+    )
+}
+
 fn submission_error(
     out: &mut impl Write,
     id: &RpcId,
     err: RuntimeError,
 ) -> Result<(), RuntimeError> {
-    let (code, data) = match &err {
-        RuntimeError::CommittedExport { receipt, .. } => {
-            let outcome = receipt
-                .outcome
-                .map_or_else(|| "null".into(), |o| json_str(&format!("{o:?}")));
-            (
-                -32005,
-                format!(
-                    r#"{{"receipt_id":"{}","decision":"{:?}","reason":"{:?}","outcome":{outcome},"replayed":{},"export":"failed"}}"#,
-                    to_hex(receipt.auth_receipt_id.as_bytes()),
-                    receipt.decision.decision,
-                    receipt.decision.reason,
-                    receipt.replayed
-                ),
-            )
-        }
-        RuntimeError::SubmissionUncertain(_) => (-32006, r#"{"submission":"unknown"}"#.into()),
-        RuntimeError::ExportPreflight(_) => (
+    let (code, fields, stop) = match &err {
+        RuntimeError::CommittedExport { receipt, source } => (
             -32005,
-            r#"{"submission":"rejected","export":"preflight_failed"}"#.into(),
+            format!(
+                r#"{},"cause_code":{}"#,
+                receipt_fields(receipt, "failed"),
+                source.code() as u8
+            ),
+            true,
         ),
-        _ => return write_rpc_error(out, id, -32002, &err.to_string()),
+        RuntimeError::ExecutionUncertain { receipt, source } => (
+            -32006,
+            format!(
+                r#"{},"submission":"unknown","cause_code":{}"#,
+                receipt_fields(receipt, "not_attempted"),
+                source.code() as u8
+            ),
+            true,
+        ),
+        RuntimeError::SubmissionUncertain(_) => (-32006, r#""submission":"unknown""#.into(), true),
+        RuntimeError::ExportPreflight(source) => (
+            -32005,
+            format!(
+                r#""submission":"rejected","export":"preflight_failed","cause_code":{}"#,
+                source.code() as u8
+            ),
+            false,
+        ),
+        _ => (-32002, r#""submission":"error""#.into(), false),
     };
-    let sent = writeln!(
-        out,
-        r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":{code},"message":{},"data":{data}}}}}"#,
-        rpc_id_json(id),
-        json_str(&err.to_string())
-    )
-    .and_then(|_| out.flush());
-    if matches!(err, RuntimeError::ExportPreflight(_)) {
-        return sent.map_err(|e| Mcp(e.to_string()));
-    }
-    // Stop the session even if the caller disconnected while we sent the error.
-    Err(err)
+    let data = format!(r#""runtime_code":{},{fields}"#, err.code() as u8);
+    let sent = write_error_data(out, Some(id), code, &err.to_string(), Some(&data));
+    // Retain the original receipt and uncertainty even if the caller disconnected.
+    if stop { Err(err) } else { sent }
 }
 
 fn write_rpc_error<'id>(
@@ -428,14 +446,27 @@ fn write_rpc_error<'id>(
     code: i32,
     msg: &str,
 ) -> Result<(), RuntimeError> {
+    write_error_data(out, id.into(), code, msg, None)
+}
+
+fn write_error_data(
+    out: &mut impl Write,
+    id: Option<&RpcId>,
+    code: i32,
+    msg: &str,
+    fields: Option<&str>,
+) -> Result<(), RuntimeError> {
+    let data = fields
+        .map(|fields| format!(r#","data":{{{fields}}}"#))
+        .unwrap_or_default();
     writeln!(
         out,
-        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":{code},\"message\":{}}}}}",
-        id.into().map(rpc_id_json).unwrap_or_else(|| "null".into()),
+        r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":{code},"message":{}{data}}}}}"#,
+        id.map(rpc_id_json).unwrap_or_else(|| "null".into()),
         json_str(msg)
     )
-    .map_err(|e| Mcp(e.to_string()))?;
-    out.flush().map_err(|e| Mcp(e.to_string()))
+    .and_then(|_| out.flush())
+    .map_err(|e| Mcp(e.to_string()))
 }
 
 fn json_str(s: &str) -> String {

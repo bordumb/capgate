@@ -51,9 +51,11 @@ const KIND_ERROR: u8 = 0xff;
 const METHOD_NEXT_SEQ: u8 = 1;
 const METHOD_SUBMIT_ACTION: u8 = 2;
 const METHOD_SUBMIT_REVOKE: u8 = 3;
-const METHOD_ACTION_REPORT: u8 = 4;
-const METHOD_REVOKE_REPORT: u8 = 5;
-const REPORT_VERSION: u8 = 1;
+const METHOD_ACTION_REPORT_V1: u8 = 4;
+const METHOD_REVOKE_REPORT_V1: u8 = 5;
+const METHOD_ACTION_REPORT: u8 = 6;
+const METHOD_REVOKE_REPORT: u8 = 7;
+const REPORT_VERSION: u8 = 2;
 
 /// Optional paired JSONL + sidecar export targets synchronized by `GatewayServer` after commits.
 #[derive(Debug, Clone)]
@@ -340,14 +342,21 @@ impl GatewayServer {
                 w.write_u64(next_seq);
                 Ok(w.into_bytes())
             }
-            METHOD_SUBMIT_ACTION | METHOD_SUBMIT_REVOKE | METHOD_ACTION_REPORT
-            | METHOD_REVOKE_REPORT => {
+            METHOD_SUBMIT_ACTION
+            | METHOD_SUBMIT_REVOKE
+            | METHOD_ACTION_REPORT
+            | METHOD_REVOKE_REPORT
+            | METHOD_ACTION_REPORT_V1
+            | METHOD_REVOKE_REPORT_V1 => {
                 let paths = self.export.as_ref().map(|exp| ExportPaths {
                     jsonl: &exp.jsonl_path,
                     sidecar: &exp.sidecar_path,
                 });
                 let report = submit_and_publish(gateway, paths, |gw| {
-                    if matches!(method, METHOD_SUBMIT_ACTION | METHOD_ACTION_REPORT) {
+                    if matches!(
+                        method,
+                        METHOD_SUBMIT_ACTION | METHOD_ACTION_REPORT | METHOD_ACTION_REPORT_V1
+                    ) {
                         gw.submit_action_as(peer_kid, payload)
                     } else {
                         gw.submit_revoke_as(peer_kid, payload)
@@ -467,6 +476,16 @@ impl<'a> GatewayClient<'a> {
         decode_action_reply(&self.call_method(METHOD_SUBMIT_ACTION, bytes)?)
     }
 
+    #[cfg(test)]
+    pub(crate) fn prior_action(&mut self, bytes: &[u8]) -> Result<ActionResult, RuntimeError> {
+        let body = self.call_method(METHOD_ACTION_REPORT_V1, bytes)?;
+        let mut r = Reader::new(&body);
+        assert_eq!(r.read_u8()?, 1);
+        assert_eq!(r.read_u8()?, 1);
+        assert_eq!(r.read_u64()?, 3);
+        decode_action_reply(&body[r.position()..])
+    }
+
     fn call_method(&mut self, method: u8, payload: &[u8]) -> Result<Vec<u8>, RuntimeError> {
         if payload.len() > capgate_protocol::MAX_RECORD_BYTES {
             return Err(RuntimeError::State("IPC request payload too large".into()));
@@ -481,9 +500,9 @@ impl<'a> GatewayClient<'a> {
         let mut r = Reader::new(&body);
         if body.get(6) == Some(&KIND_ERROR) {
             expect_header(&mut r, KIND_ERROR)?;
-            let error = read_diagnostic(&mut r)?;
-            r.finish()?;
-            return Err(error);
+            let diagnostic = read_diagnostic(&mut r).map_err(|e| unconfirmed(method, e))?;
+            r.finish().map_err(|e| unconfirmed(method, e.into()))?;
+            return Err(RuntimeError::State(diagnostic));
         }
         expect_header(&mut r, KIND_RESPONSE).map_err(|e| unconfirmed(method, e))?;
         if r.read_u8().map_err(|e| unconfirmed(method, e.into()))? != method {
@@ -593,10 +612,10 @@ fn verify_reply<'a>(
     Ok(body)
 }
 
-fn read_diagnostic(r: &mut Reader<'_>) -> Result<RuntimeError, RuntimeError> {
+fn read_diagnostic(r: &mut Reader<'_>) -> Result<String, RuntimeError> {
     let msg = std::str::from_utf8(r.read_blob(MAX_REQUEST, "ipc.error")?)
         .map_err(|_| RuntimeError::State("invalid UTF-8 in IPC error".into()))?;
-    Ok(RuntimeError::State(msg.into()))
+    Ok(msg.into())
 }
 
 fn encode_legacy_reply(
@@ -630,15 +649,29 @@ fn encode_report(
     method: u8,
     result: Result<PublishedSubmission, RuntimeError>,
 ) -> Result<Vec<u8>, RuntimeError> {
+    let version = if matches!(method, METHOD_ACTION_REPORT_V1 | METHOD_REVOKE_REPORT_V1) {
+        1
+    } else {
+        REPORT_VERSION
+    };
     let mut w = header(KIND_RESPONSE);
     w.write_u8(method);
-    w.write_u8(REPORT_VERSION);
-    match result {
-        Err(RuntimeError::ExportPreflight(source)) => {
-            w.write_u8(3);
-            w.write_blob(source.to_string().as_bytes());
+    w.write_u8(version);
+    let failure = |w: &mut Writer, tag: u8, e: &RuntimeError| {
+        w.write_u8(tag);
+        if version == REPORT_VERSION {
+            w.write_u8(e.code() as u8);
         }
-        Err(e) => return Err(e),
+        w.write_blob(e.to_string().as_bytes());
+    };
+    match result {
+        Err(RuntimeError::ExportPreflight(source)) => failure(&mut w, 3, &source),
+        Err(e) if version == 1 => return Err(e),
+        Err(RuntimeError::ExecutionUncertain { receipt, source }) => {
+            failure(&mut w, 5, &source);
+            write_receipt(&mut w, &receipt);
+        }
+        Err(e) => failure(&mut w, 4, &e),
         Ok(report) => {
             match report.export {
                 Ok(None) => w.write_u8(0),
@@ -646,10 +679,7 @@ fn encode_report(
                     w.write_u8(1);
                     w.write_u64(count);
                 }
-                Err(e) => {
-                    w.write_u8(2);
-                    w.write_blob(e.to_string().as_bytes());
-                }
+                Err(e) => failure(&mut w, 2, &e),
             }
             write_receipt(&mut w, &report.receipt);
         }
@@ -657,9 +687,30 @@ fn encode_report(
     Ok(w.into_bytes())
 }
 
+fn read_failure(r: &mut Reader<'_>) -> Result<RuntimeError, RuntimeError> {
+    let code = crate::ErrorCode::from_u8(r.read_u8()?)
+        .ok_or_else(|| RuntimeError::State("invalid IPC failure code".into()))?;
+    // A nested status would omit its mandatory receipt or source.
+    if matches!(
+        code,
+        crate::ErrorCode::CommittedExport
+            | crate::ErrorCode::ExportPreflight
+            | crate::ErrorCode::SubmissionUncertain
+            | crate::ErrorCode::ExecutionUncertain
+    ) {
+        return Err(RuntimeError::State("invalid nested failure".into()));
+    }
+    Ok(RuntimeError::Remote {
+        code,
+        diagnostic: read_diagnostic(r)?,
+    })
+}
+
 fn decode_report(body: &[u8]) -> Result<PublishedSubmission, RuntimeError> {
     parse_report(body).map_err(|e| match e {
-        RuntimeError::ExportPreflight(_) => e,
+        RuntimeError::ExportPreflight(_)
+        | RuntimeError::Remote { .. }
+        | RuntimeError::ExecutionUncertain { .. } => e,
         other => RuntimeError::SubmissionUncertain(Box::new(other)),
     })
 }
@@ -671,19 +722,41 @@ fn parse_report(body: &[u8]) -> Result<PublishedSubmission, RuntimeError> {
             "unsupported publication report version".into(),
         ));
     }
-    let export = match r.read_u8()? {
+    let status = r.read_u8()?;
+    let export = match status {
         0 => Ok(None),
         1 => Ok(Some(r.read_u64()?)),
-        2 => Err(read_diagnostic(&mut r)?),
-        3 => {
-            let source = read_diagnostic(&mut r)?;
+        2 => Err(read_failure(&mut r)?),
+        3 | 4 => {
+            let source = read_failure(&mut r)?;
             r.finish()?;
-            return Err(RuntimeError::ExportPreflight(Box::new(source)));
+            return Err(if status == 3 {
+                RuntimeError::ExportPreflight(Box::new(source))
+            } else {
+                source
+            });
+        }
+        5 => {
+            let source = read_failure(&mut r)?;
+            let receipt = decode_action_reply(&body[r.position()..])?;
+            if receipt.decision.decision != capgate_protocol::DecisionKind::Allow
+                || receipt.replayed
+                || receipt.outcome.is_some()
+                || receipt.output.is_some()
+            {
+                return Err(RuntimeError::State("invalid uncertain receipt".into()));
+            }
+            return Err(RuntimeError::ExecutionUncertain {
+                receipt: Box::new(receipt),
+                source: Box::new(source),
+            });
         }
         _ => return Err(RuntimeError::State("invalid publication status".into())),
     };
-    let receipt = decode_action_reply(&body[r.position()..])?;
-    Ok(PublishedSubmission { receipt, export })
+    Ok(PublishedSubmission {
+        receipt: decode_action_reply(&body[r.position()..])?,
+        export,
+    })
 }
 
 fn write_receipt(w: &mut Writer, res: &ActionResult) {
@@ -899,6 +972,12 @@ mod tests {
         for bytes in [
             &[2, 0][..],
             &[1, 4],
+            &[2, 6],
+            &[2, 4, 255, 0, 0, 0, 0],
+            &[2, 4, 4, 0, 0, 0, 0, 1],
+            &[2, 4, 22, 0, 0, 0, 0],
+            &[2, 5, 4, 0, 0, 0, 0],
+            &[2, 2, 1, 255, 255, 255, 255],
             &[1, 3, 0, 0, 0, 0, 1],
             &[1, 2, 0, 0, 0, 0],
             &[1, 1],
@@ -907,6 +986,26 @@ mod tests {
                 decode_report(bytes),
                 Err(RuntimeError::SubmissionUncertain(_))
             ));
+        }
+    }
+
+    #[test]
+    fn both_submission_methods_preserve_error_codes_independently_of_text() {
+        for method in [METHOD_ACTION_REPORT, METHOD_REVOKE_REPORT] {
+            for error in [
+                RuntimeError::State("one".into()),
+                RuntimeError::State("two".into()),
+                RuntimeError::WrongPrincipal,
+                RuntimeError::CheckpointRequired,
+                RuntimeError::PendingAttempts,
+                RuntimeError::OrderIdReuse,
+                RuntimeError::ActionIdReuse,
+                RuntimeError::AuditHalted,
+            ] {
+                let expected = error.code();
+                let reply = encode_report(method, Err(error)).unwrap();
+                assert_eq!(decode_report(&reply[8..]).unwrap_err().code(), expected);
+            }
         }
     }
 

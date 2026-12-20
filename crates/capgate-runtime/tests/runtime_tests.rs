@@ -2246,4 +2246,152 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             "expected sampled >= {target_s} after crossing second boundary, got {sampled}"
         );
     }
+
+    // 22. Codex 7299136 P1-A: a retired, cut-off key K from epoch 2 removed in epoch 3 MUST NOT
+    // sign in a delegated leaf role under a distinct active root; a distinct key still succeeds.
+    {
+        let retired_k = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+        let retired_k_pub = retired_k.public_key();
+        let p22_db = dir.join("p22_retired_k.db");
+        let mut p22_store = StateStore::provision_with_root(&p22_db, &epoch1, &ws).unwrap();
+        let mut ep2_entries = vec![
+            TrustEntry {
+                role: TrustRole::Root,
+                key: root_pub.clone(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+            TrustEntry {
+                role: TrustRole::Root,
+                key: retired_k_pub.clone(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: now - 10,
+            },
+            TrustEntry {
+                role: TrustRole::ReceiptSigner,
+                key: gw_pub.clone(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+        ];
+        ep2_entries.sort_by_key(|e| (e.role, key_id(&e.key)));
+        let ep2_trust = TrustBundle {
+            epoch: 2,
+            entries: ep2_entries,
+        };
+        let ep2_policy = PolicyRecord {
+            deployment: deployment.clone(),
+            profile: ProfileId::Ed25519Compat,
+            mode: EnforcementMode::Cooperative,
+            epoch: 2,
+            ttl_limit: 86_400,
+            skew: 30,
+            schema: SCHEMA_VERSION,
+            trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &ep2_trust),
+        };
+        let ep2 = ValidatedEpoch::validate(ep2_policy, ep2_trust).unwrap();
+        let ep3 = make_epoch(3);
+        p22_store.activate_epoch(&ep2).unwrap();
+        p22_store.activate_epoch(&ep3).unwrap();
+        let p22_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut p22_gw = Gateway::new(
+            p22_store,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            p22_exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+
+        let bad_cid = ObjectId::from_bytes([0xC1; 16]).unwrap();
+        let bad_hop0 = build_signed_hop(
+            &root,
+            DomainId::RootGrant,
+            &HopBody {
+                chain_id: bad_cid,
+                index: 0,
+                revocation_id: ObjectId::from_bytes([0xC5; 16]).unwrap(),
+                parent_kid: root.kid(),
+                parent_suite: root.suite(),
+                child: retired_k_pub,
+                deployment: deployment.clone(),
+                scope: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                mask: 0x01,
+                can_delegate: false,
+                not_before: now - 5,
+                exp: now + 300,
+                previous: [0u8; 64],
+            },
+        );
+        let bad_chain_bytes = DelegationChain::encode_from_signed(&[bad_hop0]).unwrap();
+        let bad_chain = DelegationChain::decode_exact(&bad_chain_bytes).unwrap();
+        let bad_sub = build_action_submission(
+            &bad_chain_bytes,
+            &bad_chain,
+            &retired_k,
+            &deployment,
+            *ep3.policy_digest().as_bytes(),
+            bad_cid,
+            1,
+            ObjectId::from_bytes([0xC2; 16]).unwrap(),
+            now,
+            ToolCallRecord {
+                schema: SCHEMA_VERSION,
+                operation: CallOperation::ReadFile,
+                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                content: Vec::new(),
+            },
+        );
+        assert!(
+            p22_gw.submit_action(&bad_sub).is_err(),
+            "retired cut-off key K must be rejected in delegated leaf role"
+        );
+
+        // Positive control: distinct fresh leaf key under active root succeeds in epoch 3.
+        let good_cid = ObjectId::from_bytes([0xC3; 16]).unwrap();
+        let good_hop0 = build_signed_hop(
+            &root,
+            DomainId::RootGrant,
+            &HopBody {
+                chain_id: good_cid,
+                index: 0,
+                revocation_id: ObjectId::from_bytes([0xC6; 16]).unwrap(),
+                parent_kid: root.kid(),
+                parent_suite: root.suite(),
+                child: leaf.public_key(),
+                deployment: deployment.clone(),
+                scope: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                mask: 0x01,
+                can_delegate: false,
+                not_before: now - 5,
+                exp: now + 300,
+                previous: [0u8; 64],
+            },
+        );
+        let good_chain_bytes = DelegationChain::encode_from_signed(&[good_hop0]).unwrap();
+        let good_chain = DelegationChain::decode_exact(&good_chain_bytes).unwrap();
+        let good_sub = build_action_submission(
+            &good_chain_bytes,
+            &good_chain,
+            &leaf,
+            &deployment,
+            *ep3.policy_digest().as_bytes(),
+            good_cid,
+            1,
+            ObjectId::from_bytes([0xC4; 16]).unwrap(),
+            now,
+            ToolCallRecord {
+                schema: SCHEMA_VERSION,
+                operation: CallOperation::ReadFile,
+                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                content: Vec::new(),
+            },
+        );
+        let ok = p22_gw.submit_action(&good_sub).unwrap();
+        assert_eq!(ok.decision.decision, DecisionKind::Allow);
+        assert_eq!(ok.outcome, Some(capgate_protocol::ExecOutcome::Succeeded));
+    }
 }

@@ -701,6 +701,62 @@ fn check_retroactive_revocations(
     Ok(())
 }
 
+/// Enforce historical revocation cutoffs on the root key and EVERY delegated hop key, and forbid
+/// any delegated (intermediate/leaf) key from reusing a historically trusted root or receipt key.
+fn check_chain_retroactive_and_roles(
+    chain: &VerifiedChain,
+    at: u64,
+    history: &BTreeMap<u64, ValidatedEpoch>,
+) -> Result<(), CryptoError> {
+    check_retroactive_revocations(&chain.root_kid, at, history)?;
+    for kid in &chain.hop_kids {
+        for ep in history.values() {
+            if ep.is_trusted_kid(kid) {
+                return Err(CryptoError::InvalidDelegation(
+                    "delegated key collides with historically trusted root or receipt key",
+                ));
+            }
+        }
+        check_retroactive_revocations(kid, at, history)?;
+    }
+    Ok(())
+}
+
+/// Check historical revocation cutoffs and role separation for a revocation issuer (keeping root
+/// cancellation of an inactive/revoked target valid).
+fn check_revoke_issuer_retroactive(
+    sub: &RevokeSubmission,
+    verified: &VerifiedRevocation,
+    at: u64,
+    history: &BTreeMap<u64, ValidatedEpoch>,
+) -> Result<(), CryptoError> {
+    check_retroactive_revocations(verified.root_kid(), at, history)?;
+    if !verified.signed_by_root() {
+        let issuer_kid = &sub.order().issuer_kid;
+        for ep in history.values() {
+            if ep.is_trusted_kid(issuer_kid) {
+                return Err(CryptoError::InvalidDelegation(
+                    "revocation issuer collides with historically trusted root or receipt key",
+                ));
+            }
+        }
+        check_retroactive_revocations(issuer_kid, at, history)?;
+        let target_idx = sub.order().index as usize;
+        for hop in sub.target_chain().hops().iter().take(target_idx) {
+            let hkid = key_id(&hop.body().child);
+            for ep in history.values() {
+                if ep.is_trusted_kid(&hkid) {
+                    return Err(CryptoError::InvalidDelegation(
+                        "revocation issuer prefix collides with historically trusted root or receipt key",
+                    ));
+                }
+            }
+            check_retroactive_revocations(&hkid, at, history)?;
+        }
+    }
+    Ok(())
+}
+
 /// Summary report returned by offline log verification (Spec 0001 §4.E).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditVerificationReport {
@@ -893,8 +949,8 @@ pub fn verify_log_from_genesis(
                     RequestKind::Action => {
                         let sub = ActionSubmission::decode_exact(&auth.evidence)?;
                         let verified = verify_action_submission(&sub, epoch, common.recorded_at)?;
-                        check_retroactive_revocations(
-                            &verified.chain().root_kid,
+                        check_chain_retroactive_and_roles(
+                            verified.chain(),
                             common.recorded_at,
                             history,
                         )?;
@@ -961,8 +1017,9 @@ pub fn verify_log_from_genesis(
                     RequestKind::Revoke => {
                         let sub = RevokeSubmission::decode_exact(&auth.evidence)?;
                         let verified = verify_revoke_submission(&sub, epoch, common.recorded_at)?;
-                        check_retroactive_revocations(
-                            verified.root_kid(),
+                        check_revoke_issuer_retroactive(
+                            &sub,
+                            &verified,
                             common.recorded_at,
                             history,
                         )?;
@@ -1039,8 +1096,8 @@ pub fn verify_log_from_genesis(
                 }
                 let disp_verified =
                     verify_action_submission(&entry.sub, epoch, common.recorded_at)?;
-                check_retroactive_revocations(
-                    &disp_verified.chain().root_kid,
+                check_chain_retroactive_and_roles(
+                    disp_verified.chain(),
                     common.recorded_at,
                     history,
                 )?;

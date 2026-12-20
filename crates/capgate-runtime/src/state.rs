@@ -851,6 +851,46 @@ pub(crate) fn load_historical_revocations(
     Ok(revs)
 }
 
+/// Set of all root/receipt key IDs appearing in ANY stored epoch (for cross-epoch role separation).
+pub(crate) fn load_historical_trusted_kids(
+    conn: &Connection,
+) -> Result<BTreeSet<[u8; 32]>, RuntimeError> {
+    let mut stmt = conn
+        .prepare("SELECT trust_bytes FROM epochs")
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let mut kids = BTreeSet::new();
+    for r in rows {
+        let raw = r.map_err(|e| RuntimeError::State(e.to_string()))?;
+        let trust = TrustBundle::decode_exact(&raw)?;
+        for entry in &trust.entries {
+            kids.insert(capgate_crypto::key_id(&entry.key));
+        }
+    }
+    Ok(kids)
+}
+
+pub(crate) fn ensure_delegated_kids_valid(
+    revs: &BTreeMap<[u8; 32], u64>,
+    trusted_kids: &BTreeSet<[u8; 32]>,
+    hop_kids: &[[u8; 32]],
+    at: u64,
+) -> Result<(), RuntimeError> {
+    for kid in hop_kids {
+        if trusted_kids.contains(kid) {
+            return Err(RuntimeError::Crypto(
+                capgate_crypto::CryptoError::InvalidDelegation(
+                    "delegated key collides with historically trusted root or receipt key",
+                ),
+            ));
+        }
+        ensure_not_retroactively_revoked(revs, kid, at)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn ensure_not_retroactively_revoked(
     revs: &BTreeMap<[u8; 32], u64>,
     kid: &[u8; 32],

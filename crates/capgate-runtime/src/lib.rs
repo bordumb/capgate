@@ -624,6 +624,7 @@ impl Gateway {
         // Load all mutable inputs strictly AFTER acquiring BEGIN IMMEDIATE.
         let epoch = load_current_epoch(&tx)?;
         let revs = load_historical_revocations(&tx)?;
+        let trusted_kids = load_historical_trusted_kids(&tx)?;
         if epoch.policy().mode != exec_mode {
             return Err(RuntimeError::Conflict(
                 "executor mode does not match active policy mode",
@@ -635,6 +636,7 @@ impl Gateway {
         ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
         let verified: VerifiedAction = verify_action_submission(&sub, &epoch, now)?;
         ensure_not_retroactively_revoked(&revs, &verified.chain().root_kid, now)?;
+        ensure_delegated_kids_valid(&revs, &trusted_kids, &verified.chain().hop_kids, now)?;
 
         // Check/bind root grant for (deployment, root_kid, chain_id).
         let root_key = root_binding_key(
@@ -819,6 +821,7 @@ impl Gateway {
 
         let epoch = load_current_epoch(&tx)?;
         let revs = load_historical_revocations(&tx)?;
+        let trusted_kids = load_historical_trusted_kids(&tx)?;
         if epoch.policy().mode != exec_mode {
             return Err(RuntimeError::Conflict(
                 "executor mode does not match active policy mode",
@@ -851,7 +854,15 @@ impl Gateway {
 
         let mut eligible = true;
         if let Ok(verified) = verify_action_submission(sub, &epoch, now) {
-            if ensure_not_retroactively_revoked(&revs, &verified.chain().root_kid, now).is_err() {
+            if ensure_not_retroactively_revoked(&revs, &verified.chain().root_kid, now).is_err()
+                || ensure_delegated_kids_valid(
+                    &revs,
+                    &trusted_kids,
+                    &verified.chain().hop_kids,
+                    now,
+                )
+                .is_err()
+            {
                 eligible = false;
             }
             for t in &verified.chain().tombstones {
@@ -1074,6 +1085,7 @@ impl Gateway {
 
         let epoch = load_current_epoch(&tx)?;
         let revs = load_historical_revocations(&tx)?;
+        let trusted_kids = load_historical_trusted_kids(&tx)?;
         let hwm = load_clock_hwm(&tx)?;
         let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
@@ -1113,7 +1125,18 @@ impl Gateway {
 
         let verified = verify_revoke_submission(&sub, &epoch, now)?;
         ensure_not_retroactively_revoked(&revs, verified.root_kid(), now)?;
-        ensure_not_retroactively_revoked(&revs, &sub.order().issuer_kid, now)?;
+        if !verified.signed_by_root() {
+            ensure_delegated_kids_valid(&revs, &trusted_kids, &[sub.order().issuer_kid], now)?;
+            let target_idx = sub.order().index as usize;
+            let prefix_kids: Vec<[u8; 32]> = sub
+                .target_chain()
+                .hops()
+                .iter()
+                .take(target_idx)
+                .map(|h| capgate_crypto::key_id(&h.body().child))
+                .collect();
+            ensure_delegated_kids_valid(&revs, &trusted_kids, &prefix_kids, now)?;
+        }
         if !verified.signed_by_root() {
             for t in verified.issuer_prefix_tombstones() {
                 let tk = tombstone_db_key(t);

@@ -877,9 +877,13 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         }
 
-        maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
+        let checkpointed = maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
+        if checkpointed {
+            self.checkpoint_debt_on_open = false;
+            self.checkpoint_failed_in_session = false;
+        }
         Ok((auth_receipt_id, dec, false))
     }
 
@@ -1019,9 +1023,13 @@ impl Gateway {
                 params![now as i64],
             )
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-            maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
+            let checkpointed = maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
             tx.commit()
                 .map_err(|e| RuntimeError::State(e.to_string()))?;
+            if checkpointed {
+                self.checkpoint_debt_on_open = false;
+                self.checkpoint_failed_in_session = false;
+            }
             return Ok(None);
         }
 
@@ -1058,9 +1066,13 @@ impl Gateway {
             params![now as i64],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
-        maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
+        let checkpointed = maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
+        if checkpointed {
+            self.checkpoint_debt_on_open = false;
+            self.checkpoint_failed_in_session = false;
+        }
 
         // Build invocation strictly from the verified submission's immutable call.
         let call = ToolCallRecord::decode_exact(sub.action().call_bytes())?;
@@ -1149,9 +1161,13 @@ impl Gateway {
             params![now as i64],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
-        maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
+        let checkpointed = maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
+        if checkpointed {
+            self.checkpoint_debt_on_open = false;
+            self.checkpoint_failed_in_session = false;
+        }
         Ok(())
     }
 
@@ -1351,9 +1367,13 @@ impl Gateway {
             params![now as i64],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
-        maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
+        let checkpointed = maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
+        if checkpointed {
+            self.checkpoint_debt_on_open = false;
+            self.checkpoint_failed_in_session = false;
+        }
 
         Ok(ActionResult {
             auth_receipt_id,
@@ -1483,9 +1503,13 @@ impl Gateway {
                 params![now as i64],
             )
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-            maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
+            let checkpointed = maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
             tx.commit()
                 .map_err(|e| RuntimeError::State(e.to_string()))?;
+            if checkpointed {
+                self.checkpoint_debt_on_open = false;
+                self.checkpoint_failed_in_session = false;
+            }
         }
         Ok((canceled, unknown))
     }
@@ -1537,13 +1561,7 @@ impl Gateway {
             params![now as i64],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
-        // Clear independent checkpoint debt atomically inside the successful checkpoint tx (P1-5a).
-        tx.execute(
-            "INSERT INTO checkpoint_debt (id, required) VALUES (1, 0) \
-             ON CONFLICT(id) DO UPDATE SET required = 0",
-            [],
-        )
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
+        // insert_log_row already atomically clears checkpoint_debt for RecordDomain::Checkpoint.
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         self.checkpoint_debt_on_open = false;
@@ -1872,9 +1890,9 @@ fn maybe_checkpoint_in_tx(
     gateway_key: &KeyPair,
     epoch: &capgate_crypto::ValidatedEpoch,
     now: u64,
-) -> Result<(), RuntimeError> {
+) -> Result<bool, RuntimeError> {
     if non_checkpoint_since_last_tx(tx)? < AUTO_CHECKPOINT_INTERVAL {
-        return Ok(());
+        return Ok(false);
     }
     let gw_kid = gateway_key.kid();
     let (prev_idx, prev_hash) = log_head(tx)?;
@@ -1907,7 +1925,7 @@ fn maybe_checkpoint_in_tx(
         params![now as i64],
     )
     .map_err(|e| RuntimeError::State(e.to_string()))?;
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) fn root_binding_key(

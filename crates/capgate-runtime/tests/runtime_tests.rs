@@ -3171,7 +3171,13 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         gw27.append_checkpoint().unwrap();
         assert!(!gw27.store().is_checkpoint_required().unwrap());
 
-        // 28. Codex deedfaa P1-5e & P1-5f:
+        // 28. Codex deedfaa P1-5e & P1-5f + 457f1b9 P1-5g & P2:
+        let cur_now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
         // 28a (P1-5f): legacy required=0 with an uncheckpointed non-checkpoint tail MUST block
         // new admissions on reopen until append_checkpoint() commits.
         let tail_sub = build_action_submission(
@@ -3183,7 +3189,7 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             chain_id,
             1,
             ObjectId::from_bytes([0xF1; 16]).unwrap(),
-            now,
+            cur_now(),
             ToolCallRecord {
                 schema: SCHEMA_VERSION,
                 operation: CallOperation::ReadFile,
@@ -3223,7 +3229,7 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             chain_id,
             2,
             ObjectId::from_bytes([0xF2; 16]).unwrap(),
-            now,
+            cur_now(),
             ToolCallRecord {
                 schema: SCHEMA_VERSION,
                 operation: CallOperation::ReadFile,
@@ -3241,8 +3247,9 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         gw28.submit_action(&tail_sub2).unwrap();
         gw28.shutdown().unwrap();
 
-        // 28b (P1-5e): hitting the real 1,024-event auto-checkpoint clears checkpoint_debt
-        // atomically so shutdown + reopen admits the next action immediately.
+        // 28b (P1-5e + P2): hitting the real 1,024-event auto-checkpoint clears checkpoint_debt
+        // atomically so shutdown + reopen admits the next action immediately; sample fresh
+        // issued_at per submission so slow debug runs cannot hit FreshnessFailed.
         let db28b = dir.join("p28b.db");
         let s28b = StateStore::provision_with_root(&db28b, &epoch1, &ws).unwrap();
         let e28b = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
@@ -3267,7 +3274,7 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
                 chain_id,
                 1,
                 ObjectId::from_bytes(id_b).unwrap(),
-                now,
+                cur_now(),
                 ToolCallRecord {
                     schema: SCHEMA_VERSION,
                     operation: CallOperation::ReadFile,
@@ -3305,7 +3312,7 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             chain_id,
             1,
             ObjectId::from_bytes([0xF9; 16]).unwrap(),
-            now,
+            cur_now(),
             ToolCallRecord {
                 schema: SCHEMA_VERSION,
                 operation: CallOperation::ReadFile,
@@ -3317,5 +3324,183 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             gw28b2.submit_action(&next_ok).unwrap().decision.decision,
             DecisionKind::Allow
         );
+
+        // 28c (P1-5g): when recover_incomplete commits the 1,024-event auto-checkpoint, the
+        // SAME Gateway instance must reset its session debt flags and immediately admit work.
+        let db28c = dir.join("p28c.db");
+        let s28c = StateStore::provision_with_root(&db28c, &epoch1, &ws).unwrap();
+        let e28c = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw28c = Gateway::new(
+            s28c,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e28c,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        for seq in 0u64..1022 {
+            let mut id_b = [0u8; 16];
+            id_b[..8].copy_from_slice(&seq.to_le_bytes());
+            id_b[8] = 0xAB;
+            let deny_sub = build_action_submission(
+                &chain_bytes,
+                &chain,
+                &leaf,
+                &deployment,
+                pol1_digest,
+                chain_id,
+                1,
+                ObjectId::from_bytes(id_b).unwrap(),
+                cur_now(),
+                ToolCallRecord {
+                    schema: SCHEMA_VERSION,
+                    operation: CallOperation::ReadFile,
+                    resource: ResourceScope::parse_fs(MatchMode::Exact, "other/denied.txt")
+                        .unwrap(),
+                    content: Vec::new(),
+                },
+            );
+            assert_eq!(
+                gw28c.submit_action(&deny_sub).unwrap().decision.decision,
+                DecisionKind::Deny
+            );
+        }
+        // Event 1,023: PENDING authorization (not yet dispatched) -> drop to simulate crash.
+        let pend_1023 = build_action_submission(
+            &chain_bytes,
+            &chain,
+            &leaf,
+            &deployment,
+            pol1_digest,
+            chain_id,
+            1,
+            ObjectId::from_bytes([0xFA; 16]).unwrap(),
+            cur_now(),
+            ToolCallRecord {
+                schema: SCHEMA_VERSION,
+                operation: CallOperation::ReadFile,
+                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                content: Vec::new(),
+            },
+        );
+        let (_, dec_1023, _) = gw28c.authorize_action_tx(&pend_1023).unwrap();
+        assert_eq!(dec_1023.decision, DecisionKind::Allow);
+        assert_eq!(gw28c.store().non_checkpoint_since_last().unwrap(), 1023);
+        drop(gw28c);
+
+        let s28c2 = StateStore::open_existing(&db28c, &deployment).unwrap();
+        let e28c2 = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw28c2 = Gateway::new(
+            s28c2,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e28c2,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(gw28c2.recover_incomplete().unwrap(), (1, 0));
+        assert_eq!(gw28c2.store().load_log_records().unwrap().len(), 1025);
+        assert_eq!(gw28c2.store().non_checkpoint_since_last().unwrap(), 0);
+        assert!(!gw28c2.store().is_checkpoint_required().unwrap());
+        assert!(!gw28c2.store().has_incomplete_attempts().unwrap());
+        let after_rec = build_action_submission(
+            &chain_bytes,
+            &chain,
+            &leaf,
+            &deployment,
+            pol1_digest,
+            chain_id,
+            2,
+            ObjectId::from_bytes([0xFB; 16]).unwrap(),
+            cur_now(),
+            ToolCallRecord {
+                schema: SCHEMA_VERSION,
+                operation: CallOperation::ReadFile,
+                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                content: Vec::new(),
+            },
+        );
+        let rec_res = gw28c2.submit_action(&after_rec).unwrap();
+        assert!(!rec_res.replayed);
+        assert_eq!(rec_res.decision.decision, DecisionKind::Allow);
+        assert_eq!(
+            rec_res.outcome,
+            Some(capgate_protocol::ExecOutcome::Succeeded)
+        );
+        gw28c2.shutdown().unwrap();
+
+        // 28d (P1-5g below-threshold control): when recover_incomplete finishes below 1,024 with
+        // a remaining non-checkpoint tail, the admission block MUST remain until checkpointed.
+        let db28d = dir.join("p28d.db");
+        let s28d = StateStore::provision_with_root(&db28d, &epoch1, &ws).unwrap();
+        let e28d = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw28d = Gateway::new(
+            s28d,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e28d,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        let pend_low = build_action_submission(
+            &chain_bytes,
+            &chain,
+            &leaf,
+            &deployment,
+            pol1_digest,
+            chain_id,
+            1,
+            ObjectId::from_bytes([0xFC; 16]).unwrap(),
+            cur_now(),
+            ToolCallRecord {
+                schema: SCHEMA_VERSION,
+                operation: CallOperation::ReadFile,
+                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                content: Vec::new(),
+            },
+        );
+        gw28d.authorize_action_tx(&pend_low).unwrap();
+        drop(gw28d);
+
+        let s28d2 = StateStore::open_existing(&db28d, &deployment).unwrap();
+        let e28d2 = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw28d2 = Gateway::new(
+            s28d2,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e28d2,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(gw28d2.recover_incomplete().unwrap(), (1, 0));
+        assert_eq!(gw28d2.store().non_checkpoint_since_last().unwrap(), 2);
+        assert!(gw28d2.store().is_checkpoint_required().unwrap());
+        let blocked_after_low = build_action_submission(
+            &chain_bytes,
+            &chain,
+            &leaf,
+            &deployment,
+            pol1_digest,
+            chain_id,
+            2,
+            ObjectId::from_bytes([0xFD; 16]).unwrap(),
+            cur_now(),
+            ToolCallRecord {
+                schema: SCHEMA_VERSION,
+                operation: CallOperation::ReadFile,
+                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                content: Vec::new(),
+            },
+        );
+        let low_err = gw28d2.submit_action(&blocked_after_low).unwrap_err();
+        assert!(
+            matches!(low_err, capgate_runtime::RuntimeError::Conflict(m) if m.contains("checkpoint")),
+            "expected pending-checkpoint conflict below threshold, got: {low_err:?}"
+        );
+        gw28d2.append_checkpoint().unwrap();
+        let low_ok = gw28d2.submit_action(&blocked_after_low).unwrap();
+        assert!(!low_ok.replayed);
+        assert_eq!(low_ok.decision.decision, DecisionKind::Allow);
+        gw28d2.shutdown().unwrap();
     }
 }

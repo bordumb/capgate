@@ -2473,4 +2473,191 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         assert_eq!(pj2, pj);
         assert!(ps2.is_none());
     }
+
+    // 24. Codex c32da1e P1-C, P1-D, P1-E:
+    // 24a (P1-C): activating an epoch that promotes a previously recorded leaf into Root fails
+    // and leaves epoch 1, log, and reopen intact.
+    {
+        let db24 = dir.join("p24.db");
+        let s24 = StateStore::provision_with_root(&db24, &epoch1, &ws).unwrap();
+        let e24 = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw24 = Gateway::new(
+            s24,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e24,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        let cid24 = ObjectId::from_bytes([0xD1; 16]).unwrap();
+        let h0 = build_signed_hop(
+            &root,
+            DomainId::RootGrant,
+            &HopBody {
+                chain_id: cid24,
+                index: 0,
+                revocation_id: ObjectId::from_bytes([0xD2; 16]).unwrap(),
+                parent_kid: root.kid(),
+                parent_suite: root.suite(),
+                child: leaf.public_key(),
+                deployment: deployment.clone(),
+                scope: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                mask: 0x01,
+                can_delegate: false,
+                not_before: now - 5,
+                exp: now + 300,
+                previous: [0u8; 64],
+            },
+        );
+        let cb24 = DelegationChain::encode_from_signed(&[h0]).unwrap();
+        let ch24 = DelegationChain::decode_exact(&cb24).unwrap();
+        let sub24 = build_action_submission(
+            &cb24,
+            &ch24,
+            &leaf,
+            &deployment,
+            pol1_digest,
+            cid24,
+            1,
+            ObjectId::from_bytes([0xD3; 16]).unwrap(),
+            now,
+            ToolCallRecord {
+                schema: SCHEMA_VERSION,
+                operation: CallOperation::ReadFile,
+                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                content: Vec::new(),
+            },
+        );
+        gw24.submit_action(&sub24).unwrap();
+        let log_len24 = gw24.store().load_log_records().unwrap().len();
+        drop(gw24);
+
+        let mut s24_rot = StateStore::open_existing(&db24, &deployment).unwrap();
+        let make_ep2 = |mut entries: Vec<TrustEntry>| {
+            entries.sort_by_key(|e| (e.role, key_id(&e.key)));
+            let trust = TrustBundle { epoch: 2, entries };
+            let policy = PolicyRecord {
+                deployment: deployment.clone(),
+                profile: ProfileId::Ed25519Compat,
+                mode: EnforcementMode::Cooperative,
+                epoch: 2,
+                ttl_limit: 86_400,
+                skew: 30,
+                schema: SCHEMA_VERSION,
+                trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust),
+            };
+            ValidatedEpoch::validate(policy, trust).unwrap()
+        };
+        let ep2_promote_leaf = make_ep2(vec![
+            TrustEntry {
+                role: TrustRole::Root,
+                key: root_pub.clone(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+            TrustEntry {
+                role: TrustRole::Root,
+                key: leaf.public_key(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+            TrustEntry {
+                role: TrustRole::ReceiptSigner,
+                key: gw_pub.clone(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+        ]);
+        assert!(
+            s24_rot.activate_epoch(&ep2_promote_leaf).is_err(),
+            "P1-C: promoting recorded leaf into Root must fail"
+        );
+        // 24b (P1-D): swapping root and receipt signer roles across epochs must fail.
+        let ep2_swap_roles = make_ep2(vec![
+            TrustEntry {
+                role: TrustRole::Root,
+                key: gw_pub.clone(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+            TrustEntry {
+                role: TrustRole::ReceiptSigner,
+                key: root_pub.clone(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+        ]);
+        assert!(
+            s24_rot.activate_epoch(&ep2_swap_roles).is_err(),
+            "P1-D: swapping trust roles for existing kids must fail"
+        );
+        assert_eq!(s24_rot.current_epoch().unwrap().policy().epoch, 1);
+        assert_eq!(s24_rot.load_log_records().unwrap().len(), log_len24);
+        drop(s24_rot);
+        let s24_reopen = StateStore::open_existing(&db24, &deployment).unwrap();
+        assert_eq!(s24_reopen.current_epoch().unwrap().policy().epoch, 1);
+    }
+
+    // 24c (P1-E): reusing a hybrid component public key under a different kid across epochs fails!
+    {
+        let h_root1 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+        let h_root2_other = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+        let h_gw = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+        // Construct h_root_reused with h_root1's Ed25519 component + h_root2_other's ML-DSA-65 component.
+        let s1 = h_root1.to_secret_bytes();
+        let s2 = h_root2_other.to_secret_bytes();
+        let mut reused_secret = Vec::with_capacity(65);
+        reused_secret.push(SuiteId::HybridEd25519MlDsa65.as_u8());
+        reused_secret.extend_from_slice(&s1[1..33]);
+        reused_secret.extend_from_slice(&s2[33..65]);
+        let h_root_reused = KeyPair::from_secret_bytes(&reused_secret).unwrap();
+        let make_h_ep = |ep: u64, rkey: &capgate_protocol::EncodedKey| {
+            let mut entries = vec![
+                TrustEntry {
+                    role: TrustRole::Root,
+                    key: rkey.clone(),
+                    valid_from: now - 3600,
+                    valid_until: now + 86_400,
+                    revoked_at: 0,
+                },
+                TrustEntry {
+                    role: TrustRole::ReceiptSigner,
+                    key: h_gw.public_key(),
+                    valid_from: now - 3600,
+                    valid_until: now + 86_400,
+                    revoked_at: 0,
+                },
+            ];
+            entries.sort_by_key(|e| (e.role, key_id(&e.key)));
+            let trust = TrustBundle { epoch: ep, entries };
+            let policy = PolicyRecord {
+                deployment: deployment.clone(),
+                profile: ProfileId::Default,
+                mode: EnforcementMode::Cooperative,
+                epoch: ep,
+                ttl_limit: 86_400,
+                skew: 30,
+                schema: SCHEMA_VERSION,
+                trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &trust),
+            };
+            ValidatedEpoch::validate(policy, trust).unwrap()
+        };
+        let db24e = dir.join("p24e.db");
+        let mut s24e =
+            StateStore::provision_with_root(&db24e, &make_h_ep(1, &h_root1.public_key()), &ws)
+                .unwrap();
+        assert!(
+            s24e.activate_epoch(&make_h_ep(2, &h_root_reused.public_key()))
+                .is_err(),
+            "P1-E: reusing Ed25519 component across hybrid roots must fail"
+        );
+        // Positive control: retaining the exact same composite or rotating to a fully fresh key succeeds.
+        s24e.activate_epoch(&make_h_ep(2, &h_root2_other.public_key()))
+            .unwrap();
+    }
 }

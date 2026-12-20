@@ -666,8 +666,10 @@ impl StateStore {
                 "new policy epoch must strictly increase".into(),
             ));
         }
-        // Reject clearing or relaxing any historical key revocation cutoff (§4.A.2).
-        let revs = load_historical_revocations(&tx)?;
+        // Enforce historical revocation cutoffs (§4.A.2), single role per kid (P1-D),
+        // global component ownership (P1-E), and no collision with recorded delegated keys (P1-C).
+        let (revs, role_by_kid, component_owner) = load_historical_trust_invariants(&tx)?;
+        let recorded_delegated_kids = load_recorded_delegated_kids(&tx)?;
         for entry in &next.trust().entries {
             let kid = capgate_crypto::key_id(&entry.key);
             if let Some(&prev_cut) = revs.get(&kid)
@@ -676,6 +678,29 @@ impl StateStore {
                 return Err(RuntimeError::State(
                     "new epoch cannot clear or relax historical key revocation cutoff".into(),
                 ));
+            }
+            if let Some(&prev_role) = role_by_kid.get(&kid)
+                && prev_role != entry.role
+            {
+                return Err(RuntimeError::State(
+                    "new epoch cannot change trust role for an existing key ID".into(),
+                ));
+            }
+            if recorded_delegated_kids.contains(&kid) {
+                return Err(RuntimeError::State(
+                    "new epoch cannot promote a previously delegated/leaf key into a trust role"
+                        .into(),
+                ));
+            }
+            for comp in capgate_crypto::component_keys(&entry.key) {
+                if let Some(&owner_kid) = component_owner.get(&comp)
+                    && owner_kid != kid
+                {
+                    return Err(RuntimeError::State(
+                        "new epoch reuses a component public key under a different key ID (RFC 10073 §9.3)"
+                            .into(),
+                    ));
+                }
             }
         }
         tx.execute(
@@ -991,6 +1016,100 @@ pub(crate) fn ensure_not_retroactively_revoked(
         ));
     }
     Ok(())
+}
+
+type HistoricalTrustInvariants = (
+    BTreeMap<[u8; 32], u64>,
+    BTreeMap<[u8; 32], TrustRole>,
+    BTreeMap<Vec<u8>, [u8; 32]>,
+);
+
+/// Load earliest `revoked_at` cutoffs, single-role-per-kid map, and component key ownership map
+/// across all stored epochs (§4.A.1–2).
+fn load_historical_trust_invariants(
+    conn: &Connection,
+) -> Result<HistoricalTrustInvariants, RuntimeError> {
+    let mut stmt = conn
+        .prepare("SELECT trust_bytes FROM epochs")
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let mut revs: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+    let mut role_by_kid: BTreeMap<[u8; 32], TrustRole> = BTreeMap::new();
+    let mut component_owner: BTreeMap<Vec<u8>, [u8; 32]> = BTreeMap::new();
+    for r in rows {
+        let raw = r.map_err(|e| RuntimeError::State(e.to_string()))?;
+        let trust = TrustBundle::decode_exact(&raw)?;
+        for entry in &trust.entries {
+            let kid = capgate_crypto::key_id(&entry.key);
+            if entry.revoked_at != 0 {
+                revs.entry(kid)
+                    .and_modify(|cur| *cur = (*cur).min(entry.revoked_at))
+                    .or_insert(entry.revoked_at);
+            }
+            if let Some(&prev_role) = role_by_kid.get(&kid) {
+                if prev_role != entry.role {
+                    return Err(RuntimeError::State(
+                        "existing epoch history changed trust role for a key ID".into(),
+                    ));
+                }
+            } else {
+                role_by_kid.insert(kid, entry.role);
+            }
+            for comp in capgate_crypto::component_keys(&entry.key) {
+                if let Some(&owner_kid) = component_owner.get(&comp) {
+                    if owner_kid != kid {
+                        return Err(RuntimeError::State(
+                            "existing epoch history reuses a component public key across key IDs"
+                                .into(),
+                        ));
+                    }
+                } else {
+                    component_owner.insert(comp, kid);
+                }
+            }
+        }
+    }
+    Ok((revs, role_by_kid, component_owner))
+}
+
+/// Collect every delegated/leaf key ID and non-root revoke issuer prefix key recorded in `log`.
+fn load_recorded_delegated_kids(conn: &Connection) -> Result<BTreeSet<[u8; 32]>, RuntimeError> {
+    let mut stmt = conn
+        .prepare("SELECT record_bytes FROM log WHERE domain = ?1")
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![RecordDomain::Auth as u8 as i64], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let mut out = BTreeSet::new();
+    for r in rows {
+        let raw = r.map_err(|e| RuntimeError::State(e.to_string()))?;
+        let (_, body, _) = capgate_protocol::ParsedRecord::peek_header(&raw)?;
+        let auth = AuthRecordBody::decode_exact(&body)?;
+        match auth.request_kind {
+            RequestKind::Action => {
+                let sub = ActionSubmission::decode_exact(&auth.evidence)?;
+                for hop in sub.chain().hops() {
+                    out.insert(capgate_crypto::key_id(&hop.body().child));
+                }
+            }
+            RequestKind::Revoke => {
+                let sub = RevokeSubmission::decode_exact(&auth.evidence)?;
+                let target_idx = sub.order().index as usize;
+                for hop in sub.target_chain().hops().iter().take(target_idx) {
+                    out.insert(capgate_crypto::key_id(&hop.body().child));
+                }
+                let root_kid = sub.target_chain().hops()[0].body().parent_kid;
+                if sub.order().issuer_kid != root_kid {
+                    out.insert(sub.order().issuer_kid);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn load_clock_hwm(conn: &Connection) -> Result<u64, RuntimeError> {

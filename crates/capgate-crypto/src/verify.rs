@@ -15,7 +15,7 @@ use capgate_protocol::{
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Extract visible component public keys from an `EncodedKey` to detect RFC 10073 §9.3 reuse.
-fn component_keys(key: &EncodedKey) -> Vec<Vec<u8>> {
+pub fn component_keys(key: &EncodedKey) -> Vec<Vec<u8>> {
     match key.suite {
         SuiteId::HybridEd25519MlDsa65 => {
             if key.raw.len() == 1952 + 32 {
@@ -820,6 +820,8 @@ pub fn verify_log_from_genesis(
         return Err(CryptoError::LogVerificationFailed("empty log".into()));
     }
     let mut policy_by_digest: BTreeMap<[u8; 64], &ValidatedEpoch> = BTreeMap::new();
+    let mut role_by_kid: BTreeMap<[u8; 32], TrustRole> = BTreeMap::new();
+    let mut component_owner: BTreeMap<Vec<u8>, [u8; 32]> = BTreeMap::new();
     for (&map_epoch, epoch) in history {
         if epoch.policy().epoch != map_epoch {
             return Err(CryptoError::PolicyMismatch(
@@ -838,6 +840,30 @@ pub fn verify_log_from_genesis(
             return Err(CryptoError::PolicyMismatch(
                 "duplicate policy digest in history",
             ));
+        }
+        // Enforce one role per kid (P1-D) and global component key ownership (P1-E) across all epochs.
+        for entry in &epoch.trust().entries {
+            let kid = key_id(&entry.key);
+            if let Some(&prev_role) = role_by_kid.get(&kid) {
+                if prev_role != entry.role {
+                    return Err(CryptoError::PolicyMismatch(
+                        "key ID changed trust role across policy epochs",
+                    ));
+                }
+            } else {
+                role_by_kid.insert(kid, entry.role);
+            }
+            for comp in component_keys(&entry.key) {
+                if let Some(&owner_kid) = component_owner.get(&comp) {
+                    if owner_kid != kid {
+                        return Err(CryptoError::InvalidKeyEncoding(
+                            "component public key reused under a different key ID across policy epochs (RFC 10073 §9.3)",
+                        ));
+                    }
+                } else {
+                    component_owner.insert(comp, kid);
+                }
+            }
         }
     }
 

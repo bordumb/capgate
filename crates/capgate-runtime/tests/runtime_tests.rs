@@ -2461,19 +2461,33 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
 
         let j23a = dir.join("p23a.jsonl");
         let fake_sc = dir.join("fake_key_sidecar.bin");
-        std::fs::write(&j23a, "{\"bad\":1}\n").unwrap();
-        std::fs::set_permissions(&j23a, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let bin_j = dir.join("unrelated_key.bin");
+        std::fs::write(&bin_j, [0x01, 0xff, 0xfe, 0x00, 0x42]).unwrap();
+        std::fs::set_permissions(&bin_j, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::write(&fake_sc, b"not-a-sidecar-key-bytes").unwrap();
         std::fs::set_permissions(&fake_sc, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(gw23b.preflight_exports_or_halt(&j23a, &fake_sc).is_err());
+        // P1-4b: unrelated binary file supplied as JSONL must NOT halt or displace pins!
+        assert!(gw23b.preflight_exports_or_halt(&bin_j, &fake_sc).is_err());
+        assert!(!gw23b.store().is_export_halted().unwrap());
+        assert_eq!(gw23b.store().pinned_export_paths().unwrap(), (None, None));
+
+        // P1-4a: empty 0600 sidecar with two hard links must NOT be pinned on JSONL conflict!
+        std::fs::write(&j23a, "{\"record\":\"deadbeef\"}\n").unwrap();
+        std::fs::set_permissions(&j23a, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let empty_sc = dir.join("empty23.bin");
+        let empty_sc_hl = dir.join("empty23_hl.bin");
+        std::fs::write(&empty_sc, b"").unwrap();
+        std::fs::set_permissions(&empty_sc, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::hard_link(&empty_sc, &empty_sc_hl).unwrap();
+        assert!(gw23b.preflight_exports_or_halt(&j23a, &empty_sc).is_err());
         let (pj, ps) = gw23b.store().pinned_export_paths().unwrap();
         assert!(pj.is_some(), "conflicting JSONL must be pinned");
-        assert!(ps.is_none(), "bogus sidecar must NOT be pinned");
+        assert!(ps.is_none(), "hard-linked empty sidecar must NOT be pinned");
 
         // Mismatched preflight(B, other) must NOT populate the empty sidecar slot.
         let j23b = dir.join("p23b.jsonl");
         let other_sc = dir.join("other23.bin");
-        std::fs::write(&j23b, "{\"bad\":2}\n").unwrap();
+        std::fs::write(&j23b, "{\"record\":\"cafebabe\"}\n").unwrap();
         std::fs::set_permissions(&j23b, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(gw23b.preflight_exports_or_halt(&j23b, &other_sc).is_err());
         let (pj2, ps2) = gw23b.store().pinned_export_paths().unwrap();

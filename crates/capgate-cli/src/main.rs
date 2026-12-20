@@ -1250,6 +1250,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 .and_then(|()| stdout.flush())
                 .map_err(|e| format!("stdout write failed: {e}"));
             let export_res = maybe_export(&mut gw, &p);
+            if checkpoint_res.is_err() {
+                let _ = gw.persist_checkpoint_halt();
+            }
             export_res?;
             checkpoint_res?;
             print_res?;
@@ -1336,6 +1339,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 .and_then(|()| stdout.flush())
                 .map_err(|e| format!("stdout write failed: {e}"));
             let export_res = maybe_export(&mut gw, &p);
+            if checkpoint_res.is_err() {
+                let _ = gw.persist_checkpoint_halt();
+            }
             export_res?;
             checkpoint_res?;
             print_res?;
@@ -2087,9 +2093,57 @@ fn publish_checkpoint_and_anchor(
     reserved.release_cleanup("--export-sidecar");
     before_anchor(&reserved)?;
     let anchor_str = format!("{idx} {}\n", to_hex(&hash));
-    if p.opt("--out-anchor").is_some() {
-        reserved.write_to("--out-anchor", anchor_str.as_bytes())?;
+    if let Some(anchor_path_str) = p.opt("--out-anchor") {
+        // Verify existing anchor descriptor hasn't drifted (mode/nlink/inode), then publish
+        // atomically via temp file + sync_all + rename + parent fsync so EFBIG or write errors
+        // never truncate or corrupt the prior valid anchor (P1-6).
         reserved.verify_still_linked("--out-anchor")?;
+        let anchor_path = Path::new(anchor_path_str);
+        let parent = anchor_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut tmp_opts = std::fs::OpenOptions::new();
+        tmp_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            tmp_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = parent.join(format!(".capgate-anchor-{pid}-{nanos}.tmp"));
+        let mut tmp_file = tmp_opts
+            .open(&tmp_path)
+            .map_err(|e| format!("create anchor temp file: {e}"))?;
+        let write_res = tmp_file
+            .write_all(anchor_str.as_bytes())
+            .and_then(|()| tmp_file.sync_all())
+            .and_then(|()| {
+                drop(tmp_file);
+                reserved
+                    .verify_still_linked("--out-anchor")
+                    .map_err(|msg| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))
+            })
+            .and_then(|()| std::fs::rename(&tmp_path, anchor_path))
+            .and_then(|()| {
+                #[cfg(unix)]
+                {
+                    std::fs::File::open(parent).and_then(|d| d.sync_all())
+                }
+                #[cfg(not(unix))]
+                {
+                    Ok(())
+                }
+            });
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("publish anchor atomically: {e}"));
+        }
+        reserved.release_cleanup("--out-anchor");
     }
     reserved.commit();
     Ok(anchor_str)

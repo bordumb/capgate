@@ -381,14 +381,26 @@ impl StateStore {
         }
         let f = open_private_regular_checked(canon_export, true, false, false)
             .map_err(ExportPreflightError::InvalidTarget)?;
-        let records = self
-            .load_log_records()
-            .map_err(ExportPreflightError::InvalidTarget)?;
+        // Stream SQLite rows alongside JSONL lines so preflight never buffers the full log (P1-8).
+        let mut stmt = self
+            .conn
+            .prepare("SELECT record_bytes FROM log ORDER BY log_index ASC")
+            .map_err(|e| ExportPreflightError::InvalidTarget(RuntimeError::State(e.to_string())))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| ExportPreflightError::InvalidTarget(RuntimeError::State(e.to_string())))?;
         use std::io::{BufRead, BufReader};
         let mut reader = BufReader::new(f);
         let mut line_buf = Vec::new();
         const MAX_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
-        for (i, raw) in records.iter().enumerate() {
+        let mut i = 0usize;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| ExportPreflightError::InvalidTarget(RuntimeError::State(e.to_string())))?
+        {
+            let raw: Vec<u8> = row.get(0).map_err(|e| {
+                ExportPreflightError::InvalidTarget(RuntimeError::State(e.to_string()))
+            })?;
             line_buf.clear();
             let n = (&mut reader)
                 .take((MAX_JSONL_LINE_BYTES + 1) as u64)
@@ -402,18 +414,24 @@ impl StateStore {
                 return Ok(());
             }
             if line_buf.len() > MAX_JSONL_LINE_BYTES {
-                return Err(ExportPreflightError::PrefixConflict(RuntimeError::State(
-                    format!("export conflict at record {} (line exceeds cap)", i + 1),
+                return Err(ExportPreflightError::InvalidTarget(RuntimeError::State(
+                    format!("export line {} exceeds cap", i + 1),
                 )));
             }
-            let line_str = core::str::from_utf8(&line_buf).map_err(|_| {
-                ExportPreflightError::PrefixConflict(RuntimeError::State(
-                    "export contains non-UTF-8".into(),
-                ))
-            })?;
+            let line_str = match core::str::from_utf8(&line_buf) {
+                Ok(s) => s,
+                Err(_) => {
+                    // Reject unrelated binary files (e.g. a keypair) without displacing the real
+                    // audit log recovery pin; treat only canonical-log-shaped content as conflict.
+                    return Err(ExportPreflightError::InvalidTarget(RuntimeError::State(
+                        "export contains non-UTF-8 (not a canonical JSONL audit log)".into(),
+                    )));
+                }
+            };
             let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
             let exp_line = format!("{{\"record\":\"{hex}\"}}\n");
             if line_str == exp_line {
+                i += 1;
                 continue;
             }
             if !line_str.ends_with('\n') && exp_line.starts_with(line_str) {
@@ -428,8 +446,13 @@ impl StateStore {
                     return Ok(());
                 }
             }
-            return Err(ExportPreflightError::PrefixConflict(RuntimeError::State(
-                format!("export conflict at record {}", i + 1),
+            if line_str.starts_with("{\"record\":\"") || i > 0 {
+                return Err(ExportPreflightError::PrefixConflict(RuntimeError::State(
+                    format!("export conflict at record {}", i + 1),
+                )));
+            }
+            return Err(ExportPreflightError::InvalidTarget(RuntimeError::State(
+                "existing file is not a canonical JSONL audit log".into(),
             )));
         }
         let mut extra = [0u8; 1];
@@ -462,10 +485,11 @@ impl StateStore {
                 "sidecar destination must be an ordinary non-symlink file".into(),
             ));
         }
+        // Validate descriptor nlink and exact 0600 permissions BEFORE accepting empty files (P1-4a).
+        let f = open_private_regular_checked(canon_sidecar, true, false, false)?;
         if meta.len() == 0 {
             return Ok(());
         }
-        let f = open_private_regular_checked(canon_sidecar, true, false, false)?;
         let expected_dep = self.current_epoch()?.policy().deployment.clone();
         let mut r = BufReader::new(f);
         let mut count = 0usize;
@@ -772,11 +796,12 @@ impl StateStore {
         load_log_records_conn(&self.conn)
     }
 
-    /// Export all records as canonical JSONL `{"record":"<hex>"}\n`, refusing DB/WAL/SHM/journal/lock
-    /// destinations, repairing only a torn final line via seek+append, and fsyncing both file and parent dir.
+    /// Export all records as canonical JSONL `{"record":"<hex>"}\n`, streaming SQLite rows and
+    /// existing file lines without buffering the full log (P1-8), repairing only a torn final line
+    /// via seek+append, and fsyncing both file and parent dir.
     /// Private to force callers through `Gateway`, which enforces workspace boundaries and halt pins.
     pub(crate) fn sync_jsonl_export(&mut self, export_path: &Path) -> Result<u64, RuntimeError> {
-        use std::io::{Seek, SeekFrom, Write};
+        use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 
         self.ensure_not_store_path(export_path)?;
         let canon_export = canonical_export_path(export_path)?;
@@ -786,12 +811,21 @@ impl StateStore {
             .map_err(SingleProbeError::into_runtime)?;
         let export_parent = canon_export.parent().unwrap_or_else(|| Path::new("."));
 
-        let records = self.load_log_records()?;
-        let mut expected_lines: Vec<String> = Vec::with_capacity(records.len());
-        for raw in &records {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT record_bytes FROM log ORDER BY log_index ASC")
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+
+        let write_line = |f: &mut std::fs::File, raw: &[u8]| -> Result<(), RuntimeError> {
             let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-            expected_lines.push(format!("{{\"record\":\"{hex}\"}}\n"));
-        }
+            f.write_all(b"{\"record\":\"")
+                .and_then(|()| f.write_all(hex.as_bytes()))
+                .and_then(|()| f.write_all(b"\"}\n"))
+                .map_err(|e| RuntimeError::State(format!("write export: {e}")))
+        };
 
         if let Ok(meta) = std::fs::symlink_metadata(&canon_export) {
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -799,69 +833,94 @@ impl StateStore {
                     "export path must be an ordinary non-symlink file".into(),
                 ));
             }
-            let mut f = open_private_regular_checked(&canon_export, true, false, false)?;
-            use std::io::Read;
-            let mut existing = Vec::new();
-            f.read_to_end(&mut existing)
-                .map_err(|e| RuntimeError::State(format!("read export: {e}")))?;
-            let existing_str = core::str::from_utf8(&existing)
-                .map_err(|_| RuntimeError::State("export contains non-UTF-8".into()))?;
-            let mut cursor = 0usize;
-            for (i, exp_line) in expected_lines.iter().enumerate() {
-                let rem = &existing_str[cursor..];
-                if rem.is_empty() {
-                    let mut append = String::new();
-                    for line in &expected_lines[i..] {
-                        append.push_str(line);
-                    }
-                    f.seek(SeekFrom::End(0))
-                        .and_then(|_| f.write_all(append.as_bytes()))
-                        .and_then(|_| f.sync_all())
-                        .and_then(|()| sync_dir_fsync(export_parent))
-                        .map_err(|e| RuntimeError::State(format!("fsync export append: {e}")))?;
-                    return Ok(records.len() as u64);
-                }
-                if rem.starts_with(exp_line.as_str()) {
-                    cursor += exp_line.len();
+            let f_read = open_private_regular_checked(&canon_export, true, false, false)?;
+            let mut f_write = open_private_regular_checked(&canon_export, false, false, false)?;
+            let mut reader = BufReader::new(f_read);
+            let mut line_buf = Vec::new();
+            const MAX_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
+            let mut count = 0u64;
+            let mut cursor = 0u64;
+            let mut appending = false;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| RuntimeError::State(e.to_string()))?
+            {
+                let raw: Vec<u8> = row.get(0).map_err(|e| RuntimeError::State(e.to_string()))?;
+                count += 1;
+                if appending {
+                    write_line(&mut f_write, &raw)?;
                     continue;
                 }
-                if !rem.contains('\n') && exp_line.starts_with(rem) {
-                    let mut tail = exp_line[rem.len()..].to_string();
-                    for line in &expected_lines[i + 1..] {
-                        tail.push_str(line);
-                    }
-                    f.seek(SeekFrom::Start((cursor + rem.len()) as u64))
-                        .and_then(|_| f.write_all(tail.as_bytes()))
-                        .and_then(|_| f.sync_all())
-                        .and_then(|()| sync_dir_fsync(export_parent))
+                line_buf.clear();
+                let n = (&mut reader)
+                    .take((MAX_JSONL_LINE_BYTES + 1) as u64)
+                    .read_until(b'\n', &mut line_buf)
+                    .map_err(|e| RuntimeError::State(format!("read export: {e}")))?;
+                if n == 0 {
+                    f_write
+                        .seek(SeekFrom::End(0))
+                        .map_err(|e| RuntimeError::State(format!("seek export append: {e}")))?;
+                    write_line(&mut f_write, &raw)?;
+                    appending = true;
+                    continue;
+                }
+                if line_buf.len() > MAX_JSONL_LINE_BYTES {
+                    return Err(RuntimeError::State(format!(
+                        "export conflict at record {count}"
+                    )));
+                }
+                let line_str = core::str::from_utf8(&line_buf)
+                    .map_err(|_| RuntimeError::State("export contains non-UTF-8".into()))?;
+                let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+                let exp_line = format!("{{\"record\":\"{hex}\"}}\n");
+                if line_str == exp_line {
+                    cursor += n as u64;
+                    continue;
+                }
+                if !line_str.ends_with('\n') && exp_line.starts_with(line_str) {
+                    f_write
+                        .seek(SeekFrom::Start(cursor + n as u64))
+                        .and_then(|_| f_write.write_all(&exp_line.as_bytes()[n..]))
                         .map_err(|e| RuntimeError::State(format!("repair export tail: {e}")))?;
-                    return Ok(records.len() as u64);
+                    appending = true;
+                    continue;
                 }
                 return Err(RuntimeError::State(format!(
-                    "export conflict at record {}",
-                    i + 1
+                    "export conflict at record {count}"
                 )));
             }
-            if cursor != existing_str.len() {
-                return Err(RuntimeError::State(
-                    "export contains extra records beyond authoritative log".into(),
-                ));
+            if !appending {
+                let mut extra = [0u8; 1];
+                let more = reader
+                    .read(&mut extra)
+                    .map_err(|e| RuntimeError::State(format!("read export: {e}")))?;
+                if more != 0 {
+                    return Err(RuntimeError::State(
+                        "export contains extra records beyond authoritative log".into(),
+                    ));
+                }
             }
-            // Re-sync existing matching file and parent dir on retry after a prior sync failure.
-            f.sync_all()
+            f_write
+                .sync_all()
                 .and_then(|()| sync_dir_fsync(export_parent))
-                .map_err(|e| RuntimeError::State(format!("fsync existing export: {e}")))?;
-            return Ok(records.len() as u64);
+                .map_err(|e| RuntimeError::State(format!("fsync export: {e}")))?;
+            return Ok(count);
         }
 
-        let mut content = String::new();
-        for line in &expected_lines {
-            content.push_str(line);
+        let mut f = open_private_regular_checked(&canon_export, false, true, true)?;
+        let mut count = 0u64;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| RuntimeError::State(e.to_string()))?
+        {
+            let raw: Vec<u8> = row.get(0).map_err(|e| RuntimeError::State(e.to_string()))?;
+            write_line(&mut f, &raw)?;
+            count += 1;
         }
-        write_and_fsync(&canon_export, content.as_bytes())?;
-        sync_dir_fsync(export_parent)
-            .map_err(|e| RuntimeError::State(format!("fsync export parent: {e}")))?;
-        Ok(records.len() as u64)
+        f.sync_all()
+            .and_then(|()| sync_dir_fsync(export_parent))
+            .map_err(|e| RuntimeError::State(format!("fsync export: {e}")))?;
+        Ok(count)
     }
 
     pub fn load_sidecar_bytes(&self) -> Result<Vec<u8>, RuntimeError> {
@@ -2629,8 +2688,12 @@ fn verify_db_and_companions_private(db_path: &Path, lock_path: &Path) -> Result<
         let mut s = db_path.as_os_str().to_os_string();
         s.push(suffix);
         let p = PathBuf::from(s);
-        if std::fs::symlink_metadata(&p).is_ok() {
-            verify_private_db_file(&p, "database companion")?;
+        match std::fs::symlink_metadata(&p) {
+            Ok(_) => verify_private_db_file(&p, "database companion")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(RuntimeError::State(format!("stat database companion: {e}")));
+            }
         }
     }
     Ok(())
@@ -2719,14 +2782,6 @@ pub(crate) fn path_to_bytes(path: &Path) -> Vec<u8> {
     {
         path.to_string_lossy().into_owned().into_bytes()
     }
-}
-
-fn write_and_fsync(path: &Path, data: &[u8]) -> Result<(), RuntimeError> {
-    use std::io::Write;
-    let mut f = open_private_regular_checked(path, false, true, true)?;
-    f.write_all(data)
-        .and_then(|_| f.sync_all())
-        .map_err(|e| RuntimeError::State(format!("fsync export: {e}")))
 }
 
 const SCHEMA_SQL: &str = r#"

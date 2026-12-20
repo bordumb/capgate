@@ -547,6 +547,12 @@ impl Gateway {
         self.store.set_export_halted(true, jp, sp)
     }
 
+    /// Persist a fail-closed admission halt when a required final checkpoint fails (P1-5),
+    /// preserving any existing export pins until the checkpoint succeeds and exports reconcile.
+    pub fn persist_checkpoint_halt(&mut self) -> Result<(), RuntimeError> {
+        self.halt_with_error(None, None)
+    }
+
     fn ensure_admitting(&self) -> Result<(), RuntimeError> {
         self.ensure_workspace_unmoved_and_outside(&[self.store.db_path()])?;
         if self.export_failed || self.store.is_export_halted()? {

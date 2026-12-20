@@ -47,11 +47,9 @@ fn full_cli_acceptance_workflow() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let mode = if cfg!(target_os = "linux") {
-        "enforced"
-    } else {
-        "cooperative"
-    };
+    // This fixture exercises the combined proxy, which holds both credentials.
+    // The separate-process workflow below runs in enforced mode on Linux.
+    let mode = "cooperative";
     let ws_hex = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
     let aud = "cli-demo";
 
@@ -1677,6 +1675,32 @@ fn split_gateway_and_leaf_adapter_end_to_end() {
     let sock = dir.join("capgate.sock");
     let jsonl = dir.join("audit.jsonl");
     let sidecar = dir.join("audit.sidecar");
+
+    // The same enforced deployment must reject the combined adapter before
+    // the separate gateway takes the store lock.
+    #[cfg(target_os = "linux")]
+    {
+        let combined = capgate()
+            .args(["mcp-proxy", "--audience", aud, "--workspace", ws_hex])
+            .arg("--state")
+            .arg(&db)
+            .arg("--gateway-key")
+            .arg(dir.join("gw.key"))
+            .arg("--workspace-dir")
+            .arg(&ws)
+            .arg("--chain")
+            .arg(&child)
+            .arg("--leaf-key")
+            .arg(dir.join("leaf.key"))
+            .output()
+            .unwrap();
+        assert_eq!(combined.status.code(), Some(2));
+        let error = String::from_utf8(combined.stderr).unwrap();
+        assert!(
+            error.contains("enforced mode requires separate principals"),
+            "{error}"
+        );
+    }
 
     // 1. Start standalone gateway daemon holding ONLY gateway key + DB + workspace (zero leaf secrets).
     // Requests: next_seq (1) + 4 MCP tool calls (2..5) + remote submit-revoke (6) + post-revoke denied call (7) = 7.

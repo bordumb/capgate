@@ -8,7 +8,7 @@ the selected license terms and the archive SHA-256. This includes development
 and target-specific dependencies. An inventory entry does not establish that
 the dependency ships in a particular binary.
 
-The [license checker](../scripts/check-licenses.py) accepts only reviewed
+The [license checker](../scripts/compliance/check_licenses.py) accepts only reviewed
 expressions. For example, `r-efi` offers MIT as an alternative, while
 `unicode-ident` requires the Unicode terms alongside the chosen MIT license.
 An expression with a new combination of terms requires review in full.

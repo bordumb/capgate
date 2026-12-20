@@ -54,19 +54,19 @@ Run from the repository root with the client executables installed.
 
 ```sh
 cargo build --locked -p capgate-cli
-python3 scripts/test-client-session.py
-python3 scripts/client-acceptance.py codex claude
+python3 scripts/cli/test_client_session.py
+python3 scripts/cli/client_acceptance.py codex claude
 ```
 
 Tested on macOS ARM64 with Codex CLI 0.157.1 and Claude Code 2.1.353.
-The [client harness](../../scripts/client-acceptance.py) drives the real MCP
+The [client harness](../../scripts/cli/client_acceptance.py) drives the real MCP
 clients deterministically. It checks native command execution and drives
 a Codex app-server turn through a loopback Responses API fixture. Require
 both reads and listings to reach Capgate without a prompt, and exactly one
 confirmation for the fixture write. Direct MCP RPCs skip the model-facing
 approval checks and cannot satisfy this gate. A loopback Messages API
 fixture drives Claude Code's Bash and MCP tools. This checks actual tool execution. It does not evaluate
-a model's choices. Interactive commands are available through [try-client.py](../../scripts/try-client.py).
+a model's choices. Interactive commands are available through [try_client.py](../../scripts/cli/try_client.py).
 
 Newer clients offer 2025-06-18 or 2025-11-25. Capgate negotiates its implemented
 2025-03-26 subset. The [adapter contract](0001_initial_spec.md#d1-ingress-and-execution)
@@ -115,7 +115,7 @@ rollback of the complete host remain outside the evidence.
 
 ### Linux isolation
 
-- [x] Run [test-linux-isolation.sh](../../scripts/test-linux-isolation.sh) as
+- [x] Run [test_linux_isolation.sh](../../scripts/verification/test_linux_isolation.sh) as
   root **only in a disposable Linux VM or container**. Give the gateway and
   caller distinct UIDs and share the mode 0660 socket via a dedicated test group.
   Check that the caller cannot read the workspace, signer, store or independent
@@ -150,7 +150,7 @@ rollback of the complete host remain outside the evidence.
 
 To build locally, install stable Rust including rust-docs, Node 22+, Python
 3.12+ and a C compiler. Populate the Cargo cache with `cargo fetch --locked`,
-then run `python3 scripts/package-preview.py`. The output directory contains
+then run `python3 scripts/release/package_preview.py`. The output directory contains
 `SHA256SUMS`. Cross builds take `--target`, use the configured compiler and
 linker and require target-side execution. For musl set `MUSL_COPYRIGHT` to
 the corresponding license file. The script never pushes, tags or publishes.

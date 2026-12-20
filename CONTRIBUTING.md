@@ -26,12 +26,12 @@ the locked archive hashes. It uses the local registry cache first and fetches
 missing archives from crates.io. Add `--offline` to require a populated cache.
 
 ```sh
-python3 scripts/check-licenses.py
-python3 scripts/test-compliance.py
+python3 scripts/compliance/check_licenses.py
+python3 scripts/compliance/test_compliance.py
 ```
 
 After reviewing a dependency change, run
-`python3 scripts/check-licenses.py --write` and include the
+`python3 scripts/compliance/check_licenses.py --write` and include the
 [updated inventory](compliance/cargo-licenses.csv) with the lockfile. Review
 the diff for source, version, checksum, license choice and attribution changes.
 Unrecognized expressions, custom license files and changes to the local

@@ -4,7 +4,7 @@ From the repository root, run the disposable demo with your installed client.
 
 ```sh
 cargo build --locked -p capgate-cli
-python3 scripts/try-client.py claude
+python3 scripts/cli/try_client.py claude
 ```
 
 Run the entire printed command in a second terminal. It keeps Claude Code's
@@ -37,7 +37,7 @@ can still access the files.
 ## Deterministic local check
 
 ```sh
-python3 scripts/client-acceptance.py claude
+python3 scripts/cli/client_acceptance.py claude
 ```
 
 The installed client runs in bare mode. A loopback Messages API fixture sends

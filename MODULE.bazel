@@ -5,7 +5,7 @@ module(
 
 bazel_dep(name = "rattle")
 # Development layout. Verified builds must check toolchain.lock.json against
-# fresh, isolated sibling checkouts with scripts/check-toolchain.py.
+# fresh, isolated sibling checkouts with scripts/verification/check_toolchain.py.
 local_path_override(
     module_name = "rattle",
     path = "../rattle/rattle",

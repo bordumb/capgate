@@ -4,7 +4,7 @@ From the repository root, build the CLI and start a disposable gateway.
 
 ```sh
 cargo build --locked -p capgate-cli
-python3 scripts/try-client.py codex
+python3 scripts/cli/try_client.py codex
 ```
 
 Copy the entire printed command into a second terminal. The session keeps
@@ -29,7 +29,7 @@ and otherwise uses the advertised default.
 If Codex returns HTTP 400 about a model unsupported by your account, use
 `/model` in the running Codex session to choose an available model, then retry.
 If the ten-minute grant has expired, restart the launcher. To skip automatic
-selection, use `python3 scripts/try-client.py codex --model NAME` with a model
+selection, use `python3 scripts/cli/try_client.py codex --model NAME` with a model
 listed by your client. The local catalog cannot guarantee account access.
 
 1. Paste the launcher's prompt. Native `cat control.txt` should work.
@@ -55,7 +55,7 @@ The temporary state is removed when the launcher exits.
 ## Deterministic local check
 
 ```sh
-python3 scripts/client-acceptance.py codex
+python3 scripts/cli/client_acceptance.py codex
 ```
 
 Uses the installed Codex app server and an ephemeral thread with isolated

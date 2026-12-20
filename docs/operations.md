@@ -11,7 +11,7 @@ From a source checkout, build and run the temporary cooperative deployment.
 
 ```sh
 cargo build --locked -p capgate-cli
-python3 scripts/demo.py
+python3 scripts/cli/demo.py
 ```
 
 With a prebuilt binary, set `CAPGATE_BIN` to its absolute path and skip the
@@ -47,7 +47,7 @@ binary directly. Use Python 3.11+ for the scripts.
    be a valid, independently verifiable decision.
 
 The complete provisioning and revocation sequence is in
-`scripts/test-linux-isolation.sh`. It uses disposable users inside an isolated
+`scripts/verification/test_linux_isolation.sh`. It uses disposable users inside an isolated
 Linux test environment. Never run that script against a production deployment.
 
 ## Client grant hierarchies
@@ -56,8 +56,8 @@ The demo operator chooses an already-authorized leaf. From the source checkout,
 run either client with the same policy.
 
 ```sh
-python3 scripts/try-client.py codex --policy integrations/demo-policy.toml --subject reviewer
-python3 scripts/try-client.py claude --policy integrations/demo-policy.toml --subject developer
+python3 scripts/cli/try_client.py codex --policy integrations/demo-policy.toml --subject reviewer
+python3 scripts/cli/try_client.py claude --policy integrations/demo-policy.toml --subject developer
 ```
 
 In [demo-policy.toml](../integrations/demo-policy.toml), each
@@ -68,7 +68,7 @@ departments, teams or individuals without changing either launcher. The
 example's developer can use all three operations under `src/auth`. The
 reviewer can only read `src/auth/login.rs`.
 
-The [loader](../scripts/grant_policy.py) follows a single selected chain.
+The [loader](../scripts/cli/grant_policy.py) follows a single selected chain.
 The operator mints a fresh key per hop and the SDK signs one grant per
 level, up to eight. Children explicitly state their full permissions. Every
 operation must already be permitted by the parent, and paths must stay within

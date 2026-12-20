@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 import tomllib
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 CACHE = Path(os.getenv("CARGO_HOME", Path.home() / ".cargo")) / "registry/cache"
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"][
     "version"
@@ -96,7 +96,7 @@ def smoke(work, release, packed, adapter):
     # No checkout-relative paths or inherited adapter overrides.
     clean = work / "smoke"
     clean.mkdir()
-    shutil.copy(ROOT / "scripts/demo.py", clean)
+    shutil.copy(ROOT / "scripts/cli/demo.py", clean)
     subprocess.run(
         [
             "npm",
@@ -218,7 +218,7 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     subprocess.run(
-        [sys.executable, ROOT / "scripts/check-licenses.py", "--offline"], check=True
+        [sys.executable, ROOT / "scripts/compliance/check_licenses.py", "--offline"], check=True
     )
     with tempfile.TemporaryDirectory(prefix="capgate-package-") as tmp:
         package(Path(tmp), args.target, host == args.target)

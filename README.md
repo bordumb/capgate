@@ -10,10 +10,10 @@ From a checkout, use stable Rust, a C compiler for bundled SQLite, Node.js 22 or
 
 ```sh
 cargo build --locked -p capgate-cli
-python3 scripts/demo.py
+python3 scripts/cli/demo.py
 ```
 
-The [demo](scripts/demo.py) creates temporary keys, delegates read access from `src` to `src/auth`, starts a separate gateway, and sends reads through the Node MCP adapter. It revokes the child grant and repeats the first read.
+The [demo](scripts/cli/demo.py) creates temporary keys, delegates read access from `src` to `src/auth`, starts a separate gateway, and sends reads through the Node MCP adapter. It revokes the child grant and repeats the first read.
 
 ```text
 ALLOW  src/auth/login.rs  pub fn login() {}
@@ -34,9 +34,9 @@ prompt into the client to compare native reads with the gateway decisions.
 Return to the first terminal to revoke the grant while the client stays open.
 
 ```sh
-python3 scripts/try-client.py codex
+python3 scripts/cli/try_client.py codex
 # Or
-python3 scripts/try-client.py claude
+python3 scripts/cli/try_client.py claude
 ```
 
 The [example policy](integrations/demo-policy.toml) delegates from company
@@ -47,7 +47,7 @@ client's native tools. The same-account demo still uses cooperative gateway
 mode. Run the full printed command, and use synthetic files only.
 
 For a deterministic check with the installed clients and no model calls,
-run `python3 scripts/client-acceptance.py codex claude`. You can also pass one
+run `python3 scripts/cli/client_acceptance.py codex claude`. You can also pass one
 client name. Each run exercises all three tools and verifies 14 records.
 The checks use synthetic files, a temporary gateway and local test inputs.
 See [operations](docs/operations.md) for recovery and Linux isolation.
@@ -97,10 +97,17 @@ Legacy stores halted with `export_halted = 1` and no pins require `capgate check
 - [Spec 0003 — CLI and SDK boundaries](docs/specs/0003_cli_sdk_boundaries.md)
 - [Spec 0004 — Release readiness and test evidence](docs/specs/0004_release_readiness.md)
 - [Spec 0005 — Transparent filesystem access for isolated agent sessions (draft)](docs/specs/0005_transparent_filesystem.md)
+- [Spec 0006 — Dynamic access requests (draft)](docs/specs/0006_dynamic_access_requests.md)
+- [Spec 0007 — Reviewable workspace changes (draft)](docs/specs/0007_reviewable_workspace_changes.md)
+- [Spec 0008 — Policy discovery and simulation (draft)](docs/specs/0008_policy_discovery_and_simulation.md)
+- [Spec 0009 — Credential and network mediation (draft)](docs/specs/0009_credential_and_network_mediation.md)
+- [Spec 0010 — Independent audit and incident reconstruction (draft)](docs/specs/0010_incident_reconstruction.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)
 
 ## Verify
+
+See the [script guide](scripts/README.md) for commands grouped by purpose.
 
 The interoperability check requires OpenSSL 3.5 or newer with ML-DSA support. Set `OPENSSL_BIN` to select a particular installation.
 
@@ -109,14 +116,14 @@ cargo fmt --all -- --check
 cargo clippy --workspace --locked --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo test --release -p capgate-protocol --locked
-node scripts/check-vectors.mjs
-node scripts/verify-openssl-interop.mjs --require-openssl35
+node scripts/verification/check_vectors.mjs
+node scripts/verification/verify_openssl_interop.mjs --require-openssl35
 node --check packages/mcp-proxy/src/cli.mjs
-python3 scripts/test-compliance.py
-python3 scripts/check-licenses.py
+python3 scripts/compliance/test_compliance.py
+python3 scripts/compliance/check_licenses.py
 ```
 
-For Rattle development only, `python3 scripts/check-toolchain.py` checks the sibling repositories against [the pinned revisions](toolchain.lock.json). The demo and Rust tests run without those repositories.
+For Rattle development only, `python3 scripts/verification/check_toolchain.py` checks the sibling repositories against [the pinned revisions](toolchain.lock.json). The demo and Rust tests run without those repositories.
 
 ## Contributing
 

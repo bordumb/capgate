@@ -239,11 +239,9 @@ impl StateStore {
         let conn = Connection::open(&canon_db).map_err(|e| RuntimeError::State(e.to_string()))?;
         verify_db_file_unchanged(&canon_db, db_identity)?;
         verify_db_and_companions_private(&canon_db, &lock_path)?;
-        configure_and_verify_pragmas(&conn)?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS checkpoint_debt (id INTEGER PRIMARY KEY CHECK (id = 1), required INTEGER NOT NULL DEFAULT 0);",
-        )
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
+        // Verify store identity, deployment, and log consistency BEFORE applying any persistent
+        // PRAGMAs (e.g. journal_mode=WAL) or schema changes (e.g. checkpoint_debt) so opening an
+        // unrelated SQLite database leaves it completely untouched (P1 migration).
         let row: Option<(Vec<u8>, i64)> = conn
             .query_row(
                 "SELECT deployment, provisioned FROM meta WHERE id = 1",
@@ -260,6 +258,11 @@ impl StateStore {
             ));
         }
         verify_log_consistency(&conn, expected_deployment)?;
+        configure_and_verify_pragmas(&conn)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS checkpoint_debt (id INTEGER PRIMARY KEY CHECK (id = 1), required INTEGER NOT NULL DEFAULT 0);",
+        )
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
         Ok(Self {
             conn,
             db_path: canon_db,
@@ -473,24 +476,34 @@ impl StateStore {
                 "existing file is not a canonical JSONL audit log".into(),
             )));
         }
-        // Check trailing bytes after the authoritative log (including at genesis when i == 0).
-        // Only treat trailing bytes as PrefixConflict if we matched a valid prefix OR the content
-        // looks like a canonical JSONL audit log; otherwise reject as InvalidTarget (P1-4c).
-        let mut head = [0u8; 11];
-        let mut got = 0usize;
-        while got < head.len() {
-            let n = reader.read(&mut head[got..]).map_err(|e| {
+        // Check trailing bytes after the authoritative log (including at genesis when i == 0)
+        // using the exact same bounded first-line classifier as row 0 (P1-4d).
+        line_buf.clear();
+        let n = (&mut reader)
+            .take((MAX_JSONL_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line_buf)
+            .map_err(|e| {
                 ExportPreflightError::InvalidTarget(RuntimeError::State(format!(
                     "read export: {e}"
                 )))
             })?;
-            if n == 0 {
-                break;
+        if n > 0 {
+            if i > 0 {
+                return Err(ExportPreflightError::PrefixConflict(RuntimeError::State(
+                    "export contains extra records beyond authoritative log".into(),
+                )));
             }
-            got += n;
-        }
-        if got > 0 {
-            if i > 0 || head[..got].starts_with(b"{\"record\":\"") {
+            if line_buf.len() > MAX_JSONL_LINE_BYTES {
+                return Err(ExportPreflightError::InvalidTarget(RuntimeError::State(
+                    "export line 1 exceeds cap".into(),
+                )));
+            }
+            let line_str = core::str::from_utf8(&line_buf).map_err(|_| {
+                ExportPreflightError::InvalidTarget(RuntimeError::State(
+                    "export contains non-UTF-8 (not a canonical JSONL audit log)".into(),
+                ))
+            })?;
+            if line_str.starts_with("{\"record\":\"") {
                 return Err(ExportPreflightError::PrefixConflict(RuntimeError::State(
                     "export contains extra records beyond authoritative log".into(),
                 )));
@@ -654,12 +667,14 @@ impl StateStore {
         Ok(v.unwrap_or(0) != 0)
     }
 
-    pub fn set_checkpoint_required(&mut self, required: bool) -> Result<(), RuntimeError> {
+    /// Crate-private mark-only helper (P1-5d): clearing `checkpoint_debt` is only allowed
+    /// atomically inside a successful `append_checkpoint` transaction.
+    pub(crate) fn mark_checkpoint_required(&mut self) -> Result<(), RuntimeError> {
         self.conn
             .execute(
-                "INSERT INTO checkpoint_debt (id, required) VALUES (1, ?1) \
-                 ON CONFLICT(id) DO UPDATE SET required = excluded.required",
-                params![i64::from(required)],
+                "INSERT INTO checkpoint_debt (id, required) VALUES (1, 1) \
+                 ON CONFLICT(id) DO UPDATE SET required = 1",
+                [],
             )
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         Ok(())
@@ -2542,6 +2557,15 @@ pub(crate) fn insert_log_row(
         ],
     )
     .map_err(|e| RuntimeError::State(e.to_string()))?;
+    // Persist checkpoint debt atomically with every committed non-checkpoint record (P1-5c).
+    if domain != RecordDomain::Checkpoint {
+        tx.execute(
+            "INSERT INTO checkpoint_debt (id, required) VALUES (1, 1) \
+             ON CONFLICT(id) DO UPDATE SET required = 1",
+            [],
+        )
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    }
     Ok(())
 }
 

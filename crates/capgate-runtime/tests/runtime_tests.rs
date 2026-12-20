@@ -3110,6 +3110,39 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         assert!(gw27.preflight_exports_or_halt(&bin2, &sc27).is_err());
         assert!(!gw27.store().is_export_halted().unwrap());
         assert_eq!(gw27.store().pinned_export_paths().unwrap(), (None, None));
+        // P1-4d: genesis file starting with {"record":" followed by non-UTF-8 MUST NOT pin!
+        let rec_bin = dir.join("rec_nonutf8_genesis.bin");
+        let mut rb = b"{\"record\":\"".to_vec();
+        rb.extend_from_slice(&[0xff, 0xfe]);
+        std::fs::write(&rec_bin, rb).unwrap();
+        std::fs::set_permissions(&rec_bin, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(gw27.preflight_exports_or_halt(&rec_bin, &sc27).is_err());
+        assert!(!gw27.store().is_export_halted().unwrap());
+        assert_eq!(gw27.store().pinned_export_paths().unwrap(), (None, None));
+
+        // P1 migration: opening an unrelated 0600 SQLite DB with only `todo` must NOT create checkpoint_debt.
+        let todo_db = dir.join("unrelated_todo.db");
+        {
+            let c = rusqlite::Connection::open(&todo_db).unwrap();
+            c.execute_batch("CREATE TABLE todo (id INTEGER PRIMARY KEY, item TEXT);")
+                .unwrap();
+        }
+        std::fs::set_permissions(&todo_db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(StateStore::open_existing(&todo_db, &deployment).is_err());
+        {
+            let c = rusqlite::Connection::open(&todo_db).unwrap();
+            let has_debt: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='checkpoint_debt'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                has_debt, 0,
+                "rejected open must NOT mutate foreign SQLite schema"
+            );
+        }
 
         // Append two records, export row 1, append corrupt non-UTF-8 row 2 -> must halt!
         gw27.append_checkpoint().unwrap();

@@ -106,6 +106,8 @@ pub struct Gateway {
     executor: WorkspaceExecutor,
     clock: AnchoredClock,
     export_failed: bool,
+    checkpoint_debt_on_open: bool,
+    checkpoint_failed_in_session: bool,
     inflight_worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -140,6 +142,7 @@ impl Gateway {
         }
         ensure_outside_workspace_dir(store.db_path(), executor.root_path())?;
         let halted = store.is_export_halted()?;
+        let checkpoint_debt_on_open = store.is_checkpoint_required()?;
         let mut gw = Self {
             store,
             backend,
@@ -147,6 +150,8 @@ impl Gateway {
             executor,
             clock,
             export_failed: halted,
+            checkpoint_debt_on_open,
+            checkpoint_failed_in_session: false,
             inflight_worker: None,
         };
         if halted {
@@ -547,24 +552,38 @@ impl Gateway {
         self.store.set_export_halted(true, jp, sp)
     }
 
-    /// Persist independent checkpoint debt when a required final checkpoint fails (P1-5a/5b).
+    /// Persist independent checkpoint debt when a required final checkpoint fails (P1-5a/5b/5c/5d).
     /// Separate from `export_halted` so `export_bundle` alone can NEVER clear it; cleared ONLY
     /// inside a successful `append_checkpoint` transaction.
     pub fn persist_checkpoint_halt(&mut self) -> Result<(), RuntimeError> {
-        self.store.set_checkpoint_required(true)
+        self.checkpoint_failed_in_session = true;
+        self.store.mark_checkpoint_required()
     }
 
     /// Finalize a required clean-exit checkpoint (shared across submit, submit-revoke, mcp-proxy,
-    /// and shutdown); on failure persists independent `checkpoint_debt` and surfaces BOTH errors.
+    /// and shutdown); on ANY failure (including counting pending records) marks session/durable
+    /// checkpoint debt and surfaces BOTH errors (P1-5c).
     pub fn finalize_checkpoint_or_halt(&mut self) -> Result<(), RuntimeError> {
-        let pending = self.store.non_checkpoint_since_last()?;
+        let pending = match self.store.non_checkpoint_since_last() {
+            Ok(n) => n,
+            Err(cnt_err) => {
+                self.checkpoint_failed_in_session = true;
+                if let Err(debt_err) = self.store.mark_checkpoint_required() {
+                    return Err(RuntimeError::State(format!(
+                        "checkpoint count failed ({cnt_err}); persisting checkpoint debt also failed ({debt_err})"
+                    )));
+                }
+                return Err(cnt_err);
+            }
+        };
         if pending == 0 {
             return Ok(());
         }
         match self.append_checkpoint() {
             Ok(_) => Ok(()),
             Err(cp_err) => {
-                if let Err(debt_err) = self.store.set_checkpoint_required(true) {
+                self.checkpoint_failed_in_session = true;
+                if let Err(debt_err) = self.store.mark_checkpoint_required() {
                     return Err(RuntimeError::State(format!(
                         "checkpoint failed ({cp_err}); persisting checkpoint debt also failed ({debt_err})"
                     )));
@@ -579,7 +598,7 @@ impl Gateway {
         if self.export_failed || self.store.is_export_halted()? {
             return Err(RuntimeError::AuditHalted);
         }
-        if self.store.is_checkpoint_required()? {
+        if self.checkpoint_debt_on_open || self.checkpoint_failed_in_session {
             return Err(RuntimeError::Conflict(
                 "pending required checkpoint must succeed before admitting new work",
             ));
@@ -1524,6 +1543,8 @@ impl Gateway {
         .map_err(|e| RuntimeError::State(e.to_string()))?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
+        self.checkpoint_debt_on_open = false;
+        self.checkpoint_failed_in_session = false;
         Ok((log_index, rec_hash.into_bytes()))
     }
 

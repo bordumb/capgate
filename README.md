@@ -12,7 +12,7 @@
 | `capgate-sdk`, `capgate-cli`, `@capgate/mcp` | `keygen`, `provision`, `grant`, `attenuate`, `revoke`, `sign-action`, `submit`, `submit-revoke`, `checkpoint`, `mcp-proxy` (combined cooperative demo), `verify-receipt` (requires `--trusted-history` and `--effective-intervals` with LF-only `<epoch> <128-lower-hex-policy-digest> <valid_from> <valid_until>\n` lines; `--strict-verdict` and `--check-host-claim` fail closed until v0.2) |
 | `core/evaluator` | v0.2 target — see [0002](docs/specs/0002_rattle_migration.md) and [build notes](core/evaluator/README.md) |
 
-No NSS certification, CMVP validation, hardware attestation, or distributed consensus is claimed. **Platform scope in v0.1:** `capgate-runtime`, `capgate-sdk`, and `capgate-cli` target **Unix platforms (macOS and Linux)** for `flock`-based single-owner state locking and descriptor-identity checks; Windows is not supported in v0.1. Non-Linux Unix hosts must select `--mode cooperative` explicitly (enforced mode requires Linux `openat2`).
+No NSS certification, CMVP validation, hardware attestation, or distributed consensus is claimed. **Platform scope in v0.1:** `capgate-runtime`, `capgate-sdk`, and `capgate-cli` target **Unix platforms (macOS and Linux)** for `flock`-based single-owner state locking and descriptor-identity checks; Windows is not supported in v0.1. Non-Linux Unix hosts must select `--mode cooperative` explicitly (enforced mode requires Linux `openat2`). Legacy stores halted with `export_halted = 1` and no pins require `capgate checkpoint --export-jsonl <path> --export-sidecar <path>` to clear the ambiguous halt.
 
 ## Specifications
 

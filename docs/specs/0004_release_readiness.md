@@ -60,9 +60,12 @@ python3 scripts/client-acceptance.py codex claude
 
 Tested on macOS ARM64 with Codex CLI 0.157.1 and Claude Code 2.1.353.
 The [client harness](../../scripts/client-acceptance.py) drives the real MCP
-clients deterministically. It uses Codex app-server command execution
-and MCP calls, plus a loopback Messages API fixture that drives Claude Code's
-Bash and MCP tools. This checks actual tool execution. It does not evaluate
+clients deterministically. It checks native command execution and drives
+a Codex app-server turn through a loopback Responses API fixture. Require
+both reads and listings to reach Capgate without a prompt, and exactly one
+confirmation for the fixture write. Direct MCP RPCs skip the model-facing
+approval checks and cannot satisfy this gate. A loopback Messages API
+fixture drives Claude Code's Bash and MCP tools. This checks actual tool execution. It does not evaluate
 a model's choices. Interactive commands are available through [try-client.py](../../scripts/try-client.py).
 
 Newer clients offer 2025-06-18 or 2025-11-25. Capgate negotiates its implemented

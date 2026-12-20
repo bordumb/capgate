@@ -249,7 +249,19 @@ Import `mod Guarantee` in `proofs/Lib.antt`. Independently spell the full expect
 
 The caller-side adapter accepts local MCP stdio with a pinned schema. Bound each newline-delimited message to 524288 bytes and JSON nesting to 16. Parse strict UTF-8 JSON-RPC 2.0, rejecting duplicate names at any depth, batches, invalid scalars, extra fields and unexpected parameters. Accept only nonempty string IDs up to 128 bytes or nonnegative exactly representable integers up to 2^53−1. Never use JSON-RPC IDs as authorization IDs. Metadata is local and cannot select the deployment, root, schema or profile.
 
-Serve only negotiated initialization, initialized notification, ping and a static tools/list locally. Accept initialization offers for 2025-03-26, 2025-06-18 and 2025-11-25. Reply with the implemented 2025-03-26 subset. Require clientInfo name and version strings and allow optional title, description and websiteUrl strings. Only tools/call can produce a submission, with exactly name and arguments after removing transport metadata. On tools/list and tools/call accept an optional _meta object with progressToken (same bounds as request IDs) and, for tools/call only, threadId and claudecode/toolUseId (same bounds as string IDs). Discard this metadata before signing. Reject other fields. Deny all other methods, including resources/read, prompts, tasks, roots changes, sampling, arbitrary extensions and downstream-initiated requests. Unsupported notifications have no effects and produce no reply. Never pass through arbitrary traffic. Serialize one outstanding call per adapter. An unrecognized schema or tool fails before evaluation.
+Serve only negotiated initialization, initialized notification, ping and a static tools/list locally. Accept initialization offers for 2025-03-26, 2025-06-18 and 2025-11-25. Reply with the implemented 2025-03-26 subset. Require clientInfo name and version strings and allow optional title, description and websiteUrl strings. Only tools/call can produce a submission, with exactly name and arguments after removing transport metadata. Discard transport metadata before signing. It has no authority, including any approval, sandbox or timing claims.
+
+On `tools/list` and `tools/call`, allow optional `params._meta` with `progressToken` bounded as a request ID. Only `tools/call` may also include these optional fields.
+
+| Metadata | Accepted values |
+|---|---|
+| `threadId`, `sessionId`, `windowId`, `itemId`, `callId`, `claudecode/toolUseId` | Nonempty strings up to 128 UTF-8 bytes |
+| `x-codex-turn-metadata` | Object restricted to the optional fields in the following three rows |
+| ↳ `session_id`, `thread_id`, `turn_id`, `model`, `reasoning_effort`, `thread_source`, `turn_trigger`, `sandbox`, `sandbox_mode`, `codex_version` | Nonempty strings up to 128 UTF-8 bytes |
+| ↳ `auto_review_enabled`, `node_repl_auto_review_required`, `node_repl_disabled`, `user_input_requested_during_turn` | Booleans |
+| ↳ `turn_started_at_unix_ms` | Integer from zero through 2^53−1 |
+
+Reject other fields. Deny all other methods, including resources/read, prompts, tasks, roots changes, sampling, arbitrary extensions and downstream-initiated requests. Unsupported notifications have no effects and produce no reply. Never pass through arbitrary traffic. Serialize one outstanding call per adapter. An unrecognized schema or tool fails before evaluation.
 
 | Exact tool | Exact arguments | Call operation | Requested mask |
 |---|---|---:|---:|

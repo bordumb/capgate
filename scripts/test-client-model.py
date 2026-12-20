@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import tomllib
 from client_session import ClientSession
 from codex_session import select_model
 
@@ -28,6 +29,25 @@ class SelectionTest(unittest.TestCase):
             select_model(
                 [{"model": "unknown", "hidden": True, "isDefault": True}], "unknown"
             )
+
+    def test_mcp_approval_does_not_enable_sandbox_escalation(self):
+        command = ClientSession(Path("/tmp/example/gateway"), {}).command("codex")
+        self.assertNotIn("-a", command)
+        settings = tomllib.loads(
+            "\n".join(command[i + 1] for i, arg in enumerate(command) if arg == "-c")
+        )
+        granular = settings["approval_policy"]["granular"]
+        self.assertEqual({k for k, v in granular.items() if v}, {"mcp_elicitations"})
+        server = settings["mcp_servers"]["capgate"]
+        self.assertNotIn("default_tools_approval_mode", server)
+        self.assertEqual(
+            {k: v["approval_mode"] for k, v in server["tools"].items()},
+            {
+                "read_file": "approve",
+                "list_directory": "approve",
+                "write_file": "prompt",
+            },
+        )
 
     def test_model_override_is_session_only(self):
         model = select_model(self.models, "obsolete")

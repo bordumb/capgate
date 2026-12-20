@@ -38,47 +38,131 @@ def check(condition, message):
 
 
 def codex(home, env, session, steps, revoke):
-    (home / "config.toml").write_text(
-        'model_provider = "local_test"\n[model_providers.local_test]\n'
-        'name = "local test"\nbase_url = "http://127.0.0.1:1"\nwire_api = "responses"\n'
-    )
-    with app_server(session.command("codex"), home, env=env) as rpc:
-        check_codex_shell(rpc, home, session.probes())
-        tid = rpc(2, "thread/start", ephemeral=True, cwd=str(home))["result"]["thread"][
-            "id"
-        ]
-        status = rpc(3, "mcpServerStatus/list", threadId=tid)
+    # Direct mcpServer/tool/call skips Codex's model-facing approval logic.
+    # Issue real turns against an isolated loopback Responses API fixture.
+    seen = []
+    approvals = []
+    errors = []
+
+    def confirm_write(request):
+        params = request["params"]
+        meta = params.get("_meta", {})
+        name, args, _ = steps[len(seen) - 1]
         check(
-            any(
-                s["name"] == "capgate" and set(s["tools"]) == TOOLS
-                for s in status["result"]["data"]
-            ),
-            str(status),
+            request["method"] == "mcpServer/elicitation/request"
+            and params["serverName"] == "capgate"
+            and meta.get("codex_approval_kind") == "mcp_tool_call"
+            and name == "write_file"
+            and meta.get("tool_params") == args
+            and not approvals,
+            f"Unexpected approval for {name}",
         )
-        for i, (name, args, expected) in enumerate(steps):
-            if i and steps[i - 1][2] == "ResourceDenied":
-                revoke()
-                check_codex_shell(rpc, home, [(LOGIN, False)])
-            reply = rpc(
-                i + 4,
-                "mcpServer/tool/call",
-                threadId=tid,
-                server="capgate",
-                tool=name,
-                arguments=args,
+        approvals.append(name)
+        return {"action": "accept", "content": {}}
+
+    class Responses(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            try:
+                req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                check(self.path == "/responses", self.path)
+                i = len(seen)
+                if i:
+                    name, _, expected = steps[i - 1]
+                    output = next(
+                        item["output"]
+                        for item in req["input"]
+                        if item.get("type") == "function_call_output"
+                        and item["call_id"] == f"call_{i - 1}"
+                    )
+                    check(expected in str(output), f"{name}: {output}")
+                    print(name, expected, flush=True)
+                    if expected == "ResourceDenied":
+                        revoke()
+                if i < len(steps):
+                    name, args, _ = steps[i]
+                    item = dict(
+                        type="function_call",
+                        namespace="mcp__capgate",
+                        name=name,
+                        arguments=json.dumps(args),
+                        call_id=f"call_{i}",
+                        id=f"fc_{i}",
+                    )
+                else:
+                    item = dict(
+                        type="message",
+                        role="assistant",
+                        id="msg_end",
+                        content=[dict(type="output_text", text="done")],
+                    )
+                seen.append(i)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+
+                def emit(event, **data):
+                    payload = json.dumps(dict(type="response." + event, **data))
+                    self.wfile.write(f"data: {payload}\n\n".encode())
+
+                emit("created", response=dict(id=f"resp_{i}", status="in_progress"))
+                emit("output_item.added", item=item, output_index=0)
+                emit("output_item.done", item=item, output_index=0)
+                emit(
+                    "completed",
+                    response=dict(id=f"resp_{i}", status="completed", output=[item]),
+                )
+            except Exception as error:
+                errors.append(str(error))
+                self.send_error(400)
+
+    with HTTPServer(("127.0.0.1", 0), Responses) as http:
+        threading.Thread(target=http.serve_forever, daemon=True).start()
+        try:
+            (home / "config.toml").write_text(
+                'model_provider = "local_test"\n[model_providers.local_test]\n'
+                f'name = "local test"\nbase_url = "http://127.0.0.1:{http.server_port}"\nwire_api = "responses"\n'
             )
-            if expected in ("Revoked", "ResourceDenied"):
+            with app_server(session.command("codex"), home, env=env) as rpc:
+                check_codex_shell(rpc, home, session.probes())
+                start = rpc(2, "thread/start", ephemeral=True, cwd=str(home))["result"]
+                policy = start["approvalPolicy"]["granular"]
                 check(
-                    expected in str(reply.get("error", reply.get("result", {}))),
-                    f"{name}: {reply}",
+                    not policy["sandbox_approval"]
+                    and not policy["request_permissions"],
+                    policy,
                 )
-            else:
-                text = reply["result"]["content"][0]["text"]
+                tid = start["thread"]["id"]
+                status = rpc(3, "mcpServerStatus/list", threadId=tid)
                 check(
-                    expected in text and not reply["result"].get("isError"),
-                    f"{name}: {reply}",
+                    any(
+                        s["name"] == "capgate" and set(s["tools"]) == TOOLS
+                        for s in status["result"]["data"]
+                    ),
+                    str(status),
                 )
-            print(name, expected, flush=True)
+                turn = rpc(
+                    4,
+                    "turn/start",
+                    threadId=tid,
+                    finish_turn=confirm_write,
+                    input=[dict(type="text", text="Exercise the local MCP example.")],
+                )
+                check(
+                    not errors
+                    and turn.get("status") == "completed"
+                    and len(seen) == len(steps) + 1,
+                    errors or turn.get("error") or "incomplete tool sequence",
+                )
+                check(
+                    approvals == [name for name, _, _ in steps if name == "write_file"],
+                    f"Unexpected approval sequence: {approvals}",
+                )
+                check_codex_shell(rpc, home, [(LOGIN, False)])
+        finally:
+            http.shutdown()
 
 
 def stream(block):

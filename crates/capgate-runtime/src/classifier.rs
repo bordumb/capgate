@@ -558,6 +558,33 @@ fn contains_rejected_number(v: &JsonValue) -> bool {
     }
 }
 
+fn bounded_metadata_string(value: &JsonValue) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| !s.is_empty() && s.len() <= MAX_JSON_ID_BYTES)
+}
+
+// Model-initiated Codex calls carry a diagnostic object absent from direct RPCs.
+// Only accept the observed scalar fields. No client claims influence policy.
+fn valid_turn_metadata(value: &JsonValue) -> bool {
+    value.as_object().is_some_and(|fields| {
+        fields.iter().all(|(name, value)| match name.as_str() {
+            "session_id" | "thread_id" | "turn_id" | "model" | "reasoning_effort"
+            | "thread_source" | "turn_trigger" | "sandbox" | "sandbox_mode" | "codex_version" => {
+                bounded_metadata_string(value)
+            }
+            "auto_review_enabled"
+            | "node_repl_auto_review_required"
+            | "node_repl_disabled"
+            | "user_input_requested_during_turn" => {
+                matches!(value, JsonValue::Bool(_))
+            }
+            "turn_started_at_unix_ms" => matches!(value, JsonValue::UInt(_)),
+            _ => false,
+        })
+    })
+}
+
 // Transport metadata is consumed here. It never reaches ToolCallRecord or selects a key.
 fn validate_tool_metadata(params: &[(String, JsonValue)], call: bool) -> Result<(), JsonError> {
     for (key, value) in params {
@@ -570,9 +597,17 @@ fn validate_tool_metadata(params: &[(String, JsonValue)], call: bool) -> Result<
         for (name, value) in fields {
             let valid = match name.as_str() {
                 "progressToken" => parse_rpc_id(value).is_ok(),
-                "threadId" | "claudecode/toolUseId" if call => value
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty() && s.len() <= MAX_JSON_ID_BYTES),
+                "threadId"
+                | "sessionId"
+                | "windowId"
+                | "itemId"
+                | "callId"
+                | "claudecode/toolUseId"
+                    if call =>
+                {
+                    bounded_metadata_string(value)
+                }
+                "x-codex-turn-metadata" if call => valid_turn_metadata(value),
                 _ => false,
             };
             if !valid {

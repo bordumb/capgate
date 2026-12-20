@@ -33,6 +33,13 @@ class ClientSession:
         if client == "codex":
             # Use Codex's own command sandbox. macOS cannot nest sandbox-exec.
             options = {
+                # Keep command escalation off while allowing the operator to
+                # confirm an MCP write. Only the demo's two reads are preapproved.
+                "approval_policy": "{granular={sandbox_approval=false,rules=false,"
+                "mcp_elicitations=true,request_permissions=false,skill_approval=false}}",
+                "mcp_servers.capgate.tools.read_file.approval_mode": '"approve"',
+                "mcp_servers.capgate.tools.list_directory.approval_mode": '"approve"',
+                "mcp_servers.capgate.tools.write_file.approval_mode": '"prompt"',
                 "default_permissions": '"capgate_demo"',
                 "permissions.capgate_demo.filesystem": '{"/"="read", '
                 + json.dumps(str(self.protected))
@@ -47,7 +54,7 @@ class ClientSession:
             if model:
                 options["model"] = json.dumps(model)
             flags = [arg for k, v in options.items() for arg in ("-c", f"{k}={v}")]
-            return ["codex", "--no-daemon", "-a", "never", *flags]
+            return ["codex", "--no-daemon", *flags]
         if client != "claude":
             raise ValueError("Unsupported client")
         config = json.dumps({"mcpServers": {"capgate": self.server}})

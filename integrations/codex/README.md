@@ -11,9 +11,18 @@ Copy the entire printed command into a second terminal. The session keeps
 native commands available. A [Codex permissions profile](https://learn.chatgpt.com/docs/config-file/config-reference)
 allows native reads outside the gateway directory and denies its subtree.
 The launcher requires Capgate at startup, uses a local session without the
-shared daemon and turns off approval escalation for this demo. It checks a
-native control read and permission denials before printing the command.
-Global settings stay unchanged.
+shared daemon and blocks native sandbox escalation. It checks a native
+control read and permission denials before printing the command.
+
+The demo sets [per-tool approvals](https://developers.openai.com/codex/mcp/)
+for this session. Codex can send Capgate reads and listings automatically.
+A write requires confirmation. Capgate checks the signed grant on every
+operation, including those you confirm. Global settings stay unchanged.
+
+If a previous command reports `MCP tool call requires approval, but approval
+policy is never`, exit that client and stop its launcher. Rebuild the CLI
+and start a new demo with the commands above. Copy the new command in full.
+The old session retains its original settings.
 
 The launcher keeps the configured model if present in the Codex catalog
 and otherwise uses the advertised default.
@@ -49,10 +58,11 @@ The temporary state is removed when the launcher exits.
 python3 scripts/client-acceptance.py codex
 ```
 
-Uses the installed Codex app server, an ephemeral thread, isolated configuration
-and direct native and MCP calls. No model turn is required. The check uses the same
-session profile as the interactive launcher and checks native denials with
-a successful control, discovery, all three operations, live revocation, reconnect and signed replay.
+Uses the installed Codex app server and an ephemeral thread with isolated
+configuration. A loopback test provider emits tool calls in a real Codex turn.
+The fixture confirms only its expected write. The check covers native denials,
+a successful control, discovery, approvals, all three operations, live revocation,
+reconnect and signed replay. No cloud model or account is required.
 
 For an existing deployment, configure the same caller-only arguments with
 absolute paths. Keep the gateway secret and state off the client.

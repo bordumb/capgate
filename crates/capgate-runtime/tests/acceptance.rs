@@ -36,12 +36,22 @@ fn client_metadata_is_strict_and_never_changes_the_call() {
     for meta in [
         r#","_meta":{"threadId":"test","progressToken":0}"#,
         r#","_meta":{"claudecode/toolUseId":"abc","progressToken":1}"#,
+        r#","_meta":{"callId":"c","itemId":"i","sessionId":"s","threadId":"t","windowId":"w:0",
+            "x-codex-turn-metadata":{"turn_id":"t","sandbox_mode":"read-only",
+              "user_input_requested_during_turn":true,"turn_started_at_unix_ms":1234567890123}}"#,
     ] {
         assert_eq!(call(meta).unwrap(), plain);
     }
     for bad in [
         r#","_meta":{"path":"elsewhere"}"#,
         r#","_meta":{"threadId":1}"#,
+        r#","_meta":{"callId":""}"#,
+        r#","_meta":{"itemId":true}"#,
+        r#","_meta":{"x-codex-turn-metadata":"plain"}"#,
+        r#","_meta":{"x-codex-turn-metadata":{"turn_id":"a","turn_id":"b"}}"#,
+        r#","_meta":{"x-codex-turn-metadata":{"turn_started_at_unix_ms":9007199254740992}}"#,
+        r#","_meta":{"x-codex-turn-metadata":{"auto_review_enabled":"yes"}}"#,
+        r#","_meta":{"x-codex-turn-metadata":{"path":"elsewhere"}}"#,
         r#","_meta":{"progressToken":0,"progressToken":1}"#,
         r#","_meta":{"progressToken":-1}"#,
         r#","_meta":false"#,
@@ -51,6 +61,8 @@ fn client_metadata_is_strict_and_never_changes_the_call() {
     }
     assert!(classify_mcp_message(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"progressToken":0}}}"#).is_ok());
     assert!(classify_mcp_message(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"threadId":"t"}}}"#).is_err());
+    assert!(classify_mcp_message(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"x-codex-turn-metadata":{}}}}"#).is_err());
+    assert!(call(&format!(r#","_meta":{{"windowId":"{}"}}"#, "x".repeat(129))).is_err());
 }
 
 #[test]

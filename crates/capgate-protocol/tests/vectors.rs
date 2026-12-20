@@ -187,10 +187,9 @@ fn scope_grammar_and_containment_laws() {
 }
 
 #[test]
-fn codex_review_regressions() {
+fn request_constructors_reject_zero_caps_and_invalid_counts() {
     let v = load_vectors();
 
-    // 1. Structurally invalid ActionRequestFields and RevokeRequestV1 cannot be constructed.
     let req_env = from_hex(v["request"].as_str().unwrap());
     let (_, rp) = decode_envelope(&req_env).unwrap();
     let base = EvaluateActionRequestV1::decode_exact(rp).unwrap();
@@ -243,16 +242,22 @@ fn codex_review_regressions() {
         )
         .is_err()
     );
+}
 
-    // 2. Checkpoint record_count = u64::MAX must return Err, never panic in debug or release.
+#[test]
+fn checkpoint_rejects_overflowing_record_count() {
+    let v = load_vectors();
     let records = v["records"].as_array().unwrap();
     let cp_raw = from_hex(records[5].as_str().unwrap());
     let (_, mut cp_body, _) = ParsedRecord::peek_header(&cp_raw).unwrap();
     let count_off = cp_body.len() - 64 - 8;
     cp_body[count_off..count_off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
     assert!(CheckpointRecordBody::decode_exact(&cp_body).is_err());
+}
 
-    // 3. substitutedAuth passes isolated policy replay but its frame path != signed call path.
+#[test]
+fn replaying_a_decision_does_not_bind_the_signed_path() {
+    let v = load_vectors();
     let sub_raw = from_hex(v["substitutedAuth"].as_str().unwrap());
     let (_, sub_body, _) = ParsedRecord::peek_header(&sub_raw).unwrap();
     let auth = AuthRecordBody::decode_exact(&sub_body).unwrap();
@@ -266,13 +271,21 @@ fn codex_review_regressions() {
     );
     assert_eq!(frame_req.req_resource().path_str(), "src/auth/login.rS");
     assert_ne!(ev.action().call().resource(), frame_req.req_resource());
+}
 
-    // 4. Auth with empty evidence must fail structural decode.
-    let mut bad_auth = auth.clone();
+#[test]
+fn authorization_requires_evidence() {
+    let v = load_vectors();
+    let raw = from_hex(v["substitutedAuth"].as_str().unwrap());
+    let (_, body, _) = ParsedRecord::peek_header(&raw).unwrap();
+    let mut bad_auth = AuthRecordBody::decode_exact(&body).unwrap();
     bad_auth.evidence.clear();
     assert!(AuthRecordBody::decode_exact(&bad_auth.to_bytes()).is_err());
+}
 
-    // 5. Chain with hop 0 marked index 1 must fail decode.
+#[test]
+fn first_hop_requires_index_zero() {
+    let v = load_vectors();
     let mut bad_chain = from_hex(v["chain"].as_str().unwrap());
     // version(2) + count(1) + body_len(4) + hop.version(2) + chain_id(16) + index(1)
     bad_chain[2 + 1 + 4 + 2 + 16] = 1;

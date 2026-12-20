@@ -11,7 +11,7 @@ Read [0001](docs/specs/0001_initial_spec.md), [0002](docs/specs/0002_rattle_migr
 - **Why** should explain the problem and the cost of leaving it unresolved. Link relevant issues, specs or design decisions.
 - **Considerations** is optional. Mention non-obvious tradeoffs, architectural consequences, security or compatibility implications, unusual tests, verification gaps and known limitations when relevant. Omit empty sections.
 - Include implementation details only when they explain a decision the diff cannot convey. Avoid inventories of files, functions or modules, routine test commands and CI logs.
-- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for sign-off, verification, provenance and license disclosures. Summarize test coverage and platforms briefly, and include required disclosures even if they exceed the word target.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for verification, provenance and license disclosures. Summarize test coverage and platforms briefly, and include required disclosures even if they exceed the word target.
 
 ## Architectural Rules
 

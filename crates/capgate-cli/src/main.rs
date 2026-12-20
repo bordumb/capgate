@@ -340,6 +340,31 @@ impl ReservedOutputs {
             .map_err(|e| e.to_string())
     }
 
+    /// Verify that a reserved newly-created file still exists at its path with our exact inode.
+    fn verify_still_linked(&self, flag: &str) -> Result<(), String> {
+        let (p, _, created_id) = self
+            .entries
+            .get(flag)
+            .ok_or_else(|| format!("missing reserved entry for {flag}"))?;
+        let Some(expected_id) = *created_id else {
+            return Ok(());
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::symlink_metadata(p)
+                .map_err(|_| format!("{flag} was removed or replaced during command execution"))?;
+            if (m.dev(), m.ino()) != expected_id {
+                return Err(format!("{flag} inode changed during command execution"));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (p, expected_id);
+        }
+        Ok(())
+    }
+
     fn commit(mut self) {
         self.committed = true;
     }
@@ -656,9 +681,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             if p.opt("--out-policy").is_some() {
                 reserved.write_to("--out-policy", validated.policy_bytes())?;
+                reserved.verify_still_linked("--out-policy")?;
             }
             if p.opt("--out-trust").is_some() {
                 reserved.write_to("--out-trust", validated.trust_bytes())?;
+                reserved.verify_still_linked("--out-trust")?;
             }
             reserved.commit();
             println!(
@@ -1047,6 +1074,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let anchor_str = format!("{idx} {}\n", to_hex(&hash));
             if p.opt("--out-anchor").is_some() {
                 reserved.write_to("--out-anchor", anchor_str.as_bytes())?;
+                reserved.verify_still_linked("--out-anchor")?;
             }
             reserved.commit();
             print!("{anchor_str}");

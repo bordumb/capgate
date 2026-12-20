@@ -63,6 +63,9 @@ pub enum JsonValue {
     Null,
     Bool(bool),
     UInt(u64),
+    /// Valid RFC 8259 JSON number outside the restricted safe unsigned integer domain
+    /// (e.g. negative, fractional, exponent, or `> 2^53 - 1`). Parsed so envelopes keep their `id`.
+    RejectedNumber,
     String(String),
     Array(Vec<JsonValue>),
     Object(Vec<(String, JsonValue)>),
@@ -138,8 +141,7 @@ impl<'a> Parser<'a> {
             b't' => self.parse_literal(b"true", JsonValue::Bool(true)),
             b'f' => self.parse_literal(b"false", JsonValue::Bool(false)),
             b'n' => self.parse_literal(b"null", JsonValue::Null),
-            b'0'..=b'9' => Ok(JsonValue::UInt(self.parse_uint()?)),
-            b'-' => Err(JsonError::InvalidNumber("negative numbers are rejected")),
+            b'0'..=b'9' | b'-' => self.parse_number(),
             _ => Err(JsonError::InvalidSyntax("unexpected character")),
         }
     }
@@ -153,37 +155,85 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_uint(&mut self) -> Result<u64, JsonError> {
+    /// Strict RFC 8259 number grammar. Malformed syntax (`01`, `1.`, `-`, `1e`) yields
+    /// `InvalidSyntax` (-32700), while valid JSON negatives/floats/exponents/`> 2^53-1` yield
+    /// `JsonValue::RejectedNumber` so callers can emit `-32602` / `-32600` with the request `id`.
+    fn parse_number(&mut self) -> Result<JsonValue, JsonError> {
         let start = self.pos;
-        let first = self.next()?;
-        if first == b'0' {
-            if let Some(next_b) = self.peek()
-                && (next_b.is_ascii_digit() || matches!(next_b, b'.' | b'e' | b'E'))
-            {
-                return Err(JsonError::InvalidNumber("leading zero or non-integer"));
-            }
-            return Ok(0);
+        let mut restricted = false;
+        if self.peek() == Some(b'-') {
+            restricted = true;
+            self.pos += 1;
         }
-        while let Some(b) = self.peek() {
-            if b.is_ascii_digit() {
+        let first = self
+            .peek()
+            .ok_or(JsonError::InvalidSyntax("invalid number"))?;
+        match first {
+            b'0' => {
                 self.pos += 1;
-            } else if matches!(b, b'.' | b'e' | b'E') {
-                return Err(JsonError::InvalidNumber(
-                    "fractional or exponent numbers rejected",
-                ));
-            } else {
-                break;
+                if let Some(d) = self.peek()
+                    && d.is_ascii_digit()
+                {
+                    return Err(JsonError::InvalidSyntax("leading zero in JSON number"));
+                }
             }
+            b'1'..=b'9' => {
+                self.pos += 1;
+                while let Some(d) = self.peek() {
+                    if d.is_ascii_digit() {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => return Err(JsonError::InvalidSyntax("expected digit in number")),
+        }
+        if self.peek() == Some(b'.') {
+            restricted = true;
+            self.pos += 1;
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(JsonError::InvalidSyntax(
+                    "expected digit after decimal point",
+                ));
+            }
+            while let Some(d) = self.peek() {
+                if d.is_ascii_digit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            restricted = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(JsonError::InvalidSyntax("expected digit in exponent"));
+            }
+            while let Some(d) = self.peek() {
+                if d.is_ascii_digit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if restricted {
+            return Ok(JsonValue::RejectedNumber);
         }
         let s =
             core::str::from_utf8(&self.src[start..self.pos]).map_err(|_| JsonError::InvalidUtf8)?;
-        let n: u64 = s
-            .parse()
-            .map_err(|_| JsonError::InvalidNumber("integer overflow"))?;
+        let Ok(n) = s.parse::<u64>() else {
+            return Ok(JsonValue::RejectedNumber);
+        };
         if n > MAX_SAFE_INT {
-            return Err(JsonError::InvalidNumber("integer exceeds 2^53 - 1"));
+            return Ok(JsonValue::RejectedNumber);
         }
-        Ok(n)
+        Ok(JsonValue::UInt(n))
     }
 
     fn parse_string(&mut self) -> Result<String, JsonError> {

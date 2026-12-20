@@ -134,6 +134,7 @@ impl Gateway {
                     "workspace directory identity does not match provisioned binding",
                 ));
             }
+            ensure_not_inside_workspace_identity(store.db_path(), expected_ws)?;
         }
         ensure_outside_workspace_dir(store.db_path(), executor.root_path())?;
         let halted = store.is_export_halted()?;
@@ -165,6 +166,31 @@ impl Gateway {
         Ok(())
     }
 
+    fn ensure_workspace_unmoved_and_outside(&self, targets: &[&Path]) -> Result<(), RuntimeError> {
+        #[cfg(unix)]
+        {
+            let expected_ws = self
+                .store
+                .workspace_binding()?
+                .ok_or(RuntimeError::Conflict(
+                    "state store is missing provisioned workspace root binding",
+                ))?;
+            let actual_ws = self.executor.root_identity()?;
+            if actual_ws != expected_ws {
+                return Err(RuntimeError::Conflict(
+                    "bound workspace root directory changed or moved since gateway open",
+                ));
+            }
+            for t in targets {
+                ensure_not_inside_workspace_identity(t, expected_ws)?;
+            }
+        }
+        for t in targets {
+            ensure_outside_workspace_dir(t, self.executor.root_path())?;
+        }
+        Ok(())
+    }
+
     /// Validate export targets before recovery/dispatch (no writes or halts performed).
     pub fn validate_export_targets(
         &self,
@@ -173,12 +199,12 @@ impl Gateway {
     ) -> Result<(), RuntimeError> {
         self.store.ensure_not_store_path(jsonl_path)?;
         self.store.ensure_not_store_path(sidecar_path)?;
+        self.ensure_workspace_unmoved_and_outside(&[jsonl_path, sidecar_path])?;
         let canon_j = canonical_export_path(jsonl_path)?;
         let canon_s = canonical_export_path(sidecar_path)?;
         self.store.ensure_not_store_path(&canon_j)?;
         self.store.ensure_not_store_path(&canon_s)?;
-        ensure_outside_workspace_dir(&canon_j, self.executor.root_path())?;
-        ensure_outside_workspace_dir(&canon_s, self.executor.root_path())?;
+        self.ensure_workspace_unmoved_and_outside(&[&canon_j, &canon_s])?;
         ensure_distinct_export_files(&canon_j, &canon_s)?;
         self.store.preflight_jsonl_export(&canon_j)?;
         if std::fs::symlink_metadata(&canon_s).is_ok() {
@@ -229,6 +255,8 @@ impl Gateway {
 
     pub fn sync_jsonl_export(&mut self, export_path: &Path) -> Result<u64, RuntimeError> {
         self.store.ensure_not_store_path(export_path)?;
+        // Reject paths inside the workspace (including missing descendants) BEFORE pinning.
+        self.ensure_workspace_unmoved_and_outside(&[export_path])?;
         let norm_j = normalize_export_path_lossless(export_path)?;
         let norm_j_b = path_to_bytes(&norm_j);
         // Check existing pins BEFORE halting or updating any pin.
@@ -1176,6 +1204,8 @@ impl Gateway {
         use std::io::Write;
         self.store.ensure_not_store_path(jsonl_path)?;
         self.store.ensure_not_store_path(sidecar_path)?;
+        // Reject paths inside the workspace (including missing descendants) BEFORE pinning.
+        self.ensure_workspace_unmoved_and_outside(&[jsonl_path, sidecar_path])?;
         let norm_j = normalize_export_path_lossless(jsonl_path)?;
         let norm_s = normalize_export_path_lossless(sidecar_path)?;
         let norm_j_b = path_to_bytes(&norm_j);

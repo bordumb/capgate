@@ -137,6 +137,15 @@ fn strict_mcp_classifier_rejects_ambiguous_inputs() {
         classify_mcp_message(br#"{"jsonrpc":"2.0","id":9007199254740992,"method":"ping"}"#)
             .is_err()
     );
+    // Valid JSON numbers (-1, 0.5) as tool arguments preserve request ID and return InvalidParams (-32602).
+    for bad_arg in [
+        br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read_file","arguments":{"path":-1}}}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read_file","arguments":{"path":0.5}}}"#.as_slice(),
+    ] {
+        let (maybe_id, err) = capgate_runtime::classify_mcp_message_with_id(bad_arg).unwrap_err();
+        assert_eq!(maybe_id, Some(capgate_runtime::RpcId::Int(7)));
+        assert!(matches!(err, capgate_runtime::JsonError::InvalidParams(_)), "got: {err:?}");
+    }
     // Non-canonical path rejected
     assert!(classify_mcp_message(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"./src/a"}}}"#).is_err());
     // Unsupported notification silently ignored
@@ -971,15 +980,61 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
     assert!(miss2_gw.store().is_export_halted().unwrap());
     drop(miss2_gw);
 
-    // 9b. Direct StateStore::sync_jsonl_export rejects db-journal companion.
+    // 9b. Gateway::sync_jsonl_export rejects db-journal companion and paths inside workspace.
     let jdb = dir.join("jguard.db");
-    let mut jstore = StateStore::provision_with_root(&jdb, &epoch1, &ws).unwrap();
+    let jstore = StateStore::provision_with_root(&jdb, &epoch1, &ws).unwrap();
+    let jexec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+    let mut jgw = Gateway::new(
+        jstore,
+        EvaluatorBackend::ReferenceRust,
+        KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+        jexec,
+        AnchoredClock::from_system_checked(0).unwrap(),
+    )
+    .unwrap();
     assert!(
-        jstore
-            .sync_jsonl_export(&dir.join("jguard.db-journal"))
+        jgw.sync_jsonl_export(&dir.join("jguard.db-journal"))
             .is_err()
     );
-    drop(jstore);
+    assert!(jgw.sync_jsonl_export(&ws.join("src/bad.jsonl")).is_err());
+    // Missing descendant inside workspace must fail WITHOUT durably pinning!
+    assert!(
+        jgw.export_bundle(
+            &ws.join("missing_ws_sub/a.jsonl"),
+            &dir.join("ok_outside.bin")
+        )
+        .is_err()
+    );
+    assert!(!jgw.store().is_export_halted().unwrap());
+    drop(jgw);
+
+    // 9b2. Renamed bound workspace root with replacement dir at old path fails closed on export.
+    #[cfg(unix)]
+    {
+        let mv_ws = dir.join("mv_ws");
+        let mv_ws_new = dir.join("mv_ws_new");
+        std::fs::create_dir_all(&mv_ws).unwrap();
+        let mv_db = dir.join("mv.db");
+        let mv_store = StateStore::provision_with_root(&mv_db, &epoch1, &mv_ws).unwrap();
+        let mv_exec =
+            WorkspaceExecutor::open(&mv_ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut mv_gw = Gateway::new(
+            mv_store,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+            mv_exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        std::fs::rename(&mv_ws, &mv_ws_new).unwrap();
+        std::fs::create_dir_all(&mv_ws).unwrap();
+        assert!(
+            mv_gw
+                .export_bundle(&mv_ws_new.join("j.jsonl"), &dir.join("mv_sc.bin"))
+                .is_err()
+        );
+        assert!(!mv_ws_new.join("j.jsonl").exists());
+    }
 
     // 9c. Unsigned u64 epoch ordering across i64::MAX (activate 2^63 after 1, export, reopen).
     let hi_ep_num = 1u64 << 63;

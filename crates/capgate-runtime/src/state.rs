@@ -484,7 +484,8 @@ impl StateStore {
 
     /// Export all records as canonical JSONL `{"record":"<hex>"}\n`, refusing DB/WAL/SHM/journal/lock
     /// destinations, repairing only a torn final line via seek+append, and fsyncing both file and parent dir.
-    pub fn sync_jsonl_export(&mut self, export_path: &Path) -> Result<u64, RuntimeError> {
+    /// Private to force callers through `Gateway`, which enforces workspace boundaries and halt pins.
+    pub(crate) fn sync_jsonl_export(&mut self, export_path: &Path) -> Result<u64, RuntimeError> {
         use std::io::{Seek, SeekFrom, Write};
 
         self.ensure_not_store_path(export_path)?;
@@ -1349,11 +1350,35 @@ pub(crate) fn ensure_outside_workspace_dir(
 ) -> Result<(), RuntimeError> {
     let canon_ws = std::fs::canonicalize(workspace_root)
         .map_err(|e| RuntimeError::State(format!("canonicalize workspace root: {e}")))?;
-    let canon_target = canonical_export_path(target)?;
-    if canon_target.starts_with(&canon_ws) {
+    let norm_target = normalize_export_path_lossless(target)?;
+    if norm_target.starts_with(&canon_ws) {
         return Err(RuntimeError::State(
-            "database path must be outside the workspace root directory".into(),
+            "database/export path must be outside the workspace root directory".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Walk every existing ancestor of `target` and reject if any directory matches the bound
+/// workspace root's `(st_dev, st_ino)` identity (catches renamed/moved workspace roots).
+#[cfg(unix)]
+pub(crate) fn ensure_not_inside_workspace_identity(
+    target: &Path,
+    expected_ws_id: (u64, u64),
+) -> Result<(), RuntimeError> {
+    use std::os::unix::fs::MetadataExt;
+    let mut cur = normalize_export_path_lossless(target)?;
+    loop {
+        if let Ok(m) = std::fs::symlink_metadata(&cur)
+            && (m.dev(), m.ino()) == expected_ws_id
+        {
+            return Err(RuntimeError::State(
+                "database/export path resolves inside the bound workspace root inode".into(),
+            ));
+        }
+        if !cur.pop() {
+            break;
+        }
     }
     Ok(())
 }

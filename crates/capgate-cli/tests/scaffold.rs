@@ -572,8 +572,6 @@ fn full_cli_acceptance_workflow() {
         stdout.contains("effective_intervals=verified"),
         "got: {stdout}"
     );
-
-    // Negative CLI checks from Codex review:
 }
 
 #[test]
@@ -581,7 +579,7 @@ fn revoke_rejects_truncated_index() {
     let CliScenario {
         dir, pol, child, ..
     } = cli_scenario();
-    // 1. revoke --index 256 must fail (no silent u64 -> u8 truncation to 0)
+    // revoke --index 256 must fail (no silent u64 -> u8 truncation to 0)
     assert_eq!(
         capgate()
             .args([
@@ -614,7 +612,7 @@ fn host_claim_requires_support() {
         intervals_file,
         ..
     } = cli_scenario();
-    // 2. --check-host-claim fails closed
+    // --check-host-claim fails closed
     let hc_out = capgate()
         .args([
             "verify-receipt",
@@ -639,9 +637,8 @@ fn host_claim_requires_support() {
 }
 
 #[test]
-fn duplicate_and_unknown_flags_fail() {
-    let CliScenario { dir, .. } = cli_scenario();
-    // 3. Unknown flag and duplicate flag rejected
+fn duplicate_suite_flag_fails() {
+    let dir = temp_dir("keygen");
     assert_eq!(
         capgate()
             .args([
@@ -673,7 +670,7 @@ fn verification_rejects_noncanonical_records() {
         intervals_file,
         ..
     } = cli_scenario();
-    // 4. CRLF or uppercase hex in JSONL rejected
+    // CRLF or uppercase hex in JSONL rejected
     let crlf_jsonl = dir.join("crlf.jsonl");
     let orig_jsonl = std::fs::read_to_string(&jsonl).unwrap();
     std::fs::write(&crlf_jsonl, orig_jsonl.replace('\n', "\r\n")).unwrap();
@@ -709,7 +706,7 @@ fn secret_key_rejects_group_access() {
         sidecar,
         ..
     } = cli_scenario();
-    // 5. Secret key with group/world-readable mode 0644 rejected
+    // Secret key with group/world-readable mode 0644 rejected
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -753,7 +750,7 @@ fn tool_arguments_require_exact_content() {
     let CliScenario {
         dir, pol, child, ..
     } = cli_scenario();
-    // 6. write_file requires explicit --content; read_file forbids --content
+    // write_file requires explicit --content; read_file forbids --content
     assert_eq!(
         capgate()
             .args([
@@ -808,8 +805,8 @@ fn tool_arguments_require_exact_content() {
 
 #[test]
 fn keygen_rejects_identical_paths() {
-    let CliScenario { dir, .. } = cli_scenario();
-    // 7. Identical keygen paths rejected before creating files
+    let dir = temp_dir("keygen");
+    // Identical keygen paths rejected before creating files
     let dup_k = dir.join("dup.key");
     assert_eq!(
         capgate()
@@ -841,7 +838,7 @@ fn exports_require_a_pair() {
         jsonl,
         ..
     } = cli_scenario();
-    // 8. Unpaired --export-jsonl rejected
+    // Unpaired --export-jsonl rejected
     assert_eq!(
         capgate()
             .args([
@@ -868,8 +865,10 @@ fn exports_require_a_pair() {
 
 #[test]
 fn keygen_rejects_aliased_paths() {
-    let CliScenario { dir, ws, .. } = cli_scenario();
-    // 9a. Aliased keygen paths (new.key vs ws/../new.key) rejected without creating either.
+    let dir = temp_dir("keygen");
+    let ws = dir.join("ws");
+    std::fs::create_dir(&ws).unwrap();
+    // Aliased keygen paths (new.key vs ws/../new.key) rejected without creating either.
     let alias_k = dir.join("alias.key");
     let alias_k2 = ws.join("..").join("alias.key");
     assert_eq!(
@@ -903,7 +902,7 @@ fn anchor_cannot_alias_audit_log() {
         sidecar,
         ..
     } = cli_scenario();
-    // 9b. checkpoint --out-anchor == --export-jsonl rejected before mutation.
+    // checkpoint --out-anchor == --export-jsonl rejected before mutation.
     let before_jsonl = std::fs::read_to_string(&jsonl).unwrap();
     assert_eq!(
         capgate()
@@ -947,7 +946,7 @@ fn private_artifacts_require_exact_modes() {
         rev,
         ..
     } = cli_scenario();
-    // 9c. Revocation file created with mode 0600, and 0700 secret key rejected.
+    // Revocation file created with mode 0600, and 0700 secret key rejected.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1023,7 +1022,7 @@ fn proxy_preserves_ids_and_initialization() {
         child,
         ..
     } = cli_scenario();
-    // 9d. mcp-proxy preserves request id=3 & returns -32601 for unknown method, rejects duplicate
+    // mcp-proxy preserves request id=3 & returns -32601 for unknown method, rejects duplicate
     // initialize while Ready without resetting state, and auto-resumes stream seq on restart.
     let mut proxy_child = capgate()
         .args([
@@ -1089,7 +1088,7 @@ fn proxy_resumes_sequence_after_restart() {
         ..
     } = cli_scenario();
     let (live_chain, live_leaf_k) = live_grant(&dir, &session, now);
-    // 9e. Durable seq resume on mcp-proxy restart (fresh grant, 1st run consumes seq=1, 2nd run resumes seq=2).
+    // Durable seq resume on mcp-proxy restart (fresh grant, 1st run consumes seq=1, 2nd run resumes seq=2).
     let run_one_read = || {
         let mut c = capgate()
             .args([
@@ -1145,7 +1144,7 @@ fn signing_preserves_input_keys() {
         child,
         ..
     } = cli_scenario();
-    // 10a. grant / sign-action refuse overwriting their own signing key (direct & hardlink).
+    // grant / sign-action refuse overwriting their own signing key (direct & hardlink).
     let root_key_before = std::fs::read(dir.join("root.key")).unwrap();
     assert_eq!(
         capgate()
@@ -1226,7 +1225,7 @@ fn provision_rejects_unsafe_destinations() {
         ws,
         ..
     } = cli_scenario();
-    // 10b. provision refuses --out-policy == --root-pub and refuses --state inside workspace.
+    // provision refuses --out-policy == --root-pub and refuses --state inside workspace.
     let rp_before = std::fs::read(dir.join("root.pub")).unwrap();
     assert_eq!(
         capgate()
@@ -1308,7 +1307,7 @@ fn relative_workspace_with_external_state() {
         ws,
         ..
     } = cli_scenario();
-    // 10c. Valid --workspace-dir . with DB in parent dir succeeds.
+    // Valid --workspace-dir . with DB in parent dir succeeds.
     assert!(
         capgate()
             .current_dir(&ws)
@@ -1355,7 +1354,7 @@ fn case_insensitive_path_collisions() {
         db,
         ..
     } = cli_scenario();
-    // 10d. Case-insensitive collision checks (runs when filesystem folds ASCII case, e.g. APFS).
+    // Case-insensitive collision checks (runs when filesystem folds ASCII case, e.g. APFS).
     let probe_lower = dir.join("caseprobe");
     let probe_upper = dir.join("CASEPROBE");
     std::fs::write(&probe_lower, b"x").unwrap();
@@ -1438,7 +1437,7 @@ fn checkpoint_rejects_nonprivate_anchor() {
         db,
         ..
     } = cli_scenario();
-    // 10e. Exact 0600 enforced on pre-existing anchor file (0700 rejected).
+    // Exact 0600 enforced on pre-existing anchor file (0700 rejected).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1484,7 +1483,7 @@ fn proxy_requires_valid_initialization() {
         ..
     } = cli_scenario();
     let (live_chain, live_leaf_k) = live_grant(&dir, &session, now);
-    // 10f. Malformed notifications/initialized dropped silently (no reply, no advance),
+    // Malformed notifications/initialized dropped silently (no reply, no advance),
     // duplicate initialize during Initializing rejected (-32600), unknown tool & bad args -> -32602.
     let mut pc = capgate()
         .args([
@@ -1559,7 +1558,7 @@ fn checkpoint_and_provision_reject_companions() {
         db,
         ..
     } = cli_scenario();
-    // 11a. Companion targets (db-wal, db-shm, db-journal) rejected on checkpoint and provision.
+    // Companion targets (db-wal, db-shm, db-journal) rejected on checkpoint and provision.
     let db_wal = dir.join("capgate.db-wal");
     assert_eq!(
         capgate()
@@ -1633,7 +1632,7 @@ fn signing_and_gateway_refuse_hard_links() {
         ..
     } = cli_scenario();
     let (live_chain, live_leaf_k) = live_grant(&dir, &session, now);
-    // 11b. Unrelated hard-linked root key cannot be overwritten by sign-action.
+    // Unrelated hard-linked root key cannot be overwritten by sign-action.
     #[cfg(unix)]
     {
         let hl_root = dir.join("root_unrelated_hl.bin");
@@ -1703,7 +1702,7 @@ fn exports_require_ordinary_external_files() {
         db,
         ..
     } = cli_scenario();
-    // 11d. Export inside workspace and directory as --export-sidecar both fail closed.
+    // Export inside workspace and directory as --export-sidecar both fail closed.
     assert_eq!(
         capgate()
             .args([
@@ -1767,7 +1766,7 @@ fn proxy_returns_protocol_error_codes() {
         ..
     } = cli_scenario();
     let (live_chain, live_leaf_k) = live_grant(&dir, &session, now);
-    // 11e. Malformed JSON -> -32700; ping / tools/list with unexpected params -> -32602.
+    // Malformed JSON -> -32700; ping / tools/list with unexpected params -> -32602.
     let mut pc2 = capgate()
         .args([
             "mcp-proxy",
@@ -1825,7 +1824,7 @@ fn unicode_database_alias_leaves_no_state() {
         ws,
         ..
     } = cli_scenario();
-    // 12. APFS Unicode companion test: café.db + CAFÉ.db-wal leaves NO DB behind.
+    // APFS Unicode companion test: café.db + CAFÉ.db-wal leaves NO DB behind.
     let u_p1 = dir.join("caféprobe");
     let u_p2 = dir.join("CAFÉprobe");
     std::fs::write(&u_p1, b"x").unwrap();
@@ -2043,7 +2042,7 @@ fn split_gateway_and_leaf_adapter_end_to_end() {
         );
     }
 
-    // 1. Start standalone gateway daemon holding ONLY gateway key + DB + workspace (zero leaf secrets).
+    // Start standalone gateway daemon holding ONLY gateway key + DB + workspace (zero leaf secrets).
     // Requests: next_seq (1) + 4 MCP tool calls (2..5) + remote submit-revoke (6) + post-revoke denied call (7) = 7.
     let mut gw_child = capgate()
         .args([
@@ -2101,7 +2100,7 @@ fn split_gateway_and_leaf_adapter_end_to_end() {
         Some(2)
     );
 
-    // 2. Run leaf-only mcp-proxy holding ONLY --socket, --gateway-pub, --chain, --leaf-key!
+    // Run leaf-only mcp-proxy holding ONLY --socket, --gateway-pub, --chain, --leaf-key!
     // CI exercises the shipped Node entry point. Rust-only local builds can
     // run the identical acceptance workflow without installing Node.
     let mut adapter = if std::env::var_os("CAPGATE_TEST_NODE_PROXY").is_some() {
@@ -2164,7 +2163,7 @@ fn split_gateway_and_leaf_adapter_end_to_end() {
     );
     assert!(plines[4].contains("pub fn ok()"), "allow #2: {}", plines[4]);
 
-    // 3. Issuer revokes child remotely without gateway key or state DB!
+    // Issuer revokes child remotely without gateway key or state DB!
     let rev_file = dir.join("rev.bin");
     assert!(
         capgate()
@@ -2203,7 +2202,7 @@ fn split_gateway_and_leaf_adapter_end_to_end() {
             .success()
     );
 
-    // 4. Leaf submits a signed action remotely after revocation -> fails closed as Revoked!
+    // Leaf submits a signed action remotely after revocation -> fails closed as Revoked!
     let post_rev_sub = dir.join("post_rev.sub");
     assert!(
         capgate()
@@ -2252,7 +2251,7 @@ fn split_gateway_and_leaf_adapter_end_to_end() {
     assert!(gw_status.success(), "capgate serve exited with {gw_status}");
     assert!(!sock.exists(), "socket must be removed on clean shutdown");
 
-    // 5. Verify exported audit log independently against provisioned policy & trust history!
+    // Verify exported audit log independently against provisioned policy & trust history!
     let trusted_hist = dir.join("trusted.history");
     {
         let p_b = std::fs::read(&pol).unwrap();

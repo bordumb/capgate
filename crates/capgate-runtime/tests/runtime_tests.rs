@@ -99,59 +99,37 @@ fn strict_mcp_classifier_rejects_ambiguous_inputs() {
 }
 
 #[test]
-fn codex_433b29b_runtime_regressions() {
-    let dir = temp_dir("reg");
-    let ws = dir.join("ws");
-    std::fs::create_dir_all(&ws).unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let root = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
-    let gw_key = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
-    let deployment = Deployment {
-        audience: CanonicalName::parse("rt-reg").unwrap(),
-        workspace: ObjectId::from_bytes([0x77; 16]).unwrap(),
-    };
-    let mut entries = vec![
-        TrustEntry {
-            role: TrustRole::Root,
-            key: root.public_key(),
-            valid_from: now - 3600,
-            valid_until: now + 86_400,
-            revoked_at: 0,
-        },
-        TrustEntry {
-            role: TrustRole::ReceiptSigner,
-            key: gw_key.public_key(),
-            valid_from: now - 3600,
-            valid_until: now + 86_400,
-            revoked_at: 0,
-        },
-    ];
-    entries.sort_by_key(|e| (e.role, key_id(&e.key)));
-    let trust1 = TrustBundle {
-        epoch: 1,
-        entries: entries.clone(),
-    };
-    let policy1 = PolicyRecord {
-        deployment: deployment.clone(),
-        profile: ProfileId::Ed25519Compat,
-        mode: EnforcementMode::Cooperative,
-        epoch: 1,
-        ttl_limit: 86_400,
-        skew: 30,
-        schema: SCHEMA_VERSION,
-        trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust1),
-    };
-    let epoch1 = ValidatedEpoch::validate(policy1, trust1).unwrap();
+fn exclusive_store_lock_rejects_reopen_and_symlink_aliases() {
+    let Scenario {
+        dir,
+        ws,
+        deployment,
+        epoch1,
+        ..
+    } = scenario();
     let db_path = dir.join("capgate.db");
-    let mut store = StateStore::provision_with_root(&db_path, &epoch1, &ws).unwrap();
-
-    // 1. Concurrent open must fail due to exclusive advisory lock.
+    let _store = StateStore::provision_with_root(&db_path, &epoch1, &ws).unwrap();
     assert!(StateStore::open_existing(&db_path, &deployment).is_err());
+    #[cfg(unix)]
+    {
+        let alias = dir.join("db_alias.db");
+        std::os::unix::fs::symlink(&db_path, &alias).unwrap();
+        assert!(StateStore::open_existing(&alias, &deployment).is_err());
+    }
+}
 
-    // 2. Mode switch Cooperative -> Enforced rejected on epoch activation.
+#[test]
+fn epoch_activation_rejects_switching_enforcement_mode() {
+    let Scenario {
+        dir,
+        ws,
+        deployment,
+        epoch1,
+        now,
+        ..
+    } = scenario();
+    let mut store = StateStore::provision_with_root(&dir.join("capgate.db"), &epoch1, &ws).unwrap();
+    let entries = epoch1.trust().entries.clone();
     let trust2 = TrustBundle { epoch: 2, entries };
     let policy2 = PolicyRecord {
         deployment: deployment.clone(),
@@ -169,8 +147,11 @@ fn codex_433b29b_runtime_regressions() {
             .activate_epoch(&epoch2, epoch2.policy_digest().as_bytes(), now, now + 3600)
             .is_err()
     );
+}
 
-    // 3. VerifiedRattleElf backend fails closed without claiming host_flags.
+#[test]
+fn missing_verified_evaluator_fails_closed() {
+    let dir = temp_dir("missing-evaluator");
     let elf_backend = EvaluatorBackend::VerifiedRattleElf {
         elf_path: dir.join("nonexistent"),
         expected_sha256: [0; 32],
@@ -178,8 +159,20 @@ fn codex_433b29b_runtime_regressions() {
         timeout: std::time::Duration::from_secs(1),
     };
     assert!(elf_backend.evaluate(b"anything").is_err());
+}
 
-    // 4. Unrecoverable export conflict halts admissions.
+#[test]
+fn conflicting_export_halts_admissions_across_restart() {
+    let Scenario {
+        dir,
+        ws,
+        epoch1,
+        deployment,
+        gw_key,
+        ..
+    } = scenario();
+    let db_path = dir.join("capgate.db");
+    let store = StateStore::provision_with_root(&db_path, &epoch1, &ws).unwrap();
     let exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
     let clock = AnchoredClock::from_system_checked(0).unwrap();
     let mut gw = Gateway::new(store, EvaluatorBackend::ReferenceRust, gw_key, exec, clock).unwrap();
@@ -191,37 +184,45 @@ fn codex_433b29b_runtime_regressions() {
         gw.authorize_action_tx(b"anything"),
         Err(capgate_runtime::RuntimeError::AuditHalted)
     ));
-    // Durable export_halted survives reopening the store!
     assert!(gw.store().is_export_halted().unwrap());
+    drop(gw);
+    assert!(
+        StateStore::open_existing(&db_path, &deployment)
+            .unwrap()
+            .is_export_halted()
+            .unwrap()
+    );
+}
 
-    // 5. Symlink alias cannot bypass DB inode flock.
-    #[cfg(unix)]
-    {
-        let alias = dir.join("db_alias.db");
-        std::os::unix::fs::symlink(&db_path, &alias).unwrap();
-        assert!(StateStore::open_existing(&alias, &deployment).is_err());
-    }
-
-    // 6. Workspace root binding rejects reopening against a different directory.
+#[test]
+fn workspace_binding_rejects_a_different_directory() {
+    let Scenario {
+        dir,
+        ws,
+        epoch1,
+        gw_key,
+        ..
+    } = scenario();
     let db2 = dir.join("bound.db");
     let other_ws = dir.join("other_ws");
     std::fs::create_dir_all(&other_ws).unwrap();
     let bound_store = StateStore::provision_with_root(&db2, &epoch1, &ws).unwrap();
     let other_exec =
         WorkspaceExecutor::open(&other_ws, EnforcementMode::Cooperative, "local").unwrap();
-    let gw_key2 = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
     assert!(
         Gateway::new(
             bound_store,
             EvaluatorBackend::ReferenceRust,
-            gw_key2,
+            gw_key,
             other_exec,
             AnchoredClock::from_system_checked(0).unwrap(),
         )
         .is_err()
     );
+}
 
-    // 7. Strict initialize params rejects empty {} and extra fields.
+#[test]
+fn initialize_requires_protocol_and_client_details() {
     assert!(
         classify_mcp_message(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
             .is_err()

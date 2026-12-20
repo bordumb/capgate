@@ -1,0 +1,336 @@
+//! Immutable invocation binding and built-in filesystem executor (Spec 0001 §4.D.1).
+//!
+//! Enforced mode uses Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV)`
+//! on a pinned workspace root descriptor and refuses non-Linux hosts unless cooperative mode
+//! is explicitly selected in the policy.
+
+use crate::RuntimeError;
+use capgate_crypto::encode_directory_output;
+use capgate_protocol::{CallOperation, EnforcementMode, ObjectId, ToolCallRecord};
+use std::path::Path;
+
+/// Private, non-cloneable invocation token owning validated call inputs and attempt binding.
+/// Consumed by value on execution.
+#[must_use = "AuthorizedInvocation must be consumed by execute()"]
+pub struct AuthorizedInvocation {
+    auth_receipt_id: ObjectId,
+    attempt_id: ObjectId,
+    call: ToolCallRecord,
+}
+
+impl AuthorizedInvocation {
+    pub(crate) fn new(
+        auth_receipt_id: ObjectId,
+        attempt_id: ObjectId,
+        call: ToolCallRecord,
+    ) -> Self {
+        Self {
+            auth_receipt_id,
+            attempt_id,
+            call,
+        }
+    }
+
+    pub fn auth_receipt_id(&self) -> ObjectId {
+        self.auth_receipt_id
+    }
+
+    pub fn attempt_id(&self) -> ObjectId {
+        self.attempt_id
+    }
+
+    /// Consume the invocation and perform the exact validated filesystem operation.
+    /// Returns canonical output bytes for `Exec` hashing (`D(suite, 13, output)`).
+    pub fn execute(self, executor: &WorkspaceExecutor) -> Result<Vec<u8>, RuntimeError> {
+        executor.run_call(&self.call)
+    }
+}
+
+/// Pinned workspace root executor.
+pub struct WorkspaceExecutor {
+    root: std::path::PathBuf,
+    mode: EnforcementMode,
+    executor_id: String,
+    #[cfg(target_os = "linux")]
+    root_fd: std::os::fd::OwnedFd,
+}
+
+impl WorkspaceExecutor {
+    pub fn open(
+        root: &Path,
+        mode: EnforcementMode,
+        executor_id: &str,
+    ) -> Result<Self, RuntimeError> {
+        if !root.is_dir() {
+            return Err(RuntimeError::Executor(
+                "workspace root is not a directory".into(),
+            ));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if mode == EnforcementMode::Enforced {
+                return Err(RuntimeError::Executor(
+                    "enforced mode requires Linux openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_XDEV); \
+                     select cooperative mode explicitly on non-Linux hosts"
+                        .into(),
+                ));
+            }
+            let canon = std::fs::canonicalize(root)
+                .map_err(|e| RuntimeError::Executor(format!("canonicalize root: {e}")))?;
+            Ok(Self {
+                root: canon,
+                mode,
+                executor_id: executor_id.to_string(),
+            })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let c_path = std::ffi::CString::new(root.as_os_str().as_bytes())
+                .map_err(|_| RuntimeError::Executor("root path contains NUL".into()))?;
+            let raw_fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+            if raw_fd < 0 {
+                return Err(RuntimeError::Executor(format!(
+                    "open root dir failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            let root_fd =
+                unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw_fd) };
+            Ok(Self {
+                root: root.to_path_buf(),
+                mode,
+                executor_id: executor_id.to_string(),
+                root_fd,
+            })
+        }
+    }
+
+    pub fn mode(&self) -> EnforcementMode {
+        self.mode
+    }
+
+    pub fn executor_id(&self) -> &str {
+        &self.executor_id
+    }
+
+    fn run_call(&self, call: &ToolCallRecord) -> Result<Vec<u8>, RuntimeError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.run_call_linux_openat2(call)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.run_call_cooperative(call)
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn run_call_cooperative(&self, call: &ToolCallRecord) -> Result<Vec<u8>, RuntimeError> {
+        let mut current = self.root.clone();
+        let components: Vec<&str> = call.resource.path_str().split('/').collect();
+        for (i, comp) in components.iter().enumerate() {
+            current.push(comp);
+            let is_last = i + 1 == components.len();
+            if is_last && call.operation == CallOperation::WriteFile && !current.exists() {
+                break;
+            }
+            let meta = std::fs::symlink_metadata(&current)
+                .map_err(|e| RuntimeError::Executor(format!("stat {comp}: {e}")))?;
+            if meta.file_type().is_symlink() {
+                return Err(RuntimeError::Executor("symlink rejected".into()));
+            }
+            if !is_last && !meta.is_dir() {
+                return Err(RuntimeError::Executor(
+                    "parent component not directory".into(),
+                ));
+            }
+        }
+        match call.operation {
+            CallOperation::ReadFile => {
+                let meta = std::fs::symlink_metadata(&current)
+                    .map_err(|e| RuntimeError::Executor(format!("stat: {e}")))?;
+                if !meta.file_type().is_file() {
+                    return Err(RuntimeError::Executor(
+                        "target is not an ordinary file".into(),
+                    ));
+                }
+                std::fs::read(&current).map_err(|e| RuntimeError::Executor(format!("read: {e}")))
+            }
+            CallOperation::ListDirectory => {
+                let meta = std::fs::symlink_metadata(&current)
+                    .map_err(|e| RuntimeError::Executor(format!("stat: {e}")))?;
+                if !meta.file_type().is_dir() {
+                    return Err(RuntimeError::Executor("target is not a directory".into()));
+                }
+                let mut names = Vec::new();
+                for entry in std::fs::read_dir(&current)
+                    .map_err(|e| RuntimeError::Executor(format!("readdir: {e}")))?
+                {
+                    let entry =
+                        entry.map_err(|e| RuntimeError::Executor(format!("dirent: {e}")))?;
+                    use std::os::unix::ffi::OsStrExt;
+                    names.push(entry.file_name().as_bytes().to_vec());
+                }
+                Ok(encode_directory_output(names)?)
+            }
+            CallOperation::WriteFile => {
+                use std::io::Write;
+                if let Ok(meta) = std::fs::symlink_metadata(&current) {
+                    if !meta.file_type().is_file() {
+                        return Err(RuntimeError::Executor(
+                            "write target is not an ordinary file".into(),
+                        ));
+                    }
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&current)
+                        .map_err(|e| RuntimeError::Executor(format!("open write: {e}")))?;
+                    f.write_all(&call.content)
+                        .and_then(|_| f.sync_all())
+                        .map_err(|e| RuntimeError::Executor(format!("write: {e}")))?;
+                } else {
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&current)
+                        .map_err(|e| RuntimeError::Executor(format!("create_new: {e}")))?;
+                    f.write_all(&call.content)
+                        .and_then(|_| f.sync_all())
+                        .map_err(|e| RuntimeError::Executor(format!("write: {e}")))?;
+                }
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_call_linux_openat2(&self, call: &ToolCallRecord) -> Result<Vec<u8>, RuntimeError> {
+        use std::io::{Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        #[repr(C)]
+        struct OpenHow {
+            flags: u64,
+            mode: u64,
+            resolve: u64,
+        }
+        const RESOLVE_NO_XDEV: u64 = 0x01;
+        const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+        const RESOLVE_BENEATH: u64 = 0x08;
+        const RESOLVE_MASK: u64 = RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH;
+
+        let c_rel = std::ffi::CString::new(call.resource.path_bytes())
+            .map_err(|_| RuntimeError::Executor("path contains NUL".into()))?;
+        let open_one = |flags: u64, mode: u64| -> std::io::Result<OwnedFd> {
+            let how = OpenHow {
+                flags: flags | (libc::O_CLOEXEC as u64),
+                mode,
+                resolve: RESOLVE_MASK,
+            };
+            let fd = unsafe {
+                libc::syscall(
+                    libc::SYS_openat2,
+                    self.root_fd.as_raw_fd(),
+                    c_rel.as_ptr(),
+                    &how,
+                    core::mem::size_of::<OpenHow>(),
+                )
+            };
+            if fd < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+            }
+        };
+        let is_reg = |fd: &OwnedFd| -> Result<bool, RuntimeError> {
+            let mut st: libc::stat = unsafe { core::mem::zeroed() };
+            if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
+                return Err(RuntimeError::Executor(format!(
+                    "fstat: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            Ok((st.st_mode & libc::S_IFMT) == libc::S_IFREG)
+        };
+
+        match call.operation {
+            CallOperation::ReadFile => {
+                let fd = open_one(libc::O_RDONLY as u64, 0)
+                    .map_err(|e| RuntimeError::Executor(format!("openat2 read: {e}")))?;
+                if !is_reg(&fd)? {
+                    return Err(RuntimeError::Executor(
+                        "target is not an ordinary file".into(),
+                    ));
+                }
+                let mut f = std::fs::File::from(fd);
+                let mut buf = Vec::new();
+                f.read_to_end(&mut buf)
+                    .map_err(|e| RuntimeError::Executor(format!("read: {e}")))?;
+                Ok(buf)
+            }
+            CallOperation::ListDirectory => {
+                let fd = open_one((libc::O_RDONLY | libc::O_DIRECTORY) as u64, 0)
+                    .map_err(|e| RuntimeError::Executor(format!("openat2 dir: {e}")))?;
+                let mut names = Vec::new();
+                let dir_ptr = unsafe { libc::fdopendir(fd.as_raw_fd()) };
+                if dir_ptr.is_null() {
+                    return Err(RuntimeError::Executor("fdopendir failed".into()));
+                }
+                // `fdopendir` takes ownership of the fd.
+                core::mem::forget(fd);
+                loop {
+                    let ent = unsafe { libc::readdir(dir_ptr) };
+                    if ent.is_null() {
+                        break;
+                    }
+                    let name =
+                        unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+                    if name == b"." || name == b".." {
+                        continue;
+                    }
+                    names.push(name.to_vec());
+                }
+                unsafe { libc::closedir(dir_ptr) };
+                Ok(encode_directory_output(names)?)
+            }
+            CallOperation::WriteFile => {
+                // First try exclusive creation; if already exists, open without O_TRUNC and check fstat.
+                let fd = match open_one(
+                    (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL) as u64,
+                    0o600,
+                ) {
+                    Ok(fd) => fd,
+                    Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                        let fd = open_one(libc::O_WRONLY as u64, 0)
+                            .map_err(|e2| RuntimeError::Executor(format!("openat2 write: {e2}")))?;
+                        if !is_reg(&fd)? {
+                            return Err(RuntimeError::Executor(
+                                "write target is not an ordinary file".into(),
+                            ));
+                        }
+                        if unsafe { libc::ftruncate(fd.as_raw_fd(), 0) } < 0 {
+                            return Err(RuntimeError::Executor(format!(
+                                "ftruncate: {}",
+                                std::io::Error::last_os_error()
+                            )));
+                        }
+                        fd
+                    }
+                    Err(e) => return Err(RuntimeError::Executor(format!("openat2 create: {e}"))),
+                };
+                let mut f = std::fs::File::from(fd);
+                f.write_all(&call.content)
+                    .and_then(|_| f.sync_all())
+                    .map_err(|e| RuntimeError::Executor(format!("write: {e}")))?;
+                Ok(Vec::new())
+            }
+        }
+    }
+}

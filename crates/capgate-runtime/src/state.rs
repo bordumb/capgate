@@ -1,0 +1,517 @@
+//! Durable single-writer SQLite WAL store for deployments, epoch/clock high-water marks,
+//! stream counters, permanent tombstones, dispatch claims, and signed log export (Spec 0001 §4.D.2).
+
+use crate::RuntimeError;
+use capgate_crypto::{StreamKey, TombstoneKey, ValidatedEpoch};
+use capgate_protocol::{Deployment, ObjectId, PolicyRecord, RecordDomain, TrustBundle};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::path::Path;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Monotonic-anchored wall clock rejecting backward jumps and excessive drift (§4.D.2 item 1).
+#[derive(Debug, Clone)]
+pub struct AnchoredClock {
+    anchor_wall_s: u64,
+    anchor_instant: Instant,
+}
+
+impl AnchoredClock {
+    pub fn from_system_checked(high_water_s: u64) -> Result<Self, RuntimeError> {
+        let now_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
+            .as_secs();
+        if now_s < high_water_s {
+            return Err(RuntimeError::Clock(
+                "system clock is behind persisted high-water mark",
+            ));
+        }
+        Ok(Self {
+            anchor_wall_s: now_s,
+            anchor_instant: Instant::now(),
+        })
+    }
+
+    pub fn fixed_for_test(now_s: u64) -> Self {
+        Self {
+            anchor_wall_s: now_s,
+            anchor_instant: Instant::now(),
+        }
+    }
+
+    pub fn sample_checked(&self, high_water_s: u64, max_skew_s: u64) -> Result<u64, RuntimeError> {
+        let mono_s = self
+            .anchor_wall_s
+            .checked_add(self.anchor_instant.elapsed().as_secs())
+            .ok_or(RuntimeError::Clock("clock overflow"))?;
+        let wall_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
+            .as_secs();
+        if wall_s.abs_diff(mono_s) > max_skew_s {
+            return Err(RuntimeError::Clock(
+                "wall clock drifted beyond policy skew vs monotonic anchor",
+            ));
+        }
+        if mono_s < high_water_s {
+            return Err(RuntimeError::Clock("sampled time precedes high-water mark"));
+        }
+        Ok(mono_s)
+    }
+}
+
+/// Persisted pending/claimed attempt row for recovery and dispatch linearization.
+#[derive(Debug, Clone)]
+pub struct AttemptRow {
+    pub auth_receipt_id: ObjectId,
+    pub attempt_id: ObjectId,
+    pub status: String, // "PENDING" | "CLAIMED" | "TERMINAL"
+    pub submission_bytes: Vec<u8>,
+    pub call_bytes: Vec<u8>,
+    pub executor_id: Option<String>,
+    pub started_at: Option<u64>,
+}
+
+/// Durable SQLite WAL transactional state authority.
+pub struct StateStore {
+    conn: Connection,
+}
+
+impl StateStore {
+    /// Explicitly provision a brand-new deployment store (fails if file already exists).
+    pub fn provision(path: &Path, initial_epoch: &ValidatedEpoch) -> Result<Self, RuntimeError> {
+        if path.exists() {
+            return Err(RuntimeError::State(
+                "store already exists; refusing reset".into(),
+            ));
+        }
+        let mut conn = Connection::open(path).map_err(|e| RuntimeError::State(e.to_string()))?;
+        configure_and_verify_pragmas(&conn)?;
+        conn.execute_batch(SCHEMA_SQL)
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let dep_bytes = initial_epoch.policy.deployment.to_bytes();
+        tx.execute(
+            "INSERT INTO meta (id, deployment, current_epoch, clock_hwm, provisioned) VALUES (1, ?1, ?2, 0, 1)",
+            params![dep_bytes, initial_epoch.policy.epoch as i64],
+        )
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO epochs (epoch, policy_bytes, trust_bytes, policy_digest) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                initial_epoch.policy.epoch as i64,
+                initial_epoch.policy_bytes,
+                initial_epoch.trust_bytes,
+                initial_epoch.policy_digest.as_bytes().as_slice(),
+            ],
+        )
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        Ok(Self { conn })
+    }
+
+    /// Open an already-provisioned store; fails closed on missing, empty, or wrong-pragma DBs.
+    pub fn open_existing(
+        path: &Path,
+        expected_deployment: &Deployment,
+    ) -> Result<Self, RuntimeError> {
+        if !path.exists() {
+            return Err(RuntimeError::State("state store does not exist".into()));
+        }
+        let conn = Connection::open(path).map_err(|e| RuntimeError::State(e.to_string()))?;
+        configure_and_verify_pragmas(&conn)?;
+        let row: Option<(Vec<u8>, i64)> = conn
+            .query_row(
+                "SELECT deployment, provisioned FROM meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let (dep_bytes, provisioned) =
+            row.ok_or_else(|| RuntimeError::State("store missing meta row".into()))?;
+        if provisioned != 1 || dep_bytes != expected_deployment.to_bytes() {
+            return Err(RuntimeError::State(
+                "store deployment mismatch or unprovisioned".into(),
+            ));
+        }
+        Ok(Self { conn })
+    }
+
+    pub fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    pub fn clock_high_water(&self) -> Result<u64, RuntimeError> {
+        let v: i64 = self
+            .conn
+            .query_row("SELECT clock_hwm FROM meta WHERE id = 1", [], |r| r.get(0))
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        Ok(v as u64)
+    }
+
+    pub fn current_epoch(&self) -> Result<ValidatedEpoch, RuntimeError> {
+        let (p_bytes, t_bytes): (Vec<u8>, Vec<u8>) = self
+            .conn
+            .query_row(
+                "SELECT e.policy_bytes, e.trust_bytes FROM meta m JOIN epochs e ON e.epoch = m.current_epoch WHERE m.id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let p = PolicyRecord::decode_exact(&p_bytes)?;
+        let t = TrustBundle::decode_exact(&t_bytes)?;
+        Ok(ValidatedEpoch::validate(p, t)?)
+    }
+
+    /// Install a strictly newer policy/trust epoch without resetting counters or tombstones.
+    pub fn activate_epoch(&mut self, next: &ValidatedEpoch) -> Result<(), RuntimeError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let (dep_bytes, cur_epoch): (Vec<u8>, i64) = tx
+            .query_row(
+                "SELECT deployment, current_epoch FROM meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        if dep_bytes != next.policy.deployment.to_bytes() {
+            return Err(RuntimeError::State("epoch deployment mismatch".into()));
+        }
+        if next.policy.epoch <= cur_epoch as u64 {
+            return Err(RuntimeError::State(
+                "new policy epoch must strictly increase".into(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO epochs (epoch, policy_bytes, trust_bytes, policy_digest) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                next.policy.epoch as i64,
+                next.policy_bytes,
+                next.trust_bytes,
+                next.policy_digest.as_bytes().as_slice(),
+            ],
+        )
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+        tx.execute(
+            "UPDATE meta SET current_epoch = ?1 WHERE id = 1",
+            params![next.policy.epoch as i64],
+        )
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Load all binary log records in order (`log_index` ascending).
+    pub fn load_log_records(&self) -> Result<Vec<Vec<u8>>, RuntimeError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT record_bytes FROM log ORDER BY log_index ASC")
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| RuntimeError::State(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Export all records as canonical JSONL `{"record":"<hex>"}\n`, reconciling any torn final line.
+    pub fn sync_jsonl_export(&mut self, export_path: &Path) -> Result<u64, RuntimeError> {
+        let records = self.load_log_records()?;
+        let mut expected_lines: Vec<String> = Vec::with_capacity(records.len());
+        for raw in &records {
+            let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            expected_lines.push(format!("{{\"record\":\"{hex}\"}}\n"));
+        }
+
+        if export_path.exists() {
+            let existing = std::fs::read(export_path)
+                .map_err(|e| RuntimeError::State(format!("read export: {e}")))?;
+            let existing_str = core::str::from_utf8(&existing)
+                .map_err(|_| RuntimeError::State("export contains non-UTF-8".into()))?;
+            let mut cursor = 0usize;
+            for (i, exp_line) in expected_lines.iter().enumerate() {
+                let rem = &existing_str[cursor..];
+                if rem.is_empty() {
+                    // Missing suffix — append remaining lines.
+                    let mut append = String::new();
+                    for line in &expected_lines[i..] {
+                        append.push_str(line);
+                    }
+                    append_and_fsync(export_path, append.as_bytes())?;
+                    return Ok(records.len() as u64);
+                }
+                if rem.starts_with(exp_line.as_str()) {
+                    cursor += exp_line.len();
+                    continue;
+                }
+                // Only repair a torn FINAL line without trailing LF that is a prefix of exp_line.
+                if !rem.contains('\n') && exp_line.starts_with(rem) {
+                    let mut repaired = existing_str[..cursor].to_string();
+                    for line in &expected_lines[i..] {
+                        repaired.push_str(line);
+                    }
+                    write_and_fsync(export_path, repaired.as_bytes())?;
+                    return Ok(records.len() as u64);
+                }
+                return Err(RuntimeError::State(format!(
+                    "export conflict at record {}",
+                    i + 1
+                )));
+            }
+            if cursor != existing_str.len() {
+                return Err(RuntimeError::State(
+                    "export contains extra records beyond authoritative log".into(),
+                ));
+            }
+            return Ok(records.len() as u64);
+        }
+
+        let mut content = String::new();
+        for line in &expected_lines {
+            content.push_str(line);
+        }
+        write_and_fsync(export_path, content.as_bytes())?;
+        Ok(records.len() as u64)
+    }
+
+    pub fn load_sidecar_bytes(&self) -> Result<Vec<u8>, RuntimeError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT policy_bytes, trust_bytes FROM epochs ORDER BY epoch ASC")
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let mut w = capgate_protocol::Writer::new();
+        for r in rows {
+            let (p, t) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
+            w.write_blob(&p);
+            w.write_blob(&t);
+        }
+        Ok(w.into_bytes())
+    }
+
+    pub fn list_incomplete_attempts(&self) -> Result<Vec<AttemptRow>, RuntimeError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT auth_receipt_id, attempt_id, status, submission_bytes, call_bytes, executor_id, started_at \
+                 FROM attempts WHERE status IN ('PENDING', 'CLAIMED')",
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let auth_b: Vec<u8> = r.get(0)?;
+                let att_b: Vec<u8> = r.get(1)?;
+                let status: String = r.get(2)?;
+                let sub_b: Vec<u8> = r.get(3)?;
+                let call_b: Vec<u8> = r.get(4)?;
+                let executor_id: Option<String> = r.get(5)?;
+                let started_at: Option<i64> = r.get(6)?;
+                Ok((
+                    auth_b,
+                    att_b,
+                    status,
+                    sub_b,
+                    call_b,
+                    executor_id,
+                    started_at,
+                ))
+            })
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (a, att, status, sub_b, call_b, executor_id, started_at) =
+                r.map_err(|e| RuntimeError::State(e.to_string()))?;
+            let a_arr: [u8; 16] = a
+                .try_into()
+                .map_err(|_| RuntimeError::State("corrupt auth_receipt_id".into()))?;
+            let att_arr: [u8; 16] = att
+                .try_into()
+                .map_err(|_| RuntimeError::State("corrupt attempt_id".into()))?;
+            out.push(AttemptRow {
+                auth_receipt_id: ObjectId::from_bytes(a_arr)?,
+                attempt_id: ObjectId::from_bytes(att_arr)?,
+                status,
+                submission_bytes: sub_b,
+                call_bytes: call_b,
+                executor_id,
+                started_at: started_at.map(|v| v as u64),
+            });
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn stream_db_key(s: &StreamKey) -> Vec<u8> {
+    let mut w = capgate_protocol::Writer::new();
+    w.write_blob(&s.deployment_bytes);
+    w.write_bytes(&s.root_kid);
+    w.write_bytes(s.chain_id.as_bytes());
+    w.write_bytes(&s.leaf_kid);
+    w.into_bytes()
+}
+
+pub(crate) fn tombstone_db_key(t: &TombstoneKey) -> Vec<u8> {
+    let mut w = capgate_protocol::Writer::new();
+    w.write_blob(&t.deployment_bytes);
+    w.write_bytes(&t.root_kid);
+    w.write_bytes(t.chain_id.as_bytes());
+    w.write_bytes(&t.parent_kid);
+    w.write_bytes(&t.previous);
+    w.write_bytes(t.revocation_id.as_bytes());
+    w.into_bytes()
+}
+
+pub(crate) fn log_head(tx: &rusqlite::Transaction<'_>) -> Result<(u64, [u8; 64]), RuntimeError> {
+    let row: Option<(i64, Vec<u8>)> = tx
+        .query_row(
+            "SELECT log_index, record_hash FROM log ORDER BY log_index DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    match row {
+        None => Ok((0, [0u8; 64])),
+        Some((idx, h)) => {
+            let hash: [u8; 64] = h
+                .try_into()
+                .map_err(|_| RuntimeError::State("corrupt log head hash".into()))?;
+            Ok((idx as u64, hash))
+        }
+    }
+}
+
+pub(crate) fn insert_log_row(
+    tx: &rusqlite::Transaction<'_>,
+    log_index: u64,
+    domain: RecordDomain,
+    record_bytes: &[u8],
+    record_hash: &[u8; 64],
+) -> Result<(), RuntimeError> {
+    tx.execute(
+        "INSERT INTO log (log_index, domain, record_bytes, record_hash) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            log_index as i64,
+            domain as u8 as i64,
+            record_bytes,
+            record_hash.as_slice()
+        ],
+    )
+    .map_err(|e| RuntimeError::State(e.to_string()))?;
+    Ok(())
+}
+
+fn configure_and_verify_pragmas(conn: &Connection) -> Result<(), RuntimeError> {
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(RuntimeError::State(format!(
+            "failed to enable WAL mode (got {mode})"
+        )));
+    }
+    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let sync: i64 = conn
+        .query_row("PRAGMA synchronous;", [], |r| r.get(0))
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    // FULL == 2
+    if sync != 2 {
+        return Err(RuntimeError::State(format!(
+            "failed to verify synchronous=FULL (got {sync})"
+        )));
+    }
+    Ok(())
+}
+
+fn write_and_fsync(path: &Path, data: &[u8]) -> Result<(), RuntimeError> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path)
+        .map_err(|e| RuntimeError::State(format!("create export: {e}")))?;
+    f.write_all(data)
+        .and_then(|_| f.sync_all())
+        .map_err(|e| RuntimeError::State(format!("fsync export: {e}")))
+}
+
+fn append_and_fsync(path: &Path, data: &[u8]) -> Result<(), RuntimeError> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .map_err(|e| RuntimeError::State(format!("open export append: {e}")))?;
+    f.write_all(data)
+        .and_then(|_| f.sync_all())
+        .map_err(|e| RuntimeError::State(format!("fsync export append: {e}")))
+}
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    deployment BLOB NOT NULL,
+    current_epoch INTEGER NOT NULL,
+    clock_hwm INTEGER NOT NULL,
+    provisioned INTEGER NOT NULL
+);
+CREATE TABLE epochs (
+    epoch INTEGER PRIMARY KEY,
+    policy_bytes BLOB NOT NULL,
+    trust_bytes BLOB NOT NULL,
+    policy_digest BLOB NOT NULL
+);
+CREATE TABLE root_bindings (
+    root_key BLOB PRIMARY KEY,
+    hop0_bytes BLOB NOT NULL
+);
+CREATE TABLE streams (
+    stream_key BLOB PRIMARY KEY,
+    seq INTEGER NOT NULL
+);
+CREATE TABLE tombstones (
+    tombstone_key BLOB PRIMARY KEY
+);
+CREATE TABLE action_ids (
+    stream_key BLOB NOT NULL,
+    action_id BLOB NOT NULL,
+    submission_bytes BLOB NOT NULL,
+    auth_record BLOB NOT NULL,
+    PRIMARY KEY (stream_key, action_id)
+);
+CREATE TABLE order_ids (
+    deployment BLOB NOT NULL,
+    issuer_kid BLOB NOT NULL,
+    order_id BLOB NOT NULL,
+    submission_bytes BLOB NOT NULL,
+    auth_record BLOB NOT NULL,
+    PRIMARY KEY (deployment, issuer_kid, order_id)
+);
+CREATE TABLE attempts (
+    auth_receipt_id BLOB PRIMARY KEY,
+    attempt_id BLOB UNIQUE NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('PENDING', 'CLAIMED', 'TERMINAL')),
+    submission_bytes BLOB NOT NULL,
+    call_bytes BLOB NOT NULL,
+    executor_id TEXT,
+    started_at INTEGER
+);
+CREATE TABLE log (
+    log_index INTEGER PRIMARY KEY,
+    domain INTEGER NOT NULL,
+    record_bytes BLOB NOT NULL,
+    record_hash BLOB NOT NULL
+);
+"#;

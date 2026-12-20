@@ -4,8 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Capgate scaffold for gateway state, dispatch and evaluator supervision"
+description = "Strict MCP classifier, durable SQLite WAL state, bound executor, containment driver, and gateway for capgate"
 
 [dependencies]
-capgate-protocol = { version = "0.1.0", path = "../capgate-protocol" }
 capgate-crypto = { version = "0.1.0", path = "../capgate-crypto" }
+capgate-protocol = { version = "0.1.0", path = "../capgate-protocol" }
+getrandom = "0.4"
+libc = "0.2"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+sha2 = "0.11"

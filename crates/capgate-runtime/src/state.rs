@@ -514,7 +514,8 @@ impl StateStore {
         let canon_export = canonical_export_path(export_path)?;
         self.ensure_not_store_path(&canon_export)?;
         // Kernel companion check catches Unicode/NFC-NFD aliases (CAFÉ0.DB-journal) before writing.
-        probe_single_not_companion(&canon_export, &self.reserved_companion_paths())?;
+        probe_single_not_companion(&canon_export, &self.reserved_companion_paths())
+            .map_err(SingleProbeError::into_runtime)?;
         let export_parent = canon_export.parent().unwrap_or_else(|| Path::new("."));
 
         let records = self.load_log_records()?;
@@ -1408,34 +1409,65 @@ pub(crate) fn ensure_not_inside_workspace_identity(
 }
 
 pub(crate) fn canonical_export_path(path: &Path) -> Result<PathBuf, RuntimeError> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(RuntimeError::State("symlink path rejected".into()));
+    canonical_export_path_classified(path).map_err(CanonError::into_runtime)
+}
+
+pub(crate) fn canonical_export_path_classified(path: &Path) -> Result<PathBuf, CanonError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CanonError::Unusable(RuntimeError::State(
+                    "symlink path rejected".into(),
+                )));
+            }
+            if meta.file_type().is_dir() {
+                return Err(CanonError::Unusable(RuntimeError::State(
+                    "export path must be a regular file, not a directory".into(),
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(CanonError::Unusable(RuntimeError::State(
+                    "export path must be an ordinary non-symlink file".into(),
+                )));
+            }
+            // Return the canonical on-disk spelling (matches APFS case folding just like normalize_export_path_lossless).
+            std::fs::canonicalize(path)
+                .map_err(|e| classify_canon_io_error(path, "canonicalize export file", e))
         }
-        if meta.file_type().is_dir() {
-            return Err(RuntimeError::State(
-                "export path must be a regular file, not a directory".into(),
-            ));
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let file_name = path.file_name().ok_or_else(|| {
+                CanonError::Unusable(RuntimeError::State("export path missing file name".into()))
+            })?;
+            if file_name.len() > 255 {
+                return Err(CanonError::Unusable(RuntimeError::State(
+                    "export path filename exceeds 255 bytes".into(),
+                )));
+            }
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let canon_parent = std::fs::canonicalize(parent)
+                .map_err(|pe| classify_canon_io_error(path, "canonicalize export parent", pe))?;
+            Ok(canon_parent.join(file_name))
         }
-        if !meta.file_type().is_file() {
-            return Err(RuntimeError::State(
-                "export path must be an ordinary non-symlink file".into(),
-            ));
-        }
-        // Return the canonical on-disk spelling (matches APFS case folding just like normalize_export_path_lossless).
-        return std::fs::canonicalize(path)
-            .map_err(|e| RuntimeError::State(format!("canonicalize export file: {e}")));
+        Err(e) => Err(classify_canon_io_error(path, "stat export path", e)),
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let canon_parent = std::fs::canonicalize(parent)
-        .map_err(|e| RuntimeError::State(format!("canonicalize export parent: {e}")))?;
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| RuntimeError::State("export path missing file name".into()))?;
-    Ok(canon_parent.join(file_name))
+}
+
+fn classify_canon_io_error(path: &Path, ctx: &str, e: std::io::Error) -> CanonError {
+    let rt = RuntimeError::State(format!("{ctx}: {e}"));
+    if e.kind() == std::io::ErrorKind::NotFound {
+        if is_recoverable_missing_dir(path) {
+            CanonError::MissingDir(rt)
+        } else {
+            CanonError::Unusable(rt)
+        }
+    } else if is_unusable_path_io_error(&e) {
+        CanonError::Unusable(rt)
+    } else {
+        CanonError::Transient(rt)
+    }
 }
 
 /// Resolve a path left-to-right honoring symlinks before `..` (so `link/../missing/side.bin`
@@ -1502,8 +1534,16 @@ pub(crate) fn normalize_export_path_lossless(path: &Path) -> Result<PathBuf, Run
 pub(crate) fn probe_single_not_companion(
     canon_path: &Path,
     reserved_companions: &[PathBuf],
-) -> Result<(), RuntimeError> {
+) -> Result<(), SingleProbeError> {
     let mut created: Option<(PathBuf, Option<(u64, u64)>)> = None;
+    let map_io = |ctx: &str, e: std::io::Error| {
+        let rt = RuntimeError::State(format!("{ctx}: {e}"));
+        if is_unusable_path_io_error(&e) {
+            SingleProbeError::Unusable(rt)
+        } else {
+            SingleProbeError::Transient(rt)
+        }
+    };
     let target_id: Option<(u64, u64)> = match std::fs::symlink_metadata(canon_path) {
         Ok(m) => {
             #[cfg(unix)]
@@ -1527,13 +1567,11 @@ pub(crate) fn probe_single_not_companion(
             }
             let f = opts
                 .open(canon_path)
-                .map_err(|oe| RuntimeError::State(format!("probe export target: {oe}")))?;
+                .map_err(|oe| map_io("probe export target", oe))?;
             #[cfg(unix)]
             let id = {
                 use std::os::unix::fs::MetadataExt;
-                let m = f
-                    .metadata()
-                    .map_err(|oe| RuntimeError::State(format!("stat probe target: {oe}")))?;
+                let m = f.metadata().map_err(|oe| map_io("stat probe target", oe))?;
                 Some((m.dev(), m.ino()))
             };
             #[cfg(not(unix))]
@@ -1541,7 +1579,7 @@ pub(crate) fn probe_single_not_companion(
             created = Some((canon_path.to_path_buf(), id));
             id
         }
-        Err(e) => return Err(RuntimeError::State(format!("stat export target: {e}"))),
+        Err(e) => return Err(map_io("stat export target", e)),
     };
     let mut res = Ok(());
     #[cfg(unix)]
@@ -1552,10 +1590,10 @@ pub(crate) fn probe_single_not_companion(
             };
             use std::os::unix::fs::MetadataExt;
             if (cm.dev(), cm.ino()) == tid {
-                res = Err(RuntimeError::State(format!(
+                res = Err(SingleProbeError::Unusable(RuntimeError::State(format!(
                     "export target aliases reserved database/companion/lock entry ({})",
                     comp.display()
-                )));
+                ))));
                 break;
             }
         }
@@ -1615,11 +1653,14 @@ pub(crate) fn probe_distinct_export_files(
                      is_jsonl: bool,
                      created: &mut Vec<(PathBuf, Option<(u64, u64)>)>|
      -> Result<Option<(u64, u64)>, ProbeError> {
-        let wrap = |e: RuntimeError| {
-            if is_jsonl {
-                ProbeError::UnusableJsonl(e)
+        let wrap_io = |ctx: &str, e: std::io::Error| {
+            let rt = RuntimeError::State(format!("{ctx}: {e}"));
+            if !is_unusable_path_io_error(&e) {
+                ProbeError::Transient(rt)
+            } else if is_jsonl {
+                ProbeError::UnusableJsonl(rt)
             } else {
-                ProbeError::UnusableSidecar(e)
+                ProbeError::UnusableSidecar(rt)
             }
         };
         match std::fs::symlink_metadata(p) {
@@ -1649,15 +1690,15 @@ pub(crate) fn probe_distinct_export_files(
                     use std::os::unix::fs::OpenOptionsExt;
                     opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
                 }
-                let f = opts.open(p).map_err(|oe| {
-                    wrap(RuntimeError::State(format!("probe export target: {oe}")))
-                })?;
+                let f = opts
+                    .open(p)
+                    .map_err(|oe| wrap_io("probe export target", oe))?;
                 #[cfg(unix)]
                 let id = {
                     use std::os::unix::fs::MetadataExt;
-                    let m = f.metadata().map_err(|oe| {
-                        wrap(RuntimeError::State(format!("stat probe target: {oe}")))
-                    })?;
+                    let m = f
+                        .metadata()
+                        .map_err(|oe| wrap_io("stat probe target", oe))?;
                     Some((m.dev(), m.ino()))
                 };
                 #[cfg(not(unix))]
@@ -1665,9 +1706,7 @@ pub(crate) fn probe_distinct_export_files(
                 created.push((p.to_path_buf(), id));
                 Ok(id)
             }
-            Err(e) => Err(wrap(RuntimeError::State(format!(
-                "stat export target: {e}"
-            )))),
+            Err(e) => Err(wrap_io("stat export target", e)),
         }
     };
     let res = probe_one(canon_j, true, &mut created)
@@ -1964,15 +2003,24 @@ pub(crate) fn bytes_to_path(bytes: &[u8]) -> PathBuf {
 
 /// Returns `true` ONLY when `path` fails canonicalization due to a genuinely missing parent
 /// directory (NOT `ENOTDIR` like `regular_file/sub/log`, and NOT an oversized basename `> 255`).
+/// Relative paths (including bare `missing/log` with no `./`) are anchored at `current_dir()`.
 pub(crate) fn is_recoverable_missing_dir(path: &Path) -> bool {
-    if let Some(name) = path.file_name()
+    let abs = if path.is_relative() {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => PathBuf::from(".").join(path),
+        }
+    } else {
+        path.to_path_buf()
+    };
+    if let Some(name) = abs.file_name()
         && name.len() > 255
     {
         return false;
     }
-    let mut cur = match path.parent() {
+    let mut cur = match abs.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => return false,
+        _ => PathBuf::from("."),
     };
     loop {
         if let Some(name) = cur.file_name()
@@ -1986,7 +2034,11 @@ pub(crate) fn is_recoverable_missing_dir(path: &Path) -> bool {
                     return true;
                 }
                 if m.file_type().is_symlink() {
-                    return std::fs::metadata(&cur).is_ok_and(|tm| tm.file_type().is_dir());
+                    return match std::fs::metadata(&cur) {
+                        Ok(tm) => tm.file_type().is_dir(),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(e) => !is_unusable_path_io_error(&e),
+                    };
                 }
                 // Regular file or special file used as a parent directory (ENOTDIR)!
                 return false;
@@ -1995,8 +2047,55 @@ pub(crate) fn is_recoverable_missing_dir(path: &Path) -> bool {
                 if !cur.pop() {
                     return false;
                 }
+                if cur.as_os_str().is_empty() {
+                    return std::fs::metadata(".").is_ok_and(|tm| tm.file_type().is_dir());
+                }
             }
-            Err(_) => return false,
+            Err(e) => return !is_unusable_path_io_error(&e),
+        }
+    }
+}
+
+/// Returns `true` ONLY for definitive, permanent pathname errors (never transient/permission
+/// errors such as `EACCES`, `EPERM`, `ENOSPC`, `EROFS`, or `EIO`).
+pub(crate) fn is_unusable_path_io_error(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if let Some(code) = e.raw_os_error() {
+        return matches!(
+            code,
+            libc::ENAMETOOLONG | libc::ENOTDIR | libc::EISDIR | libc::ELOOP | libc::EINVAL
+        );
+    }
+    matches!(e.kind(), std::io::ErrorKind::InvalidInput)
+}
+
+/// Typed canonicalization failure preserving missing-dir vs unusable vs transient errors.
+#[derive(Debug)]
+pub(crate) enum CanonError {
+    MissingDir(RuntimeError),
+    Unusable(RuntimeError),
+    Transient(RuntimeError),
+}
+
+impl CanonError {
+    pub(crate) fn into_runtime(self) -> RuntimeError {
+        match self {
+            Self::MissingDir(e) | Self::Unusable(e) | Self::Transient(e) => e,
+        }
+    }
+}
+
+/// Typed single-target probe failure distinguishing permanent unusable targets from transient I/O.
+#[derive(Debug)]
+pub(crate) enum SingleProbeError {
+    Unusable(RuntimeError),
+    Transient(RuntimeError),
+}
+
+impl SingleProbeError {
+    pub(crate) fn into_runtime(self) -> RuntimeError {
+        match self {
+            Self::Unusable(e) | Self::Transient(e) => e,
         }
     }
 }
@@ -2007,12 +2106,16 @@ pub(crate) enum ProbeError {
     PairAlias(RuntimeError),
     UnusableJsonl(RuntimeError),
     UnusableSidecar(RuntimeError),
+    Transient(RuntimeError),
 }
 
 impl ProbeError {
     pub(crate) fn into_runtime(self) -> RuntimeError {
         match self {
-            Self::PairAlias(e) | Self::UnusableJsonl(e) | Self::UnusableSidecar(e) => e,
+            Self::PairAlias(e)
+            | Self::UnusableJsonl(e)
+            | Self::UnusableSidecar(e)
+            | Self::Transient(e) => e,
         }
     }
 }

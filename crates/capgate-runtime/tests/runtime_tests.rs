@@ -1480,9 +1480,9 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         cu2_gw.export_bundle(&mj, &ms_good).unwrap();
         assert!(!cu2_gw.store().is_export_halted().unwrap());
 
-        // 15. Codex c0e522e regressions (Unicode case-insensitive APFS):
-        // 15a. ENOTDIR (regular_file/sub/log) and 360-char basename under missing parent do NOT pin!
-        let e15_db = dir.join("e15.db");
+        // 15b. Pinned (missing/élog, missing/Élog) with élog ALREADY created before reopen
+        // reconciles automatically in Gateway::new() and recovers with (missing/élog, missing/side.sc)!
+        let e15_db = dir.join("e15b.db");
         let e15_store = StateStore::provision_with_root(&e15_db, &epoch1, &ws).unwrap();
         let e15_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
         let mut e15_gw = Gateway::new(
@@ -1493,35 +1493,43 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             AnchoredClock::from_system_checked(0).unwrap(),
         )
         .unwrap();
-        let reg_file = dir.join("reg_parent");
-        std::fs::write(&reg_file, b"x").unwrap();
-        assert!(e15_gw.sync_jsonl_export(&reg_file.join("sub/log")).is_err());
-        assert!(e15_gw.store().is_export_halted().unwrap());
-        assert_eq!(e15_gw.store().pinned_export_paths().unwrap(), (None, None));
-        assert!(
-            e15_gw
-                .export_bundle(
-                    &dir.join("missing_long").join("q".repeat(360)),
-                    &dir.join("e15_sc.bin"),
-                )
-                .is_err()
-        );
-        let (pj15, _) = e15_gw.store().pinned_export_paths().unwrap();
-        assert!(pj15.is_none());
-        // Valid replacement clears halt cleanly.
-        e15_gw
-            .export_bundle(&dir.join("e15_ok.jsonl"), &dir.join("e15_sc.bin"))
-            .unwrap();
-        assert!(!e15_gw.store().is_export_halted().unwrap());
-
-        // 15b. Pinned (missing/élog, missing/Élog) with élog ALREADY created before reopen
-        // reconciles automatically in Gateway::new() and recovers with (missing/élog, missing/side.sc)!
         let m15_dir = dir.join("m15_uni");
         let m15_j = m15_dir.join("élog");
         let m15_s_bad = m15_dir.join("Élog");
         let m15_s_good = m15_dir.join("side.sc");
         assert!(e15_gw.export_bundle(&m15_j, &m15_s_bad).is_err());
+        let orig_pins = e15_gw.store().pinned_export_paths().unwrap();
         drop(e15_gw);
+
+        // Codex 7f67bb3 P1-1: replacing missing parent with a symlink to the bound workspace
+        // MUST fail reconciliation WITHOUT overwriting the original pin!
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&ws, &m15_dir).unwrap();
+            let redir_store = StateStore::open_existing(&e15_db, &deployment).unwrap();
+            let redir_exec =
+                WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+            let redir_err = Gateway::new(
+                redir_store,
+                EvaluatorBackend::ReferenceRust,
+                KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+                redir_exec,
+                AnchoredClock::from_system_checked(0).unwrap(),
+            );
+            assert!(
+                redir_err.is_err(),
+                "expected workspace redirection error on reopen"
+            );
+            let check_store = StateStore::open_existing(&e15_db, &deployment).unwrap();
+            assert_eq!(
+                check_store.pinned_export_paths().unwrap(),
+                orig_pins,
+                "symlink redirection must NOT rewrite pinned export paths"
+            );
+            drop(check_store);
+            std::fs::remove_file(&m15_dir).unwrap();
+        }
+
         std::fs::create_dir_all(&m15_dir).unwrap();
         std::fs::write(&m15_j, "").unwrap();
         {
@@ -1546,6 +1554,90 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         );
         e15_gw2.export_bundle(&m15_j, &m15_s_good).unwrap();
         assert!(!e15_gw2.store().is_export_halted().unwrap());
+    }
+
+    // 15a (platform-independent, outside is_unicode_ci):
+    // ENOTDIR (regular_file/sub/log) and 360-char basename under missing parent do NOT pin!
+    {
+        let e15a_db = dir.join("e15a.db");
+        let e15a_store = StateStore::provision_with_root(&e15a_db, &epoch1, &ws).unwrap();
+        let e15a_exec =
+            WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut e15a_gw = Gateway::new(
+            e15a_store,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e15a_exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        let reg_file = dir.join("reg_parent");
+        std::fs::write(&reg_file, b"x").unwrap();
+        assert!(
+            e15a_gw
+                .sync_jsonl_export(&reg_file.join("sub/log"))
+                .is_err()
+        );
+        assert!(e15a_gw.store().is_export_halted().unwrap());
+        assert_eq!(e15a_gw.store().pinned_export_paths().unwrap(), (None, None));
+        assert!(
+            e15a_gw
+                .export_bundle(
+                    &dir.join("missing_long").join("q".repeat(360)),
+                    &dir.join("e15_sc.bin"),
+                )
+                .is_err()
+        );
+        let (pj15, _) = e15a_gw.store().pinned_export_paths().unwrap();
+        assert!(pj15.is_none());
+        // Valid replacement clears halt cleanly.
+        e15a_gw
+            .export_bundle(&dir.join("e15_ok.jsonl"), &dir.join("e15_sc.bin"))
+            .unwrap();
+        assert!(!e15a_gw.store().is_export_halted().unwrap());
+        // Codex 7f67bb3 P2: on an unhalted store, export_bundle(A, A) with a 360-char basename
+        // must halt WITHOUT pinning A!
+        let long_a = dir.join("a".repeat(360));
+        assert!(e15a_gw.export_bundle(&long_a, &long_a).is_err());
+        assert!(e15a_gw.store().is_export_halted().unwrap());
+        assert_eq!(e15a_gw.store().pinned_export_paths().unwrap(), (None, None));
+        e15a_gw
+            .export_bundle(&dir.join("e15_ok1b.jsonl"), &dir.join("e15_sc1b.bin"))
+            .unwrap();
+        assert!(!e15a_gw.store().is_export_halted().unwrap());
+
+        // Also verify lone unusable pin reconciliation on reopen (set directly in DB).
+        drop(e15a_gw);
+        {
+            let c = rusqlite::Connection::open(&e15a_db).unwrap();
+            let long_bytes = long_a.to_string_lossy().into_owned().into_bytes();
+            c.execute(
+                "UPDATE meta SET export_halted = 1, export_jsonl_path = ?1, export_sidecar_path = NULL WHERE id = 1",
+                rusqlite::params![long_bytes],
+            )
+            .unwrap();
+        }
+        let e15a_store2 = StateStore::open_existing(&e15a_db, &deployment).unwrap();
+        let e15a_exec2 =
+            WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut e15a_gw2 = Gateway::new(
+            e15a_store2,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e15a_exec2,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        assert!(e15a_gw2.store().is_export_halted().unwrap());
+        assert_eq!(
+            e15a_gw2.store().pinned_export_paths().unwrap(),
+            (None, None),
+            "expected lone unusable pin cleared on reopen"
+        );
+        e15a_gw2
+            .export_bundle(&dir.join("e15_ok2.jsonl"), &dir.join("e15_sc2.bin"))
+            .unwrap();
+        assert!(!e15a_gw2.store().is_export_halted().unwrap());
     }
 
     // 14. Independent Unix test (runs on case-sensitive Linux CI too!):
@@ -1629,5 +1721,144 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         .unwrap();
         let (canceled, unknown) = rn_gw3.recover_incomplete().unwrap();
         assert_eq!((canceled, unknown), (1, 0));
+    }
+
+    // 16. Codex 7f67bb3 P1-2: transient EACCES (0500 dir) MUST preserve pins and propagate error!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Skip only if running as root (root bypasses 0500 directory permissions).
+        let is_root = unsafe { libc::geteuid() == 0 };
+        if !is_root {
+            let p_db = dir.join("perm.db");
+            let p_store = StateStore::provision_with_root(&p_db, &epoch1, &ws).unwrap();
+            let p_exec =
+                WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+            let mut p_gw = Gateway::new(
+                p_store,
+                EvaluatorBackend::ReferenceRust,
+                KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+                p_exec,
+                AnchoredClock::from_system_checked(0).unwrap(),
+            )
+            .unwrap();
+            let p_dir = dir.join("perm_missing");
+            let p_j = p_dir.join("log.jsonl");
+            let p_s = dir.join("perm_valid.sc");
+            assert!(p_gw.export_bundle(&p_j, &p_s).is_err());
+            let pins_before = p_gw.store().pinned_export_paths().unwrap();
+            assert!(pins_before.0.is_some() && pins_before.1.is_some());
+            drop(p_gw);
+
+            std::fs::create_dir_all(&p_dir).unwrap();
+            std::fs::set_permissions(&p_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let p_store2 = StateStore::open_existing(&p_db, &deployment).unwrap();
+            let p_exec2 =
+                WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+            let reopen_res = Gateway::new(
+                p_store2,
+                EvaluatorBackend::ReferenceRust,
+                KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+                p_exec2,
+                AnchoredClock::from_system_checked(0).unwrap(),
+            );
+            // Restore perms before asserting so cleanup always succeeds on panic.
+            std::fs::set_permissions(&p_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                reopen_res.is_err(),
+                "expected transient EACCES failure propagated from Gateway::new"
+            );
+            let p_store3 = StateStore::open_existing(&p_db, &deployment).unwrap();
+            assert_eq!(
+                p_store3.pinned_export_paths().unwrap(),
+                pins_before,
+                "transient EACCES must NOT erase pinned export paths"
+            );
+            let p_exec3 =
+                WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+            let mut p_gw3 = Gateway::new(
+                p_store3,
+                EvaluatorBackend::ReferenceRust,
+                KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+                p_exec3,
+                AnchoredClock::from_system_checked(0).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                p_gw3
+                    .export_bundle(&dir.join("unrelated.jsonl"), &p_s)
+                    .is_err(),
+                "unrelated JSONL must NOT clear halt after transient error"
+            );
+            p_gw3.export_bundle(&p_j, &p_s).unwrap();
+            assert!(!p_gw3.store().is_export_halted().unwrap());
+        }
+    }
+
+    // 17. Codex 7f67bb3 P1-3: bare relative missing/log and missing/side.sc (no leading './',
+    // no existing ancestor) MUST pin both resolved paths and block unrelated recovery.
+    {
+        struct CwdGuard(std::path::PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let orig_cwd = std::env::current_dir().unwrap();
+        let rel_base = dir.join("rel17_base");
+        std::fs::create_dir_all(&rel_base).unwrap();
+        let rel_db = dir.join("rel17.db");
+        let rel_store = StateStore::provision_with_root(&rel_db, &epoch1, &ws).unwrap();
+        let rel_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut rel_gw = Gateway::new(
+            rel_store,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            rel_exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        let _guard = CwdGuard(orig_cwd);
+        std::env::set_current_dir(&rel_base).unwrap();
+        assert!(
+            rel_gw
+                .export_bundle(
+                    std::path::Path::new("missing/log"),
+                    std::path::Path::new("missing/side.sc"),
+                )
+                .is_err()
+        );
+        let (rpj, rps) = rel_gw.store().pinned_export_paths().unwrap();
+        assert!(
+            rpj.is_some() && rps.is_some(),
+            "bare relative missing-dir export must pin both paths"
+        );
+        drop(rel_gw);
+
+        let rel_store2 = StateStore::open_existing(&rel_db, &deployment).unwrap();
+        let rel_exec2 =
+            WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut rel_gw2 = Gateway::new(
+            rel_store2,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            rel_exec2,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            rel_gw2
+                .export_bundle(&dir.join("other.jsonl"), &dir.join("other.sc"))
+                .is_err(),
+            "unrelated pair must NOT clear halt for bare relative missing-dir pin"
+        );
+        std::fs::create_dir_all(rel_base.join("missing")).unwrap();
+        rel_gw2
+            .export_bundle(
+                std::path::Path::new("missing/log"),
+                std::path::Path::new("missing/side.sc"),
+            )
+            .unwrap();
+        assert!(!rel_gw2.store().is_export_halted().unwrap());
     }
 }

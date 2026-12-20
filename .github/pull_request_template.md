@@ -1,3 +1,5 @@
+<!-- For each affected spec, update status and acceptance evidence in this PR if coverage changed. Link remaining gates below. -->
+
 ## What
 
 <!-- In 1–3 sentences, what changes for someone using or maintaining Capgate? -->

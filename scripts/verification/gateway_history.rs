@@ -3,20 +3,42 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
+// Requested Rust heap bytes, excluding allocator overhead and native SQLite allocations.
+static LIVE: AtomicU64 = AtomicU64::new(0);
+static PEAK: AtomicU64 = AtomicU64::new(0);
+
+fn allocated(size: usize) {
+    let live = LIVE.fetch_add(size as u64, Relaxed) + size as u64;
+    PEAK.fetch_max(live, Relaxed);
+}
+
 struct Counting;
 // SAFETY: all allocation and deallocation operations forward the original
 // pointer and layout to the same system allocator. Counters never allocate.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Relaxed);
-        unsafe { System.alloc(l) }
+        let ptr = unsafe { System.alloc(l) };
+        if !ptr.is_null() {
+            allocated(l.size());
+        }
+        ptr
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        LIVE.fetch_sub(l.size() as u64, Relaxed);
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         ALLOCS.fetch_add(1, Relaxed);
-        unsafe { System.realloc(p, l, n) }
+        let ptr = unsafe { System.realloc(p, l, n) };
+        if !ptr.is_null() {
+            if n >= l.size() {
+                allocated(n - l.size());
+            } else {
+                LIVE.fetch_sub((l.size() - n) as u64, Relaxed);
+            }
+        }
+        ptr
     }
 }
 #[global_allocator]
@@ -73,10 +95,13 @@ fn gateway_history() {
         gw.export_bundle(&json, &side).unwrap();
         let existing = start.elapsed();
         gw.shutdown().unwrap();
+        let baseline = LIVE.load(Relaxed);
+        PEAK.store(baseline, Relaxed);
         let start = Instant::now();
         gw = f.config().open(load_secret_key).unwrap();
+        let reopen_peak_bytes = PEAK.load(Relaxed) - baseline;
         eprintln!(
-            "prior={target} median_us={} p95_us={} allocations={} decoded={} decoded_total={decoded} trust_scans_total={scans} fullscan_steps={scan_steps} full={full:?} existing={existing:?} reopen={:?}",
+            "prior={target} median_us={} p95_us={} allocations={} decoded={} decoded_total={decoded} trust_scans_total={scans} fullscan_steps={scan_steps} full={full:?} existing={existing:?} reopen={:?} reopen_peak_bytes={reopen_peak_bytes}",
             times[9],
             times[18],
             allocations / 20,

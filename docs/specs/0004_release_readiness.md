@@ -1,6 +1,14 @@
 # Spec 0004 — v0.1 release readiness
 
-**Local candidate for an experimental Rust release.** This checklist tracks
+**Status** Release candidate. The v0.1 Rust workflows passed acceptance.
+The [release decision](#3-local-distribution-and-release-decision) still requires
+checks on the selected revision, maintainer review and publication approval.
+
+**Evidence** See the [client checks](#1-start-with-the-client), [acceptance matrix](#2-release-acceptance-evidence)
+and [hosted checks on `989f35c`](https://github.com/bordumb/capgate/actions/runs/50692046879).
+The hosted results apply only to that commit.
+
+This checklist tracks
 [0001 §7](0001_initial_spec.md#7-release-gates). Preserve the [SDK boundaries](0003_cli_sdk_boundaries.md)
 and [Rattle gates](0002_rattle_migration.md). The three filesystem operations,
 signed bytes, algorithms and evaluator semantics are unchanged. No verified
@@ -76,7 +84,7 @@ before constructing the signed call. Unknown fields remain errors.
 ## 2. Release acceptance evidence
 
 Run `cargo test --locked --workspace` with `CAPGATE_TEST_NODE_PROXY=1` to include
-the Node wrapper. Run again with `--release`. All 37 tests passed on macOS ARM64 in both profiles and on Linux ARM64 in release mode.
+the Node wrapper. Run again with `--release`. The original 37 tests passed on macOS ARM64 in both profiles and on Linux ARM64 in release mode.
 The following tests exercise the v0.1 requirements.
 
 | Requirement | Evidence |
@@ -85,11 +93,11 @@ The following tests exercise the v0.1 requirements.
 | Key, branch and signature substitution, independent framing and interop | [Crypto tests](../../crates/capgate-crypto/tests/crypto_vectors.rs), [concurrent branches](../../crates/capgate-runtime/tests/acceptance.rs) and [fixtures](../vectors/README.md) |
 | Same sequence competition, sibling concurrency, issuer-scoped revocation and order IDs, unauthorized and repeated orders | [Concurrent sibling test](../../crates/capgate-runtime/tests/acceptance.rs) |
 | Exact denial retry after revocation and restart, conflicting action and order IDs, stale sequence | [Concurrent sibling test](../../crates/capgate-runtime/tests/acceptance.rs) |
-| Exclusivity of expiration, rollback at restart, active epoch windows and key cutoffs | [Dispatch tests](../../crates/capgate-runtime/src/recovery_tests.rs) and [store regressions](../../crates/capgate-runtime/tests/runtime_tests.rs) |
+| Exclusivity of expiration, rollback at restart, active epoch windows and key cutoffs | [Dispatch tests](../../crates/capgate-runtime/src/recovery_tests.rs) and [epoch and clock tests](../../crates/capgate-runtime/tests/runtime_tests/epochs.rs) |
 | Counter exhaustion, malformed frames, error precedence and canonical path boundaries | [Protocol tests](../../crates/capgate-protocol/tests/vectors.rs) |
-| Unsupported MCP methods, metadata constraints, duplicate keys and tool argument types | [Classifier tests](../../crates/capgate-runtime/tests/runtime_tests.rs) and [metadata tests](../../crates/capgate-runtime/tests/acceptance.rs) |
+| Unsupported MCP methods, metadata constraints, duplicate keys and tool argument types | [Classifier tests](../../crates/capgate-runtime/tests/runtime_tests/mcp.rs) and [metadata tests](../../crates/capgate-runtime/tests/acceptance.rs) |
 | Signed but substituted authorization, truncated anchors, missing history and invalid schedules | [Replay tests](../../crates/capgate-crypto/tests/crypto_vectors.rs), [CLI scenarios](../../crates/capgate-cli/tests/scaffold.rs) and [SDK parity](../../crates/capgate-cli/tests/library_workflow.rs) |
-| Torn JSONL, failed publication, uncommitted SQLite transactions and interruption during export | [Store tests](../../crates/capgate-runtime/tests/runtime_tests.rs), [publication test](../../crates/capgate-runtime/src/operations.rs) and [process exits](../../crates/capgate-runtime/src/recovery_tests.rs) |
+| Torn JSONL, failed publication, uncommitted SQLite transactions and interruption during export | [Export tests](../../crates/capgate-runtime/tests/runtime_tests/exports.rs), [publication tests](../../crates/capgate-runtime/src/recovery_tests/publication.rs) and [process exits](../../crates/capgate-runtime/src/recovery_tests.rs) |
 
 There is no separate static chain cache to invalidate. The same-session and
 post-restart checks require current revocation state even for previously valid
@@ -135,7 +143,7 @@ rollback of the complete host remain outside the evidence.
 
 ## 3. Local distribution and release decision
 
-- [x] Build the five Cargo packages in a fresh target directory. Install the
+- [x] Build every workspace Cargo package in a fresh target directory. Install the
   private npm tarball offline outside the checkout. Exercise the demo using
   both the packaged CLI and the extracted release binary.
 - [x] Prepare macOS and Linux ARM64 CLI previews with SHA-256 checksums, build

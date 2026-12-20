@@ -1,5 +1,54 @@
 //! Path validation, durable export pins and publication of the audit pair.
 use super::*;
+use std::path::PathBuf;
+
+/// Canonical destinations that passed the workspace, store, pin and alias
+/// checks. The filesystem can still change, so check identity again at each
+/// publication boundary.
+struct ExportBundle {
+    jsonl: PathBuf,
+    sidecar: PathBuf,
+}
+
+impl ExportBundle {
+    fn publish(&self, store: &mut StateStore) -> Result<u64, RuntimeError> {
+        let count = store.sync_jsonl_export(&self.jsonl)?;
+        // Creating JSONL can reveal an alias on a case-insensitive filesystem.
+        ensure_distinct_export_files(&self.jsonl, &self.sidecar)?;
+        store.validate_existing_sidecar_for_deployment(&self.sidecar)?;
+        #[cfg(test)]
+        recovery_tests::boundary("jsonl");
+        let sidecar = store.sidecar_for_export()?;
+        crate::files::publish_atomic("sidecar", &self.sidecar, &sidecar, || {
+            #[cfg(test)]
+            recovery_tests::boundary("sidecar");
+            Ok(())
+        })?;
+        let jsonl_parent = self.jsonl.parent().unwrap_or_else(|| Path::new("."));
+        if Some(jsonl_parent) != self.sidecar.parent() {
+            sync_dir_fsync(jsonl_parent)
+                .map_err(|e| RuntimeError::State(format!("sync JSONL directory: {e}")))?;
+        }
+        ensure_distinct_export_files(&self.jsonl, &self.sidecar)?;
+        Ok(count)
+    }
+}
+
+// Preserve recoverable destinations across retries, including one whose parent
+// has yet to be created. Never introduce a new pin for a changed leaf.
+fn recovery_pin<'a>(error: &CanonError, normalized: &'a [u8]) -> Option<&'a [u8]> {
+    match error {
+        CanonError::MissingDir(_) | CanonError::Transient(_) => Some(normalized),
+        CanonError::ChangedLeaf(_) | CanonError::Unusable(_) => None,
+    }
+}
+
+fn other_destination_pin<'a>(path: &Path, normalized: &'a [u8]) -> Option<&'a [u8]> {
+    match canonical_export_path_classified(path) {
+        Ok(_) => Some(normalized),
+        Err(err) => recovery_pin(&err, normalized),
+    }
+}
 
 impl Gateway {
     fn export_pair(
@@ -56,43 +105,17 @@ impl Gateway {
         let reserved = self.store.reserved_companion_paths();
         match (pin_j, pin_s) {
             (None, None) => Ok(()),
-            (Some(pj), None) => {
-                let jp = bytes_to_path(&pj);
-                self.store.ensure_not_store_path(&jp)?;
-                self.ensure_workspace_unmoved_and_outside(&[&jp])?;
-                ensure_no_parent_symlink_or_nondir(&jp)?;
-                ensure_single_link_if_exists(&jp)?;
-                match canonical_export_path_classified(&jp) {
-                    Ok(cj) => {
-                        self.store.ensure_not_store_path(&cj)?;
-                        self.ensure_workspace_unmoved_and_outside(&[&cj])?;
-                        match probe_single_not_companion(&cj, &reserved) {
-                            Ok(()) => Ok(()),
-                            Err(SingleProbeError::Unusable(_)) => {
-                                self.store.set_export_halted(true, None, None)
-                            }
-                            Err(SingleProbeError::Transient(e)) => Err(e),
-                        }
-                    }
-                    Err(CanonError::MissingDir(_)) => Ok(()),
-                    Err(CanonError::ChangedLeaf(_)) => Err(RuntimeError::Conflict(
-                        "pinned export path changed to a symlink, directory, or non-regular file",
-                    )),
-                    Err(CanonError::Unusable(_)) => self.store.set_export_halted(true, None, None),
-                    Err(CanonError::Transient(e)) => Err(e),
-                }
-            }
-            (None, Some(ps)) => {
-                let sp = bytes_to_path(&ps);
-                self.store.ensure_not_store_path(&sp)?;
-                self.ensure_workspace_unmoved_and_outside(&[&sp])?;
-                ensure_no_parent_symlink_or_nondir(&sp)?;
-                ensure_single_link_if_exists(&sp)?;
-                match canonical_export_path_classified(&sp) {
-                    Ok(cs) => {
-                        self.store.ensure_not_store_path(&cs)?;
-                        self.ensure_workspace_unmoved_and_outside(&[&cs])?;
-                        match probe_single_not_companion(&cs, &reserved) {
+            (Some(pin), None) | (None, Some(pin)) => {
+                let path = bytes_to_path(&pin);
+                self.store.ensure_not_store_path(&path)?;
+                self.ensure_workspace_unmoved_and_outside(&[&path])?;
+                ensure_no_parent_symlink_or_nondir(&path)?;
+                ensure_single_link_if_exists(&path)?;
+                match canonical_export_path_classified(&path) {
+                    Ok(canonical) => {
+                        self.store.ensure_not_store_path(&canonical)?;
+                        self.ensure_workspace_unmoved_and_outside(&[&canonical])?;
+                        match probe_single_not_companion(&canonical, &reserved) {
                             Ok(()) => Ok(()),
                             Err(SingleProbeError::Unusable(_)) => {
                                 self.store.set_export_halted(true, None, None)
@@ -249,13 +272,7 @@ impl Gateway {
         let canon = match canonical_export_path_classified(export_path) {
             Ok(p) => p,
             Err(err) => {
-                let pin = match err {
-                    CanonError::MissingDir(_) | CanonError::Transient(_) => {
-                        Some(norm_j_b.as_slice())
-                    }
-                    CanonError::ChangedLeaf(_) | CanonError::Unusable(_) => None,
-                };
-                self.halt_with_error(pin, None)?;
+                self.halt_with_error(recovery_pin(&err, &norm_j_b), None)?;
                 return Err(err.into_runtime());
             }
         };
@@ -314,6 +331,30 @@ impl Gateway {
             std::fs::create_dir(sidecar_path).unwrap();
         }
 
+        let bundle = self.prepare_bundle(jsonl_path, sidecar_path)?;
+        // Once writing starts, every publication failure has the same recovery
+        // contract. Keep both destinations pinned until both are durable.
+        match bundle.publish(&mut self.store) {
+            Ok(count) => {
+                self.store.set_export_halted(false, None, None)?;
+                self.export_failed = false;
+                Ok(count)
+            }
+            Err(error) => {
+                self.halt_with_error(
+                    Some(&path_to_bytes(&bundle.jsonl)),
+                    Some(&path_to_bytes(&bundle.sidecar)),
+                )?;
+                Err(error)
+            }
+        }
+    }
+
+    fn prepare_bundle(
+        &mut self,
+        jsonl_path: &Path,
+        sidecar_path: &Path,
+    ) -> Result<ExportBundle, RuntimeError> {
         self.store.ensure_not_store_path(jsonl_path)?;
         self.store.ensure_not_store_path(sidecar_path)?;
         // Reject paths inside the workspace (including missing descendants) BEFORE pinning.
@@ -337,10 +378,7 @@ impl Gateway {
                         Err(SingleProbeError::Unusable(_)) => None,
                     }
                 }
-                Err(CanonError::MissingDir(_)) | Err(CanonError::Transient(_)) => {
-                    Some(norm_j_b.clone())
-                }
-                Err(CanonError::ChangedLeaf(_)) | Err(CanonError::Unusable(_)) => None,
+                Err(err) => recovery_pin(&err, &norm_j_b).map(<[u8]>::to_vec),
             };
             self.halt_with_error(pin_bytes.as_deref(), None)?;
             return Err(e);
@@ -349,21 +387,10 @@ impl Gateway {
         let canon_jsonl = match canonical_export_path_classified(jsonl_path) {
             Ok(p) => p,
             Err(err) => {
-                let pj = match err {
-                    CanonError::MissingDir(_) | CanonError::Transient(_) => {
-                        Some(norm_j_b.as_slice())
-                    }
-                    CanonError::ChangedLeaf(_) | CanonError::Unusable(_) => None,
-                };
-                let ps = if !matches!(
-                    canonical_export_path_classified(sidecar_path),
-                    Err(CanonError::ChangedLeaf(_) | CanonError::Unusable(_))
-                ) {
-                    Some(norm_s_b.as_slice())
-                } else {
-                    None
-                };
-                self.halt_with_error(pj, ps)?;
+                self.halt_with_error(
+                    recovery_pin(&err, &norm_j_b),
+                    other_destination_pin(sidecar_path, &norm_s_b),
+                )?;
                 return Err(err.into_runtime());
             }
         };
@@ -371,21 +398,10 @@ impl Gateway {
             Ok(p) => p,
             Err(err) => {
                 let cj_b = path_to_bytes(&canon_jsonl);
-                let pj = if !matches!(
-                    canonical_export_path_classified(&canon_jsonl),
-                    Err(CanonError::ChangedLeaf(_) | CanonError::Unusable(_))
-                ) {
-                    Some(cj_b.as_slice())
-                } else {
-                    None
-                };
-                let ps = match err {
-                    CanonError::MissingDir(_) | CanonError::Transient(_) => {
-                        Some(norm_s_b.as_slice())
-                    }
-                    CanonError::ChangedLeaf(_) | CanonError::Unusable(_) => None,
-                };
-                self.halt_with_error(pj, ps)?;
+                self.halt_with_error(
+                    other_destination_pin(&canon_jsonl, &cj_b),
+                    recovery_pin(&err, &norm_s_b),
+                )?;
                 return Err(err.into_runtime());
             }
         };
@@ -400,47 +416,7 @@ impl Gateway {
             &canon_sidecar,
             &self.store.reserved_companion_paths(),
         ) {
-            match &probe_err {
-                ProbeError::PairAlias(_) => {
-                    let (pin_j, pin_s) = self.store.pinned_export_paths()?;
-                    self.export_failed = true;
-                    // If an impossible missing-dir pair (élog/Élog) was pinned, clear ONLY sidecar_pin.
-                    if pin_j.as_deref() == Some(cj_b.as_slice())
-                        && pin_s.as_deref() == Some(cs_b.as_slice())
-                    {
-                        self.store.set_export_halted(true, Some(&cj_b), None)?;
-                    } else {
-                        self.halt_with_error(Some(&cj_b), None)?;
-                    }
-                }
-                ProbeError::UnusableJsonl(_) => {
-                    let (pin_j, pin_s) = self.store.pinned_export_paths()?;
-                    self.export_failed = true;
-                    // Clear ONLY if this exact unusable path was provisionally pinned; keep any valid sidecar_pin!
-                    let next_j = if pin_j.as_deref() == Some(cj_b.as_slice()) {
-                        None
-                    } else {
-                        pin_j.as_deref()
-                    };
-                    self.store
-                        .set_export_halted(true, next_j, pin_s.as_deref())?;
-                }
-                ProbeError::UnusableSidecar(_) => {
-                    let (pin_j, pin_s) = self.store.pinned_export_paths()?;
-                    self.export_failed = true;
-                    let next_s = if pin_s.as_deref() == Some(cs_b.as_slice()) {
-                        None
-                    } else {
-                        pin_s.as_deref()
-                    };
-                    self.store
-                        .set_export_halted(true, pin_j.as_deref(), next_s)?;
-                }
-                ProbeError::Transient(_) => {
-                    // Never erase existing pins on transient I/O errors (e.g., EACCES on 0500 dir).
-                    self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
-                }
-            }
+            self.halt_after_probe(&probe_err, &cj_b, &cs_b)?;
             return Err(probe_err.into_runtime());
         }
         if let Err(e) = ensure_distinct_export_files(&canon_jsonl, &canon_sidecar) {
@@ -450,60 +426,30 @@ impl Gateway {
 
         self.check_export_pins(&canon_jsonl, Some(&canon_sidecar))?;
 
-        let count = match self.store.sync_jsonl_export(&canon_jsonl) {
-            Ok(c) => c,
-            Err(e) => {
-                self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
-                return Err(e);
-            }
-        };
-        // Re-check distinctness now that canon_jsonl exists on disk: on case-insensitive APFS,
-        // sidecar "CASEBUNDLE" will now stat the same inode as "casebundle" BEFORE rename.
-        if let Err(e) = ensure_distinct_export_files(&canon_jsonl, &canon_sidecar) {
-            self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
-            return Err(e);
-        }
-        if let Err(e) = self
-            .store
-            .validate_existing_sidecar_for_deployment(&canon_sidecar)
-        {
-            self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
-            return Err(e);
-        }
-        #[cfg(test)]
-        recovery_tests::boundary("jsonl");
-        let sidecar = match self.store.sidecar_for_export() {
-            Ok(b) => b,
-            Err(e) => {
-                self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
-                return Err(e);
-            }
-        };
-
-        let sidecar_parent = canon_sidecar.parent().unwrap_or_else(|| Path::new("."));
-        let jsonl_parent = canon_jsonl.parent().unwrap_or_else(|| Path::new("."));
-        let res = crate::files::publish_atomic("sidecar", &canon_sidecar, &sidecar, || {
-            #[cfg(test)]
-            recovery_tests::boundary("sidecar");
-            Ok(())
+        Ok(ExportBundle {
+            jsonl: canon_jsonl,
+            sidecar: canon_sidecar,
         })
-        .and_then(|()| {
-            if jsonl_parent != sidecar_parent {
-                sync_dir_fsync(jsonl_parent)
-                    .map_err(|e| RuntimeError::State(format!("sync JSONL directory: {e}")))?;
-            }
-            Ok(())
-        });
-        if let Err(e) = res {
-            self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
-            return Err(e);
-        }
-        if let Err(e) = ensure_distinct_export_files(&canon_jsonl, &canon_sidecar) {
-            self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
-            return Err(e);
-        }
-        self.store.set_export_halted(false, None, None)?;
-        self.export_failed = false;
-        Ok(count)
+    }
+
+    /// A failed probe happens before writing. Preserve original pins on
+    /// transient failures and only discard a proven unusable destination.
+    fn halt_after_probe(
+        &mut self,
+        err: &ProbeError,
+        jsonl: &[u8],
+        sidecar: &[u8],
+    ) -> Result<(), RuntimeError> {
+        self.export_failed = true;
+        let (pin_j, pin_s) = self.store.pinned_export_paths()?;
+        let (j, s) = (pin_j.as_deref(), pin_s.as_deref());
+        let pins = match err {
+            ProbeError::PairAlias(_) if j == Some(jsonl) && s == Some(sidecar) => (j, None),
+            ProbeError::PairAlias(_) => (j.or(Some(jsonl)), s),
+            ProbeError::UnusableJsonl(_) => (j.filter(|p| *p != jsonl), s),
+            ProbeError::UnusableSidecar(_) => (j, s.filter(|p| *p != sidecar)),
+            ProbeError::Transient(_) => (j.or(Some(jsonl)), s.or(Some(sidecar))),
+        };
+        self.store.set_export_halted(true, pins.0, pins.1)
     }
 }

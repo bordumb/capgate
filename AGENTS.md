@@ -4,6 +4,7 @@ Read [0001](docs/specs/0001_initial_spec.md), [0002](docs/specs/0002_rattle_migr
 
 ## Pull request descriptions
 
+- Keep branch names, pull requests, commit messages and notes focused on the project. Omit model names and assistant attribution.
 - Use [Conventional Commits](https://www.conventionalcommits.org/) for the title and follow the [PR template](.github/pull_request_template.md). Aim for fewer than 150 words.
 - Write for a technically competent reader who lacks the project context. Use plain language and skip filler and promotional claims.
 - **What** should describe the observable change for users or maintainers in 1–3 sentences.

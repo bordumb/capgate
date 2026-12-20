@@ -300,7 +300,6 @@ impl GatewayConfig<'_> {
         {
             gw.store().verify_anchor_matches_log(idx, &hash)?;
         }
-        preflight(&mut gw, self.exports)?;
         publish_checkpoint_and_anchor(&mut gw, self.exports, anchor, reserved, |_| Ok(()))
     }
 }

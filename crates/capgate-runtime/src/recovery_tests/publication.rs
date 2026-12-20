@@ -6,6 +6,54 @@ thread_local! {
     pub(crate) static LEGACY: Cell<bool> = const { Cell::new(false) };
 }
 
+struct FaultGuard;
+
+impl FaultGuard {
+    fn arm(fault: Fault) -> Self {
+        BREAK_EXPORT.set(matches!(fault, Fault::Publication));
+        DROP_REPLY.set(matches!(fault, Fault::Loss));
+        LEGACY.set(matches!(fault, Fault::OldServer));
+        Self
+    }
+}
+
+impl Drop for FaultGuard {
+    fn drop(&mut self) {
+        BREAK_EXPORT.set(false);
+        DROP_REPLY.set(false);
+        LEGACY.set(false);
+    }
+}
+
+struct StopGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn serve_one<T>(
+    server: &GatewayServer,
+    gw: &mut Gateway,
+    fault: Fault,
+    invoke: impl FnOnce() -> T,
+) -> T {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let _fault = FaultGuard::arm(fault);
+            server.serve_until_stopped(gw, 1, &stop).unwrap()
+        });
+        let out = {
+            let _stop = StopGuard(&stop);
+            invoke()
+        };
+        assert_eq!(handle.join().unwrap(), 1);
+        out
+    })
+}
+
 fn key(path: &Path) -> Result<KeyPair, CryptoError> {
     KeyPair::from_secret_bytes(&fs::read(path).unwrap())
 }
@@ -109,15 +157,7 @@ fn socket_request<T>(
     if matches!(fault, Fault::Preflight) {
         fs::create_dir(dir.join("side")).unwrap();
     }
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            BREAK_EXPORT.set(matches!(fault, Fault::Publication));
-            DROP_REPLY.set(matches!(fault, Fault::Loss));
-            LEGACY.set(matches!(fault, Fault::OldServer));
-            assert_eq!(server.serve(&mut gw, Some(1)).unwrap(), 1);
-        });
-        invoke(&socket, &gateway, &leaf)
-    })
+    serve_one(&server, &mut gw, fault, || invoke(&socket, &gateway, &leaf))
 }
 
 #[test]
@@ -285,7 +325,7 @@ fn local_mcp_preserves_failed_export() {
     let mut out = Vec::new();
     let session =
         McpSession::local(&config, &dir.join("chain"), &dir.join("leaf"), None, key).unwrap();
-    BREAK_EXPORT.set(true);
+    let _fault = FaultGuard::arm(Fault::Publication);
     let result = session.run(WRITE, &mut out, sign);
     let Err(RuntimeError::CommittedExport { receipt, .. }) = result else {
         panic!("{result:?}")
@@ -467,16 +507,13 @@ fn revocation_denial_and_exact_retries_match_across_transports() {
                 RequestKind::Action => local.submit_action(&action),
             }
             .unwrap();
-            let actual = std::thread::scope(|scope| {
-                scope.spawn(|| assert_eq!(server.serve(&mut remote, Some(1)).unwrap(), 1));
-                match kind {
-                    RequestKind::Revoke => GatewayClient::connect(&socket, &gateway, &issuer)
-                        .unwrap()
-                        .submit_revoke(&order),
-                    RequestKind::Action => GatewayClient::connect(&socket, &gateway, &leaf)
-                        .unwrap()
-                        .submit_action(&action),
-                }
+            let actual = serve_one(&server, &mut remote, Fault::None, || match kind {
+                RequestKind::Revoke => GatewayClient::connect(&socket, &gateway, &issuer)
+                    .unwrap()
+                    .submit_revoke(&order),
+                RequestKind::Action => GatewayClient::connect(&socket, &gateway, &leaf)
+                    .unwrap()
+                    .submit_action(&action),
             })
             .unwrap();
             assert_eq!(
@@ -551,4 +588,40 @@ fn terminal_retries_preserve_outcome_but_never_output_or_effects() {
         drop(gw);
         fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn local_mcp_tools_list_reports_structured_preflight_failure() {
+    let _guard = SPAWN_OR_REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = private_dir();
+    setup(&dir, 300);
+    let config = GatewayConfig {
+        state: &dir.join("db"),
+        workspace: &dir.join("ws"),
+        deployment: deployment(),
+        gateway_key: &dir.join("key"),
+        exports: Some(ExportPaths {
+            jsonl: &dir.join("log"),
+            sidecar: &dir.join("side"),
+        }),
+    };
+    let session =
+        McpSession::local(&config, &dir.join("chain"), &dir.join("leaf"), None, key).unwrap();
+    fs::create_dir(dir.join("side")).unwrap();
+    let list = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+"#;
+    let mut out = Vec::new();
+    let _ = session.run(&list[..], &mut out, sign);
+    let response = String::from_utf8(out).unwrap();
+    let line = response.lines().nth(1).unwrap();
+    assert!(line.contains(r#""code":-32005"#), "{line}");
+    assert!(line.contains(r#""runtime_code":19"#), "{line}");
+    assert!(line.contains(r#""export":"preflight_failed""#), "{line}");
+    assert!(
+        !line.contains("export preflight failed: export preflight failed:"),
+        "{line}"
+    );
+    fs::remove_dir_all(dir).unwrap();
 }

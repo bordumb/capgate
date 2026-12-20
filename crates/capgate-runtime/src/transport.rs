@@ -220,6 +220,54 @@ impl GatewayServer {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn serve_until_stopped(
+        &self,
+        gateway: &mut Gateway,
+        max_requests: u64,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<u64, RuntimeError> {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::Ordering::Relaxed;
+        self.listener.set_nonblocking(true).map_err(ipc_io)?;
+        let mut handled = 0;
+        while handled < max_requests && !stop.load(Relaxed) {
+            let mut pfd = libc::pollfd {
+                fd: self.listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: pfd is a single live pollfd and listener owns its descriptor throughout.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 20) };
+            if ready < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(ipc_io(err));
+            }
+            if ready == 0 {
+                continue;
+            }
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    if let Ok(true) = self.exchange(&mut stream, gateway) {
+                        handled += 1;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => {
+                    return Err(RuntimeError::State(format!("accept unix connection: {e}")));
+                }
+            }
+        }
+        Ok(handled)
+    }
+
     fn exchange(
         &self,
         stream: &mut UnixStream,
@@ -497,23 +545,28 @@ impl<'a> GatewayClient<'a> {
             Some(&self.policy),
             Some((method, payload)),
         )?;
-        let mut r = Reader::new(&body);
-        if body.get(6) == Some(&KIND_ERROR) {
-            expect_header(&mut r, KIND_ERROR)?;
-            let diagnostic = read_diagnostic(&mut r).map_err(|e| unconfirmed(method, e))?;
-            r.finish().map_err(|e| unconfirmed(method, e.into()))?;
-            return Err(RuntimeError::State(diagnostic));
-        }
-        expect_header(&mut r, KIND_RESPONSE).map_err(|e| unconfirmed(method, e))?;
-        if r.read_u8().map_err(|e| unconfirmed(method, e.into()))? != method {
-            return Err(unconfirmed(
-                method,
-                RuntimeError::State("IPC response method mismatch".into()),
-            ));
-        }
+        let reply = decode_method_body(method, &body)?.to_vec();
         self.policy = policy;
-        Ok(body[r.position()..].to_vec())
+        Ok(reply)
     }
+}
+
+fn decode_method_body(method: u8, body: &[u8]) -> Result<&[u8], RuntimeError> {
+    let mut r = Reader::new(body);
+    if body.get(6) == Some(&KIND_ERROR) {
+        expect_header(&mut r, KIND_ERROR).map_err(|e| unconfirmed(method, e))?;
+        let diagnostic = read_diagnostic(&mut r).map_err(|e| unconfirmed(method, e))?;
+        r.finish().map_err(|e| unconfirmed(method, e.into()))?;
+        return Err(RuntimeError::State(diagnostic));
+    }
+    expect_header(&mut r, KIND_RESPONSE).map_err(|e| unconfirmed(method, e))?;
+    if r.read_u8().map_err(|e| unconfirmed(method, e.into()))? != method {
+        return Err(unconfirmed(
+            method,
+            RuntimeError::State("IPC response method mismatch".into()),
+        ));
+    }
+    Ok(&body[r.position()..])
 }
 
 fn unconfirmed(method: u8, source: RuntimeError) -> RuntimeError {
@@ -1063,5 +1116,49 @@ mod tests {
         let deadline = Instant::now() + Duration::from_millis(25);
         let error = read_frame(&mut receiver, MAX_REQUEST, deadline).unwrap_err();
         assert!(matches!(error, RuntimeError::IpcDeadline));
+    }
+
+    #[test]
+    fn malformed_error_and_response_envelopes_are_uncertain_for_reports() {
+        let mut valid_err = header(KIND_ERROR);
+        valid_err.write_blob(b"unsupported IPC method");
+        let valid_err = valid_err.into_bytes();
+
+        let mut bad_magic_err = valid_err.clone();
+        bad_magic_err[0] ^= 1;
+
+        let mut non_utf8_err = header(KIND_ERROR);
+        non_utf8_err.write_blob(&[0xff]);
+        let non_utf8_err = non_utf8_err.into_bytes();
+
+        let mut trailing_err = valid_err.clone();
+        trailing_err.push(0);
+
+        let mut wrong_method = header(KIND_RESPONSE);
+        wrong_method.write_u8(METHOD_NEXT_SEQ);
+        let wrong_method = wrong_method.into_bytes();
+
+        for method in [METHOD_ACTION_REPORT, METHOD_REVOKE_REPORT] {
+            assert!(matches!(
+                decode_method_body(method, &valid_err),
+                Err(RuntimeError::State(msg)) if msg == "unsupported IPC method"
+            ));
+            for malformed in [
+                &bad_magic_err[..],
+                &non_utf8_err,
+                &trailing_err,
+                &wrong_method,
+                &[0; 7],
+            ] {
+                assert!(matches!(
+                    decode_method_body(method, malformed),
+                    Err(RuntimeError::SubmissionUncertain(_))
+                ));
+            }
+        }
+        assert!(matches!(
+            decode_method_body(METHOD_SUBMIT_ACTION, &bad_magic_err),
+            Err(RuntimeError::State(_))
+        ));
     }
 }

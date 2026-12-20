@@ -9,8 +9,8 @@ impl Gateway {
         peer_kid: &[u8; 32],
         revoke_bytes: &[u8],
     ) -> Result<ActionResult, RuntimeError> {
-        let sub = RevokeSubmission::decode_exact(revoke_bytes)?;
-        if &sub.order().issuer_kid != peer_kid {
+        let sub = ParsedRevoke::parse(revoke_bytes)?;
+        if &sub.submission.order().issuer_kid != peer_kid {
             return Err(RuntimeError::WrongPrincipal);
         }
         self.ensure_admitting_and_catchup()?;
@@ -20,14 +20,15 @@ impl Gateway {
     /// Submit a signed `RevokeSubmission` in a single `BEGIN IMMEDIATE` transaction.
     pub fn submit_revoke(&mut self, revoke_bytes: &[u8]) -> Result<ActionResult, RuntimeError> {
         self.ensure_admitting_and_catchup()?;
-        self.submit_parsed_revoke(&RevokeSubmission::decode_exact(revoke_bytes)?)
+        self.submit_parsed_revoke(&ParsedRevoke::parse(revoke_bytes)?)
     }
 
     fn submit_parsed_revoke(
         &mut self,
-        sub: &RevokeSubmission,
+        input: &ParsedRevoke<'_>,
     ) -> Result<ActionResult, RuntimeError> {
-        let revoke_bytes = sub.encode();
+        let sub = &input.submission;
+        let revoke_bytes = input.original;
         let gw_kid = self.gateway_key.kid();
 
         let tx = self
@@ -219,6 +220,20 @@ impl Gateway {
             replayed: false,
             outcome: None,
             output: None,
+        })
+    }
+}
+
+struct ParsedRevoke<'a> {
+    original: &'a [u8],
+    submission: RevokeSubmission,
+}
+
+impl<'a> ParsedRevoke<'a> {
+    fn parse(original: &'a [u8]) -> Result<Self, RuntimeError> {
+        Ok(Self {
+            original,
+            submission: RevokeSubmission::decode_exact(original)?,
         })
     }
 }

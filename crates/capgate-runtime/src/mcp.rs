@@ -83,8 +83,7 @@ impl<'a> McpSession<'a> {
     ) -> Result<Self, RuntimeError> {
         config.check_paths(&[("leaf key", leaf_path), ("chain", chain_path)])?;
         ensure_outside_workspace("leaf key", leaf_path, config.workspace).map_err(Filesystem)?;
-        let mut gw = config.open(&load_key)?;
-        preflight(&mut gw, config.exports)?;
+        let gw = config.open(&load_key)?;
         let epoch = gw.store().current_epoch()?;
         if epoch.policy().mode != EnforcementMode::Cooperative {
             return Err(RuntimeError::Conflict(
@@ -218,8 +217,7 @@ impl<'a> McpSession<'a> {
                 if let Endpoint::Local { gw, exports, .. } = &mut self.endpoint
                     && let Err(e) = preflight(gw, *exports)
                 {
-                    write_rpc_error(out, &id, -32005, &format!("export preflight failed: {e}"))?;
-                    return Ok(());
+                    return submission_error(out, &id, e);
                 }
                 write_rpc_result(
                     out,

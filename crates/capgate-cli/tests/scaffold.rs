@@ -1426,4 +1426,51 @@ fn full_cli_acceptance_workflow() {
     assert!(pl2[0].contains("-32700"), "got: {}", pl2[0]);
     assert!(pl2[1].contains("\"id\":10") && pl2[1].contains("-32602"));
     assert!(pl2[2].contains("\"id\":11") && pl2[2].contains("-32602"));
+
+    // 12. Codex 580aa02 APFS Unicode companion test: café.db + CAFÉ.db-wal leaves NO DB behind.
+    let u_p1 = dir.join("caféprobe");
+    let u_p2 = dir.join("CAFÉprobe");
+    std::fs::write(&u_p1, b"x").unwrap();
+    let u_ci = u_p2.exists();
+    let _ = std::fs::remove_file(&u_p1);
+    if u_ci {
+        let cafe_db = dir.join("café.db");
+        let cafe_wal_out = dir.join("CAFÉ.db-wal");
+        assert_eq!(
+            capgate()
+                .args([
+                    "provision",
+                    "--audience",
+                    aud,
+                    "--workspace",
+                    ws_hex,
+                    "--profile",
+                    "default",
+                    "--mode",
+                    mode,
+                    "--epoch",
+                    "1",
+                    "--root-pub",
+                    dir.join("root.pub").to_str().unwrap(),
+                    "--gateway-pub",
+                    dir.join("gw.pub").to_str().unwrap(),
+                    "--valid-from",
+                    &(now - 600).to_string(),
+                    "--valid-until",
+                    &(now + 86_400).to_string(),
+                    "--state",
+                    cafe_db.to_str().unwrap(),
+                    "--workspace-dir",
+                    ws.to_str().unwrap(),
+                    "--out-policy",
+                    cafe_wal_out.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .code(),
+            Some(2)
+        );
+        assert!(!cafe_db.exists());
+        assert!(!cafe_wal_out.exists());
+    }
 }

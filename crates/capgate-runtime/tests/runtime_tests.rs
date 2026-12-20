@@ -161,6 +161,13 @@ fn strict_mcp_classifier_rejects_ambiguous_inputs() {
         classify_mcp_message(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":false}"#)
             .is_err()
     );
+    // initialize with restricted number nested inside capabilities.experimental rejected.
+    assert!(
+        classify_mcp_message(
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{"experimental":{"n":9007199254740992}},"clientInfo":{"name":"t","version":"1"}}}"#
+        )
+        .is_err()
+    );
     // ping with non-empty params rejected
     assert!(
         classify_mcp_message(br#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":1}}"#)
@@ -1035,6 +1042,18 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
                 .is_err()
         );
         assert!(!mv_ws_new.join("j.jsonl").exists());
+        // Even with exports disabled, admission rejects renamed bound root!
+        assert!(mv_gw.submit_action(&sub).is_err());
+
+        // Symlink-relative provision_with_root(link/../moved.db) inside workspace fails closed.
+        let nested = ws.join("src/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let ws_link = dir.join("ws_nested_link");
+        std::os::unix::fs::symlink(&nested, &ws_link).unwrap();
+        assert!(
+            StateStore::provision_with_root(&ws_link.join("../moved.db"), &epoch1, &ws).is_err()
+        );
+        assert!(!ws.join("src/moved.db").exists());
     }
 
     // 9c. Unsigned u64 epoch ordering across i64::MAX (activate 2^63 after 1, export, reopen).

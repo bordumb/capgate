@@ -561,6 +561,15 @@ pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<Rp
     }
 }
 
+fn contains_rejected_number(v: &JsonValue) -> bool {
+    match v {
+        JsonValue::RejectedNumber => true,
+        JsonValue::Array(items) => items.iter().any(contains_rejected_number),
+        JsonValue::Object(entries) => entries.iter().any(|(_, val)| contains_rejected_number(val)),
+        _ => false,
+    }
+}
+
 fn validate_initialize_params(p: &[(String, JsonValue)]) -> Result<(), JsonError> {
     if p.len() != 3 {
         return Err(JsonError::InvalidRequest(
@@ -577,11 +586,16 @@ fn validate_initialize_params(p: &[(String, JsonValue)]) -> Result<(), JsonError
             "unsupported MCP protocolVersion (expected 2025-03-26)",
         ));
     }
-    let _caps = find_field(p, "capabilities")
+    let caps = find_field(p, "capabilities")
         .and_then(JsonValue::as_object)
         .ok_or(JsonError::InvalidRequest(
             "initialize capabilities must be object",
         ))?;
+    if caps.iter().any(|(_, v)| contains_rejected_number(v)) {
+        return Err(JsonError::InvalidParams(
+            "initialize capabilities must not contain restricted JSON numbers".into(),
+        ));
+    }
     let info = find_field(p, "clientInfo")
         .and_then(JsonValue::as_object)
         .ok_or(JsonError::InvalidRequest(

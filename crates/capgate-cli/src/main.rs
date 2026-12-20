@@ -220,7 +220,12 @@ fn stat_existing_identities(_paths: &[(&str, &Path)]) -> Result<Vec<FileIdEntry>
     Ok(Vec::new())
 }
 
-type ReservedEntry = (PathBuf, std::fs::File, Option<(u64, u64)>);
+struct ReservedEntry {
+    path: PathBuf,
+    file: std::fs::File,
+    expected_id: Option<(u64, u64)>,
+    created_by_us: bool,
+}
 
 /// Retains opened descriptors for reserved output files and writes directly through them.
 /// On `Drop` (when uncommitted), removes only files WE created whose `(dev, ino)` still matches.
@@ -260,14 +265,21 @@ impl ReservedOutputs {
         match create_opts.open(path) {
             Ok(f) => {
                 #[cfg(unix)]
-                let created_id = {
+                let expected_id = {
                     use std::os::unix::fs::MetadataExt;
                     let m = f.metadata().map_err(|e| e.to_string())?;
                     let id = (m.dev(), m.ino());
                     for (prev_flag, prev_id) in &self.seen_ids {
                         if *prev_id == id {
-                            self.entries
-                                .insert(flag.to_string(), (path.to_path_buf(), f, Some(id)));
+                            self.entries.insert(
+                                flag.to_string(),
+                                ReservedEntry {
+                                    path: path.to_path_buf(),
+                                    file: f,
+                                    expected_id: Some(id),
+                                    created_by_us: true,
+                                },
+                            );
                             return Err(format!(
                                 "{prev_flag} and {flag} resolve to the same file inode"
                             ));
@@ -277,9 +289,16 @@ impl ReservedOutputs {
                     Some(id)
                 };
                 #[cfg(not(unix))]
-                let created_id: Option<(u64, u64)> = None;
-                self.entries
-                    .insert(flag.to_string(), (path.to_path_buf(), f, created_id));
+                let expected_id: Option<(u64, u64)> = None;
+                self.entries.insert(
+                    flag.to_string(),
+                    ReservedEntry {
+                        path: path.to_path_buf(),
+                        file: f,
+                        expected_id,
+                        created_by_us: true,
+                    },
+                );
                 Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && allow_existing => {
@@ -296,7 +315,7 @@ impl ReservedOutputs {
                     return Err(format!("{flag} must be a regular file"));
                 }
                 #[cfg(unix)]
-                {
+                let expected_id = {
                     use std::os::unix::fs::{MetadataExt, PermissionsExt};
                     if m.nlink() != 1 {
                         return Err(format!("{flag} must not have multiple hard links"));
@@ -313,9 +332,19 @@ impl ReservedOutputs {
                         }
                     }
                     self.seen_ids.push((flag.to_string(), id));
-                }
-                self.entries
-                    .insert(flag.to_string(), (path.to_path_buf(), f, None));
+                    Some(id)
+                };
+                #[cfg(not(unix))]
+                let expected_id: Option<(u64, u64)> = None;
+                self.entries.insert(
+                    flag.to_string(),
+                    ReservedEntry {
+                        path: path.to_path_buf(),
+                        file: f,
+                        expected_id,
+                        created_by_us: false,
+                    },
+                );
                 Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
@@ -326,33 +355,39 @@ impl ReservedOutputs {
         }
     }
 
-    /// Write bytes directly through the retained descriptor (no reopen by path).
+    /// Verify inode still matches before writing, then write directly through the retained descriptor.
     fn write_to(&mut self, flag: &str, data: &[u8]) -> Result<(), String> {
+        self.verify_still_linked(flag)?;
         use std::io::{Seek, SeekFrom};
-        let (_, f, _) = self
+        let entry = self
             .entries
             .get_mut(flag)
             .ok_or_else(|| format!("missing retained descriptor for {flag}"))?;
-        f.set_len(0).map_err(|e| e.to_string())?;
-        f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        f.write_all(data)
-            .and_then(|()| f.sync_all())
+        entry.file.set_len(0).map_err(|e| e.to_string())?;
+        entry
+            .file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| e.to_string())?;
+        entry
+            .file
+            .write_all(data)
+            .and_then(|()| entry.file.sync_all())
             .map_err(|e| e.to_string())
     }
 
-    /// Verify that a reserved newly-created file still exists at its path with our exact inode.
+    /// Verify that every retained output (new OR existing) still lives at its path with our exact inode.
     fn verify_still_linked(&self, flag: &str) -> Result<(), String> {
-        let (p, _, created_id) = self
+        let entry = self
             .entries
             .get(flag)
             .ok_or_else(|| format!("missing reserved entry for {flag}"))?;
-        let Some(expected_id) = *created_id else {
+        let Some(expected_id) = entry.expected_id else {
             return Ok(());
         };
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let m = std::fs::symlink_metadata(p)
+            let m = std::fs::symlink_metadata(&entry.path)
                 .map_err(|_| format!("{flag} was removed or replaced during command execution"))?;
             if (m.dev(), m.ino()) != expected_id {
                 return Err(format!("{flag} inode changed during command execution"));
@@ -360,7 +395,7 @@ impl ReservedOutputs {
         }
         #[cfg(not(unix))]
         {
-            let _ = (p, expected_id);
+            let _ = expected_id;
         }
         Ok(())
     }
@@ -389,8 +424,8 @@ impl ReservedOutputs {
             };
             use std::os::unix::fs::MetadataExt;
             let cid = (cm.dev(), cm.ino());
-            for (flag, (_, _, created_id)) in &self.entries {
-                if *created_id == Some(cid) {
+            for (flag, entry) in &self.entries {
+                if entry.expected_id == Some(cid) {
                     return Err(format!(
                         "{flag} aliases reserved database/companion/lock entry ({})",
                         comp.display()
@@ -410,23 +445,26 @@ impl ReservedOutputs {
 impl Drop for ReservedOutputs {
     fn drop(&mut self) {
         if !self.committed {
-            for (p, _f, created_id) in self.entries.values() {
-                let Some(expected_id) = *created_id else {
+            for entry in self.entries.values() {
+                if !entry.created_by_us {
+                    continue;
+                }
+                let Some(expected_id) = entry.expected_id else {
                     continue;
                 };
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
-                    if let Ok(m) = std::fs::symlink_metadata(p)
+                    if let Ok(m) = std::fs::symlink_metadata(&entry.path)
                         && (m.dev(), m.ino()) == expected_id
                     {
-                        let _ = std::fs::remove_file(p);
+                        let _ = std::fs::remove_file(&entry.path);
                     }
                 }
                 #[cfg(not(unix))]
                 {
                     let _ = expected_id;
-                    let _ = std::fs::remove_file(p);
+                    let _ = std::fs::remove_file(&entry.path);
                 }
             }
         }

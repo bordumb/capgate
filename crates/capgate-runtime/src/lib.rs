@@ -325,6 +325,7 @@ impl Gateway {
     }
 
     fn ensure_admitting(&self) -> Result<(), RuntimeError> {
+        self.ensure_workspace_unmoved_and_outside(&[self.store.db_path()])?;
         if self.export_failed || self.store.is_export_halted()? {
             return Err(RuntimeError::AuditHalted);
         }
@@ -606,6 +607,8 @@ impl Gateway {
         auth_receipt_id: ObjectId,
         sub: &ActionSubmission,
     ) -> Result<Option<AuthorizedInvocation>, RuntimeError> {
+        // Recheck workspace root identity before every dispatch (even with exports disabled).
+        self.ensure_workspace_unmoved_and_outside(&[self.store.db_path()])?;
         let gw_kid = self.gateway_key.kid();
         let exec_mode = self.executor.mode();
         let exec_id_str = self.executor.executor_id().to_string();

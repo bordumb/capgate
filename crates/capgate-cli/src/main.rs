@@ -485,11 +485,11 @@ impl Drop for ReservedOutputs {
                 if !entry.created_by_us {
                     continue;
                 }
-                let Some(expected_id) = entry.expected_id else {
-                    continue;
-                };
                 #[cfg(unix)]
                 {
+                    let Some(expected_id) = entry.expected_id else {
+                        continue;
+                    };
                     use std::os::unix::fs::MetadataExt;
                     if let Ok(m) = std::fs::symlink_metadata(&entry.path)
                         && (m.dev(), m.ino()) == expected_id
@@ -499,7 +499,6 @@ impl Drop for ReservedOutputs {
                 }
                 #[cfg(not(unix))]
                 {
-                    let _ = expected_id;
                     let _ = std::fs::remove_file(&entry.path);
                 }
             }
@@ -1182,17 +1181,7 @@ fn run(args: &[String]) -> Result<(), String> {
             reserved.verify_not_db_companion(Path::new(p.req("--state")?))?;
             let mut gw = open_gateway(&p)?;
             validate_configured_exports(&gw, &p)?;
-            let (idx, hash) = gw.append_checkpoint().map_err(|e| e.to_string())?;
-            maybe_export(&mut gw, &p)?;
-            // Published JSONL/sidecar now match SQLite; never unlink them if --out-anchor fails!
-            reserved.release_cleanup("--export-jsonl");
-            reserved.release_cleanup("--export-sidecar");
-            let anchor_str = format!("{idx} {}\n", to_hex(&hash));
-            if p.opt("--out-anchor").is_some() {
-                reserved.write_to("--out-anchor", anchor_str.as_bytes())?;
-                reserved.verify_still_linked("--out-anchor")?;
-            }
-            reserved.commit();
+            let anchor_str = publish_checkpoint_and_anchor(&mut gw, &p, reserved, || Ok(()))?;
             print!("{anchor_str}");
             Ok(())
         }
@@ -1801,21 +1790,117 @@ fn main() -> ExitCode {
     }
 }
 
+fn publish_checkpoint_and_anchor(
+    gw: &mut Gateway,
+    p: &ParsedArgs,
+    mut reserved: ReservedOutputs,
+    before_anchor: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
+    let (idx, hash) = gw.append_checkpoint().map_err(|e| e.to_string())?;
+    maybe_export(gw, p)?;
+    // Published JSONL/sidecar now match SQLite; never unlink them if --out-anchor fails!
+    reserved.release_cleanup("--export-jsonl");
+    reserved.release_cleanup("--export-sidecar");
+    before_anchor()?;
+    let anchor_str = format!("{idx} {}\n", to_hex(&hash));
+    if p.opt("--out-anchor").is_some() {
+        reserved.write_to("--out-anchor", anchor_str.as_bytes())?;
+        reserved.verify_still_linked("--out-anchor")?;
+    }
+    reserved.commit();
+    Ok(anchor_str)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
-    fn reserved_outputs_preserves_released_exports_and_cleans_unpublished() {
+    fn checkpoint_preserves_published_exports_on_anchor_failure_and_cleans_unpublished() {
+        use capgate_crypto::trust_digest;
+        use capgate_protocol::{
+            PolicyRecord, ProfileId, SCHEMA_VERSION, TrustBundle, TrustEntry, TrustRole,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
         let dir =
             std::env::temp_dir().join(format!("capgate-cli-reserved-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = dir.join("cp.db");
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let root_key = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+        let gw_key = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+        let gw_secret = gw_key.to_secret_bytes();
+        let deployment = Deployment {
+            audience: capgate_protocol::CanonicalName::parse("svc.example").unwrap(),
+            workspace: ObjectId::from_bytes([0x44; 16]).unwrap(),
+        };
+        let mut entries = vec![
+            TrustEntry {
+                role: TrustRole::Root,
+                key: root_key.public_key(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+            TrustEntry {
+                role: TrustRole::ReceiptSigner,
+                key: gw_key.public_key(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+        ];
+        entries.sort_by_key(|e| (e.role, capgate_crypto::key_id(&e.key)));
+        let trust = TrustBundle { epoch: 1, entries };
+        let policy = PolicyRecord {
+            deployment: deployment.clone(),
+            profile: ProfileId::Ed25519Compat,
+            mode: EnforcementMode::Cooperative,
+            epoch: 1,
+            ttl_limit: 86_400,
+            skew: 30,
+            schema: SCHEMA_VERSION,
+            trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust),
+        };
+        let epoch1 = ValidatedEpoch::validate(policy, trust).unwrap();
+        let store = StateStore::provision_with_root(&db, &epoch1, &ws).unwrap();
+        let exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw = Gateway::new(
+            store,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret).unwrap(),
+            exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
 
         let j = dir.join("audit.jsonl");
         let s = dir.join("sidecar.bin");
         let a = dir.join("anchor.txt");
         let unpub = dir.join("unpublished.txt");
+        let args = vec![
+            "--export-jsonl".to_string(),
+            j.to_string_lossy().into_owned(),
+            "--export-sidecar".to_string(),
+            s.to_string_lossy().into_owned(),
+            "--out-anchor".to_string(),
+            a.to_string_lossy().into_owned(),
+        ];
+        let p = ParsedArgs::parse(
+            &args,
+            &["--export-jsonl", "--export-sidecar", "--out-anchor"],
+            &[],
+        )
+        .unwrap();
 
         let mut reserved = ReservedOutputs::new(&[]).unwrap();
         reserved.reserve("--export-jsonl", &j, true, true).unwrap();
@@ -1827,29 +1912,34 @@ mod tests {
             .reserve("--unpublished", &unpub, true, true)
             .unwrap();
 
-        // Simulate successful export publication: release cleanup for JSONL and sidecar only.
-        reserved.write_to("--export-jsonl", b"jsonl-bytes").unwrap();
-        reserved
-            .write_to("--export-sidecar", b"sidecar-bytes")
-            .unwrap();
-        reserved.release_cleanup("--export-jsonl");
-        reserved.release_cleanup("--export-sidecar");
+        // Exercise the exact production checkpoint publication function, injecting anchor chmod
+        // failure AFTER maybe_export and BEFORE anchor write. Moving release_cleanup below the
+        // anchor write causes this test to fail immediately.
+        let res = publish_checkpoint_and_anchor(&mut gw, &p, reserved, || {
+            std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o644))
+                .map_err(|e| e.to_string())
+        });
+        assert!(
+            res.is_err(),
+            "expected anchor 0644 drift to fail checkpoint"
+        );
 
-        // Simulate post-reservation anchor mode drift -> write_to must fail.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert!(reserved.write_to("--out-anchor", b"1 abc").is_err());
-        }
-
-        // Drop without commit: published exports stay intact; unpublished files are cleaned up.
-        drop(reserved);
-        assert_eq!(std::fs::read(&j).unwrap(), b"jsonl-bytes");
-        assert_eq!(std::fs::read(&s).unwrap(), b"sidecar-bytes");
-        #[cfg(unix)]
-        assert!(!a.exists());
-        assert!(!unpub.exists());
+        // Published JSONL/sidecar remain intact and match SQLite byte-for-byte; anchor and
+        // unpublished reservations are removed on Drop.
+        assert!(
+            !a.exists(),
+            "failed anchor reservation should be cleaned up"
+        );
+        assert!(
+            !unpub.exists(),
+            "unpublished reservation should be cleaned up"
+        );
+        assert!(!gw.store().is_export_halted().unwrap());
+        let ref_j = dir.join("ref.jsonl");
+        let ref_s = dir.join("ref.bin");
+        gw.export_bundle(&ref_j, &ref_s).unwrap();
+        assert_eq!(std::fs::read(&j).unwrap(), std::fs::read(&ref_j).unwrap());
+        assert_eq!(std::fs::read(&s).unwrap(), std::fs::read(&ref_s).unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

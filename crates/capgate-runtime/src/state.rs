@@ -1,6 +1,7 @@
 //! Durable single-writer SQLite WAL store for deployments, epoch/clock high-water marks,
 //! stream counters, permanent tombstones, dispatch claims, and signed log export (Spec 0001 §4.D.2).
 
+pub(crate) mod ownership;
 use crate::RuntimeError;
 use capgate_crypto::{
     EpochInterval, StreamKey, TombstoneKey, ValidatedEpoch, VerifyOptions, digest_slot,
@@ -223,6 +224,7 @@ impl StateStore {
         .map_err(|e| RuntimeError::State(e.to_string()))?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
+        ownership::rebuild(&conn)?;
         Ok(Self {
             conn,
             db_path: canon_db,
@@ -310,6 +312,7 @@ impl StateStore {
             verify_log_consistency(&conn, expected_deployment)?;
             configure_and_verify_pragmas(&conn)?;
         }
+        ownership::rebuild(&conn)?;
         Ok(Self {
             conn,
             db_path: canon_db,
@@ -910,17 +913,7 @@ impl StateStore {
         let (revs, role_by_kid, mut component_owner) = load_historical_trust_invariants(&tx)?;
         let (recorded_delegated_kids, recorded_comp_owner) =
             load_recorded_delegated_identities(&tx)?;
-        for (comp, owner_kid) in recorded_comp_owner {
-            if let Some(&prev) = component_owner.get(&comp) {
-                if prev != owner_kid {
-                    return Err(RuntimeError::State(
-                        "existing history reuses a component public key across key IDs".into(),
-                    ));
-                }
-            } else {
-                component_owner.insert(comp, owner_kid);
-            }
-        }
+        ownership::merge(&mut component_owner, recorded_comp_owner)?;
         for entry in &next.trust().entries {
             let kid = capgate_crypto::key_id(&entry.key);
             if let Some(&prev_cut) = revs.get(&kid)
@@ -1035,6 +1028,7 @@ impl StateStore {
             params![next.policy().epoch as i64],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
+        ownership::record(&tx, next.trust().entries.iter().map(|entry| &entry.key))?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         Ok(())
@@ -1602,26 +1596,6 @@ fn load_historical_trust_invariants(
         }
     }
     Ok((revs, role_by_kid, component_owner))
-}
-
-/// Load complete global component ownership (across trusted epochs AND recorded delegated hops).
-pub(crate) fn load_global_component_owners(
-    conn: &Connection,
-) -> Result<BTreeMap<Vec<u8>, [u8; 32]>, RuntimeError> {
-    let (_, _, mut component_owner) = load_historical_trust_invariants(conn)?;
-    let (_, del_owner) = load_recorded_delegated_identities(conn)?;
-    for (comp, owner_kid) in del_owner {
-        if let Some(&prev) = component_owner.get(&comp) {
-            if prev != owner_kid {
-                return Err(RuntimeError::State(
-                    "existing history reuses a component public key across key IDs".into(),
-                ));
-            }
-        } else {
-            component_owner.insert(comp, owner_kid);
-        }
-    }
-    Ok(component_owner)
 }
 
 pub(crate) fn ensure_delegated_components_valid(

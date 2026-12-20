@@ -18,7 +18,7 @@ use std::{
 // A concurrently spawned child can hold another test's flock until exec,
 // even with CLOEXEC. Keep child creation out of the expiry test's two
 // close/reopen transitions. The production lock must still fail immediately.
-static SPAWN_OR_REOPEN: Mutex<()> = Mutex::new(());
+pub(super) static SPAWN_OR_REOPEN: Mutex<()> = Mutex::new(());
 
 thread_local! {
     static EVENT: Cell<usize> = const { Cell::new(0) };
@@ -45,7 +45,7 @@ fn deployment() -> Deployment {
     }
 }
 
-fn setup(dir: &Path, lifetime: u64) -> (ValidatedEpoch, Vec<u8>) {
+pub(super) fn setup(dir: &Path, lifetime: u64) -> (ValidatedEpoch, Vec<u8>) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -140,7 +140,7 @@ fn setup(dir: &Path, lifetime: u64) -> (ValidatedEpoch, Vec<u8>) {
     (epoch, sub)
 }
 
-fn open(dir: &Path) -> Gateway {
+pub(super) fn open(dir: &Path) -> Gateway {
     let store = StateStore::open_existing(&dir.join("db"), &deployment()).unwrap();
     let clock = AnchoredClock::from_system_checked(store.clock_high_water().unwrap()).unwrap();
     Gateway::new(
@@ -214,6 +214,9 @@ fn process_exit_at_commit_and_export_boundaries() {
             count,
             "{stop}"
         );
+        let parsed = ActionSubmission::decode_exact(&sub).unwrap();
+        let owners = ownership::for_hops(gw.store.conn_mut(), parsed.chain().hops()).unwrap();
+        assert_eq!(owners.is_empty(), count == 0, "{stop}");
         assert_eq!(gw.recover_incomplete().unwrap(), recovered, "{stop}");
         assert_eq!(gw.recover_incomplete().unwrap(), (0, 0));
         gw.finalize_checkpoint_or_halt().unwrap();
@@ -267,7 +270,7 @@ fn process_exit_at_commit_and_export_boundaries() {
     }
 }
 
-fn private_dir() -> std::path::PathBuf {
+pub(super) fn private_dir() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "cg-{}",
         capgate_protocol::to_hex(random_object_id().unwrap().as_bytes())

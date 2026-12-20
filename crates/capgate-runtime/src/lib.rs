@@ -898,7 +898,7 @@ impl Gateway {
         let epoch = load_current_epoch(&tx)?;
         let revs = load_historical_revocations(&tx)?;
         let trusted_kids = load_historical_trusted_kids(&tx)?;
-        let comp_owners = load_global_component_owners(&tx)?;
+        let comp_owners = ownership::for_hops(&tx, sub.chain().hops())?;
         if epoch.policy().mode != exec_mode {
             return Err(RuntimeError::Conflict(
                 "executor mode does not match active policy mode",
@@ -1021,6 +1021,7 @@ impl Gateway {
             &rec_bytes,
             rec_hash.as_bytes(),
         )?;
+        ownership::record_hops(&tx, sub.chain().hops())?;
 
         tx.execute(
             "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
@@ -1117,7 +1118,7 @@ impl Gateway {
         }
 
         let mut eligible = true;
-        let disp_comp_owners = load_global_component_owners(&tx)?;
+        let disp_comp_owners = ownership::for_hops(&tx, sub.chain().hops())?;
         if let Ok(verified) = verify_action_submission(sub, &epoch, now) {
             if ensure_not_retroactively_revoked(&revs, &verified.chain().root_kid, now).is_err()
                 || ensure_delegated_kids_valid(
@@ -1410,7 +1411,7 @@ impl Gateway {
         }
 
         let verified = verify_revoke_submission(sub, &epoch, now)?;
-        let rev_comp_owners = load_global_component_owners(&tx)?;
+        let rev_comp_owners = ownership::for_hops(&tx, sub.target_chain().hops())?;
         ensure_delegated_components_valid(&rev_comp_owners, sub.target_chain().hops())?;
         // Check historical trust-role exclusion on ALL target hops before commit (P1-H2);
         // keep time and revocation-cutoff checks scoped to the issuer prefix only.
@@ -1520,6 +1521,7 @@ impl Gateway {
             &rec_bytes,
             rec_hash.as_bytes(),
         )?;
+        ownership::record_hops(&tx, sub.target_chain().hops())?;
         tx.execute(
             "INSERT OR IGNORE INTO tombstones (tombstone_key) VALUES (?1)",
             params![tk],

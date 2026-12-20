@@ -19,6 +19,7 @@ criteria that close it, including work already delivered in 0011.
 | B9 | P2 | Encoding utilities | 14.3 |
 
 See [0013](0013_domain_types.md) and [0014](0014_adapters_and_tests.md).
+See the [acceptance results](../0012_0014_acceptance.md) for measurements and test coverage.
 Keep the signed v1 log, CPGE frames, denial precedence, fixture bytes,
 per-leaf replay protection, checkpoint debt and process-exit guarantees
 unchanged. No change to the proof boundary or permanent storage format.

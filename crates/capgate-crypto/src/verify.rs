@@ -805,7 +805,39 @@ pub struct VerifyOptions {
 }
 
 /// Independently verify a complete genesis-to-head binary log against externally trusted history.
+/// **Requires** `options.effective_intervals` to be `Some(...)` (fails closed otherwise per §4.A.2).
 pub fn verify_log_from_genesis(
+    records: &[Vec<u8>],
+    deployment: &Deployment,
+    history: &BTreeMap<u64, ValidatedEpoch>,
+    options: &VerifyOptions,
+) -> Result<AuditVerificationReport, CryptoError> {
+    if options.strict_verdict {
+        return Err(CryptoError::LogVerificationFailed(
+            "strict_verdict requires Stage 1 verified Rattle release manifest evidence (not yet supported in v0.1)".into(),
+        ));
+    }
+    if options.effective_intervals.is_none() {
+        return Err(CryptoError::PolicyMismatch(
+            "effective_intervals schedule is required for offline log verification",
+        ));
+    }
+    verify_log_inner(records, deployment, history, options)
+}
+
+/// Internal durable-store startup reconciliation helper (does NOT substitute for external
+/// effective-interval verification; callers performing offline audit MUST use
+/// `verify_log_from_genesis` with explicit `effective_intervals`).
+pub fn verify_log_for_store_reconciliation(
+    records: &[Vec<u8>],
+    deployment: &Deployment,
+    history: &BTreeMap<u64, ValidatedEpoch>,
+    options: &VerifyOptions,
+) -> Result<AuditVerificationReport, CryptoError> {
+    verify_log_inner(records, deployment, history, options)
+}
+
+fn verify_log_inner(
     records: &[Vec<u8>],
     deployment: &Deployment,
     history: &BTreeMap<u64, ValidatedEpoch>,

@@ -58,12 +58,19 @@ fn full_v1_audit_log_replays_and_rejects_substituted_auth() {
     let mut outputs = BTreeMap::new();
     outputs.insert(ObjectId::from_bytes([16; 16]).unwrap(), b"hello".to_vec());
 
+    let v1_intervals = vec![capgate_crypto::EpochInterval {
+        epoch: 1,
+        policy_digest: *history[&1].policy_digest().as_bytes(),
+        valid_from: 0,
+        valid_until: u64::MAX,
+    }];
     let report = verify_log_from_genesis(
         &records,
         &deployment,
         &history,
         &VerifyOptions {
             supplied_outputs: outputs,
+            effective_intervals: Some(v1_intervals.clone()),
             ..Default::default()
         },
     )
@@ -87,6 +94,7 @@ fn full_v1_audit_log_replays_and_rejects_substituted_auth() {
             expected_checkpoint_index: Some(6),
             expected_checkpoint_hash: Some(report.head_hash),
             require_anchor: true,
+            effective_intervals: Some(v1_intervals.clone()),
             ..Default::default()
         },
     )
@@ -102,6 +110,7 @@ fn full_v1_audit_log_replays_and_rejects_substituted_auth() {
             expected_checkpoint_index: Some(6),
             expected_checkpoint_hash: Some(report.head_hash),
             require_anchor: true,
+            effective_intervals: Some(v1_intervals.clone()),
             ..Default::default()
         },
     )
@@ -111,9 +120,16 @@ fn full_v1_audit_log_replays_and_rejects_substituted_auth() {
 
     // Substituted auth record (valid gateway sig, altered path `login.rS`) MUST fail!
     let sub_auth = vec![from_hex(v["substitutedAuth"].as_str().unwrap())];
-    let sub_err =
-        verify_log_from_genesis(&sub_auth, &deployment, &history, &VerifyOptions::default())
-            .unwrap_err();
+    let sub_err = verify_log_from_genesis(
+        &sub_auth,
+        &deployment,
+        &history,
+        &VerifyOptions {
+            effective_intervals: Some(v1_intervals),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
     assert!(sub_err.to_string().contains("reconstructed CPGE request"));
 
     // Strict verdict rejects reference-rust backend.
@@ -324,8 +340,29 @@ fn codex_b8bd602_security_regressions() {
     let mut history = BTreeMap::new();
     history.insert(1, epoch1.clone());
     history.insert(2, epoch2);
-    let err = verify_log_from_genesis(&records, &deployment, &history, &VerifyOptions::default())
-        .unwrap_err();
+    let ep1_iv = vec![capgate_crypto::EpochInterval {
+        epoch: 1,
+        policy_digest: *epoch1.policy_digest().as_bytes(),
+        valid_from: 0,
+        valid_until: u64::MAX,
+    }];
+    // Missing effective_intervals must fail closed on external verify_log_from_genesis (P1-3b).
+    assert!(
+        verify_log_from_genesis(&records, &deployment, &history, &VerifyOptions::default())
+            .unwrap_err()
+            .to_string()
+            .contains("effective_intervals")
+    );
+    let err = verify_log_from_genesis(
+        &records,
+        &deployment,
+        &history,
+        &VerifyOptions {
+            effective_intervals: Some(ep1_iv.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("revoked"));
 
     // 2. Unmatched supplied output (for a denied or non-existent receipt ID) must fail.
@@ -339,6 +376,7 @@ fn codex_b8bd602_security_regressions() {
         &single_history,
         &VerifyOptions {
             supplied_outputs: bad_outputs,
+            effective_intervals: Some(ep1_iv),
             ..Default::default()
         },
     )

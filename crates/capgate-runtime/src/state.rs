@@ -3,7 +3,8 @@
 
 use crate::RuntimeError;
 use capgate_crypto::{
-    StreamKey, TombstoneKey, ValidatedEpoch, VerifyOptions, digest_slot, verify_log_from_genesis,
+    StreamKey, TombstoneKey, ValidatedEpoch, VerifyOptions, digest_slot,
+    verify_log_for_store_reconciliation,
 };
 use capgate_protocol::{
     ActionSubmission, AuthRecordBody, DecisionFrameV1, DecisionKind, Deployment,
@@ -176,6 +177,28 @@ impl StateStore {
             params![dep_bytes, initial_epoch.policy().epoch as i64, rdev, rino],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
+        // For a nonempty log, enforce strictly increasing wall-second boundary across rotations
+        // (P1-3a) so a valid disjoint half-open [valid_from, valid_until) schedule always exists.
+        let log_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM log", [], |r| r.get(0))
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        if log_count > 0 {
+            let last_s = load_clock_hwm(&tx)?;
+            let now_s = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
+                .as_secs();
+            if now_s <= last_s {
+                return Err(RuntimeError::Conflict(
+                    "new epoch cannot activate in the same second as a prior recorded event; wait for the next second",
+                ));
+            }
+            tx.execute(
+                "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
+                params![now_s as i64],
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        }
         tx.execute(
             "INSERT INTO epochs (epoch, policy_bytes, trust_bytes, policy_digest) VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -702,6 +725,28 @@ impl StateStore {
                     ));
                 }
             }
+        }
+        // For a nonempty log, enforce strictly increasing wall-second boundary across rotations
+        // (P1-3a) so a valid disjoint half-open [valid_from, valid_until) schedule always exists.
+        let log_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM log", [], |r| r.get(0))
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        if log_count > 0 {
+            let last_s = load_clock_hwm(&tx)?;
+            let now_s = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
+                .as_secs();
+            if now_s <= last_s {
+                return Err(RuntimeError::Conflict(
+                    "new epoch cannot activate in the same second as a prior recorded event; wait for the next second",
+                ));
+            }
+            tx.execute(
+                "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
+                params![now_s as i64],
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
         }
         tx.execute(
             "INSERT INTO epochs (epoch, policy_bytes, trust_bytes, policy_digest) VALUES (?1, ?2, ?3, ?4)",
@@ -1275,7 +1320,7 @@ fn verify_log_consistency(
         }
     }
     let records: Vec<Vec<u8>> = log_rows.iter().map(|(_, _, b, _)| b.clone()).collect();
-    let report = verify_log_from_genesis(
+    let report = verify_log_for_store_reconciliation(
         &records,
         expected_deployment,
         &history,

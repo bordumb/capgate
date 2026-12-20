@@ -1719,43 +1719,42 @@ fn run(args: &[String]) -> Result<(), String> {
             if iv_text.contains('\r') {
                 return Err("CRLF forbidden in --effective-intervals (LF only)".into());
             }
-            let mut intervals = Vec::new();
-            for (lineno, line) in iv_text.lines().enumerate() {
-                if line.is_empty() {
-                    continue;
-                }
-                let mut parts = line.split_whitespace();
-                let epoch = parse_u64(
-                    parts
-                        .next()
-                        .ok_or_else(|| format!("line {}: missing epoch", lineno + 1))?,
-                    "interval.epoch",
-                )?;
-                let digest_hex = parts
-                    .next()
-                    .ok_or_else(|| format!("line {}: missing policy_digest", lineno + 1))?;
-                let digest_raw = parse_lower_hex(digest_hex)?;
-                let policy_digest: [u8; 64] = digest_raw
-                    .try_into()
-                    .map_err(|_| format!("line {}: policy_digest must be 64 bytes", lineno + 1))?;
-                let valid_from = parse_u64(
-                    parts
-                        .next()
-                        .ok_or_else(|| format!("line {}: missing valid_from", lineno + 1))?,
-                    "interval.valid_from",
-                )?;
-                let valid_until = parse_u64(
-                    parts
-                        .next()
-                        .ok_or_else(|| format!("line {}: missing valid_until", lineno + 1))?,
-                    "interval.valid_until",
-                )?;
-                if parts.next().is_some() {
+            if iv_text.is_empty() || !iv_text.ends_with('\n') {
+                return Err(
+                    "--effective-intervals must be non-empty and end with a trailing LF".into(),
+                );
+            }
+            let parse_strict_u64 = |s: &str, label: &str| -> Result<u64, String> {
+                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(format!(
-                        "line {}: trailing fields in --effective-intervals",
+                        "invalid {label}: expected unsigned decimal digits without sign"
+                    ));
+                }
+                s.parse::<u64>()
+                    .map_err(|_| format!("invalid {label}: integer overflow"))
+            };
+            let mut intervals = Vec::new();
+            for (lineno, line) in iv_text[..iv_text.len() - 1].split('\n').enumerate() {
+                if line.is_empty() {
+                    return Err(format!(
+                        "line {}: blank lines forbidden in --effective-intervals",
                         lineno + 1
                     ));
                 }
+                let fields: Vec<&str> = line.split(' ').collect();
+                if fields.len() != 4 {
+                    return Err(format!(
+                        "line {}: expected exactly 4 single-space-delimited fields (<epoch> <digest> <valid_from> <valid_until>)",
+                        lineno + 1
+                    ));
+                }
+                let epoch = parse_strict_u64(fields[0], "interval.epoch")?;
+                let digest_raw = parse_lower_hex(fields[1])?;
+                let policy_digest: [u8; 64] = digest_raw
+                    .try_into()
+                    .map_err(|_| format!("line {}: policy_digest must be 64 bytes", lineno + 1))?;
+                let valid_from = parse_strict_u64(fields[2], "interval.valid_from")?;
+                let valid_until = parse_strict_u64(fields[3], "interval.valid_until")?;
                 intervals.push(capgate_crypto::EpochInterval {
                     epoch,
                     policy_digest,

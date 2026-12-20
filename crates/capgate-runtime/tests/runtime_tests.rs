@@ -584,6 +584,12 @@ fn end_to_end_gateway_scenario_and_offline_replay() {
     outputs.insert(res1.auth_receipt_id, b"pub fn login() {}\n".to_vec());
     outputs.insert(r_sib.auth_receipt_id, b"secret".to_vec());
 
+    let ep1_iv = vec![capgate_crypto::EpochInterval {
+        epoch: 1,
+        policy_digest: *history[&1].policy_digest().as_bytes(),
+        valid_from: 0,
+        valid_until: u64::MAX,
+    }];
     let report = verify_log_from_genesis(
         &records,
         &deployment,
@@ -593,6 +599,7 @@ fn end_to_end_gateway_scenario_and_offline_replay() {
             expected_checkpoint_hash: Some(cp_hash),
             require_anchor: true,
             supplied_outputs: outputs,
+            effective_intervals: Some(ep1_iv),
             ..Default::default()
         },
     )
@@ -2659,5 +2666,83 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         // Positive control: retaining the exact same composite or rotating to a fully fresh key succeeds.
         s24e.activate_epoch(&make_h_ep(2, &h_root2_other.public_key()))
             .unwrap();
+    }
+
+    // 25. Codex cc91097 P1-3a: same-second rotation after a recorded event MUST be rejected;
+    // waiting until the next wall second succeeds and produces a disjointly verifiable log!
+    {
+        let db25 = dir.join("p25_rot.db");
+        let s25 = StateStore::provision_with_root(&db25, &epoch1, &ws).unwrap();
+        let e25 = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw25 = Gateway::new(
+            s25,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e25,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        gw25.append_checkpoint().unwrap();
+        let t1 = gw25.store().clock_high_water().unwrap();
+        drop(gw25);
+
+        let mut s25_r = StateStore::open_existing(&db25, &deployment).unwrap();
+        let cur_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        if cur_s == t1 {
+            assert!(
+                s25_r.activate_epoch(&epoch2).is_err(),
+                "same-second rotation must fail closed"
+            );
+            while std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                <= t1
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        s25_r.activate_epoch(&epoch2).unwrap();
+        let e25_r = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw25_r = Gateway::new(
+            s25_r,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e25_r,
+            AnchoredClock::from_system_checked(t1 + 1).unwrap(),
+        )
+        .unwrap();
+        gw25_r.append_checkpoint().unwrap();
+        let recs = gw25_r.store().load_log_records().unwrap();
+        let mut hist = BTreeMap::new();
+        hist.insert(1, epoch1.clone());
+        hist.insert(2, epoch2.clone());
+        let ivs = vec![
+            capgate_crypto::EpochInterval {
+                epoch: 1,
+                policy_digest: *epoch1.policy_digest().as_bytes(),
+                valid_from: 0,
+                valid_until: t1 + 1,
+            },
+            capgate_crypto::EpochInterval {
+                epoch: 2,
+                policy_digest: *epoch2.policy_digest().as_bytes(),
+                valid_from: t1 + 1,
+                valid_until: u64::MAX,
+            },
+        ];
+        verify_log_from_genesis(
+            &recs,
+            &deployment,
+            &hist,
+            &VerifyOptions {
+                effective_intervals: Some(ivs),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     }
 }

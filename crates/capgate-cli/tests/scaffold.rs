@@ -458,27 +458,27 @@ fn full_cli_acceptance_workflow() {
         Some(2)
     );
     // 2. --check-host-claim fails closed
-    assert_eq!(
-        capgate()
-            .args([
-                "verify-receipt",
-                "--audience",
-                aud,
-                "--workspace",
-                ws_hex,
-                "--jsonl",
-                jsonl.to_str().unwrap(),
-                "--sidecar",
-                sidecar.to_str().unwrap(),
-                "--trusted-history",
-                sidecar.to_str().unwrap(),
-                "--check-host-claim",
-            ])
-            .status()
-            .unwrap()
-            .code(),
-        Some(2)
-    );
+    let hc_out = capgate()
+        .args([
+            "verify-receipt",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--jsonl",
+            jsonl.to_str().unwrap(),
+            "--sidecar",
+            sidecar.to_str().unwrap(),
+            "--trusted-history",
+            sidecar.to_str().unwrap(),
+            "--effective-intervals",
+            intervals_file.to_str().unwrap(),
+            "--check-host-claim",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(hc_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&hc_out.stderr).contains("--check-host-claim"));
     // 3. Unknown flag and duplicate flag rejected
     assert_eq!(
         capgate()
@@ -502,26 +502,26 @@ fn full_cli_acceptance_workflow() {
     let crlf_jsonl = dir.join("crlf.jsonl");
     let orig_jsonl = std::fs::read_to_string(&jsonl).unwrap();
     std::fs::write(&crlf_jsonl, orig_jsonl.replace('\n', "\r\n")).unwrap();
-    assert_eq!(
-        capgate()
-            .args([
-                "verify-receipt",
-                "--audience",
-                aud,
-                "--workspace",
-                ws_hex,
-                "--jsonl",
-                crlf_jsonl.to_str().unwrap(),
-                "--sidecar",
-                sidecar.to_str().unwrap(),
-                "--trusted-history",
-                sidecar.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap()
-            .code(),
-        Some(2)
-    );
+    let crlf_out = capgate()
+        .args([
+            "verify-receipt",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--jsonl",
+            crlf_jsonl.to_str().unwrap(),
+            "--sidecar",
+            sidecar.to_str().unwrap(),
+            "--trusted-history",
+            sidecar.to_str().unwrap(),
+            "--effective-intervals",
+            intervals_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(crlf_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&crlf_out.stderr).contains("CRLF"));
     // 5. Secret key with group/world-readable mode 0644 rejected
     #[cfg(unix)]
     {

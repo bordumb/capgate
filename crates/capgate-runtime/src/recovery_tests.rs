@@ -10,8 +10,14 @@ use std::{
     cell::Cell,
     fs,
     process::Command,
+    sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+// A concurrently spawned child can hold another test's flock until exec,
+// even with CLOEXEC. Keep child creation out of the expiry test's two
+// close/reopen transitions. The production lock must still fail immediately.
+static SPAWN_OR_REOPEN: Mutex<()> = Mutex::new(());
 
 thread_local! {
     static EVENT: Cell<usize> = const { Cell::new(0) };
@@ -175,6 +181,7 @@ fn process_exit_at_commit_and_export_boundaries() {
     ] {
         let dir = private_dir();
         let (epoch, sub) = setup(&dir, 300);
+        let guard = SPAWN_OR_REOPEN.lock().unwrap();
         let child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -184,6 +191,7 @@ fn process_exit_at_commit_and_export_boundaries() {
             .env("CAPGATE_TEST_CHILD_DIR", &dir)
             .output()
             .unwrap();
+        drop(guard);
         assert_eq!(
             child.status.code(),
             Some(73),
@@ -268,6 +276,7 @@ fn private_dir() -> std::path::PathBuf {
 
 #[test]
 fn grant_expires_between_authorization_and_claim() {
+    let _guard = SPAWN_OR_REOPEN.lock().unwrap();
     let dir = private_dir();
     let (epoch, sub) = setup(&dir, 10);
     let mut gw = open(&dir);

@@ -10,10 +10,10 @@ From a checkout, use stable Rust, a C compiler for bundled SQLite, Node.js 22 or
 
 ```sh
 cargo build --locked -p capgate-cli
-python3 scripts/demo.py
+python3 scripts/cli/demo.py
 ```
 
-The [demo](scripts/demo.py) creates temporary keys, delegates read access from `src` to `src/auth`, starts a separate gateway, and sends reads through the Node MCP adapter. It revokes the child grant and repeats the first read.
+The [demo](scripts/cli/demo.py) creates temporary keys, delegates read access from `src` to `src/auth`, starts a separate gateway, and sends reads through the Node MCP adapter. It revokes the child grant and repeats the first read.
 
 ```text
 ALLOW  src/auth/login.rs  pub fn login() {}
@@ -70,6 +70,8 @@ Legacy stores halted with `export_halted = 1` and no pins require `capgate check
 
 ## Verify
 
+See the [script guide](scripts/README.md) for commands grouped by purpose.
+
 The interoperability check requires OpenSSL 3.5 or newer with ML-DSA support. Set `OPENSSL_BIN` to select a particular installation.
 
 ```sh
@@ -77,14 +79,14 @@ cargo fmt --all -- --check
 cargo clippy --workspace --locked --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo test --release -p capgate-protocol --locked
-node scripts/check-vectors.mjs
-node scripts/verify-openssl-interop.mjs --require-openssl35
+node scripts/verification/check_vectors.mjs
+node scripts/verification/verify_openssl_interop.mjs --require-openssl35
 node --check packages/mcp-proxy/src/cli.mjs
-python3 scripts/test-compliance.py
-python3 scripts/check-licenses.py
+python3 scripts/compliance/test_compliance.py
+python3 scripts/compliance/check_licenses.py
 ```
 
-For Rattle development only, `python3 scripts/check-toolchain.py` checks the sibling repositories against [the pinned revisions](toolchain.lock.json). The demo and Rust tests run without those repositories.
+For Rattle development only, `python3 scripts/verification/check_toolchain.py` checks the sibling repositories against [the pinned revisions](toolchain.lock.json). The demo and Rust tests run without those repositories.
 
 ## Contributing
 

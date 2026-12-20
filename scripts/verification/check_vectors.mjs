@@ -150,12 +150,12 @@ const vectors = {
     slot: hex(digest(13, Buffer.from('hello'), s)),
   })),
 };
-const file = new URL('../docs/vectors/v1.json', import.meta.url);
+const file = new URL('../../docs/vectors/v1.json', import.meta.url);
 const expected = JSON.stringify(vectors, null, 2) + '\n';
 if (process.argv.length === 3 && process.argv[2] === '--write') {
   writeFileSync(file, expected);
 } else {
-  assert.equal(process.argv.length, 2, 'usage: node scripts/check-vectors.mjs [--write]');
+  assert.equal(process.argv.length, 2, 'usage: node scripts/verification/check_vectors.mjs [--write]');
   assert(readFileSync(file, 'utf8') === expected, 'fixture bytes changed, review the protocol and vectors');
 }
 console.log('Checked v1 fixture bytes, Ed25519 test signatures, domain separation and frame lengths.');

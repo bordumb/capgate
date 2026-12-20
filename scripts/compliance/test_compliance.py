@@ -32,7 +32,7 @@ class DcoTest(unittest.TestCase):
 
     def check(self, base):
         return subprocess.run(
-            [sys.executable, SCRIPTS / "check-dco.py", "--base", base],
+            [sys.executable, SCRIPTS / "check_dco.py", "--base", base],
             cwd=self.root,
             text=True,
             capture_output=True,
@@ -65,9 +65,9 @@ class LicenseTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        (self.root / "scripts").mkdir()
-        shutil.copy(SCRIPTS / "check-licenses.py", self.root / "scripts")
-        shutil.copy(SCRIPTS.parent / "LICENSE", self.root)
+        (self.root / "scripts/compliance").mkdir(parents=True)
+        shutil.copy(SCRIPTS / "check_licenses.py", self.root / "scripts/compliance")
+        shutil.copy(SCRIPTS.parents[1] / "LICENSE", self.root)
         (self.root / "Cargo.toml").write_text(
             '[workspace.package]\nlicense = "Apache-2.0"\n'
         )
@@ -98,7 +98,7 @@ class LicenseTest(unittest.TestCase):
 
     def check(self, *args):
         return subprocess.run(
-            [sys.executable, "scripts/check-licenses.py", "--offline", *args],
+            [sys.executable, "scripts/compliance/check_licenses.py", "--offline", *args],
             cwd=self.root,
             env={**os.environ, "CARGO_HOME": str(self.root)},
             text=True,

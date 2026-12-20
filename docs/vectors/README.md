@@ -2,7 +2,7 @@
 
 [Spec 0001 §4](../specs/0001_initial_spec.md#4-normative-contracts) defines the bytes. [v1.json](v1.json) is a test container. Every binary value uses lowercase hex. Decode it before comparison. The container itself is never signed or sent over CPGE.
 
-Run `node scripts/check-vectors.mjs` with Node 22 or newer to regenerate the data in memory and compare every byte. Use `--write` only when deliberately updating the protocol and review the resulting differences. This generator uses Node’s built-in Ed25519 implementation with **public test seeds**. Never trust those keys in a deployment. The root, intermediate, leaf and gateway seeds respectively repeat byte 01, 02, 03 or 04 for 32 bytes.
+Run `node scripts/verification/check_vectors.mjs` with Node 22 or newer to regenerate the data in memory and compare every byte. Use `--write` only when deliberately updating the protocol and review the resulting differences. This generator uses Node’s built-in Ed25519 implementation with **public test seeds**. Never trust those keys in a deployment. The root, intermediate, leaf and gateway seeds respectively repeat byte 01, 02, 03 or 04 for 32 bytes.
 
 ## What to check
 
@@ -22,4 +22,4 @@ The generator checks framing, lengths, deterministic signatures and a wrong-doma
 The `seed_hex` values are public test data. Never reuse them for a deployment. The OpenSSL check reconstructs the hybrid message and verifies its two components independently. It does not require native composite key support in OpenSSL.
 
 - `cargo test -p capgate-crypto --locked` verifies all six vectors (plus deterministic re-signing and tamper/wrong-domain rejections) in Rust.
-- `node scripts/verify-openssl-interop.mjs --require-openssl35` verifies all six vectors (plus component bit-flips and wrong-context rejections) using an external OpenSSL 3.5+ binary.
+- `node scripts/verification/verify_openssl_interop.mjs --require-openssl35` verifies all six vectors (plus component bit-flips and wrong-context rejections) using an external OpenSSL 3.5+ binary.

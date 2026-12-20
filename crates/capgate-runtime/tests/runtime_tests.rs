@@ -1479,5 +1479,27 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         );
         cu2_gw.export_bundle(&mj, &ms_good).unwrap();
         assert!(!cu2_gw.store().is_export_halted().unwrap());
+
+        // 14. Codex f4b663e regression: rename between WorkspaceExecutor::open and Gateway::new
+        // fails closed during construction (before recover_incomplete can run).
+        let rn_ws = dir.join("rn_ws");
+        let rn_ws_new = dir.join("rn_ws_new");
+        std::fs::create_dir_all(&rn_ws).unwrap();
+        let rn_db = dir.join("rn.db");
+        let rn_store = StateStore::provision_with_root(&rn_db, &epoch1, &rn_ws).unwrap();
+        let rn_exec =
+            WorkspaceExecutor::open(&rn_ws, EnforcementMode::Cooperative, "local").unwrap();
+        std::fs::rename(&rn_ws, &rn_ws_new).unwrap();
+        std::fs::create_dir_all(&rn_ws).unwrap();
+        assert!(
+            Gateway::new(
+                rn_store,
+                EvaluatorBackend::ReferenceRust,
+                KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+                rn_exec,
+                AnchoredClock::from_system_checked(0).unwrap(),
+            )
+            .is_err()
+        );
     }
 }

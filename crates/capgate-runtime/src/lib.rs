@@ -134,6 +134,8 @@ impl Gateway {
                     "workspace directory identity does not match provisioned binding",
                 ));
             }
+            // Also verify the live pathname so rename+replacement between open() and Gateway::new() fails closed on Linux.
+            executor.verify_live_root_path(expected_ws)?;
             ensure_not_inside_workspace_identity(store.db_path(), expected_ws)?;
         }
         ensure_outside_workspace_dir(store.db_path(), executor.root_path())?;

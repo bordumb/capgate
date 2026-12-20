@@ -465,6 +465,14 @@ impl ReservedOutputs {
         Ok(())
     }
 
+    /// Disown cleanup for an output that has already been durably published so a later error
+    /// on another output (e.g. `--out-anchor`) cannot unlink the published audit export.
+    fn release_cleanup(&mut self, flag: &str) {
+        if let Some(entry) = self.entries.get_mut(flag) {
+            entry.created_by_us = false;
+        }
+    }
+
     fn commit(mut self) {
         self.committed = true;
     }
@@ -1176,6 +1184,9 @@ fn run(args: &[String]) -> Result<(), String> {
             validate_configured_exports(&gw, &p)?;
             let (idx, hash) = gw.append_checkpoint().map_err(|e| e.to_string())?;
             maybe_export(&mut gw, &p)?;
+            // Published JSONL/sidecar now match SQLite; never unlink them if --out-anchor fails!
+            reserved.release_cleanup("--export-jsonl");
+            reserved.release_cleanup("--export-sidecar");
             let anchor_str = format!("{idx} {}\n", to_hex(&hash));
             if p.opt("--out-anchor").is_some() {
                 reserved.write_to("--out-anchor", anchor_str.as_bytes())?;

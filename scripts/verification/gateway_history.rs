@@ -32,6 +32,7 @@ fn gateway_history() {
         let mut times = Vec::new();
         let mut allocations = 0;
         let mut decoded = 0;
+        let mut scans = 0;
         while seq < target + 20 {
             f.now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -46,10 +47,12 @@ fn gateway_history() {
             let count = ALLOCS.load(Relaxed) - before;
             assert_eq!(res.outcome, Some(ExecOutcome::Succeeded));
             let work = capgate_runtime::HISTORY_DECODED.swap(0, Relaxed);
+            let trust = capgate_runtime::TRUST_SCANS.swap(0, Relaxed);
             if seq > target {
                 times.push(elapsed.as_micros());
                 allocations += count;
                 decoded += work;
+                scans += trust;
             }
             if seq % 1000 == 0 {
                 eprintln!("seeded {seq}");
@@ -68,7 +71,7 @@ fn gateway_history() {
         let start = Instant::now();
         gw = f.config().open(load_secret_key).unwrap();
         eprintln!(
-            "prior={target} median_us={} p95_us={} allocations={} decoded={} full={full:?} existing={existing:?} reopen={:?}",
+            "prior={target} median_us={} p95_us={} allocations={} decoded={} trust_scans_total={scans} full={full:?} existing={existing:?} reopen={:?}",
             times[9],
             times[18],
             allocations / 20,

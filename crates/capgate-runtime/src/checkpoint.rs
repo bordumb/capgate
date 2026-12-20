@@ -49,12 +49,12 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
 
         let epoch = load_current_epoch(&tx)?;
-        let revs = load_historical_revocations(&tx)?;
+
         let hwm = load_clock_hwm(&tx)?;
         let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
         ensure_epoch_active_at(&tx, epoch.policy().epoch, now)?;
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
-        ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
+        trust::check_signer(&tx, gw_kid, now)?;
 
         let checkpoint = append_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
         #[cfg(test)]

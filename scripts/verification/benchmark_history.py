@@ -23,12 +23,17 @@ def instrument(tree: Path) -> None:
     if source[start:end].count(decode) != 1:
         raise ValueError("review the ownership scan before instrumenting this revision")
     counter = "crate::HISTORY_DECODED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);"
-    state.write_text(
-        source[:start] + source[start:].replace(decode, counter + decode, 1)
-    )
+    source = source[:start] + source[start:].replace(decode, counter + decode, 1)
+    query = '.prepare("SELECT trust_bytes FROM epochs")'
+    if query not in source:
+        raise ValueError("review historical trust queries before benchmarking")
+    state.write_text(source.replace(query, '.prepare({crate::TRUST_SCANS.fetch_add('
+                                    '1, std::sync::atomic::Ordering::Relaxed);'
+                                    '"SELECT trust_bytes FROM epochs"})'))
     with (tree / "crates/capgate-runtime/src/lib.rs").open("a") as lib:
-        lib.write("\npub static HISTORY_DECODED: std::sync::atomic::AtomicU64 = "
-        "std::sync::atomic::AtomicU64::new(0);\n")
+        for name in ("HISTORY_DECODED", "TRUST_SCANS"):
+            lib.write(f"\npub static {name}: std::sync::atomic::AtomicU64 = "
+                      "std::sync::atomic::AtomicU64::new(0);\n")
 
     test = tree / "crates/capgate-cli/tests/library_workflow.rs"
     fixture = test.read_text()

@@ -8,6 +8,7 @@ mod log;
 pub(crate) mod ownership;
 mod paths;
 mod replay;
+pub(crate) mod trust;
 
 use crate::RuntimeError;
 use capgate_crypto::{

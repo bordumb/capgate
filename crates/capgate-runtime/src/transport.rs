@@ -239,11 +239,7 @@ impl GatewayServer {
         crate::ensure_epoch_active_at(conn, epoch.policy().epoch, now)?;
         let gw_kid = gateway.gateway_key.kid();
         epoch.lookup_key(&gw_kid, capgate_protocol::TrustRole::ReceiptSigner, now)?;
-        crate::ensure_not_retroactively_revoked(
-            &crate::load_historical_revocations(conn)?,
-            &gw_kid,
-            now,
-        )?;
+        crate::trust::check_signer(conn, gw_kid, now)?;
 
         let mut server_nonce = [0u8; 32];
         getrandom::fill(&mut server_nonce).map_err(|_| RuntimeError::RandomFailure)?;

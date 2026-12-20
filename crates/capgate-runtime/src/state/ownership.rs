@@ -29,7 +29,8 @@ pub(super) fn merge(owners: &mut Owners, delegated: Owners) -> Result<(), Runtim
 /// Called only on a fresh store or after independent replay succeeds. A TEMP
 /// table participates in the writer's transactions but never survives a reopen.
 pub(super) fn rebuild(conn: &Connection) -> Result<(), RuntimeError> {
-    let (_, _, mut expected) = load_historical_trust_invariants(conn)?;
+    let (revs, roles, mut expected) = load_historical_trust_invariants(conn)?;
+    super::trust::rebuild(conn, &revs, &roles)?;
     let (_, delegated) = load_recorded_delegated_identities(conn)?;
     merge(&mut expected, delegated)?;
     conn.execute_batch(

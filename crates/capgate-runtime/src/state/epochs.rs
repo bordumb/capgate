@@ -209,6 +209,7 @@ impl StateStore {
             params![next.policy().epoch as i64],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
+        trust::rotate(&tx, next)?;
         ownership::record(&tx, next.trust().entries.iter().map(|entry| &entry.key))?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
@@ -407,53 +408,6 @@ pub(super) fn load_verified_epoch_intervals(
         });
     }
     Ok(intervals)
-}
-
-/// Earliest nonzero `revoked_at` cutoff for every key ID across all stored epochs (§4.A.2).
-pub(crate) fn load_historical_revocations(
-    conn: &Connection,
-) -> Result<BTreeMap<[u8; 32], u64>, RuntimeError> {
-    let mut stmt = conn
-        .prepare("SELECT trust_bytes FROM epochs")
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
-    let rows = stmt
-        .query_map([], |r| r.get::<_, Vec<u8>>(0))
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
-    let mut revs: BTreeMap<[u8; 32], u64> = BTreeMap::new();
-    for r in rows {
-        let raw = r.map_err(|e| RuntimeError::State(e.to_string()))?;
-        let trust = TrustBundle::decode_exact(&raw)?;
-        for entry in &trust.entries {
-            if entry.revoked_at != 0 {
-                let kid = capgate_crypto::key_id(&entry.key);
-                revs.entry(kid)
-                    .and_modify(|cur| *cur = (*cur).min(entry.revoked_at))
-                    .or_insert(entry.revoked_at);
-            }
-        }
-    }
-    Ok(revs)
-}
-
-/// Set of all root/receipt key IDs appearing in ANY stored epoch (for cross-epoch role separation).
-pub(crate) fn load_historical_trusted_kids(
-    conn: &Connection,
-) -> Result<BTreeSet<[u8; 32]>, RuntimeError> {
-    let mut stmt = conn
-        .prepare("SELECT trust_bytes FROM epochs")
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
-    let rows = stmt
-        .query_map([], |r| r.get::<_, Vec<u8>>(0))
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
-    let mut kids = BTreeSet::new();
-    for r in rows {
-        let raw = r.map_err(|e| RuntimeError::State(e.to_string()))?;
-        let trust = TrustBundle::decode_exact(&raw)?;
-        for entry in &trust.entries {
-            kids.insert(capgate_crypto::key_id(&entry.key));
-        }
-    }
-    Ok(kids)
 }
 
 pub(crate) fn ensure_delegated_kids_valid(

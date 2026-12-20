@@ -39,8 +39,10 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
 
         let epoch = load_current_epoch(&tx)?;
-        let revs = load_historical_revocations(&tx)?;
-        let trusted_kids = load_historical_trusted_kids(&tx)?;
+        let trust::Trust {
+            revoked: revs,
+            trusted: trusted_kids,
+        } = trust::for_chain(&tx, gw_kid, sub.target_chain())?;
         let hwm = load_clock_hwm(&tx)?;
         let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
         ensure_epoch_active_at(&tx, epoch.policy().epoch, now)?;

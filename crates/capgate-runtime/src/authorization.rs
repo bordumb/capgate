@@ -109,8 +109,10 @@ impl Gateway {
 
         // Load all mutable inputs strictly AFTER acquiring BEGIN IMMEDIATE.
         let epoch = load_current_epoch(&tx)?;
-        let revs = load_historical_revocations(&tx)?;
-        let trusted_kids = load_historical_trusted_kids(&tx)?;
+        let trust::Trust {
+            revoked: revs,
+            trusted: trusted_kids,
+        } = trust::for_chain(&tx, gw_kid, sub.chain())?;
         let comp_owners = ownership::for_hops(&tx, sub.chain().hops())?;
         if epoch.policy().mode != exec_mode {
             return Err(RuntimeError::Conflict(

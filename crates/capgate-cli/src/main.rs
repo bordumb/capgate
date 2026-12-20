@@ -473,6 +473,11 @@ impl ReservedOutputs {
         }
     }
 
+    #[cfg(test)]
+    fn owns_cleanup(&self, flag: &str) -> bool {
+        self.entries.get(flag).is_some_and(|e| e.created_by_us)
+    }
+
     fn commit(mut self) {
         self.committed = true;
     }
@@ -497,9 +502,11 @@ impl Drop for ReservedOutputs {
                         let _ = std::fs::remove_file(&entry.path);
                     }
                 }
+                // On non-Unix targets without verified file identity, leave uncertain paths
+                // untouched rather than unlinking a potentially replaced file by pathname alone.
                 #[cfg(not(unix))]
                 {
-                    let _ = std::fs::remove_file(&entry.path);
+                    let _ = entry;
                 }
             }
         }
@@ -1181,7 +1188,7 @@ fn run(args: &[String]) -> Result<(), String> {
             reserved.verify_not_db_companion(Path::new(p.req("--state")?))?;
             let mut gw = open_gateway(&p)?;
             validate_configured_exports(&gw, &p)?;
-            let anchor_str = publish_checkpoint_and_anchor(&mut gw, &p, reserved, || Ok(()))?;
+            let anchor_str = publish_checkpoint_and_anchor(&mut gw, &p, reserved, |_| Ok(()))?;
             print!("{anchor_str}");
             Ok(())
         }
@@ -1794,14 +1801,14 @@ fn publish_checkpoint_and_anchor(
     gw: &mut Gateway,
     p: &ParsedArgs,
     mut reserved: ReservedOutputs,
-    before_anchor: impl FnOnce() -> Result<(), String>,
+    before_anchor: impl FnOnce(&ReservedOutputs) -> Result<(), String>,
 ) -> Result<String, String> {
     let (idx, hash) = gw.append_checkpoint().map_err(|e| e.to_string())?;
     maybe_export(gw, p)?;
     // Published JSONL/sidecar now match SQLite; never unlink them if --out-anchor fails!
     reserved.release_cleanup("--export-jsonl");
     reserved.release_cleanup("--export-sidecar");
-    before_anchor()?;
+    before_anchor(&reserved)?;
     let anchor_str = format!("{idx} {}\n", to_hex(&hash));
     if p.opt("--out-anchor").is_some() {
         reserved.write_to("--out-anchor", anchor_str.as_bytes())?;
@@ -1912,17 +1919,41 @@ mod tests {
             .reserve("--unpublished", &unpub, true, true)
             .unwrap();
 
+        let log_len_before = gw.store().load_log_records().unwrap().len();
+
         // Exercise the exact production checkpoint publication function, injecting anchor chmod
-        // failure AFTER maybe_export and BEFORE anchor write. Moving release_cleanup below the
-        // anchor write causes this test to fail immediately.
-        let res = publish_checkpoint_and_anchor(&mut gw, &p, reserved, || {
+        // failure AFTER maybe_export and BEFORE anchor write. Moving or removing EITHER
+        // release_cleanup call causes this test to fail immediately.
+        let res = publish_checkpoint_and_anchor(&mut gw, &p, reserved, |r| {
+            assert!(
+                !r.owns_cleanup("--export-jsonl"),
+                "JSONL cleanup must be released before anchor write"
+            );
+            assert!(
+                !r.owns_cleanup("--export-sidecar"),
+                "sidecar cleanup must be released before anchor write"
+            );
+            assert!(
+                r.owns_cleanup("--out-anchor"),
+                "anchor cleanup must remain active until commit"
+            );
             std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o644))
                 .map_err(|e| e.to_string())
         });
+        let err = res.expect_err("expected anchor 0644 drift to fail checkpoint");
         assert!(
-            res.is_err(),
-            "expected anchor 0644 drift to fail checkpoint"
+            err.contains("0600"),
+            "expected anchor mode 0600 error, got: {err}"
         );
+        let records = gw.store().load_log_records().unwrap();
+        assert_eq!(
+            records.len(),
+            log_len_before + 1,
+            "checkpoint must append exactly one record"
+        );
+        let (last_domain, _, _) =
+            capgate_protocol::ParsedRecord::peek_header(records.last().unwrap()).unwrap();
+        assert_eq!(last_domain, capgate_protocol::RecordDomain::Checkpoint);
 
         // Published JSONL/sidecar remain intact and match SQLite byte-for-byte; anchor and
         // unpublished reservations are removed on Drop.

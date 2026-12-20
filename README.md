@@ -91,6 +91,7 @@ Legacy stores halted with `export_halted = 1` and no pins require `capgate check
 
 ## Specifications
 
+- [Spec 0000 — Design philosophy](docs/specs/0000_design_philosophy.md)
 - [Spec 0001 — Protocol, authorization semantics, evidence and acceptance tests](docs/specs/0001_initial_spec.md)
 - [Spec 0002 — Rattle migration, proof obligations and release gates](docs/specs/0002_rattle_migration.md)
 - [Spec 0003 — CLI and SDK boundaries](docs/specs/0003_cli_sdk_boundaries.md)

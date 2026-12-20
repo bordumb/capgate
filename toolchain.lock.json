@@ -1,0 +1,16 @@
+{
+  "bazel": "9.3.1",
+  "rattle": {
+    "repository": "https://github.com/bordumb/rattle",
+    "commit": "99d97f1bf81859f6591fd2cb9ed979887f2a332e",
+    "trees": {
+      "antt": "622e065c08bc3f4300aabff45c91902fb0d28b38",
+      "rattle": "2000144385f657df9884c1502f07d23242dbbdf6",
+      "x86-model": "977c1635d74807f1b15d2bb5970c9a9d6212ba0b"
+    }
+  },
+  "rattle-kit": {
+    "repository": "https://github.com/bordumb/rattle-kit",
+    "commit": "cdee31e5bc5db9cc7316ce747a515b2cce95e699"
+  }
+}

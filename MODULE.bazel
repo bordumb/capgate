@@ -1,0 +1,12 @@
+module(
+    name = "capgate",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+# Development layout. Verified builds must check toolchain.lock.json against
+# fresh, isolated sibling checkouts with scripts/check-toolchain.py.
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

@@ -1,0 +1,12 @@
+[package]
+name = "capgate-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Capgate scaffold for typed invocation SDK"
+
+[dependencies]
+capgate-protocol = { version = "0.1.0", path = "../capgate-protocol" }
+capgate-crypto = { version = "0.1.0", path = "../capgate-crypto" }
+capgate-runtime = { version = "0.1.0", path = "../capgate-runtime" }

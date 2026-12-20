@@ -1,0 +1,3 @@
+# Match anthropics/rattle Bazel flags for reproducible verified core builds.
+common --enable_bzlmod
+build --define checked=off

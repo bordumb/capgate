@@ -1,0 +1,11 @@
+[package]
+name = "capgate-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Capgate scaffold for gateway state, dispatch and evaluator supervision"
+
+[dependencies]
+capgate-protocol = { version = "0.1.0", path = "../capgate-protocol" }
+capgate-crypto = { version = "0.1.0", path = "../capgate-crypto" }

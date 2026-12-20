@@ -1,0 +1,31 @@
+# Working in `capgate`
+
+Read [0001](docs/specs/0001_initial_spec.md), [0002](docs/specs/0002_rattle_migration.md) and [the fixtures](docs/vectors/README.md) before changing a contract. Keep wire sizes, domain numbers, reason precedence, fixture bytes and tests in sync. Treat the unimplemented CLI as unavailable and preserve its nonzero exit.
+
+## Architectural Rules
+
+1. **Parse, don't validate (Type-Driven Development)**
+   - Untrusted bytes (wire frames, delegation tokens, JSON-RPC tool calls, receipts, CLI flags) are parsed once at the boundary into validated newtypes (`CanonicalEnvelope`, `ResourceScope`, `CanonicalDigest64`, `VerifiedChain`, `TypedToolCall`, `AuthorizedInvocation`). Internal code never re-checks raw strings or untyped byte slices, and downstream tool execution always reconstructs requests from `TypedToolCall` rather than forwarding raw untrusted JSON.
+2. **Deep modules over shallow wrappers**
+   - Hide protocol framing, suite verification, durable replay state, and OS containment details behind small, stable interfaces. Avoid passthrough layers.
+3. **Closed, key-bound crypto-agility & unambiguous transcripts**
+   - Never accept an untrusted `alg` header from a token or signature envelope. Derive `SuiteId` strictly from the trusted public key (`suite_id || pubkey_bytes`), enforce role-specific `SuitePolicy` and explicit parent→child suite transitions, enforce RFC 10073 key separation (never reuse hybrid component keys in standalone suites), and frame every transcript with explicit length delimiters: `b"capgate/v1" || suite_id || domain_id || len_u32_le(context_tag) || context_tag || len_u64_le(payload) || payload`.
+4. **Accurate Rattle contracts & `IsBuiltFrom` preservation**
+   - `core/evaluator` is a standalone pure Rattle binary over a versioned stdin/stdout IPC envelope (`CPGE`). Never bridge it via C FFI (which requires `proved = False`).
+   - Reserve `#[total]` and default-deny `Allows.antt` (`("", no_more)`) for pure modules (`wire.rt`, `resource.rt`, `policy.rt`). `main.rt` performs blocking I/O and MUST use `#[never_panics]`, `always io`, `ensures io`, and `limited_to` (`call_on` for `fd 0`/`fd 1`), pinned by an independent `Guarantee.antt` `refl` check (`total = none`).
+   - Never place non-`.antt` files (including `.gitkeep`) inside `core/evaluator/proofs/` (enforced by Rattle's `rules.bzl`).
+5. **Fail closed & account honestly for the TCB**
+   - Every unimplemented command, malformed frame, nonzero reserved/inactive field, zero `requested_caps`, unknown tool/suite/flag, or clock rollback MUST return an explicit `DENY` / non-zero exit code.
+   - Distinguish mathematically proved core properties, cryptographic assumptions, signed host assertions, and complete-mediation deployment requirements. Never conflate authorization decisions with post-execution outcomes.
+6. **Structured differential parity & negative proof tests**
+   - `crates/capgate-protocol` (Rust reference core) and `core/evaluator` (unoptimized + O3 `whole_program` Rattle ELF + `x86-run`) must agree byte-for-byte across structured coverage suites (all hop depths `1..=8`, single-field mutations, rejection precedence, timestamp/counter boundaries, inactive-slot corruption, short reads, and multi-request histories), plus proof-mutation negative tests.
+
+## Engineering invariants
+
+1. **Parse once at each trust boundary.** Convert bytes, CLI options and strict JSON into private validated types. Reject unrecognized methods, keys, suites, flags, invalid lengths, noncanonical padding and trailing data. Keep protocol, signature verification, state and execution behind small interfaces. Never forward the original JSON.
+2. **Bind signatures to authority.** Derive the suite from pinned keys and authenticated parent grants. Apply role, transition, key-separation and transcript rules in 0001 §4.A. Require caller-held leaf PoP over the exact chain, deployment, policy and typed action. A gateway receipt key cannot act for a caller. No bearer fallback.
+3. **Preserve mediation.** v1 accepts only the specified filesystem methods. Map each to its exact operation and canonical workspace-relative path. Enforced mode needs isolation plus the handle-based built-in executor. Refuse unsupported confinement. Keep external forwarding cooperative. Never infer linear execution from Rust ownership alone.
+4. **Separate state domains.** Use per-leaf sequence and action uniqueness, permanent per-grant revocation and independent log ordering. Check all hops including the target. Atomically commit authorization, evidence and pending dispatch. Recheck before claiming dispatch, never blindly retry an uncertain effect. Reject clock rollback, invalid replies and storage failures.
+5. **Verify evidence independently.** Rebuild the request from authenticated originals and prior history under pinned policy, compare exact bytes, then replay and compare the decision. Separate signed outcomes and host assertions from reproducible facts. Report truncation coverage only through an independently trusted checkpoint.
+6. **Preserve the executable theorem.** Before editing `core/evaluator/`, read `../rattle/skills/rattle/SKILL.md` and `../rattle/skills/antt/SKILL.md`. Use a standalone proved Rattle binary, zero foreign and logic axioms, no C FFI. Keep pure functions `#[total]` with default-deny `("", no_more)`. Inherit `#![never_panics]` from the crate on blocking main. Combine its I/O clauses with an explicit effect limit and no function-level panic/total mark. Pin the entire trace and exit claim by independent `refl`. Only AnTT files belong under `proofs/`.
+7. **Test the boundaries.** Keep Rust, `capgate_core.unopt`, O3 `capgate_core` and x86-run in agreement on deterministic outputs. Include malformed streams, multiple faults, state histories, crash points, signature and proof mutations. Treat successful scaffold checks as distinct from release evidence. Check source pins before verified builds and requalify every change.

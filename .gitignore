@@ -1,0 +1,17 @@
+/target
+/bazel-*
+/node_modules
+packages/*/node_modules
+packages/*/dist
+playground/node_modules
+playground/dist
+.DS_Store
+*.verdict
+*.verdict.axioms
+
+# Local demo credentials, state and evidence
+/.capgate/
+*.key
+*.cap
+capgate.db*
+audit.jsonl

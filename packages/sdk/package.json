@@ -1,0 +1,8 @@
+{
+  "name": "@capgate/sdk",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Reserved Capgate sdk package. No runtime or verifier is implemented.",
+  "private": true
+}

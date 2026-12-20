@@ -95,6 +95,7 @@ Legacy stores halted with `export_halted = 1` and no pins require `capgate check
 - [Spec 0002 — Rattle migration, proof obligations and release gates](docs/specs/0002_rattle_migration.md)
 - [Spec 0003 — CLI and SDK boundaries](docs/specs/0003_cli_sdk_boundaries.md)
 - [Spec 0004 — Release readiness and test evidence](docs/specs/0004_release_readiness.md)
+- [Spec 0005 — Transparent filesystem access for isolated agent sessions (draft)](docs/specs/0005_transparent_filesystem.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)
 

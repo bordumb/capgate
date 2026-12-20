@@ -1587,6 +1587,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--jsonl",
                     "--sidecar",
                     "--trusted-history",
+                    "--effective-intervals",
                     "--audience",
                     "--workspace",
                     "--anchor",
@@ -1613,6 +1614,60 @@ fn run(args: &[String]) -> Result<(), String> {
             let records = parse_canonical_jsonl(Path::new(p.req("--jsonl")?))?;
             let (sidecar_hist, _) = parse_sidecar(Path::new(p.req("--sidecar")?))?;
             let (trusted_hist, _) = parse_sidecar(Path::new(p.req("--trusted-history")?))?;
+            let iv_bytes = read_bounded_regular_file(
+                Path::new(p.req("--effective-intervals")?),
+                MAX_INPUT_BYTES,
+                "--effective-intervals",
+            )?;
+            let iv_text = core::str::from_utf8(&iv_bytes)
+                .map_err(|_| "--effective-intervals must be valid UTF-8")?;
+            if iv_text.contains('\r') {
+                return Err("CRLF forbidden in --effective-intervals (LF only)".into());
+            }
+            let mut intervals = Vec::new();
+            for (lineno, line) in iv_text.lines().enumerate() {
+                if line.is_empty() {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let epoch = parse_u64(
+                    parts
+                        .next()
+                        .ok_or_else(|| format!("line {}: missing epoch", lineno + 1))?,
+                    "interval.epoch",
+                )?;
+                let digest_hex = parts
+                    .next()
+                    .ok_or_else(|| format!("line {}: missing policy_digest", lineno + 1))?;
+                let digest_raw = parse_lower_hex(digest_hex)?;
+                let policy_digest: [u8; 64] = digest_raw
+                    .try_into()
+                    .map_err(|_| format!("line {}: policy_digest must be 64 bytes", lineno + 1))?;
+                let valid_from = parse_u64(
+                    parts
+                        .next()
+                        .ok_or_else(|| format!("line {}: missing valid_from", lineno + 1))?,
+                    "interval.valid_from",
+                )?;
+                let valid_until = parse_u64(
+                    parts
+                        .next()
+                        .ok_or_else(|| format!("line {}: missing valid_until", lineno + 1))?,
+                    "interval.valid_until",
+                )?;
+                if parts.next().is_some() {
+                    return Err(format!(
+                        "line {}: trailing fields in --effective-intervals",
+                        lineno + 1
+                    ));
+                }
+                intervals.push(capgate_crypto::EpochInterval {
+                    epoch,
+                    policy_digest,
+                    valid_from,
+                    valid_until,
+                });
+            }
 
             // Ensure every sidecar epoch matches the independently pinned trusted history byte-for-byte.
             let sidecar_digests: BTreeSet<[u8; 64]> = sidecar_hist
@@ -1648,6 +1703,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 strict_verdict: p.has("--strict-verdict"),
                 require_anchor: p.has("--require-anchor"),
                 require_final_anchor: p.has("--require-final-anchor"),
+                effective_intervals: Some(intervals),
                 ..Default::default()
             };
             if let Some(anchor_path) = p.opt("--anchor") {
@@ -1667,7 +1723,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let report = verify_log_from_genesis(&records, &deployment, &trusted_hist, &opts)
                 .map_err(|e| e.to_string())?;
             println!(
-                "VERIFIED records={} allowed={} denied={} revoked={} succeeded={} failed={} not_executed={} unknown={} pending={} verified_outputs={} checkpoints={} anchored={} unanchored_suffix={} effective_intervals=unchecked_v0_1 backends={:?} head={}",
+                "VERIFIED records={} allowed={} denied={} revoked={} succeeded={} failed={} not_executed={} unknown={} pending={} verified_outputs={} checkpoints={} anchored={} unanchored_suffix={} effective_intervals=verified backends={:?} head={}",
                 report.record_count,
                 report.allowed_count,
                 report.denied_count,

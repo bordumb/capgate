@@ -778,6 +778,15 @@ pub struct AuditVerificationReport {
     pub host_assertions: Vec<String>,
 }
 
+/// Externally pinned half-open `[valid_from, valid_until)` activation window for a policy epoch (§4.A.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochInterval {
+    pub epoch: u64,
+    pub policy_digest: [u8; 64],
+    pub valid_from: u64,
+    pub valid_until: u64,
+}
+
 /// Options for offline genesis-to-head log verification.
 #[derive(Debug, Clone, Default)]
 pub struct VerifyOptions {
@@ -788,6 +797,10 @@ pub struct VerifyOptions {
     pub require_anchor: bool,
     /// Require the trusted anchor to commit the FINAL record (`unanchored_suffix_records == 0`).
     pub require_final_anchor: bool,
+    /// Optional externally pinned effective-interval activation schedule (non-overlapping,
+    /// gap-free, strictly monotone epochs). When supplied, every record's `recorded_at` and
+    /// `policy_digest` must match the unique active interval.
+    pub effective_intervals: Option<Vec<EpochInterval>>,
     pub supplied_outputs: BTreeMap<ObjectId, Vec<u8>>,
 }
 
@@ -825,6 +838,47 @@ pub fn verify_log_from_genesis(
             return Err(CryptoError::PolicyMismatch(
                 "duplicate policy digest in history",
             ));
+        }
+    }
+
+    // Validate optional effective-interval activation schedule (§4.A.2).
+    if let Some(ref intervals) = options.effective_intervals {
+        if intervals.is_empty() {
+            return Err(CryptoError::PolicyMismatch(
+                "effective_intervals schedule cannot be empty",
+            ));
+        }
+        let mut prev: Option<&EpochInterval> = None;
+        for iv in intervals {
+            if iv.valid_from >= iv.valid_until {
+                return Err(CryptoError::PolicyMismatch(
+                    "effective interval must satisfy valid_from < valid_until",
+                ));
+            }
+            let ep = history.get(&iv.epoch).ok_or(CryptoError::PolicyMismatch(
+                "effective interval references epoch missing from trusted history",
+            ))?;
+            if ep.policy_digest().as_bytes() != &iv.policy_digest {
+                return Err(CryptoError::PolicyMismatch(
+                    "effective interval policy_digest disagrees with trusted history",
+                ));
+            }
+            if let Some(p) = prev {
+                if iv.epoch <= p.epoch {
+                    return Err(CryptoError::PolicyMismatch(
+                        "effective interval epochs must strictly increase",
+                    ));
+                }
+                if iv.valid_from < p.valid_until {
+                    return Err(CryptoError::PolicyMismatch("effective intervals overlap"));
+                }
+                if iv.valid_from > p.valid_until {
+                    return Err(CryptoError::PolicyMismatch(
+                        "effective intervals contain a gap",
+                    ));
+                }
+            }
+            prev = Some(iv);
         }
     }
 
@@ -905,6 +959,26 @@ pub fn verify_log_from_genesis(
             return Err(CryptoError::LogVerificationFailed(format!(
                 "record {expected_index}: policy epoch regressed"
             )));
+        }
+        if let Some(ref intervals) = options.effective_intervals {
+            let active = intervals
+                .iter()
+                .find(|iv| iv.valid_from <= common.recorded_at && common.recorded_at < iv.valid_until)
+                .ok_or_else(|| {
+                    CryptoError::LogVerificationFailed(format!(
+                        "record {expected_index}: recorded_at {} falls outside all effective intervals",
+                        common.recorded_at
+                    ))
+                })?;
+            if active.epoch != epoch.policy().epoch || active.policy_digest != common.policy_digest
+            {
+                return Err(CryptoError::LogVerificationFailed(format!(
+                    "record {expected_index}: epoch {} not active at recorded_at {} (active epoch is {})",
+                    epoch.policy().epoch,
+                    common.recorded_at,
+                    active.epoch
+                )));
+            }
         }
         last_epoch = epoch.policy().epoch;
 

@@ -360,6 +360,41 @@ fn full_cli_acceptance_workflow() {
             .unwrap()
             .success()
     );
+    let intervals_file = dir.join("intervals.txt");
+    let policy_raw = std::fs::read(dir.join("policy.bin")).unwrap();
+    let policy_rec = capgate_protocol::PolicyRecord::decode_exact(&policy_raw).unwrap();
+    let pol_hex: String = capgate_crypto::policy_digest(&policy_rec)
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    std::fs::write(&intervals_file, format!("1 {pol_hex} 0 {}\n", u64::MAX)).unwrap();
+
+    // Missing --effective-intervals must fail closed.
+    assert!(
+        !capgate()
+            .args([
+                "verify-receipt",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--jsonl",
+                jsonl.to_str().unwrap(),
+                "--sidecar",
+                sidecar.to_str().unwrap(),
+                "--trusted-history",
+                trusted_hist.to_str().unwrap(),
+                "--anchor",
+                anchor.to_str().unwrap(),
+                "--require-anchor",
+                "--require-final-anchor",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
     let out = capgate()
         .args([
             "verify-receipt",
@@ -373,6 +408,8 @@ fn full_cli_acceptance_workflow() {
             sidecar.to_str().unwrap(),
             "--trusted-history",
             trusted_hist.to_str().unwrap(),
+            "--effective-intervals",
+            intervals_file.to_str().unwrap(),
             "--anchor",
             anchor.to_str().unwrap(),
             "--require-anchor",
@@ -394,7 +431,7 @@ fn full_cli_acceptance_workflow() {
     assert!(stdout.contains("anchored=true"), "got: {stdout}");
     assert!(stdout.contains("unanchored_suffix=0"), "got: {stdout}");
     assert!(
-        stdout.contains("effective_intervals=unchecked_v0_1"),
+        stdout.contains("effective_intervals=verified"),
         "got: {stdout}"
     );
 

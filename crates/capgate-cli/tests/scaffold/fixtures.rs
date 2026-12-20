@@ -87,6 +87,22 @@ pub(super) struct CliScenario {
     pub(super) intervals_file: std::path::PathBuf,
 }
 
+pub(super) fn keypair(dir: &std::path::Path, name: &str) {
+    let st = capgate()
+        .args([
+            "keygen",
+            "--suite",
+            "hybrid",
+            "--out-key",
+            dir.join(format!("{name}.key")).to_str().unwrap(),
+            "--out-pub",
+            dir.join(format!("{name}.pub")).to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success(), "keygen {name}");
+}
+
 pub(super) fn keyed() -> CliScenario {
     let dir = temp_dir("e2e");
     let ws = dir.join("ws");
@@ -107,21 +123,8 @@ pub(super) fn keyed() -> CliScenario {
     let aud = "cli-demo";
 
     // Key generation (default RFC 10073 hybrid suite).
-    for name in ["root", "gw", "issuer", "leaf"] {
-        let st = capgate()
-            .args([
-                "keygen",
-                "--suite",
-                "hybrid",
-                "--out-key",
-                dir.join(format!("{name}.key")).to_str().unwrap(),
-                "--out-pub",
-                dir.join(format!("{name}.pub")).to_str().unwrap(),
-            ])
-            .status()
-            .unwrap();
-        assert!(st.success(), "keygen {name}");
-    }
+    keypair(&dir, "root");
+    keypair(&dir, "gw");
 
     let db = dir.join("capgate.db");
     let pol = dir.join("policy.bin");
@@ -214,6 +217,8 @@ pub(super) fn granted() -> CliScenario {
         ref child,
         ..
     } = fixture;
+    keypair(dir, "issuer");
+    keypair(dir, "leaf");
     // Grant src -> attenuate src/auth
     assert!(
         capgate()
@@ -276,38 +281,49 @@ pub(super) fn granted() -> CliScenario {
     fixture
 }
 
-pub(super) fn audited() -> CliScenario {
-    let fixture = granted();
+pub(super) fn signed_revocation(fixture: &CliScenario) {
     let CliScenario {
-        now,
-        aud,
-        ws_hex,
-        ref dir,
-        ref ws,
-        ref db,
-        ref pol,
-        ref trusted_hist,
-        ref child,
-        ref jsonl,
-        ref sidecar,
-        ref anchor,
-        ref rev,
-        ref intervals_file,
+        dir,
+        child,
+        pol,
+        rev,
         ..
     } = fixture;
-    // Build an independent trusted-history sidecar from provisioned policy/trust files.
-    let trust = dir.join("trust.bin");
-    {
-        let p_bytes = std::fs::read(pol).unwrap();
-        let t_bytes = std::fs::read(&trust).unwrap();
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&(p_bytes.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&p_bytes);
-        buf.extend_from_slice(&(t_bytes.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&t_bytes);
-        std::fs::write(trusted_hist, buf).unwrap();
-    }
+    assert!(
+        capgate()
+            .args([
+                "revoke",
+                "--issuer-key",
+                dir.join("issuer.key").to_str().unwrap(),
+                "--target-chain",
+                child.to_str().unwrap(),
+                "--index",
+                "1",
+                "--policy",
+                pol.to_str().unwrap(),
+                "--out",
+                rev.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
 
+pub(super) fn exported() -> CliScenario {
+    let fixture = granted();
+    let CliScenario {
+        ref dir,
+        ref child,
+        ref pol,
+        aud,
+        ws_hex,
+        ref ws,
+        ref db,
+        ref jsonl,
+        ref sidecar,
+        ..
+    } = fixture;
     // Sign and submit allowed read.
     let sub1 = dir.join("sub1.bin");
     assert!(
@@ -358,6 +374,41 @@ pub(super) fn audited() -> CliScenario {
             .unwrap()
             .success()
     );
+
+    fixture
+}
+
+pub(super) fn audited() -> CliScenario {
+    let fixture = exported();
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        ref dir,
+        ref ws,
+        ref db,
+        ref pol,
+        ref trusted_hist,
+        ref child,
+        ref jsonl,
+        ref sidecar,
+        ref anchor,
+        ref rev,
+        ref intervals_file,
+        ..
+    } = fixture;
+    // Build an independent trusted-history sidecar from provisioned policy/trust files.
+    let trust = dir.join("trust.bin");
+    {
+        let p_bytes = std::fs::read(pol).unwrap();
+        let t_bytes = std::fs::read(&trust).unwrap();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(p_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&p_bytes);
+        buf.extend_from_slice(&(t_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&t_bytes);
+        std::fs::write(trusted_hist, buf).unwrap();
+    }
 
     // Denied read of .env exits non-zero (fail closed).
     let sub_deny = dir.join("sub_deny.bin");
@@ -412,25 +463,7 @@ pub(super) fn audited() -> CliScenario {
     );
 
     // Revoke child, checkpoint, and verify offline with external anchor.
-    assert!(
-        capgate()
-            .args([
-                "revoke",
-                "--issuer-key",
-                dir.join("issuer.key").to_str().unwrap(),
-                "--target-chain",
-                child.to_str().unwrap(),
-                "--index",
-                "1",
-                "--policy",
-                pol.to_str().unwrap(),
-                "--out",
-                rev.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap()
-            .success()
-    );
+    signed_revocation(&fixture);
     assert!(
         capgate()
             .args([

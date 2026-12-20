@@ -2,6 +2,58 @@ use super::*;
 
 #[test]
 fn invalid_export_parents_preserve_pins() {
+    let dir = temp_dir("pins");
+    let mut gateway = export_gateway(&dir, "log.db");
+    let reg_file = dir.join("reg_parent");
+    std::fs::write(&reg_file, b"x").unwrap();
+    assert!(
+        gateway
+            .sync_jsonl_export(&reg_file.join("sub/log"))
+            .is_err()
+    );
+    assert!(gateway.store().is_export_halted().unwrap());
+    assert_eq!(gateway.store().pinned_export_paths().unwrap(), (None, None));
+}
+
+#[test]
+fn overlong_child_of_missing_parent_is_not_pinned() {
+    let dir = temp_dir("pins");
+    let mut gateway = export_gateway(&dir, "log.db");
+    assert!(
+        gateway
+            .export_bundle(
+                &dir.join("missing_long").join("q".repeat(360)),
+                &dir.join("e15_sc.bin"),
+            )
+            .is_err()
+    );
+    let (pj15, _) = gateway.store().pinned_export_paths().unwrap();
+    assert!(pj15.is_none());
+    // Valid replacement clears halt cleanly.
+    gateway
+        .export_bundle(&dir.join("e15_ok.jsonl"), &dir.join("e15_sc.bin"))
+        .unwrap();
+    assert!(!gateway.store().is_export_halted().unwrap());
+}
+
+#[test]
+fn overlong_identical_pair_is_not_pinned() {
+    let dir = temp_dir("pins");
+    let mut gateway = export_gateway(&dir, "log.db");
+    // P2: on an unhalted store, export_bundle(A, A) with a 360-char basename
+    // must halt WITHOUT pinning A!
+    let long_a = dir.join("a".repeat(360));
+    assert!(gateway.export_bundle(&long_a, &long_a).is_err());
+    assert!(gateway.store().is_export_halted().unwrap());
+    assert_eq!(gateway.store().pinned_export_paths().unwrap(), (None, None));
+    gateway
+        .export_bundle(&dir.join("e15_ok1b.jsonl"), &dir.join("e15_sc1b.bin"))
+        .unwrap();
+    assert!(!gateway.store().is_export_halted().unwrap());
+}
+
+#[test]
+fn reopen_discards_unusable_lone_pin() {
     let Workspace {
         dir,
         ws,
@@ -10,90 +62,39 @@ fn invalid_export_parents_preserve_pins() {
         gw_secret_bytes,
         ..
     } = workspace();
-    // 15a (platform-independent, outside is_unicode_ci):
-    // ENOTDIR (regular_file/sub/log) and 360-char basename under missing parent do NOT pin!
+    let e15a_db = dir.join("e15a.db");
+    let e15a_store = StateStore::provision_with_root(&e15a_db, &epoch1, &ws).unwrap();
+    drop(e15a_store);
     {
-        let e15a_db = dir.join("e15a.db");
-        let e15a_store = StateStore::provision_with_root(&e15a_db, &epoch1, &ws).unwrap();
-        let e15a_exec =
-            WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
-        let mut e15a_gw = Gateway::new(
-            e15a_store,
-            EvaluatorBackend::ReferenceRust,
-            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
-            e15a_exec,
-            AnchoredClock::from_system_checked(0).unwrap(),
-        )
-        .unwrap();
-        let reg_file = dir.join("reg_parent");
-        std::fs::write(&reg_file, b"x").unwrap();
-        assert!(
-            e15a_gw
-                .sync_jsonl_export(&reg_file.join("sub/log"))
-                .is_err()
-        );
-        assert!(e15a_gw.store().is_export_halted().unwrap());
-        assert_eq!(e15a_gw.store().pinned_export_paths().unwrap(), (None, None));
-        assert!(
-            e15a_gw
-                .export_bundle(
-                    &dir.join("missing_long").join("q".repeat(360)),
-                    &dir.join("e15_sc.bin"),
-                )
-                .is_err()
-        );
-        let (pj15, _) = e15a_gw.store().pinned_export_paths().unwrap();
-        assert!(pj15.is_none());
-        // Valid replacement clears halt cleanly.
-        e15a_gw
-            .export_bundle(&dir.join("e15_ok.jsonl"), &dir.join("e15_sc.bin"))
-            .unwrap();
-        assert!(!e15a_gw.store().is_export_halted().unwrap());
-        // P2: on an unhalted store, export_bundle(A, A) with a 360-char basename
-        // must halt WITHOUT pinning A!
-        let long_a = dir.join("a".repeat(360));
-        assert!(e15a_gw.export_bundle(&long_a, &long_a).is_err());
-        assert!(e15a_gw.store().is_export_halted().unwrap());
-        assert_eq!(e15a_gw.store().pinned_export_paths().unwrap(), (None, None));
-        e15a_gw
-            .export_bundle(&dir.join("e15_ok1b.jsonl"), &dir.join("e15_sc1b.bin"))
-            .unwrap();
-        assert!(!e15a_gw.store().is_export_halted().unwrap());
-
-        // Also verify lone unusable pin reconciliation on reopen (set directly in DB).
-        drop(e15a_gw);
-        {
-            let c = rusqlite::Connection::open(&e15a_db).unwrap();
-            let long_canon = std::fs::canonicalize(&dir).unwrap().join("a".repeat(360));
-            let long_bytes = long_canon.to_string_lossy().into_owned().into_bytes();
-            c.execute(
+        let c = rusqlite::Connection::open(&e15a_db).unwrap();
+        let long_canon = std::fs::canonicalize(&dir).unwrap().join("a".repeat(360));
+        let long_bytes = long_canon.to_string_lossy().into_owned().into_bytes();
+        c.execute(
                 "UPDATE meta SET export_halted = 1, export_jsonl_path = ?1, export_sidecar_path = NULL WHERE id = 1",
                 rusqlite::params![long_bytes],
             )
             .unwrap();
-        }
-        let e15a_store2 = StateStore::open_existing(&e15a_db, &deployment).unwrap();
-        let e15a_exec2 =
-            WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
-        let mut e15a_gw2 = Gateway::new(
-            e15a_store2,
-            EvaluatorBackend::ReferenceRust,
-            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
-            e15a_exec2,
-            AnchoredClock::from_system_checked(0).unwrap(),
-        )
-        .unwrap();
-        assert!(e15a_gw2.store().is_export_halted().unwrap());
-        assert_eq!(
-            e15a_gw2.store().pinned_export_paths().unwrap(),
-            (None, None),
-            "expected lone unusable pin cleared on reopen"
-        );
-        e15a_gw2
-            .export_bundle(&dir.join("e15_ok2.jsonl"), &dir.join("e15_sc2.bin"))
-            .unwrap();
-        assert!(!e15a_gw2.store().is_export_halted().unwrap());
     }
+    let e15a_store2 = StateStore::open_existing(&e15a_db, &deployment).unwrap();
+    let e15a_exec2 = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+    let mut e15a_gw2 = Gateway::new(
+        e15a_store2,
+        EvaluatorBackend::ReferenceRust,
+        KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+        e15a_exec2,
+        AnchoredClock::from_system_checked(0).unwrap(),
+    )
+    .unwrap();
+    assert!(e15a_gw2.store().is_export_halted().unwrap());
+    assert_eq!(
+        e15a_gw2.store().pinned_export_paths().unwrap(),
+        (None, None),
+        "expected lone unusable pin cleared on reopen"
+    );
+    e15a_gw2
+        .export_bundle(&dir.join("e15_ok2.jsonl"), &dir.join("e15_sc2.bin"))
+        .unwrap();
+    assert!(!e15a_gw2.store().is_export_halted().unwrap());
 }
 
 #[test]

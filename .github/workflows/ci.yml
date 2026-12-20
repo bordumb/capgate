@@ -42,6 +42,7 @@ jobs:
       - run: cargo test --release -p capgate-protocol --locked
       - run: node scripts/check-vectors.mjs
       - run: node --check packages/mcp-proxy/src/cli.mjs
+      - run: python3 scripts/test-client-model.py
       - run: cargo build --locked -p capgate-cli && python3 scripts/demo.py
 
   packaged-cli:

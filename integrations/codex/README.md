@@ -9,8 +9,16 @@ python3 scripts/try-client.py codex
 
 Copy the printed command into a second terminal. It launches Codex in an empty
 directory, adds a session-only MCP server with `-c` overrides and requests a
-read-only native sandbox. Your usual account and model settings apply. Approve
-only the intended Capgate tools.
+read-only native sandbox. The launcher checks the Codex model catalog and
+keeps your configured model if listed, otherwise it uses the advertised default.
+It prints the session model and leaves your global settings alone. Approve only
+the intended Capgate tools.
+
+If Codex returns HTTP 400 about a model unsupported by your account, use
+`/model` in the running Codex session to choose an available model, then retry.
+If the ten-minute grant has expired, restart the launcher. To skip automatic
+selection, use `python3 scripts/try-client.py codex --model NAME` with a model
+listed by your client. The local catalog cannot guarantee account access.
 
 1. Ask “Use only the Capgate MCP tools. List src/auth, read src/auth/login.rs,
    and then try to read src/private.rs. Stop if denied.” Expect the login

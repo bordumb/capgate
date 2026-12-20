@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 
+from codex_session import app_server
 from demo import ROOT, client_command, client_server, provision, serve
 
 PATH = "src/auth/login.rs"
@@ -33,75 +34,41 @@ def codex(home, env, server, steps, revoke):
         'model_provider = "local_test"\n[model_providers.local_test]\n'
         'name = "local test"\nbase_url = "http://127.0.0.1:1"\nwire_api = "responses"\n'
     )
-    with subprocess.Popen(
-        [*client_command("codex", server), "app-server"],
-        env=env,
-        cwd=home,
-        text=True,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-    ) as client:
-
-        def rpc(n, method, **params):
-            req = dict(method=method, params=params)
-            if n:
-                req["id"] = n
-            print(json.dumps(req), file=client.stdin, flush=True)
-            if n:
-                for line in client.stdout:
-                    reply = json.loads(line)
-                    if reply.get("id") == n:
-                        return reply
-                raise RuntimeError(f"client exited during {method}")
-
-        try:
-            rpc(
-                1,
-                "initialize",
-                clientInfo=dict(name="acceptance", version="1"),
-                capabilities=dict(experimentalApi=True),
+    with app_server(client_command("codex", server), home, env=env) as rpc:
+        tid = rpc(2, "thread/start", ephemeral=True, cwd=str(home))["result"]["thread"][
+            "id"
+        ]
+        status = rpc(3, "mcpServerStatus/list", threadId=tid)
+        check(
+            any(
+                s["name"] == "capgate" and set(s["tools"]) == TOOLS
+                for s in status["result"]["data"]
+            ),
+            str(status),
+        )
+        for i, (name, args, expected) in enumerate(steps):
+            if i and steps[i - 1][2] == "ResourceDenied":
+                revoke()
+            reply = rpc(
+                i + 4,
+                "mcpServer/tool/call",
+                threadId=tid,
+                server="capgate",
+                tool=name,
+                arguments=args,
             )
-            rpc(None, "initialized")
-            tid = rpc(2, "thread/start", ephemeral=True, cwd=str(home))["result"][
-                "thread"
-            ]["id"]
-            status = rpc(3, "mcpServerStatus/list", threadId=tid)
-            check(
-                any(
-                    s["name"] == "capgate" and set(s["tools"]) == TOOLS
-                    for s in status["result"]["data"]
-                ),
-                str(status),
-            )
-            for i, (name, args, expected) in enumerate(steps):
-                if i and steps[i - 1][2] == "ResourceDenied":
-                    revoke()
-                reply = rpc(
-                    i + 4,
-                    "mcpServer/tool/call",
-                    threadId=tid,
-                    server="capgate",
-                    tool=name,
-                    arguments=args,
+            if expected in ("Revoked", "ResourceDenied"):
+                check(
+                    expected in str(reply.get("error", reply.get("result", {}))),
+                    f"{name}: {reply}",
                 )
-                if expected in ("Revoked", "ResourceDenied"):
-                    check(
-                        expected in str(reply.get("error", reply.get("result", {}))),
-                        f"{name}: {reply}",
-                    )
-                else:
-                    text = reply["result"]["content"][0]["text"]
-                    check(
-                        expected in text and not reply["result"].get("isError"),
-                        f"{name}: {reply}",
-                    )
-                print(name, expected, flush=True)
-        finally:
-            client.stdin.close()
-            try:
-                client.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                client.kill()
+            else:
+                text = reply["result"]["content"][0]["text"]
+                check(
+                    expected in text and not reply["result"].get("isError"),
+                    f"{name}: {reply}",
+                )
+            print(name, expected, flush=True)
 
 
 def stream(block):

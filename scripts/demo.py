@@ -93,16 +93,21 @@ def client_server(directory, binary, proxy_args):
         arg if arg.startswith("--") else str(directory / arg) for arg in proxy_args])
 
 
-def client_command(client, server):
+def client_command(client, server, model=None):
     if client == "codex":
         flags = [
             arg
             for k, v in server.items()
             for arg in ("-c", f"mcp_servers.capgate.{k}={json.dumps(v)}")
         ]
+        if model:
+            flags.extend(["-c", f"model={json.dumps(model)}"])
         return [client, *flags, "--sandbox", "read-only"]
     config = json.dumps({"mcpServers": {"capgate": server}})
-    return [client, "--strict-mcp-config", "--mcp-config", config, "--tools", ""]
+    command = [client, "--strict-mcp-config", "--mcp-config", config, "--tools", ""]
+    if model:
+        command.extend(["--model", model])
+    return command
 
 
 def demo(directory, binary):

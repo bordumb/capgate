@@ -1582,48 +1582,64 @@ pub(crate) fn probe_distinct_export_files(
     canon_j: &Path,
     canon_s: &Path,
     reserved_companions: &[PathBuf],
-) -> Result<(), RuntimeError> {
+) -> Result<(), ProbeError> {
     let mut created: Vec<(PathBuf, Option<(u64, u64)>)> = Vec::new();
-    let mut checked_ids: Vec<(u64, u64)> = Vec::new();
-    let check_not_companion = |ids: &[(u64, u64)]| -> Result<(), RuntimeError> {
-        #[cfg(unix)]
-        for comp in reserved_companions {
-            let Ok(cm) = std::fs::symlink_metadata(comp) else {
-                continue;
-            };
-            use std::os::unix::fs::MetadataExt;
-            let cid = (cm.dev(), cm.ino());
-            if ids.contains(&cid) {
-                return Err(RuntimeError::State(format!(
-                    "export target aliases reserved database/companion/lock entry ({})",
-                    comp.display()
-                )));
+    let mut j_id: Option<(u64, u64)> = None;
+    let mut s_id: Option<(u64, u64)> = None;
+    let check_id_not_companion =
+        |id: Option<(u64, u64)>, is_jsonl: bool| -> Result<(), ProbeError> {
+            #[cfg(unix)]
+            if let Some(tid) = id {
+                for comp in reserved_companions {
+                    let Ok(cm) = std::fs::symlink_metadata(comp) else {
+                        continue;
+                    };
+                    use std::os::unix::fs::MetadataExt;
+                    if (cm.dev(), cm.ino()) == tid {
+                        let err = RuntimeError::State(format!(
+                            "export target aliases reserved database/companion/lock entry ({})",
+                            comp.display()
+                        ));
+                        return Err(if is_jsonl {
+                            ProbeError::UnusableJsonl(err)
+                        } else {
+                            ProbeError::UnusableSidecar(err)
+                        });
+                    }
+                }
             }
-        }
-        let _ = (ids, reserved_companions);
-        Ok(())
-    };
+            let _ = (id, is_jsonl, reserved_companions);
+            Ok(())
+        };
     let probe_one = |p: &Path,
-                     created: &mut Vec<(PathBuf, Option<(u64, u64)>)>,
-                     checked_ids: &mut Vec<(u64, u64)>|
-     -> Result<(), RuntimeError> {
+                     is_jsonl: bool,
+                     created: &mut Vec<(PathBuf, Option<(u64, u64)>)>|
+     -> Result<Option<(u64, u64)>, ProbeError> {
+        let wrap = |e: RuntimeError| {
+            if is_jsonl {
+                ProbeError::UnusableJsonl(e)
+            } else {
+                ProbeError::UnusableSidecar(e)
+            }
+        };
         match std::fs::symlink_metadata(p) {
             Ok(m) => {
-                // On APFS, if probing canon_j created "élog", symlink_metadata("Élog") returns Ok
-                // with the exact same (dev, ino) — catch Unicode/NFC/NFD aliasing in the kernel!
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
                     let id = (m.dev(), m.ino());
                     if created.iter().any(|(_, cid)| *cid == Some(id)) {
-                        return Err(RuntimeError::State(
+                        return Err(ProbeError::PairAlias(RuntimeError::State(
                             "JSONL and sidecar export paths alias the same filesystem entry".into(),
-                        ));
+                        )));
                     }
-                    checked_ids.push(id);
+                    Ok(Some(id))
                 }
-                let _ = (&m, checked_ids);
-                Ok(())
+                #[cfg(not(unix))]
+                {
+                    let _ = m;
+                    Ok(None)
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let mut opts = std::fs::OpenOptions::new();
@@ -1633,30 +1649,43 @@ pub(crate) fn probe_distinct_export_files(
                     use std::os::unix::fs::OpenOptionsExt;
                     opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
                 }
-                let f = opts
-                    .open(p)
-                    .map_err(|oe| RuntimeError::State(format!("probe export target: {oe}")))?;
+                let f = opts.open(p).map_err(|oe| {
+                    wrap(RuntimeError::State(format!("probe export target: {oe}")))
+                })?;
                 #[cfg(unix)]
                 let id = {
                     use std::os::unix::fs::MetadataExt;
-                    let m = f
-                        .metadata()
-                        .map_err(|oe| RuntimeError::State(format!("stat probe target: {oe}")))?;
-                    let id = (m.dev(), m.ino());
-                    checked_ids.push(id);
-                    Some(id)
+                    let m = f.metadata().map_err(|oe| {
+                        wrap(RuntimeError::State(format!("stat probe target: {oe}")))
+                    })?;
+                    Some((m.dev(), m.ino()))
                 };
                 #[cfg(not(unix))]
                 let id: Option<(u64, u64)> = None;
                 created.push((p.to_path_buf(), id));
-                Ok(())
+                Ok(id)
             }
-            Err(e) => Err(RuntimeError::State(format!("stat export target: {e}"))),
+            Err(e) => Err(wrap(RuntimeError::State(format!(
+                "stat export target: {e}"
+            )))),
         }
     };
-    let res = probe_one(canon_j, &mut created, &mut checked_ids)
-        .and_then(|()| probe_one(canon_s, &mut created, &mut checked_ids))
-        .and_then(|()| check_not_companion(&checked_ids));
+    let res = probe_one(canon_j, true, &mut created)
+        .and_then(|id| {
+            j_id = id;
+            check_id_not_companion(j_id, true)
+        })
+        .and_then(|()| {
+            probe_one(canon_s, false, &mut created).and_then(|id| {
+                s_id = id;
+                if j_id.is_some() && j_id == s_id {
+                    return Err(ProbeError::PairAlias(RuntimeError::State(
+                        "JSONL and sidecar export paths alias the same filesystem entry".into(),
+                    )));
+                }
+                check_id_not_companion(s_id, false)
+            })
+        });
     // Clean up our probe files (verifying inode matches what we created).
     for (p, maybe_id) in created {
         #[cfg(unix)]
@@ -1917,6 +1946,74 @@ pub(crate) fn sync_dir_fsync(parent: &Path) -> std::io::Result<()> {
     {
         let _ = parent;
         Ok(())
+    }
+}
+
+pub(crate) fn bytes_to_path(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+/// Returns `true` ONLY when `path` fails canonicalization due to a genuinely missing parent
+/// directory (NOT `ENOTDIR` like `regular_file/sub/log`, and NOT an oversized basename `> 255`).
+pub(crate) fn is_recoverable_missing_dir(path: &Path) -> bool {
+    if let Some(name) = path.file_name()
+        && name.len() > 255
+    {
+        return false;
+    }
+    let mut cur = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => return false,
+    };
+    loop {
+        if let Some(name) = cur.file_name()
+            && name.len() > 255
+        {
+            return false;
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) => {
+                if m.file_type().is_dir() {
+                    return true;
+                }
+                if m.file_type().is_symlink() {
+                    return std::fs::metadata(&cur).is_ok_and(|tm| tm.file_type().is_dir());
+                }
+                // Regular file or special file used as a parent directory (ENOTDIR)!
+                return false;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !cur.pop() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Typed probe failure identifying which destination slot failed (avoids string matching).
+#[derive(Debug)]
+pub(crate) enum ProbeError {
+    PairAlias(RuntimeError),
+    UnusableJsonl(RuntimeError),
+    UnusableSidecar(RuntimeError),
+}
+
+impl ProbeError {
+    pub(crate) fn into_runtime(self) -> RuntimeError {
+        match self {
+            Self::PairAlias(e) | Self::UnusableJsonl(e) | Self::UnusableSidecar(e) => e,
+        }
     }
 }
 

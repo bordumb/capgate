@@ -1501,5 +1501,72 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             )
             .is_err()
         );
+
+        // 15. Codex c0e522e regressions:
+        // 15a. ENOTDIR (regular_file/sub/log) and 360-char basename under missing parent do NOT pin!
+        let e15_db = dir.join("e15.db");
+        let e15_store = StateStore::provision_with_root(&e15_db, &epoch1, &ws).unwrap();
+        let e15_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut e15_gw = Gateway::new(
+            e15_store,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e15_exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        let reg_file = dir.join("reg_parent");
+        std::fs::write(&reg_file, b"x").unwrap();
+        assert!(e15_gw.sync_jsonl_export(&reg_file.join("sub/log")).is_err());
+        assert!(e15_gw.store().is_export_halted().unwrap());
+        assert_eq!(e15_gw.store().pinned_export_paths().unwrap(), (None, None));
+        assert!(
+            e15_gw
+                .export_bundle(
+                    &dir.join("missing_long").join("q".repeat(360)),
+                    &dir.join("e15_sc.bin"),
+                )
+                .is_err()
+        );
+        let (pj15, _) = e15_gw.store().pinned_export_paths().unwrap();
+        assert!(pj15.is_none());
+        // Valid replacement clears halt cleanly.
+        e15_gw
+            .export_bundle(&dir.join("e15_ok.jsonl"), &dir.join("e15_sc.bin"))
+            .unwrap();
+        assert!(!e15_gw.store().is_export_halted().unwrap());
+
+        // 15b. Pinned (missing/élog, missing/Élog) with élog ALREADY created before reopen
+        // reconciles automatically in Gateway::new() and recovers with (missing/élog, missing/side.sc)!
+        let m15_dir = dir.join("m15_uni");
+        let m15_j = m15_dir.join("élog");
+        let m15_s_bad = m15_dir.join("Élog");
+        let m15_s_good = m15_dir.join("side.sc");
+        assert!(e15_gw.export_bundle(&m15_j, &m15_s_bad).is_err());
+        drop(e15_gw);
+        std::fs::create_dir_all(&m15_dir).unwrap();
+        std::fs::write(&m15_j, "").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&m15_j, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let e15_store2 = StateStore::open_existing(&e15_db, &deployment).unwrap();
+        let e15_exec2 =
+            WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut e15_gw2 = Gateway::new(
+            e15_store2,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e15_exec2,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        let (pj_rec, ps_rec) = e15_gw2.store().pinned_export_paths().unwrap();
+        assert!(
+            pj_rec.is_some() && ps_rec.is_none(),
+            "expected alias sidecar pin reconciled on reopen"
+        );
+        e15_gw2.export_bundle(&m15_j, &m15_s_good).unwrap();
+        assert!(!e15_gw2.store().is_export_halted().unwrap());
     }
 }

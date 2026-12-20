@@ -142,11 +142,13 @@ rollback of the complete host remain outside the evidence.
   metadata, dependency inventories, bundled license texts and [operations](../operations.md).
 - [x] Check formatting, strict Clippy, locked Rust tests, SDK dependency separation,
   all enabled suite vectors, Node syntax, OpenSSL interop and dependency licenses.
-- [ ] Run the [hosted jobs](../../.github/workflows/ci.yml) on the final revision
-  when pushing is authorized. The local Linux run does not cover the hosted x86-64 image.
-- [ ] Complete the [maintainer review](../../compliance/README.md) for the exact
-  release revision. Review native code and notices, record exceptions, verify
-  provenance and rebuild from a clean tree. Obtain explicit publication approval.
+- [ ] Record the [hosted jobs](../../.github/workflows/ci.yml) for the exact
+  release revision. Verify the clean preview and its checksums on macOS,
+  Linux x86-64 and Linux ARM64. Run the Linux isolation check on both Linux targets.
+- [ ] Complete the [maintainer review](../../compliance/README.md) for that
+  revision. Archive the inventory, inspect native code and notices, record
+  exceptions and verify provenance. Repeat the checks if the revision changes.
+- [ ] Obtain explicit publication approval separately from technical review.
 
 To build locally, install stable Rust including rust-docs, Node 22+, Python
 3.12+ and a C compiler. Populate the Cargo cache with `cargo fetch --locked`,
@@ -154,4 +156,8 @@ then run `python3 scripts/release/package_preview.py`. The output directory cont
 `SHA256SUMS`. Cross builds take `--target`, use the configured compiler and
 linker and require target-side execution. For musl set `MUSL_COPYRIGHT` to
 the corresponding license file. The script never pushes, tags or publishes.
+Each source archive and CLI bundle must contain the exact project license.
+The CLI inventory records bundled SQLite separately from its Rust bindings.
 A preview built from a modified tree is marked as such in `build.json`.
+Hosted package checks reject modified trees. Record the tested revision
+and results outside the checkout to keep the candidate unchanged.

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,36 @@ def output(*args, cwd=ROOT):
 def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def check_license(archive, root):
+    # The manifest license field alone doesn't put a copy in a Cargo archive.
+    with tarfile.open(archive) as package:
+        path = f"{root}/LICENSE"
+        entries = [entry for entry in package if entry.name == path]
+        if len(entries) != 1 or not entries[0].isfile():
+            raise ValueError(f"{archive.name} must contain one regular {path}")
+        if package.extractfile(entries[0]).read() != (ROOT / "LICENSE").read_bytes():
+            raise ValueError(f"incorrect project license in {archive.name}")
+
+
+def sqlite_notice(crate, stem, folder):
+    # The crate's LICENSE covers the bindings. Record the bundled C source
+    # separately, directly from the checksum-verified crate used for the build.
+    name = f"{stem}/sqlite3/sqlite3.c"
+    source = crate.extractfile(name).read()
+    version = re.search(rb'^#define SQLITE_VERSION +"([^"\n]+)"', source, re.M)
+    source_id = re.search(rb'^#define SQLITE_SOURCE_ID +"([^"\n]+)"', source, re.M)
+    notice = re.search(
+        rb"\*\* The author disclaims copyright.*?(?=\n\*{6,})", source[:4096], re.S
+    )
+    if not (version and source_id and notice):
+        raise ValueError(f"review SQLite attribution in {stem}")
+    (folder / "SQLite.txt").write_text(
+        f"SQLite {version[1].decode()}\nSource ID {source_id[1].decode()}\n"
+        f"{name} SHA-256 {hashlib.sha256(source).hexdigest()}\n\n"
+        f"{notice[0].decode()}\n"
+    )
 
 
 def inventory(bundle, target):
@@ -82,6 +113,9 @@ def inventory(bundle, target):
                         (folder / name).write_bytes(crate.extractfile(item).read())
             if not any(folder.iterdir()):
                 raise ValueError(f"review missing license text for {stem}")
+            if row["name"] == "libsqlite3-sys":
+                with tarfile.open(archive) as crate:
+                    sqlite_notice(crate, stem, folder)
             writer.writerow(row)
     if packages:
         raise ValueError(f"unreviewed dependencies: {packages}")
@@ -140,6 +174,7 @@ def package(work, target, native):
         if len(crates) != 5:
             raise ValueError("expected all five workspace packages")
         for path in crates:
+            check_license(path, path.stem)
             shutil.copy(path, out)
         node = work / "node"
         (node / "src").mkdir(parents=True)
@@ -157,6 +192,7 @@ def package(work, target, native):
             cwd=node,
         )
         adapter = out / filename
+        check_license(adapter, "package")
 
     build = ["cargo", "build", *LOCKED, "--release", "-p", "capgate-cli"]
     if not native:
@@ -172,13 +208,17 @@ def package(work, target, native):
     bundle.mkdir()
     shutil.copy(binary, bundle / "capgate")
     shutil.copy(ROOT / "LICENSE", bundle)
-    shutil.copy(ROOT / "docs/operations.md", bundle / "README.md")
+    revision = output("git", "rev-parse", "HEAD")
+    guide = (ROOT / "docs/operations.md").read_text()
+    (bundle / "README.md").write_text(
+        guide.replace("](../", f"](https://github.com/bordumb/capgate/blob/{revision}/")
+    )
     inventory(bundle, target)
     info = dict(
         version=VERSION,
         target=target,
         compiler=output("rustc", "-Vv"),
-        revision=output("git", "rev-parse", "HEAD"),
+        revision=revision,
         modified=bool(output("git", "status", "--porcelain")),
         cargo_lock_sha256=digest(ROOT / "Cargo.lock"),
         binary_sha256=digest(binary),
@@ -188,6 +228,7 @@ def package(work, target, native):
     tarball = out / (bundle.name + ".tar.gz")
     with tarfile.open(tarball, "w:gz") as archive:
         archive.add(bundle, arcname=bundle.name)
+    check_license(tarball, bundle.name)
     with tarfile.open(tarball) as archive:
         archive.extractall(work / "unpacked", filter="data")
     extracted = work / "unpacked" / bundle.name / "capgate"

@@ -25,6 +25,7 @@ static ALLOCATOR: Counting = Counting;
 #[test]
 #[ignore = "release benchmark, run alone with --ignored --nocapture"]
 fn gateway_history() {
+    let require_bounded = std::env::var("CAPGATE_REQUIRE_BOUNDED").as_deref() == Ok("1");
     let mut f = Fixture::new();
     let mut gw = f.config().open(load_secret_key).unwrap();
     let mut seq = 0;
@@ -71,13 +72,16 @@ fn gateway_history() {
         let start = Instant::now();
         gw = f.config().open(load_secret_key).unwrap();
         eprintln!(
-            "prior={target} median_us={} p95_us={} allocations={} decoded={} trust_scans_total={scans} full={full:?} existing={existing:?} reopen={:?}",
+            "prior={target} median_us={} p95_us={} allocations={} decoded={} decoded_total={decoded} trust_scans_total={scans} full={full:?} existing={existing:?} reopen={:?}",
             times[9],
             times[18],
             allocations / 20,
             decoded / 20,
             start.elapsed()
         );
+        if require_bounded {
+            assert_eq!((decoded, scans), (0, 0), "historical work at {target}");
+        }
     }
     gw.shutdown().unwrap();
 }

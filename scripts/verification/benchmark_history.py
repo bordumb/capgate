@@ -1,6 +1,7 @@
 """Measure ownership history work on a temporary archive of a trusted revision."""
 
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -48,6 +49,10 @@ def instrument(tree: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("revision", nargs="?", default="HEAD")
+    parser.add_argument(
+        "--require-bounded", action="store_true",
+        help="fail if any measured action scans historical trust or decodes earlier authorizations",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         tree = Path(directory)
@@ -61,6 +66,7 @@ def main() -> None:
              "--test", "library_workflow", "--", "--ignored", "--exact",
              "gateway_history", "--nocapture", "--test-threads=1"],
             cwd=tree, check=True,
+            env={**os.environ, "CAPGATE_REQUIRE_BOUNDED": str(int(args.require_bounded))},
         )
 
 

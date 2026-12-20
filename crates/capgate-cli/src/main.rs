@@ -857,6 +857,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 &[],
             )?;
             validate_export_pair(&p)?;
+            ensure_not_db_companion(&p)?;
             ensure_distinct_paths(&collect_opt_paths(
                 &p,
                 &[
@@ -868,9 +869,10 @@ fn run(args: &[String]) -> Result<(), String> {
                 ],
             ))?;
             let mut gw = open_gateway(&p)?;
+            validate_configured_exports(&gw, &p)?;
             let sub_bytes = std::fs::read(p.req("--submission")?).map_err(|e| e.to_string())?;
             let res = gw.submit_action(&sub_bytes).map_err(|e| e.to_string())?;
-            maybe_export(&mut gw, &p)?;
+            // Report committed receipt/outcome BEFORE post-commit export so audit failures never hide it.
             println!(
                 "decision={:?} reason={:?} replayed={} outcome={:?} receipt_id={}",
                 res.decision.decision,
@@ -879,6 +881,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 res.outcome,
                 to_hex(res.auth_receipt_id.as_bytes())
             );
+            maybe_export(&mut gw, &p)?;
             if res.decision.decision != DecisionKind::Allow {
                 return Err(format!("denied: {:?}", res.decision.reason));
             }
@@ -909,6 +912,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 &[],
             )?;
             validate_export_pair(&p)?;
+            ensure_not_db_companion(&p)?;
             ensure_distinct_paths(&collect_opt_paths(
                 &p,
                 &[
@@ -920,9 +924,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 ],
             ))?;
             let mut gw = open_gateway(&p)?;
+            validate_configured_exports(&gw, &p)?;
             let rev_bytes = std::fs::read(p.req("--revocation")?).map_err(|e| e.to_string())?;
             let res = gw.submit_revoke(&rev_bytes).map_err(|e| e.to_string())?;
-            maybe_export(&mut gw, &p)?;
             println!(
                 "decision={:?} reason={:?} replayed={} receipt_id={}",
                 res.decision.decision,
@@ -930,6 +934,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 res.replayed,
                 to_hex(res.auth_receipt_id.as_bytes())
             );
+            maybe_export(&mut gw, &p)?;
             Ok(())
         }
         "checkpoint" => {
@@ -948,6 +953,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 &[],
             )?;
             validate_export_pair(&p)?;
+            ensure_not_db_companion(&p)?;
             ensure_distinct_paths(&collect_opt_paths(
                 &p,
                 &[
@@ -970,6 +976,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 reserved.reserve("--out-anchor", Path::new(a), true, true)?;
             }
             let mut gw = open_gateway(&p)?;
+            validate_configured_exports(&gw, &p)?;
             let (idx, hash) = gw.append_checkpoint().map_err(|e| e.to_string())?;
             maybe_export(&mut gw, &p)?;
             let anchor_str = format!("{idx} {}\n", to_hex(&hash));
@@ -999,6 +1006,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 &[],
             )?;
             validate_export_pair(&p)?;
+            ensure_not_db_companion(&p)?;
             ensure_distinct_paths(&collect_opt_paths(
                 &p,
                 &[
@@ -1016,6 +1024,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 Path::new(p.req("--workspace-dir")?),
             )?;
             let mut gw = open_gateway(&p)?;
+            validate_configured_exports(&gw, &p)?;
             if gw
                 .store()
                 .current_epoch()
@@ -1361,6 +1370,59 @@ fn validate_export_pair(p: &ParsedArgs) -> Result<(), String> {
         (Some(_), Some(_)) | (None, None) => Ok(()),
         _ => Err("--export-jsonl and --export-sidecar must be supplied together".into()),
     }
+}
+
+fn ensure_not_db_companion(p: &ParsedArgs) -> Result<(), String> {
+    let Some(state_str) = p.opt("--state") else {
+        return Ok(());
+    };
+    let canon_db = canonical_path_no_follow(Path::new(state_str))?;
+    let db_os = canon_db.as_os_str().to_string_lossy();
+    let mut reserved = vec![
+        canon_db.clone(),
+        PathBuf::from(format!("{db_os}-wal")),
+        PathBuf::from(format!("{db_os}-shm")),
+        PathBuf::from(format!("{db_os}-journal")),
+    ];
+    #[cfg(unix)]
+    if let Ok(m) = std::fs::symlink_metadata(&canon_db) {
+        use std::os::unix::fs::MetadataExt;
+        let parent = canon_db.parent().unwrap_or_else(|| Path::new("."));
+        reserved.push(parent.join(format!(".capgate-lock-{}-{}", m.dev(), m.ino())));
+    }
+    for (flag, path) in
+        collect_opt_paths(p, &["--export-jsonl", "--export-sidecar", "--out-anchor"])
+    {
+        let canon = canonical_path_no_follow(path)?;
+        for r in &reserved {
+            if &canon == r {
+                return Err(format!(
+                    "{flag} must not target database, WAL, SHM, journal, or lock file"
+                ));
+            }
+            #[cfg(unix)]
+            if let (Ok(ma), Ok(mb)) = (
+                std::fs::symlink_metadata(&canon),
+                std::fs::symlink_metadata(r),
+            ) {
+                use std::os::unix::fs::MetadataExt;
+                if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                    return Err(format!(
+                        "{flag} resolves to reserved database/companion/lock inode"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_configured_exports(gw: &Gateway, p: &ParsedArgs) -> Result<(), String> {
+    if let (Some(jsonl), Some(sidecar)) = (p.opt("--export-jsonl"), p.opt("--export-sidecar")) {
+        gw.validate_export_targets(Path::new(jsonl), Path::new(sidecar))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn maybe_export(gw: &mut Gateway, p: &ParsedArgs) -> Result<(), String> {

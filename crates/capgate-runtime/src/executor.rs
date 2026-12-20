@@ -60,6 +60,24 @@ impl AuthorizedInvocation {
         executor: &WorkspaceExecutor,
         timeout: std::time::Duration,
     ) -> Result<Vec<u8>, ExecutionTimeoutError> {
+        self.execute_with_timeout_inner(executor, timeout, None)
+    }
+
+    pub(crate) fn execute_with_timeout_leased(
+        self,
+        executor: &WorkspaceExecutor,
+        timeout: std::time::Duration,
+        lock_lease: std::sync::Arc<std::fs::File>,
+    ) -> Result<Vec<u8>, ExecutionTimeoutError> {
+        self.execute_with_timeout_inner(executor, timeout, Some(lock_lease))
+    }
+
+    fn execute_with_timeout_inner(
+        self,
+        executor: &WorkspaceExecutor,
+        timeout: std::time::Duration,
+        lock_lease: Option<std::sync::Arc<std::fs::File>>,
+    ) -> Result<Vec<u8>, ExecutionTimeoutError> {
         let exec_clone = executor
             .try_clone_handle()
             .map_err(ExecutionTimeoutError::Failed)?;
@@ -68,6 +86,8 @@ impl AuthorizedInvocation {
         let handle = std::thread::Builder::new()
             .name("capgate-exec".into())
             .spawn(move || {
+                // Keep the DB flock lease alive until this worker exits, even if Gateway drops.
+                let _lease = lock_lease;
                 let res = exec_clone.run_call(&call);
                 let _ = tx.send(res);
             })

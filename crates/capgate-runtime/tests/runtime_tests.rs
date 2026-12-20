@@ -607,18 +607,20 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         audience: CanonicalName::parse("rt-d26").unwrap(),
         workspace: ObjectId::from_bytes([0x88; 16]).unwrap(),
     };
+    let root_pub = root.public_key();
+    let gw_pub = gw_key.public_key();
     let make_epoch = |ep: u64| {
         let mut entries = vec![
             TrustEntry {
                 role: TrustRole::Root,
-                key: root.public_key(),
+                key: root_pub.clone(),
                 valid_from: now - 3600,
                 valid_until: now + 86_400,
                 revoked_at: 0,
             },
             TrustEntry {
                 role: TrustRole::ReceiptSigner,
-                key: gw_key.public_key(),
+                key: gw_pub.clone(),
                 valid_from: now - 3600,
                 valid_until: now + 86_400,
                 revoked_at: 0,
@@ -940,4 +942,87 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             .is_err()
     );
     assert!(miss_gw.store().is_export_halted().unwrap());
+    // 9. Codex 29b2ed6 regressions:
+    // 9a. Missing sidecar dir persists the requested pair so unrelated destinations cannot clear halt.
+    let miss2_db = dir.join("miss2.db");
+    let miss2_store = StateStore::provision_with_root(&miss2_db, &epoch1, &ws).unwrap();
+    let miss2_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+    let mut miss2_gw = Gateway::new(
+        miss2_store,
+        EvaluatorBackend::ReferenceRust,
+        KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+        miss2_exec,
+        AnchoredClock::from_system_checked(0).unwrap(),
+    )
+    .unwrap();
+    let orig_j = dir.join("orig_j.jsonl");
+    assert!(
+        miss2_gw
+            .export_bundle(&orig_j, &dir.join("missing_sc_dir/sc.bin"))
+            .is_err()
+    );
+    assert!(miss2_gw.store().is_export_halted().unwrap());
+    // Trying to clear using unrelated paths MUST fail!
+    assert!(
+        miss2_gw
+            .export_bundle(&dir.join("other_j.jsonl"), &dir.join("other_s.bin"))
+            .is_err()
+    );
+    assert!(miss2_gw.store().is_export_halted().unwrap());
+    drop(miss2_gw);
+
+    // 9b. Direct StateStore::sync_jsonl_export rejects db-journal companion.
+    let jdb = dir.join("jguard.db");
+    let mut jstore = StateStore::provision_with_root(&jdb, &epoch1, &ws).unwrap();
+    assert!(
+        jstore
+            .sync_jsonl_export(&dir.join("jguard.db-journal"))
+            .is_err()
+    );
+    drop(jstore);
+
+    // 9c. Unsigned u64 epoch ordering across i64::MAX (activate 2^63 after 1, export, reopen).
+    let hi_ep_num = 1u64 << 63;
+    let hi_ep = make_epoch(hi_ep_num);
+    let hi_db = dir.join("hi_epoch.db");
+    let mut hi_store = StateStore::provision_with_root(&hi_db, &epoch1, &ws).unwrap();
+    hi_store.activate_epoch(&hi_ep).unwrap();
+    let sc_bytes = hi_store.load_sidecar_bytes().unwrap();
+    // First blob pair in sidecar must be epoch 1, NOT epoch 2^63!
+    let mut r = capgate_protocol::Reader::new(&sc_bytes);
+    let first_pol = r.read_blob(4096, "pol").unwrap();
+    assert_eq!(PolicyRecord::decode_exact(first_pol).unwrap().epoch, 1);
+    drop(hi_store);
+    let reopened = StateStore::open_existing(&hi_db, &deployment).unwrap();
+    assert_eq!(reopened.current_epoch().unwrap().policy().epoch, hi_ep_num);
+    drop(reopened);
+
+    // 9d. Case-insensitive APFS export_bundle("casebundle", "CASEBUNDLE") fails closed,
+    // keeps JSONL intact, and persists export_halted = true.
+    let probe_l = dir.join("cbprobe");
+    let probe_u = dir.join("CBPROBE");
+    std::fs::write(&probe_l, b"x").unwrap();
+    let is_ci = probe_u.exists();
+    let _ = std::fs::remove_file(&probe_l);
+    if is_ci {
+        let cb_db = dir.join("cb.db");
+        let cb_store = StateStore::provision_with_root(&cb_db, &epoch1, &ws).unwrap();
+        let cb_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut cb_gw = Gateway::new(
+            cb_store,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+            cb_exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            cb_gw
+                .export_bundle(&dir.join("casebundle"), &dir.join("CASEBUNDLE"))
+                .is_err()
+        );
+        assert!(cb_gw.store().is_export_halted().unwrap());
+        // JSONL file MUST NOT have been replaced by binary sidecar bytes!
+        assert_eq!(std::fs::read(dir.join("casebundle")).unwrap(), b"");
+    }
 }

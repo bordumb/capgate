@@ -164,21 +164,57 @@ impl Gateway {
         Ok(())
     }
 
+    /// Validate export targets before recovery/dispatch (no writes or halts performed).
+    pub fn validate_export_targets(
+        &self,
+        jsonl_path: &Path,
+        sidecar_path: &Path,
+    ) -> Result<(), RuntimeError> {
+        self.store.ensure_not_store_path(jsonl_path)?;
+        self.store.ensure_not_store_path(sidecar_path)?;
+        let canon_j = canonical_export_path(jsonl_path)?;
+        let canon_s = canonical_export_path(sidecar_path)?;
+        self.store.ensure_not_store_path(&canon_j)?;
+        self.store.ensure_not_store_path(&canon_s)?;
+        ensure_distinct_export_files(&canon_j, &canon_s)?;
+        if self.export_failed || self.store.is_export_halted()? {
+            let (pin_j, pin_s) = self.store.pinned_export_paths()?;
+            let cj_b = path_to_bytes(&canon_j);
+            let cs_b = path_to_bytes(&canon_s);
+            if let Some(ref pj) = pin_j
+                && pj != &cj_b
+            {
+                return Err(RuntimeError::State(
+                    "halted export recovery must reconcile the original pinned JSONL path".into(),
+                ));
+            }
+            if let Some(ref ps) = pin_s
+                && ps != &cs_b
+            {
+                return Err(RuntimeError::State(
+                    "halted export recovery must reconcile the original pinned sidecar path".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn sync_jsonl_export(&mut self, export_path: &Path) -> Result<u64, RuntimeError> {
         self.store.ensure_not_store_path(export_path)?;
+        let raw_j = path_to_bytes(export_path);
         let canon = match canonical_export_path(export_path) {
             Ok(p) => p,
             Err(e) => {
-                self.halt_with_error(None, None)?;
+                self.halt_with_error(Some(&raw_j), None)?;
                 return Err(e);
             }
         };
         self.store.ensure_not_store_path(&canon)?;
-        let canon_str = canon.to_string_lossy().into_owned();
+        let canon_b = path_to_bytes(&canon);
         if self.export_failed || self.store.is_export_halted()? {
             let (pin_j, _) = self.store.pinned_export_paths()?;
             if let Some(ref pj) = pin_j
-                && pj != &canon_str
+                && pj != &canon_b
             {
                 return Err(RuntimeError::State(
                     "halted export recovery must reconcile the original pinned JSONL path".into(),
@@ -188,7 +224,7 @@ impl Gateway {
         match self.store.sync_jsonl_export(&canon) {
             Ok(count) => Ok(count),
             Err(e) => {
-                self.halt_with_error(Some(&canon_str), None)?;
+                self.halt_with_error(Some(&canon_b), None)?;
                 Err(e)
             }
         }
@@ -196,8 +232,8 @@ impl Gateway {
 
     fn halt_with_error(
         &mut self,
-        jsonl_pin: Option<&str>,
-        sidecar_pin: Option<&str>,
+        jsonl_pin: Option<&[u8]>,
+        sidecar_pin: Option<&[u8]>,
     ) -> Result<(), RuntimeError> {
         self.export_failed = true;
         let (existing_j, existing_s) = self.store.pinned_export_paths()?;
@@ -262,7 +298,11 @@ impl Gateway {
             });
         };
 
-        let exec_result = invocation.execute_with_timeout(&self.executor, DEFAULT_EXEC_TIMEOUT);
+        let exec_result = invocation.execute_with_timeout_leased(
+            &self.executor,
+            DEFAULT_EXEC_TIMEOUT,
+            self.store.lock_lease(),
+        );
         let (outcome, output) = match exec_result {
             Ok(bytes) => {
                 self.record_exec_outcome_tx(auth_receipt_id, ExecOutcome::Succeeded, Some(&bytes))?;
@@ -1095,37 +1135,41 @@ impl Gateway {
         use std::io::Write;
         self.store.ensure_not_store_path(jsonl_path)?;
         self.store.ensure_not_store_path(sidecar_path)?;
+        let raw_j = path_to_bytes(jsonl_path);
+        let raw_s = path_to_bytes(sidecar_path);
         let canon_jsonl = match canonical_export_path(jsonl_path) {
             Ok(p) => p,
             Err(e) => {
-                self.halt_with_error(None, None)?;
+                // Retain the requested pair losslessly so unrelated destinations cannot clear halt.
+                self.halt_with_error(Some(&raw_j), Some(&raw_s))?;
                 return Err(e);
             }
         };
         let canon_sidecar = match canonical_export_path(sidecar_path) {
             Ok(p) => p,
             Err(e) => {
-                self.halt_with_error(None, None)?;
+                let cj_b = path_to_bytes(&canon_jsonl);
+                self.halt_with_error(Some(&cj_b), Some(&raw_s))?;
                 return Err(e);
             }
         };
         self.store.ensure_not_store_path(&canon_jsonl)?;
         self.store.ensure_not_store_path(&canon_sidecar)?;
         ensure_distinct_export_files(&canon_jsonl, &canon_sidecar)?;
-        let cj_str = canon_jsonl.to_string_lossy().into_owned();
-        let cs_str = canon_sidecar.to_string_lossy().into_owned();
+        let cj_b = path_to_bytes(&canon_jsonl);
+        let cs_b = path_to_bytes(&canon_sidecar);
 
         if self.export_failed || self.store.is_export_halted()? {
             let (pin_j, pin_s) = self.store.pinned_export_paths()?;
             if let Some(ref pj) = pin_j
-                && pj != &cj_str
+                && pj != &cj_b
             {
                 return Err(RuntimeError::State(
                     "halted export recovery must reconcile the original pinned JSONL path".into(),
                 ));
             }
             if let Some(ref ps) = pin_s
-                && ps != &cs_str
+                && ps != &cs_b
             {
                 return Err(RuntimeError::State(
                     "halted export recovery must reconcile the original pinned sidecar path".into(),
@@ -1136,23 +1180,30 @@ impl Gateway {
         let count = match self.store.sync_jsonl_export(&canon_jsonl) {
             Ok(c) => c,
             Err(e) => {
-                self.halt_with_error(Some(&cj_str), Some(&cs_str))?;
+                self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
                 return Err(e);
             }
         };
+        // Re-check distinctness now that canon_jsonl exists on disk: on case-insensitive APFS,
+        // sidecar "CASEBUNDLE" will now stat the same inode as "casebundle" BEFORE rename.
+        if let Err(e) = ensure_distinct_export_files(&canon_jsonl, &canon_sidecar) {
+            self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
+            return Err(e);
+        }
         let sidecar = match self.store.load_sidecar_bytes() {
             Ok(b) => b,
             Err(e) => {
-                self.halt_with_error(Some(&cj_str), Some(&cs_str))?;
+                self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
                 return Err(e);
             }
         };
 
-        let parent = canon_sidecar.parent().unwrap_or_else(|| Path::new("."));
-        let (tmp_path, mut tmp_file) = match create_unique_sidecar_temp(parent) {
+        let sidecar_parent = canon_sidecar.parent().unwrap_or_else(|| Path::new("."));
+        let jsonl_parent = canon_jsonl.parent().unwrap_or_else(|| Path::new("."));
+        let (tmp_path, mut tmp_file) = match create_unique_sidecar_temp(sidecar_parent) {
             Ok(pair) => pair,
             Err(e) => {
-                self.halt_with_error(Some(&cj_str), Some(&cs_str))?;
+                self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
                 return Err(e);
             }
         };
@@ -1164,13 +1215,23 @@ impl Gateway {
                 drop(tmp_file);
                 std::fs::rename(&tmp_path, &canon_sidecar)
             })
-            .and_then(|()| sync_parent_dir(parent));
+            .and_then(|()| sync_dir_fsync(sidecar_parent))
+            .and_then(|()| {
+                if jsonl_parent != sidecar_parent {
+                    sync_dir_fsync(jsonl_parent)
+                } else {
+                    Ok(())
+                }
+            });
         if let Err(e) = res {
             let _ = std::fs::remove_file(&tmp_path);
-            self.halt_with_error(Some(&cj_str), Some(&cs_str))?;
+            self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
             return Err(RuntimeError::State(format!("write sidecar: {e}")));
         }
-        ensure_distinct_export_files(&canon_jsonl, &canon_sidecar)?;
+        if let Err(e) = ensure_distinct_export_files(&canon_jsonl, &canon_sidecar) {
+            self.halt_with_error(Some(&cj_b), Some(&cs_b))?;
+            return Err(e);
+        }
         self.store.set_export_halted(false, None, None)?;
         self.export_failed = false;
         Ok(count)
@@ -1213,19 +1274,6 @@ fn create_unique_sidecar_temp(
     Err(RuntimeError::State(
         "exhausted retries creating unique sidecar temp file".into(),
     ))
-}
-
-fn sync_parent_dir(parent: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        let dir = std::fs::File::open(parent)?;
-        dir.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = parent;
-        Ok(())
-    }
 }
 
 fn maybe_checkpoint_in_tx(

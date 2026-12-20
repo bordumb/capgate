@@ -79,6 +79,9 @@ pub struct AttemptRow {
     pub started_at: Option<u64>,
 }
 
+/// Lossless raw OS-byte export pin pair `(jsonl_pin, sidecar_pin)`.
+pub type PinnedExportPaths = (Option<Vec<u8>>, Option<Vec<u8>>);
+
 /// Durable SQLite WAL transactional state authority holding an inode-bound `flock` on the DB file.
 pub struct StateStore {
     conn: Connection,
@@ -86,7 +89,7 @@ pub struct StateStore {
     #[cfg(unix)]
     db_identity: (u64, u64),
     lock_path: PathBuf,
-    _lock_file: std::fs::File,
+    _lock_file: std::sync::Arc<std::fs::File>,
 }
 
 impl StateStore {
@@ -168,7 +171,7 @@ impl StateStore {
             #[cfg(unix)]
             db_identity,
             lock_path,
-            _lock_file: lock_file,
+            _lock_file: std::sync::Arc::new(lock_file),
         })
     }
 
@@ -213,8 +216,12 @@ impl StateStore {
             #[cfg(unix)]
             db_identity,
             lock_path,
-            _lock_file: lock_file,
+            _lock_file: std::sync::Arc::new(lock_file),
         })
+    }
+
+    pub(crate) fn lock_lease(&self) -> std::sync::Arc<std::fs::File> {
+        std::sync::Arc::clone(&self._lock_file)
     }
 
     /// Reject export targets that match the SQLite DB, WAL, SHM, journal, or lockfile
@@ -286,8 +293,8 @@ impl StateStore {
     pub(crate) fn set_export_halted(
         &mut self,
         halted: bool,
-        jsonl_pin: Option<&str>,
-        sidecar_pin: Option<&str>,
+        jsonl_pin: Option<&[u8]>,
+        sidecar_pin: Option<&[u8]>,
     ) -> Result<(), RuntimeError> {
         self.conn
             .execute(
@@ -298,14 +305,23 @@ impl StateStore {
         Ok(())
     }
 
-    pub fn pinned_export_paths(&self) -> Result<(Option<String>, Option<String>), RuntimeError> {
-        self.conn
+    pub fn pinned_export_paths(&self) -> Result<PinnedExportPaths, RuntimeError> {
+        use rusqlite::types::Value;
+        let to_bytes = |v: Value| match v {
+            Value::Null => Ok(None),
+            Value::Blob(b) => Ok(Some(b)),
+            Value::Text(s) => Ok(Some(s.into_bytes())),
+            _ => Err(RuntimeError::State("corrupt pinned export path".into())),
+        };
+        let (vj, vs): (Value, Value) = self
+            .conn
             .query_row(
                 "SELECT export_jsonl_path, export_sidecar_path FROM meta WHERE id = 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .map_err(|e| RuntimeError::State(e.to_string()))
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        Ok((to_bytes(vj)?, to_bytes(vs)?))
     }
 
     pub fn clock_high_water(&self) -> Result<u64, RuntimeError> {
@@ -395,10 +411,15 @@ impl StateStore {
         load_log_records_conn(&self.conn)
     }
 
-    /// Export all records as canonical JSONL `{"record":"<hex>"}\n`, repairing only a torn
-    /// final line via seek+append so the intact prefix is never truncated or rewritten.
+    /// Export all records as canonical JSONL `{"record":"<hex>"}\n`, refusing DB/WAL/SHM/journal/lock
+    /// destinations, repairing only a torn final line via seek+append, and fsyncing both file and parent dir.
     pub fn sync_jsonl_export(&mut self, export_path: &Path) -> Result<u64, RuntimeError> {
         use std::io::{Seek, SeekFrom, Write};
+
+        self.ensure_not_store_path(export_path)?;
+        let canon_export = canonical_export_path(export_path)?;
+        self.ensure_not_store_path(&canon_export)?;
+        let export_parent = canon_export.parent().unwrap_or_else(|| Path::new("."));
 
         let records = self.load_log_records()?;
         let mut expected_lines: Vec<String> = Vec::with_capacity(records.len());
@@ -407,13 +428,13 @@ impl StateStore {
             expected_lines.push(format!("{{\"record\":\"{hex}\"}}\n"));
         }
 
-        if let Ok(meta) = std::fs::symlink_metadata(export_path) {
+        if let Ok(meta) = std::fs::symlink_metadata(&canon_export) {
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                 return Err(RuntimeError::State(
                     "export path must be an ordinary non-symlink file".into(),
                 ));
             }
-            let mut f = open_private_regular_checked(export_path, true, false, false)?;
+            let mut f = open_private_regular_checked(&canon_export, true, false, false)?;
             use std::io::Read;
             let mut existing = Vec::new();
             f.read_to_end(&mut existing)
@@ -431,6 +452,7 @@ impl StateStore {
                     f.seek(SeekFrom::End(0))
                         .and_then(|_| f.write_all(append.as_bytes()))
                         .and_then(|_| f.sync_all())
+                        .and_then(|()| sync_dir_fsync(export_parent))
                         .map_err(|e| RuntimeError::State(format!("fsync export append: {e}")))?;
                     return Ok(records.len() as u64);
                 }
@@ -446,6 +468,7 @@ impl StateStore {
                     f.seek(SeekFrom::Start((cursor + rem.len()) as u64))
                         .and_then(|_| f.write_all(tail.as_bytes()))
                         .and_then(|_| f.sync_all())
+                        .and_then(|()| sync_dir_fsync(export_parent))
                         .map_err(|e| RuntimeError::State(format!("repair export tail: {e}")))?;
                     return Ok(records.len() as u64);
                 }
@@ -459,6 +482,10 @@ impl StateStore {
                     "export contains extra records beyond authoritative log".into(),
                 ));
             }
+            // Re-sync existing matching file and parent dir on retry after a prior sync failure.
+            f.sync_all()
+                .and_then(|()| sync_dir_fsync(export_parent))
+                .map_err(|e| RuntimeError::State(format!("fsync existing export: {e}")))?;
             return Ok(records.len() as u64);
         }
 
@@ -466,23 +493,34 @@ impl StateStore {
         for line in &expected_lines {
             content.push_str(line);
         }
-        write_and_fsync(export_path, content.as_bytes())?;
+        write_and_fsync(&canon_export, content.as_bytes())?;
+        sync_dir_fsync(export_parent)
+            .map_err(|e| RuntimeError::State(format!("fsync export parent: {e}")))?;
         Ok(records.len() as u64)
     }
 
     pub fn load_sidecar_bytes(&self) -> Result<Vec<u8>, RuntimeError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT policy_bytes, trust_bytes FROM epochs ORDER BY epoch ASC")
+            .prepare("SELECT epoch, policy_bytes, trust_bytes FROM epochs")
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         let rows = stmt
             .query_map([], |r| {
-                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
             })
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let mut w = capgate_protocol::Writer::new();
+        // Order strictly by unsigned u64 epoch (SQLite INTEGER ordering is signed i64).
+        let mut ordered: BTreeMap<u64, (Vec<u8>, Vec<u8>)> = BTreeMap::new();
         for r in rows {
-            let (p, t) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
+            let (ep_i64, p, t) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
+            ordered.insert(ep_i64 as u64, (p, t));
+        }
+        let mut w = capgate_protocol::Writer::new();
+        for (_, (p, t)) in ordered {
             w.write_blob(&p);
             w.write_blob(&t);
         }
@@ -664,13 +702,12 @@ fn verify_log_consistency(
             "meta.deployment disagrees with expected deployment".into(),
         ));
     }
-    let max_epoch: Option<i64> = conn
-        .query_row("SELECT MAX(epoch) FROM epochs", [], |r| r.get(0))
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
-    let Some(max_epoch_num) = max_epoch else {
+    // Compare using unsigned u64 epoch ordering (SQLite MAX() is signed i64).
+    let Some((&max_epoch_u64, _)) = history.last_key_value() else {
         return Err(RuntimeError::State("store has no policy epochs".into()));
     };
-    if meta_epoch != max_epoch_num || !history.contains_key(&(meta_epoch as u64)) {
+    let meta_epoch_u64 = meta_epoch as u64;
+    if meta_epoch_u64 != max_epoch_u64 || !history.contains_key(&meta_epoch_u64) {
         return Err(RuntimeError::State(
             "meta.current_epoch disagrees with latest epoch in epochs table".into(),
         ));
@@ -1485,6 +1522,31 @@ fn open_private_regular_checked(
             .map_err(|e| RuntimeError::State(format!("truncate export file: {e}")))?;
     }
     Ok(f)
+}
+
+pub(crate) fn sync_dir_fsync(parent: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = std::fs::File::open(parent)?;
+        dir.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        Ok(())
+    }
+}
+
+pub(crate) fn path_to_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().into_owned().into_bytes()
+    }
 }
 
 fn write_and_fsync(path: &Path, data: &[u8]) -> Result<(), RuntimeError> {

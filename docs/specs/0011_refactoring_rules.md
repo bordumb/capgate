@@ -1,17 +1,23 @@
 # Spec 0011 — Refactoring rules
 
-**Draft.** This applies the [maintainability rules](../../AGENTS.md#maintainability)
+**Status** Complete for the original refactoring backlog. Apply the
+[per-change checklist](#4-acceptance-for-each-change) to every future refactor.
+
+**Evidence** See the [submission and reopen measurements](../0011_gateway_history.md),
+[publication and recovery tests](../../crates/capgate-runtime/src/recovery_tests/publication.rs)
+and [follow-up acceptance results](../0015_acceptance.md).
+
+This applies the [maintainability rules](../../AGENTS.md#maintainability)
 to existing code. A maintainer should be able to change one rule, run its
 tests in isolation and know which callers could observe a difference.
 
 > A write succeeded, but the audit export failed. Can my client tell me
 > what happened without asking me to run the write again?
 
-Today a [local submission](../../crates/capgate-runtime/src/operations.rs)
-returns the receipt and publication results separately. The
-[socket transport](../../crates/capgate-runtime/src/transport.rs) turns
-the same partial failure into an error string. This is the kind of
-divergence the work should eliminate.
+The [library](../../crates/capgate-runtime/src/operations.rs) and
+[current socket methods](../0012_compatibility.md) preserve the committed
+receipt when publication fails. Legacy methods retain their original error
+format. A lost reply leaves execution uncertain.
 
 ## 1. The rule
 
@@ -78,6 +84,8 @@ Remove redundant encode/decode cycles only where a validated type already
 guarantees the same invariants.
 
 ## 4. Acceptance for each change
+
+Use a fresh copy of this checklist for each change.
 
 - [ ] Identify the affected behavior, its owner and the test that protects it.
 - [ ] Compare identical signed inputs against equivalent initial state.

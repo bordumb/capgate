@@ -1,5 +1,11 @@
 # Spec 0013 — Domain errors, attempts and tool calls
 
+**Status** Complete for the Rust APIs, signed socket reports and MCP adapter.
+
+**Evidence** See [B2, B4 and B5 in the acceptance report](../0012_0014_acceptance.md#evidence-by-backlog-item),
+[tool-call tests](../../crates/capgate-protocol/tests/tool_calls.rs) and
+[retry and failure coverage](../0015_acceptance.md).
+
 A caller must know whether it can act on a response without interpreting
 diagnostics. This closes B2, B4 and B5 in the [backlog](0012_runtime_boundaries.md).
 Follow the [compatibility plan](../0012_compatibility.md).

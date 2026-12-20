@@ -1,5 +1,11 @@
 # Spec 0014 — Test isolation, CLI dispatch and encodings
 
+**Status** Complete for the v0.1 adapters and test suites.
+
+**Evidence** See [B3, B8 and B9 in the acceptance report](../0012_0014_acceptance.md#evidence-by-backlog-item),
+[isolated CLI regressions](../../crates/capgate-cli/tests/scaffold/flags.rs)
+and [serial and parallel test results](../0015_acceptance.md).
+
 Closes B3, B8 and B9 in the [backlog](0012_runtime_boundaries.md).
 Preserve the public command vocabulary, streams, flag rules, exit codes and
 canonical [fixture bytes](../vectors/README.md).

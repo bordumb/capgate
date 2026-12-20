@@ -1,6 +1,14 @@
 # Spec 0003 — CLI and SDK boundaries
 
-Implemented for v0.1. This refactor preserves the [v1 contract](0001_initial_spec.md),
+**Status** Complete for v0.1. Rust callers can run the workflow and verify
+evidence through the public libraries without invoking the CLI.
+
+**Evidence** The [library workflow](../../crates/capgate-cli/tests/library_workflow.rs)
+and [CLI scenarios](../../crates/capgate-cli/tests/scaffold.rs) cover both entry points.
+The [CI run on `989f35c`](https://github.com/bordumb/capgate/actions/runs/50692046879)
+also checked the SDK and gateway dependency boundaries.
+
+This refactor preserves the [v1 contract](0001_initial_spec.md),
 [Rattle release gates](0002_rattle_migration.md) and [fixture bytes](../vectors/README.md).
 
 ## 1. Goal

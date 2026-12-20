@@ -1,5 +1,12 @@
 # Spec 0015 — Bounded lookups, retries and publication
 
+**Status** Complete for bounded request lookups, retry outcomes and audit
+publication. Full startup replay and external file reads still scale with history.
+
+**Evidence** See the [acceptance results](../0015_acceptance.md) for SQLite work
+counts and failure cases, and the [reopen benchmark](../0011_gateway_history.md#reopen-memory-after-pr-5)
+for the memory cost of independent verification.
+
 [0012–0014](../0012_0014_acceptance.md) measured a fixed epoch history.
 The counters missed the log head's lookup by policy digest. This spec
 closes the remaining B1, B2, B3, B4 and B7 gaps against baseline

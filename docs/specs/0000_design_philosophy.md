@@ -1,5 +1,10 @@
 # Spec 0000 — Design philosophy
 
+**Status** Established. These principles guide every spec and design review.
+
+**Evidence** The [native tool acceptance checks](0004_release_readiness.md#required-v01-gate-for-native-tools)
+show how an ordinary file read became a test of the actual client boundary.
+
 **Start with the work someone wants to do. Design backwards from the moment
 they can do it safely.**
 

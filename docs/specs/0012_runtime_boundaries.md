@@ -1,5 +1,12 @@
 # Spec 0012 — Runtime ownership and publication
 
+**Status** Complete for the Rust gateway. The remaining lookup and
+publication work closed in [0015](0015_remaining_runtime_gaps.md).
+
+**Evidence** The [backlog results](../0012_0014_acceptance.md#evidence-by-backlog-item)
+cover ownership, transaction boundaries and recovery. The [follow-up measurements](../0015_acceptance.md)
+cover growing epoch histories and repeated exports.
+
 A maintainer changing how a sidecar is published should not need to edit
 authorization, dispatch or replay. This continues [0011](0011_refactoring_rules.md)
 and keeps the [crate boundaries](0003_cli_sdk_boundaries.md). The following

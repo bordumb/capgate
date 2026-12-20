@@ -21,6 +21,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Check spec status and local evidence links
+        run: python3 scripts/verification/check_spec_status.py
       - run: cargo fmt --all -- --check
       - name: Check SDK and gateway dependencies
         run: |

@@ -13,6 +13,24 @@ Read [0001](docs/specs/0001_initial_spec.md), [0002](docs/specs/0002_rattle_migr
 - Include implementation details only when they explain a decision the diff cannot convey. Avoid inventories of files, functions or modules, routine test commands and CI logs.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md) for verification, provenance and license disclosures. Summarize test coverage and platforms briefly, and include required disclosures even if they exceed the word target.
 
+## Spec status and evidence
+
+- Before implementing or revising a feature, identify the affected specs in
+  `docs/specs/` and read their acceptance criteria. Start a new spec with
+  `**Status** Draft.` immediately below the title.
+- Before every commit and PR update, compare the outcome with each affected
+  spec. Update its status, applicable checklist and evidence in the same change
+  whenever coverage changes. For partial work use `**Status** In progress.`
+  and name the remaining gates. Reopen a claim if its evidence stops holding.
+- Use `**Status** Complete.` only for the scope actually verified. Every
+  non-draft status needs an `**Evidence**` paragraph linking the tests,
+  acceptance report or benchmark. Scope hosted results to the tested revision.
+  Keep release approval,
+  publication and formal verification separate from implementation status.
+- Run `python3 scripts/verification/check_spec_status.py` and inspect the linked
+  results. The check verifies the headers and links. Reviewers still need to
+  confirm that the evidence supports the claim.
+
 ## Maintainability
 
 - **Single responsibility.** Keep related logic together. Before extending a function or module, separate responsibilities that change for different reasons.

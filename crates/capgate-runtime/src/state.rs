@@ -3,7 +3,8 @@
 
 use crate::RuntimeError;
 use capgate_crypto::{
-    StreamKey, TombstoneKey, ValidatedEpoch, digest_slot, verify_log_for_store_reconciliation,
+    EpochInterval, StreamKey, TombstoneKey, ValidatedEpoch, VerifyOptions, digest_slot,
+    verify_log_for_store_reconciliation, verify_log_from_genesis,
 };
 use capgate_protocol::{
     ActionSubmission, AuthRecordBody, DecisionFrameV1, DecisionKind, Deployment,
@@ -93,28 +94,52 @@ pub struct StateStore {
 }
 
 impl StateStore {
-    /// Provision a brand-new deployment store without a bound root (prefer `provision_with_root`).
+    /// Provision a brand-new deployment store without a bound root (prefer `provision_with_window`).
     pub fn provision(path: &Path, initial_epoch: &ValidatedEpoch) -> Result<Self, RuntimeError> {
-        Self::provision_inner(path, initial_epoch, None)
+        let (vf, vu) = default_epoch_window(initial_epoch)?;
+        Self::provision_inner(path, initial_epoch, None, vf, vu)
     }
 
-    /// Provision a brand-new deployment store bound permanently to a workspace root `(dev, ino)`.
+    /// Provision a brand-new deployment store bound permanently to a workspace root `(dev, ino)`
+    /// using the initial trust bundle's outer `[min_valid_from, max_valid_until)` window.
     /// Rejects any database path located inside the workspace root directory.
     pub fn provision_with_root(
         path: &Path,
         initial_epoch: &ValidatedEpoch,
         workspace_root: &Path,
     ) -> Result<Self, RuntimeError> {
+        let (vf, vu) = default_epoch_window(initial_epoch)?;
+        Self::provision_with_window(path, initial_epoch, workspace_root, vf, vu)
+    }
+
+    /// Provision a brand-new deployment store bound permanently to a workspace root `(dev, ino)`
+    /// AND an explicit half-open `[valid_from, valid_until)` effective window (§4.A.2, P1-3d).
+    pub fn provision_with_window(
+        path: &Path,
+        initial_epoch: &ValidatedEpoch,
+        workspace_root: &Path,
+        valid_from: u64,
+        valid_until: u64,
+    ) -> Result<Self, RuntimeError> {
         let (dev, ino) = stat_dir_identity(workspace_root)?;
         ensure_outside_workspace_dir(path, workspace_root)?;
-        Self::provision_inner(path, initial_epoch, Some((dev, ino)))
+        Self::provision_inner(
+            path,
+            initial_epoch,
+            Some((dev, ino)),
+            valid_from,
+            valid_until,
+        )
     }
 
     fn provision_inner(
         path: &Path,
         initial_epoch: &ValidatedEpoch,
         root_id: Option<(u64, u64)>,
+        valid_from: u64,
+        valid_until: u64,
     ) -> Result<Self, RuntimeError> {
+        validate_window_bounds(valid_from, valid_until)?;
         if path.exists() || std::fs::symlink_metadata(path).is_ok() {
             return Err(RuntimeError::State(
                 "store already exists; refusing reset".into(),
@@ -176,28 +201,6 @@ impl StateStore {
             params![dep_bytes, initial_epoch.policy().epoch as i64, rdev, rino],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
-        // For a nonempty log, enforce strictly increasing wall-second boundary across rotations
-        // (P1-3a) so a valid disjoint half-open [valid_from, valid_until) schedule always exists.
-        let log_count: i64 = tx
-            .query_row("SELECT COUNT(*) FROM log", [], |r| r.get(0))
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        if log_count > 0 {
-            let last_s = load_clock_hwm(&tx)?;
-            let now_s = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
-                .as_secs();
-            if now_s <= last_s {
-                return Err(RuntimeError::Conflict(
-                    "new epoch cannot activate in the same second as a prior recorded event; wait for the next second",
-                ));
-            }
-            tx.execute(
-                "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
-                params![now_s as i64],
-            )
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        }
         tx.execute(
             "INSERT INTO epochs (epoch, policy_bytes, trust_bytes, policy_digest) VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -205,6 +208,15 @@ impl StateStore {
                 initial_epoch.policy_bytes(),
                 initial_epoch.trust_bytes(),
                 initial_epoch.policy_digest().as_bytes().as_slice(),
+            ],
+        )
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO epoch_windows (epoch, valid_from, valid_until) VALUES (?1, ?2, ?3)",
+            params![
+                initial_epoch.policy().epoch as i64,
+                valid_from as i64,
+                valid_until as i64,
             ],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
@@ -260,7 +272,8 @@ impl StateStore {
         verify_log_consistency(&conn, expected_deployment)?;
         configure_and_verify_pragmas(&conn)?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS checkpoint_debt (id INTEGER PRIMARY KEY CHECK (id = 1), required INTEGER NOT NULL DEFAULT 0);",
+            "CREATE TABLE IF NOT EXISTS checkpoint_debt (id INTEGER PRIMARY KEY CHECK (id = 1), required INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS epoch_windows (epoch INTEGER PRIMARY KEY, valid_from INTEGER NOT NULL, valid_until INTEGER NOT NULL, CHECK (valid_from < valid_until));",
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
         Ok(Self {
@@ -767,8 +780,68 @@ impl StateStore {
         load_current_epoch(&self.conn)
     }
 
-    /// Install a strictly newer policy/trust epoch without resetting counters, tombstones, or mode.
-    pub fn activate_epoch(&mut self, next: &ValidatedEpoch) -> Result<(), RuntimeError> {
+    /// Return the persisted `[valid_from, valid_until)` activation schedule for all stored epochs.
+    pub fn epoch_intervals(&self) -> Result<Vec<EpochInterval>, RuntimeError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT e.epoch, e.policy_digest, w.valid_from, w.valid_until \
+                 FROM epochs e JOIN epoch_windows w ON e.epoch = w.epoch \
+                 ORDER BY e.epoch ASC",
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (ep, dig_b, vf, vu) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
+            if vf < 0 || vu < 0 || vf >= vu {
+                return Err(RuntimeError::State("corrupt persisted epoch window".into()));
+            }
+            let policy_digest: [u8; 64] = dig_b
+                .try_into()
+                .map_err(|_| RuntimeError::State("corrupt epoch policy_digest".into()))?;
+            out.push(EpochInterval {
+                epoch: ep as u64,
+                policy_digest,
+                valid_from: vf as u64,
+                valid_until: vu as u64,
+            });
+        }
+        out.sort_by_key(|iv| iv.epoch);
+        Ok(out)
+    }
+
+    /// Install a strictly newer policy/trust epoch pinned to an explicit `expected_policy_digest`
+    /// and half-open `[valid_from, valid_until)` effective window (§4.A.2, §4.D.2, P1-3d).
+    /// Fails closed if:
+    /// - `next.policy_digest()` does not match `expected_policy_digest`,
+    /// - `valid_from >= valid_until` or exceeds signed 64-bit SQLite bounds,
+    /// - current wall time `now` is outside `[valid_from, valid_until)` or behind `clock_hwm`,
+    /// - the new window overlaps (`valid_from <= cur.valid_from`) or leaves a gap
+    ///   (`valid_from > cur.valid_until`) relative to the active epoch, or
+    /// - any already-recorded log event has `recorded_at >= valid_from`.
+    pub fn activate_epoch(
+        &mut self,
+        next: &ValidatedEpoch,
+        expected_policy_digest: &[u8; 64],
+        valid_from: u64,
+        valid_until: u64,
+    ) -> Result<(), RuntimeError> {
+        validate_window_bounds(valid_from, valid_until)?;
+        if next.policy_digest().as_bytes() != expected_policy_digest {
+            return Err(RuntimeError::State(
+                "new epoch policy_digest does not match pinned expected_policy_digest".into(),
+            ));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -787,6 +860,39 @@ impl StateStore {
                 "new policy epoch must strictly increase".into(),
             ));
         }
+        // Require persisted window on current epoch so partial epoch_windows can never occur.
+        let (cur_from_i, cur_until_i): (i64, i64) = tx
+            .query_row(
+                "SELECT valid_from, valid_until FROM epoch_windows WHERE epoch = ?1",
+                params![current.policy().epoch as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| RuntimeError::State(e.to_string()))?
+            .ok_or_else(|| {
+                RuntimeError::State(
+                    "current epoch has no persisted effective window; cannot activate rotation"
+                        .into(),
+                )
+            })?;
+        if cur_from_i < 0 || cur_until_i < 0 || cur_from_i >= cur_until_i {
+            return Err(RuntimeError::State(
+                "corrupt persisted effective window on current epoch".into(),
+            ));
+        }
+        let cur_from = cur_from_i as u64;
+        let cur_until = cur_until_i as u64;
+        if valid_from <= cur_from {
+            return Err(RuntimeError::Conflict(
+                "new epoch effective window overlaps or invalidates current epoch",
+            ));
+        }
+        if valid_from > cur_until {
+            return Err(RuntimeError::Conflict(
+                "new epoch effective window leaves a gap after current epoch",
+            ));
+        }
+
         // Enforce historical revocation cutoffs (§4.A.2), single role per kid (P1-D),
         // global component ownership across epochs AND recorded delegated hops (P1-E, P1-G),
         // and no collision with recorded delegated/target-chain keys (P1-C, P1-H).
@@ -837,18 +943,44 @@ impl StateStore {
                 }
             }
         }
-        // For a nonempty log, enforce strictly increasing wall-second boundary across rotations
-        // (P1-3a) so a valid disjoint half-open [valid_from, valid_until) schedule always exists.
-        let log_count: i64 = tx
-            .query_row("SELECT COUNT(*) FROM log", [], |r| r.get(0))
+
+        // Check live wall time against both persisted HWM and the new epoch's pinned window.
+        let hwm = load_clock_hwm(&tx)?;
+        let now_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
+            .as_secs();
+        if now_s < hwm {
+            return Err(RuntimeError::Clock(
+                "system clock is behind persisted high-water mark",
+            ));
+        }
+        if now_s < valid_from || now_s >= valid_until {
+            return Err(RuntimeError::Conflict(
+                "current time is outside the new epoch's pinned effective window",
+            ));
+        }
+
+        // For a nonempty log, every prior record must strictly precede the new epoch's valid_from
+        // (and live wall time must strictly exceed the prior recorded second) so the half-open
+        // schedule remains gap-free and replay-consistent (P1-3a, P1-3d).
+        let last_rec_raw: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT record_bytes FROM log ORDER BY log_index DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        if log_count > 0 {
-            let last_s = load_clock_hwm(&tx)?;
-            let now_s = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
-                .as_secs();
-            if now_s <= last_s {
+        if let Some(raw) = last_rec_raw {
+            let (_, body, _) = capgate_protocol::ParsedRecord::peek_header(&raw)?;
+            let common = capgate_protocol::ParsedRecord::peek_common(&body)?;
+            if common.recorded_at >= valid_from {
+                return Err(RuntimeError::Conflict(
+                    "new epoch valid_from must be strictly greater than the last recorded event timestamp",
+                ));
+            }
+            if now_s <= hwm || now_s <= common.recorded_at {
                 return Err(RuntimeError::Conflict(
                     "new epoch cannot activate in the same second as a prior recorded event; wait for the next second",
                 ));
@@ -859,6 +991,15 @@ impl StateStore {
             )
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         }
+        // Close current epoch cleanly at valid_from on an emergency early rotation so intervals
+        // stay contiguous [cur_from, valid_from) | [valid_from, valid_until).
+        if valid_from < cur_until {
+            tx.execute(
+                "UPDATE epoch_windows SET valid_until = ?1 WHERE epoch = ?2",
+                params![valid_from as i64, current.policy().epoch as i64],
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        }
         tx.execute(
             "INSERT INTO epochs (epoch, policy_bytes, trust_bytes, policy_digest) VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -866,6 +1007,15 @@ impl StateStore {
                 next.policy_bytes(),
                 next.trust_bytes(),
                 next.policy_digest().as_bytes().as_slice(),
+            ],
+        )
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO epoch_windows (epoch, valid_from, valid_until) VALUES (?1, ?2, ?3)",
+            params![
+                next.policy().epoch as i64,
+                valid_from as i64,
+                valid_until as i64,
             ],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
@@ -1125,6 +1275,159 @@ pub(crate) fn load_current_epoch(conn: &Connection) -> Result<ValidatedEpoch, Ru
     let p = PolicyRecord::decode_exact(&p_bytes)?;
     let t = TrustBundle::decode_exact(&t_bytes)?;
     Ok(ValidatedEpoch::validate(p, t)?)
+}
+
+fn validate_window_bounds(valid_from: u64, valid_until: u64) -> Result<(), RuntimeError> {
+    if valid_from >= valid_until {
+        return Err(RuntimeError::State(
+            "epoch effective window must satisfy valid_from < valid_until".into(),
+        ));
+    }
+    if valid_from > i64::MAX as u64 || valid_until > i64::MAX as u64 {
+        return Err(RuntimeError::State(
+            "epoch effective window exceeds supported timestamp range".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn default_epoch_window(epoch: &ValidatedEpoch) -> Result<(u64, u64), RuntimeError> {
+    let min_vf = epoch
+        .trust()
+        .entries
+        .iter()
+        .map(|e| e.valid_from)
+        .min()
+        .ok_or_else(|| RuntimeError::State("trust bundle has no entries".into()))?;
+    let max_vu = epoch
+        .trust()
+        .entries
+        .iter()
+        .map(|e| e.valid_until)
+        .max()
+        .ok_or_else(|| RuntimeError::State("trust bundle has no entries".into()))?;
+    validate_window_bounds(min_vf, max_vu)?;
+    Ok((min_vf, max_vu))
+}
+
+fn epoch_windows_table_exists(conn: &Connection) -> Result<bool, RuntimeError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'epoch_windows'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    Ok(exists.is_some())
+}
+
+/// Enforce the active epoch's persisted half-open `[valid_from, valid_until)` window on live
+/// transactions (§4.A.2, §4.D.2, P1-3d).
+pub(crate) fn ensure_epoch_active_at(
+    conn: &Connection,
+    epoch: u64,
+    now: u64,
+) -> Result<(), RuntimeError> {
+    if !epoch_windows_table_exists(conn)? {
+        return Ok(());
+    }
+    let total_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM epoch_windows", [], |r| r.get(0))
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    if total_rows == 0 {
+        return Ok(());
+    }
+    let row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT valid_from, valid_until FROM epoch_windows WHERE epoch = ?1",
+            params![epoch as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let (vf_i, vu_i) = row.ok_or_else(|| {
+        RuntimeError::State("active epoch is missing persisted effective window".into())
+    })?;
+    if vf_i < 0 || vu_i < 0 || vf_i >= vu_i {
+        return Err(RuntimeError::State(
+            "corrupt persisted effective window on active epoch".into(),
+        ));
+    }
+    let (vf, vu) = (vf_i as u64, vu_i as u64);
+    if now < vf || now >= vu {
+        return Err(RuntimeError::Conflict(
+            "current time is outside the active epoch's pinned effective window",
+        ));
+    }
+    Ok(())
+}
+
+/// Load and validate all persisted epoch windows if `epoch_windows` exists and is non-empty.
+fn load_verified_epoch_intervals(
+    conn: &Connection,
+    history: &BTreeMap<u64, ValidatedEpoch>,
+) -> Result<Option<Vec<EpochInterval>>, RuntimeError> {
+    if !epoch_windows_table_exists(conn)? {
+        return Ok(None);
+    }
+    let mut stmt = conn
+        .prepare("SELECT epoch, valid_from, valid_until FROM epoch_windows")
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let mut windows: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    for r in rows {
+        let (ep_i, vf_i, vu_i) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
+        if vf_i < 0 || vu_i < 0 || vf_i >= vu_i {
+            return Err(RuntimeError::State(
+                "corrupt epoch_windows bounds (valid_from < valid_until required)".into(),
+            ));
+        }
+        let ep_u = ep_i as u64;
+        if windows.insert(ep_u, (vf_i as u64, vu_i as u64)).is_some() {
+            return Err(RuntimeError::State(
+                "duplicate epoch in epoch_windows".into(),
+            ));
+        }
+    }
+    if windows.is_empty() {
+        return Ok(None);
+    }
+    if windows.len() != history.len() {
+        return Err(RuntimeError::State(
+            "epoch_windows does not match stored policy epochs 1-to-1".into(),
+        ));
+    }
+    let mut intervals = Vec::with_capacity(history.len());
+    let mut prev_until: Option<u64> = None;
+    for (&ep_num, ep) in history {
+        let &(vf, vu) = windows.get(&ep_num).ok_or_else(|| {
+            RuntimeError::State("stored epoch missing entry in epoch_windows".into())
+        })?;
+        if let Some(pu) = prev_until
+            && vf != pu
+        {
+            return Err(RuntimeError::State(
+                "persisted epoch_windows are not contiguous and non-overlapping".into(),
+            ));
+        }
+        prev_until = Some(vu);
+        intervals.push(EpochInterval {
+            epoch: ep_num,
+            policy_digest: *ep.policy_digest().as_bytes(),
+            valid_from: vf,
+            valid_until: vu,
+        });
+    }
+    Ok(Some(intervals))
 }
 
 /// Earliest nonzero `revoked_at` cutoff for every key ID across all stored epochs (§4.A.2).
@@ -1446,6 +1749,8 @@ fn verify_log_consistency(
     let history = load_all_epochs(conn, expected_deployment)?;
     // Validate cross-epoch role exclusivity & component ownership even on an empty log (P1-F).
     let _ = load_historical_trust_invariants(conn)?;
+    // Validate persisted effective-window schedule (if present) even on an empty log (P1-3d).
+    let persisted_intervals = load_verified_epoch_intervals(conn, &history)?;
     let (meta_dep, meta_epoch, clock_hwm, provisioned): (Vec<u8>, i64, i64, i64) = conn
         .query_row(
             "SELECT deployment, current_epoch, clock_hwm, provisioned FROM meta WHERE id = 1",
@@ -1535,8 +1840,30 @@ fn verify_log_consistency(
         }
     }
     let records: Vec<Vec<u8>> = log_rows.iter().map(|(_, _, b, _)| b.clone()).collect();
-    let report = verify_log_for_store_reconciliation(&records, expected_deployment, &history)
-        .map_err(|e| RuntimeError::State(format!("startup log replay failed: {e}")))?;
+    let (report_record_count, report_allowed, report_denied, report_revoked) =
+        if let Some(intervals) = persisted_intervals {
+            let opts = VerifyOptions {
+                effective_intervals: Some(intervals),
+                ..Default::default()
+            };
+            let full = verify_log_from_genesis(&records, expected_deployment, &history, &opts)
+                .map_err(|e| RuntimeError::State(format!("startup log replay failed: {e}")))?;
+            (
+                full.record_count,
+                full.allowed_count,
+                full.denied_count,
+                full.revoked_count,
+            )
+        } else {
+            let s = verify_log_for_store_reconciliation(&records, expected_deployment, &history)
+                .map_err(|e| RuntimeError::State(format!("startup log replay failed: {e}")))?;
+            (
+                s.record_count,
+                s.allowed_count,
+                s.denied_count,
+                s.revoked_count,
+            )
+        };
 
     let policy_by_digest: BTreeMap<[u8; 64], &ValidatedEpoch> = history
         .values()
@@ -1773,7 +2100,12 @@ fn verify_log_consistency(
     }
 
     // Reconcile action_ids.
-    if actions_cnt as u64 != report.allowed_count + report.denied_count
+    if report_record_count as i64 != log_count {
+        return Err(RuntimeError::State(
+            "replayed record count disagrees with SQLite log count".into(),
+        ));
+    }
+    if actions_cnt as u64 != report_allowed + report_denied
         || actions_cnt as usize != expected_actions.len()
     {
         return Err(RuntimeError::State(
@@ -1810,7 +2142,7 @@ fn verify_log_consistency(
     }
 
     // Reconcile order_ids.
-    if orders_cnt as u64 != report.revoked_count || orders_cnt as usize != expected_orders.len() {
+    if orders_cnt as u64 != report_revoked || orders_cnt as usize != expected_orders.len() {
         return Err(RuntimeError::State(
             "order_ids count disagrees with signed log".into(),
         ));
@@ -1900,9 +2232,7 @@ fn verify_log_consistency(
     }
 
     // Reconcile attempts row-by-row (status, attempt_id, bytes, executor_id, started_at).
-    if attempts_cnt as u64 != report.allowed_count
-        || attempts_cnt as usize != expected_attempts.len()
-    {
+    if attempts_cnt as u64 != report_allowed || attempts_cnt as usize != expected_attempts.len() {
         return Err(RuntimeError::State(
             "attempts count disagrees with signed log ALLOW records".into(),
         ));
@@ -2966,6 +3296,12 @@ CREATE TABLE epochs (
     policy_bytes BLOB NOT NULL,
     trust_bytes BLOB NOT NULL,
     policy_digest BLOB NOT NULL
+);
+CREATE TABLE epoch_windows (
+    epoch INTEGER PRIMARY KEY,
+    valid_from INTEGER NOT NULL,
+    valid_until INTEGER NOT NULL,
+    CHECK (valid_from < valid_until)
 );
 CREATE TABLE root_bindings (
     root_key BLOB PRIMARY KEY,

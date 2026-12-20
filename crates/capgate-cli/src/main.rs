@@ -919,8 +919,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 reserved.reserve("--out-trust", Path::new(t_out), false, false)?;
             }
             reserved.verify_not_db_companion(&state_path)?;
-            let _ = StateStore::provision_with_root(&state_path, &validated, ws_path)
-                .map_err(|e| e.to_string())?;
+            let _ = StateStore::provision_with_window(
+                &state_path,
+                &validated,
+                ws_path,
+                valid_from,
+                valid_until,
+            )
+            .map_err(|e| e.to_string())?;
             if p.opt("--out-policy").is_some() {
                 reserved.write_to("--out-policy", validated.policy_bytes())?;
                 reserved.verify_still_linked("--out-policy")?;

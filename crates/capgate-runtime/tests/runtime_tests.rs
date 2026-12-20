@@ -241,7 +241,11 @@ fn codex_433b29b_runtime_regressions() {
         trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust2),
     };
     let epoch2 = ValidatedEpoch::validate(policy2, trust2).unwrap();
-    assert!(store.activate_epoch(&epoch2).is_err());
+    assert!(
+        store
+            .activate_epoch(&epoch2, epoch2.policy_digest().as_bytes(), now, now + 3600)
+            .is_err()
+    );
 
     // 3. VerifiedRattleElf backend fails closed without claiming host_flags.
     let elf_backend = EvaluatorBackend::VerifiedRattleElf {
@@ -1120,7 +1124,9 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
     let hi_ep = make_epoch(hi_ep_num);
     let hi_db = dir.join("hi_epoch.db");
     let mut hi_store = StateStore::provision_with_root(&hi_db, &epoch1, &ws).unwrap();
-    hi_store.activate_epoch(&hi_ep).unwrap();
+    hi_store
+        .activate_epoch(&hi_ep, hi_ep.policy_digest().as_bytes(), now, now + 86_400)
+        .unwrap();
     let sc_bytes = hi_store.load_sidecar_bytes().unwrap();
     // First blob pair in sidecar must be epoch 1, NOT epoch 2^63!
     let mut r = capgate_protocol::Reader::new(&sc_bytes);
@@ -2174,9 +2180,18 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
                 make_rev_epoch(2, now - 10, 0)
             };
             let ep3_unrevoked = make_rev_epoch(3, 0, 0);
-            r_store.activate_epoch(&ep2).unwrap();
+            r_store
+                .activate_epoch(&ep2, ep2.policy_digest().as_bytes(), now - 5, now + 86_400)
+                .unwrap();
             assert!(
-                r_store.activate_epoch(&ep3_unrevoked).is_err(),
+                r_store
+                    .activate_epoch(
+                        &ep3_unrevoked,
+                        ep3_unrevoked.policy_digest().as_bytes(),
+                        now,
+                        now + 86_400,
+                    )
+                    .is_err(),
                 "activate_epoch must reject clearing historical revoked_at"
             );
             drop(r_store);
@@ -2184,6 +2199,16 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             // Simulate direct DB injection bypassing activate_epoch: live paths must STILL fail closed.
             {
                 let c = rusqlite::Connection::open(&r_db).unwrap();
+                c.execute(
+                    "UPDATE epoch_windows SET valid_until = ?1 WHERE epoch = 2",
+                    rusqlite::params![(now - 1) as i64],
+                )
+                .unwrap();
+                c.execute(
+                    "INSERT INTO epoch_windows (epoch, valid_from, valid_until) VALUES (3, ?1, ?2)",
+                    rusqlite::params![(now - 1) as i64, (now + 86_400) as i64],
+                )
+                .unwrap();
                 c.execute(
                     "INSERT INTO epochs (epoch, policy_bytes, trust_bytes, policy_digest) VALUES (3, ?1, ?2, ?3)",
                     rusqlite::params![
@@ -2301,8 +2326,12 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         };
         let ep2 = ValidatedEpoch::validate(ep2_policy, ep2_trust).unwrap();
         let ep3 = make_epoch(3);
-        p22_store.activate_epoch(&ep2).unwrap();
-        p22_store.activate_epoch(&ep3).unwrap();
+        p22_store
+            .activate_epoch(&ep2, ep2.policy_digest().as_bytes(), now - 10, now + 86_400)
+            .unwrap();
+        p22_store
+            .activate_epoch(&ep3, ep3.policy_digest().as_bytes(), now, now + 86_400)
+            .unwrap();
         let p22_exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
         let mut p22_gw = Gateway::new(
             p22_store,
@@ -2593,7 +2622,12 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             },
         ]);
         let promote_err = s24_rot
-            .activate_epoch(&ep2_promote_leaf)
+            .activate_epoch(
+                &ep2_promote_leaf,
+                ep2_promote_leaf.policy_digest().as_bytes(),
+                now,
+                now + 86_400,
+            )
             .expect_err("P1-C: promoting recorded leaf into Root must fail");
         assert!(
             promote_err.to_string().contains("delegated/leaf"),
@@ -2617,7 +2651,12 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             },
         ]);
         let swap_err = s24_rot
-            .activate_epoch(&ep2_swap_roles)
+            .activate_epoch(
+                &ep2_swap_roles,
+                ep2_swap_roles.policy_digest().as_bytes(),
+                now,
+                now + 86_400,
+            )
             .expect_err("P1-D: swapping trust roles for existing kids must fail");
         assert!(
             swap_err.to_string().contains("trust role"),
@@ -2678,14 +2717,26 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         let mut s24e =
             StateStore::provision_with_root(&db24e, &make_h_ep(1, &h_root1.public_key()), &ws)
                 .unwrap();
+        let ep_h_reused = make_h_ep(2, &h_root_reused.public_key());
         assert!(
-            s24e.activate_epoch(&make_h_ep(2, &h_root_reused.public_key()))
-                .is_err(),
+            s24e.activate_epoch(
+                &ep_h_reused,
+                ep_h_reused.policy_digest().as_bytes(),
+                now,
+                now + 86_400,
+            )
+            .is_err(),
             "P1-E: reusing Ed25519 component across hybrid roots must fail"
         );
         // Positive control: retaining the exact same composite or rotating to a fully fresh key succeeds.
-        s24e.activate_epoch(&make_h_ep(2, &h_root2_other.public_key()))
-            .unwrap();
+        let ep_h_other = make_h_ep(2, &h_root2_other.public_key());
+        s24e.activate_epoch(
+            &ep_h_other,
+            ep_h_other.policy_digest().as_bytes(),
+            now,
+            now + 86_400,
+        )
+        .unwrap();
     }
 
     // 25. Codex cc91097 P1-3a: same-second rotation after a recorded event MUST be rejected;
@@ -2713,7 +2764,9 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
             .as_secs();
         if cur_s == t1 {
             assert!(
-                s25_r.activate_epoch(&epoch2).is_err(),
+                s25_r
+                    .activate_epoch(&epoch2, epoch2.policy_digest().as_bytes(), t1, now + 86_400,)
+                    .is_err(),
                 "same-second rotation must fail closed"
             );
             while std::time::SystemTime::now()
@@ -2725,7 +2778,14 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
-        s25_r.activate_epoch(&epoch2).unwrap();
+        s25_r
+            .activate_epoch(
+                &epoch2,
+                epoch2.policy_digest().as_bytes(),
+                t1 + 1,
+                now + 86_400,
+            )
+            .unwrap();
         let e25_r = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
         let mut gw25_r = Gateway::new(
             s25_r,
@@ -2909,7 +2969,13 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         let mut s26g =
             StateStore::provision_with_root(&db26g, &mk_ep(1, &r1.public_key()), &ws).unwrap();
         let ep2_r2 = mk_ep(2, &r2.public_key());
-        s26g.activate_epoch(&ep2_r2).unwrap();
+        s26g.activate_epoch(
+            &ep2_r2,
+            ep2_r2.policy_digest().as_bytes(),
+            now - 5,
+            now + 86_400,
+        )
+        .unwrap();
         let e26g = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
         let mut gw26g = Gateway::new(
             s26g,
@@ -3006,11 +3072,18 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         gw26g.submit_action(&sub_ok).unwrap();
         drop(gw26g);
         let mut s26g_r = StateStore::open_existing(&db26g, &deployment).unwrap();
+        let ep3_share = mk_ep(3, &r2_sharing_leaf.public_key());
+        let ep3_err = s26g_r
+            .activate_epoch(
+                &ep3_share,
+                ep3_share.policy_digest().as_bytes(),
+                now,
+                now + 86_400,
+            )
+            .expect_err("P1-G reverse: new root reusing recorded leaf component must fail");
         assert!(
-            s26g_r
-                .activate_epoch(&mk_ep(3, &r2_sharing_leaf.public_key()))
-                .is_err(),
-            "P1-G reverse: new root reusing recorded leaf component must fail"
+            ep3_err.to_string().contains("component"),
+            "expected component reuse error, got: {ep3_err}"
         );
     }
 
@@ -3167,9 +3240,13 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         // export_bundle alone MUST NOT clear checkpoint_debt!
         gw27.export_bundle(&j27, &sc27).unwrap();
         assert!(gw27.store().is_checkpoint_required().unwrap());
-        // Successful append_checkpoint clears checkpoint_debt atomically!
-        gw27.append_checkpoint().unwrap();
+        // Explicit debt still needs a checkpoint even when the last record was a checkpoint.
+        assert_eq!(gw27.store().non_checkpoint_since_last().unwrap(), 0);
+        let before = gw27.store().load_log_records().unwrap().len();
+        gw27.finalize_checkpoint_or_halt().unwrap();
         assert!(!gw27.store().is_checkpoint_required().unwrap());
+        gw27.finalize_checkpoint_or_halt().unwrap();
+        assert_eq!(gw27.store().load_log_records().unwrap().len(), before + 1);
 
         // 28. Codex deedfaa P1-5e & P1-5f + 457f1b9 P1-5g & P2:
         let cur_now = || {
@@ -3429,78 +3506,214 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         );
         gw28c2.shutdown().unwrap();
 
-        // 28d (P1-5g below-threshold control): when recover_incomplete finishes below 1,024 with
-        // a remaining non-checkpoint tail, the admission block MUST remain until checkpointed.
-        let db28d = dir.join("p28d.db");
-        let s28d = StateStore::provision_with_root(&db28d, &epoch1, &ws).unwrap();
-        let e28d = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
-        let mut gw28d = Gateway::new(
-            s28d,
-            EvaluatorBackend::ReferenceRust,
-            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
-            e28d,
-            AnchoredClock::from_system_checked(0).unwrap(),
-        )
-        .unwrap();
-        let pend_low = build_action_submission(
-            &chain_bytes,
-            &chain,
-            &leaf,
-            &deployment,
-            pol1_digest,
-            chain_id,
-            1,
-            ObjectId::from_bytes([0xFC; 16]).unwrap(),
-            cur_now(),
-            ToolCallRecord {
-                schema: SCHEMA_VERSION,
-                operation: CallOperation::ReadFile,
-                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
-                content: Vec::new(),
-            },
-        );
-        gw28d.authorize_action_tx(&pend_low).unwrap();
-        drop(gw28d);
+        // 28d. Below threshold, the recovery outcome must be checkpointed before
+        // admission even when the pending authorization was already checkpointed.
+        let new_gateway = |store: StateStore| {
+            let clock =
+                AnchoredClock::from_system_checked(store.clock_high_water().unwrap()).unwrap();
+            Gateway::new(
+                store,
+                EvaluatorBackend::ReferenceRust,
+                KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+                WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap(),
+                clock,
+            )
+            .unwrap()
+        };
+        let signed_read = |seq, id| {
+            build_action_submission(
+                &chain_bytes,
+                &chain,
+                &leaf,
+                &deployment,
+                pol1_digest,
+                chain_id,
+                seq,
+                ObjectId::from_bytes([id; 16]).unwrap(),
+                cur_now(),
+                ToolCallRecord {
+                    schema: SCHEMA_VERSION,
+                    operation: CallOperation::ReadFile,
+                    resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                    content: Vec::new(),
+                },
+            )
+        };
+        for checkpoint_pending in [false, true] {
+            let db = dir.join(format!("p28d-{checkpoint_pending}.db"));
+            let mut gw = new_gateway(StateStore::provision_with_root(&db, &epoch1, &ws).unwrap());
+            let (_, decision, _) = gw.authorize_action_tx(&signed_read(1, 0xFC)).unwrap();
+            assert_eq!(decision.decision, DecisionKind::Allow);
+            if checkpoint_pending {
+                gw.append_checkpoint().unwrap();
+            }
+            drop(gw);
 
-        let s28d2 = StateStore::open_existing(&db28d, &deployment).unwrap();
-        let e28d2 = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
-        let mut gw28d2 = Gateway::new(
-            s28d2,
-            EvaluatorBackend::ReferenceRust,
-            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
-            e28d2,
-            AnchoredClock::from_system_checked(0).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(gw28d2.recover_incomplete().unwrap(), (1, 0));
-        assert_eq!(gw28d2.store().non_checkpoint_since_last().unwrap(), 2);
-        assert!(gw28d2.store().is_checkpoint_required().unwrap());
-        let blocked_after_low = build_action_submission(
-            &chain_bytes,
-            &chain,
-            &leaf,
-            &deployment,
-            pol1_digest,
-            chain_id,
-            2,
-            ObjectId::from_bytes([0xFD; 16]).unwrap(),
-            cur_now(),
-            ToolCallRecord {
-                schema: SCHEMA_VERSION,
-                operation: CallOperation::ReadFile,
-                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
-                content: Vec::new(),
-            },
-        );
-        let low_err = gw28d2.submit_action(&blocked_after_low).unwrap_err();
-        assert!(
-            matches!(low_err, capgate_runtime::RuntimeError::Conflict(m) if m.contains("checkpoint")),
-            "expected pending-checkpoint conflict below threshold, got: {low_err:?}"
-        );
-        gw28d2.append_checkpoint().unwrap();
-        let low_ok = gw28d2.submit_action(&blocked_after_low).unwrap();
-        assert!(!low_ok.replayed);
-        assert_eq!(low_ok.decision.decision, DecisionKind::Allow);
-        gw28d2.shutdown().unwrap();
+            let store = StateStore::open_existing(&db, &deployment).unwrap();
+            assert_eq!(store.is_checkpoint_required().unwrap(), !checkpoint_pending);
+            let mut gw = new_gateway(store);
+            assert_eq!(gw.recover_incomplete().unwrap(), (1, 0));
+            let tail = if checkpoint_pending { 1 } else { 2 };
+            assert_eq!(gw.store().non_checkpoint_since_last().unwrap(), tail);
+            assert!(gw.store().is_checkpoint_required().unwrap());
+            assert!(!gw.store().has_incomplete_attempts().unwrap());
+
+            let next = signed_read(2, 0xFD);
+            let err = gw.submit_action(&next).unwrap_err();
+            assert!(
+                matches!(err, capgate_runtime::RuntimeError::Conflict(m) if m.contains("checkpoint")),
+                "expected pending-checkpoint conflict below threshold, got: {err:?}"
+            );
+            assert_eq!(gw.store().non_checkpoint_since_last().unwrap(), tail);
+            gw.append_checkpoint().unwrap();
+            let result = gw.submit_action(&next).unwrap();
+            assert!(!result.replayed);
+            assert_eq!(result.decision.decision, DecisionKind::Allow);
+            gw.shutdown().unwrap();
+        }
+
+        // 29. Codex 837c308 P1-3d: live effective-window enforcement across provisioning,
+        // activation, live actions/checkpoints, reopen, and offline replay.
+        {
+            let t0 = cur_now();
+            // 29a. Future-window provisioned epoch rejects live actions and checkpoints until valid_from.
+            let db_fut = dir.join("p29_fut.db");
+            let s_fut = StateStore::provision_with_window(&db_fut, &epoch1, &ws, t0 + 60, t0 + 120)
+                .unwrap();
+            let mut gw_fut = new_gateway(s_fut);
+            assert!(
+                matches!(
+                    gw_fut.submit_action(&signed_read(1, 0xE1)),
+                    Err(capgate_runtime::RuntimeError::Conflict(m)) if m.contains("effective window")
+                ),
+                "P1-3d: action before epoch valid_from must fail closed"
+            );
+            assert!(
+                matches!(
+                    gw_fut.append_checkpoint(),
+                    Err(capgate_runtime::RuntimeError::Conflict(m)) if m.contains("effective window")
+                ),
+                "P1-3d: checkpoint before epoch valid_from must fail closed"
+            );
+            drop(gw_fut);
+
+            // 29b. Expired-window provisioned epoch rejects live actions and checkpoints at/after valid_until.
+            let db_exp = dir.join("p29_exp.db");
+            let s_exp =
+                StateStore::provision_with_window(&db_exp, &epoch1, &ws, t0 - 120, t0 - 1).unwrap();
+            let mut gw_exp = new_gateway(s_exp);
+            assert!(
+                matches!(
+                    gw_exp.submit_action(&signed_read(1, 0xE2)),
+                    Err(capgate_runtime::RuntimeError::Conflict(m)) if m.contains("effective window")
+                ),
+                "P1-3d: action after epoch valid_until must fail closed"
+            );
+            assert!(
+                matches!(
+                    gw_exp.append_checkpoint(),
+                    Err(capgate_runtime::RuntimeError::Conflict(m)) if m.contains("effective window")
+                ),
+                "P1-3d: checkpoint after epoch valid_until must fail closed"
+            );
+            drop(gw_exp);
+
+            // 29c. Pinned future start for epoch 2 (T+60) rejects premature activation, wrong digest,
+            // gap, and overlap; planned contiguous boundary succeeds and passes offline replay!
+            let db_rot = dir.join("p29_rot.db");
+            let boundary = t0 + 2;
+            let s_rot = StateStore::provision_with_window(&db_rot, &epoch1, &ws, t0 - 60, boundary)
+                .unwrap();
+            let mut gw_rot = new_gateway(s_rot);
+            let r1 = gw_rot.submit_action(&signed_read(1, 0xE3)).unwrap();
+            assert_eq!(r1.decision.decision, DecisionKind::Allow);
+            gw_rot.shutdown().unwrap();
+
+            let mut s_rot2 = StateStore::open_existing(&db_rot, &deployment).unwrap();
+            let ep2_dig = *epoch2.policy_digest().as_bytes();
+            // Wrong pinned policy digest fails closed.
+            assert!(
+                s_rot2
+                    .activate_epoch(&epoch2, &[0x99; 64], boundary, boundary + 3600)
+                    .is_err()
+            );
+            // Premature activation before pinned valid_from = t0 + 60 fails closed (Codex P1-3d repro).
+            assert!(
+                matches!(
+                    s_rot2.activate_epoch(&epoch2, &ep2_dig, t0 + 60, t0 + 120),
+                    Err(capgate_runtime::RuntimeError::Conflict(_))
+                ),
+                "P1-3d: activating future epoch at T+60 before its start must fail closed"
+            );
+            // Gap after epoch 1 (boundary + 1 > boundary) fails closed.
+            assert!(
+                matches!(
+                    s_rot2.activate_epoch(&epoch2, &ep2_dig, boundary + 1, boundary + 3600),
+                    Err(capgate_runtime::RuntimeError::Conflict(m)) if m.contains("gap")
+                ),
+                "P1-3d: gap between epoch windows must fail closed"
+            );
+            // Overlap with epoch 1 start (t0 - 60 <= cur_from) fails closed.
+            assert!(
+                matches!(
+                    s_rot2.activate_epoch(&epoch2, &ep2_dig, t0 - 60, boundary + 3600),
+                    Err(capgate_runtime::RuntimeError::Conflict(m)) if m.contains("overlap")
+                ),
+                "P1-3d: overlapping epoch window must fail closed"
+            );
+            assert_eq!(s_rot2.current_epoch().unwrap().policy().epoch, 1);
+
+            // Wait until planned contiguous boundary arrives, then activate epoch 2 cleanly.
+            while cur_now() < boundary {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            s_rot2
+                .activate_epoch(&epoch2, &ep2_dig, boundary, boundary + 3600)
+                .unwrap();
+            let mut gw_rot2 = new_gateway(s_rot2);
+            let sub_ep2 = build_action_submission(
+                &chain_bytes,
+                &chain,
+                &leaf,
+                &deployment,
+                ep2_dig,
+                chain_id,
+                2,
+                ObjectId::from_bytes([0xE4; 16]).unwrap(),
+                cur_now(),
+                ToolCallRecord {
+                    schema: SCHEMA_VERSION,
+                    operation: CallOperation::ReadFile,
+                    resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                    content: Vec::new(),
+                },
+            );
+            let r2 = gw_rot2.submit_action(&sub_ep2).unwrap();
+            assert_eq!(r2.decision.decision, DecisionKind::Allow);
+            gw_rot2.shutdown().unwrap();
+
+            // Reopen validates persisted epoch_windows against full signed log AND external replay matches!
+            let s_rot3 = StateStore::open_existing(&db_rot, &deployment).unwrap();
+            let persisted_ivs = s_rot3.epoch_intervals().unwrap();
+            assert_eq!(persisted_ivs.len(), 2);
+            assert_eq!(persisted_ivs[0].valid_until, boundary);
+            assert_eq!(persisted_ivs[1].valid_from, boundary);
+            let recs = s_rot3.load_log_records().unwrap();
+            let mut hist = BTreeMap::new();
+            hist.insert(1, epoch1.clone());
+            hist.insert(2, epoch2.clone());
+            let rep = capgate_crypto::verify_log_from_genesis(
+                &recs,
+                &deployment,
+                &hist,
+                &capgate_crypto::VerifyOptions {
+                    effective_intervals: Some(persisted_ivs),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(rep.allowed_count, 2);
+            assert_eq!(rep.succeeded_count, 2);
+        }
     }
 }

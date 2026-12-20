@@ -106,8 +106,9 @@ pub struct Gateway {
     executor: WorkspaceExecutor,
     clock: AnchoredClock,
     export_failed: bool,
-    checkpoint_debt_on_open: bool,
-    checkpoint_failed_in_session: bool,
+    // Ordinary live events may accumulate until the next checkpoint. Reopened
+    // tails, recovery outcomes and failed finalizations must be covered first.
+    checkpoint_required_for_admission: bool,
     inflight_worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -144,7 +145,7 @@ impl Gateway {
         let halted = store.is_export_halted()?;
         // Derive admission debt from EITHER explicit checkpoint_debt OR any uncheckpointed tail
         // (closes upgraded legacy DBs where required=0 after a double failure, P1-5f).
-        let checkpoint_debt_on_open =
+        let checkpoint_required_for_admission =
             store.is_checkpoint_required()? || store.non_checkpoint_since_last()? > 0;
         let mut gw = Self {
             store,
@@ -153,8 +154,7 @@ impl Gateway {
             executor,
             clock,
             export_failed: halted,
-            checkpoint_debt_on_open,
-            checkpoint_failed_in_session: false,
+            checkpoint_required_for_admission,
             inflight_worker: None,
         };
         if halted {
@@ -555,11 +555,9 @@ impl Gateway {
         self.store.set_export_halted(true, jp, sp)
     }
 
-    /// Persist independent checkpoint debt when a required final checkpoint fails (P1-5a/5b/5c/5d).
-    /// Separate from `export_halted` so `export_bundle` alone can NEVER clear it; cleared ONLY
-    /// inside a successful `append_checkpoint` transaction.
+    /// Block admission until a signed checkpoint commits, independently of exports.
     pub fn persist_checkpoint_halt(&mut self) -> Result<(), RuntimeError> {
-        self.checkpoint_failed_in_session = true;
+        self.checkpoint_required_for_admission = true;
         self.store.mark_checkpoint_required()
     }
 
@@ -570,8 +568,7 @@ impl Gateway {
         let pending = match self.store.non_checkpoint_since_last() {
             Ok(n) => n,
             Err(cnt_err) => {
-                self.checkpoint_failed_in_session = true;
-                if let Err(debt_err) = self.store.mark_checkpoint_required() {
+                if let Err(debt_err) = self.persist_checkpoint_halt() {
                     return Err(RuntimeError::State(format!(
                         "checkpoint count failed ({cnt_err}); persisting checkpoint debt also failed ({debt_err})"
                     )));
@@ -579,14 +576,13 @@ impl Gateway {
                 return Err(cnt_err);
             }
         };
-        if pending == 0 {
+        if pending == 0 && !self.checkpoint_required_for_admission {
             return Ok(());
         }
         match self.append_checkpoint() {
             Ok(_) => Ok(()),
             Err(cp_err) => {
-                self.checkpoint_failed_in_session = true;
-                if let Err(debt_err) = self.store.mark_checkpoint_required() {
+                if let Err(debt_err) = self.persist_checkpoint_halt() {
                     return Err(RuntimeError::State(format!(
                         "checkpoint failed ({cp_err}); persisting checkpoint debt also failed ({debt_err})"
                     )));
@@ -601,7 +597,7 @@ impl Gateway {
         if self.export_failed || self.store.is_export_halted()? {
             return Err(RuntimeError::AuditHalted);
         }
-        if self.checkpoint_debt_on_open || self.checkpoint_failed_in_session {
+        if self.checkpoint_required_for_admission {
             return Err(RuntimeError::Conflict(
                 "pending required checkpoint must succeed before admitting new work",
             ));
@@ -621,8 +617,7 @@ impl Gateway {
     }
 
     /// Clean shutdown helper: refuse clean exit if a timed-out worker is still active, otherwise
-    /// append a final checkpoint if any non-checkpoint records exist since the last checkpoint,
-    /// persisting `checkpoint_debt` if the checkpoint fails (P1-5b).
+    /// finalize any outstanding checkpoint requirement or uncheckpointed events.
     pub fn shutdown(mut self) -> Result<(), RuntimeError> {
         self.check_worker_idle()?;
         self.finalize_checkpoint_or_halt()
@@ -713,6 +708,7 @@ impl Gateway {
         }
         let hwm = load_clock_hwm(&tx)?;
         let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
+        ensure_epoch_active_at(&tx, epoch.policy().epoch, now)?;
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
         ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
         let verified: VerifiedAction = verify_action_submission(&sub, &epoch, now)?;
@@ -877,13 +873,7 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         }
 
-        let checkpointed = maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
-        tx.commit()
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        if checkpointed {
-            self.checkpoint_debt_on_open = false;
-            self.checkpoint_failed_in_session = false;
-        }
+        commit_log_event(tx, &self.gateway_key, &epoch, now)?;
         Ok((auth_receipt_id, dec, false))
     }
 
@@ -915,6 +905,7 @@ impl Gateway {
         }
         let hwm = load_clock_hwm(&tx)?;
         let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
+        ensure_epoch_active_at(&tx, epoch.policy().epoch, now)?;
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
         ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
 
@@ -1023,13 +1014,7 @@ impl Gateway {
                 params![now as i64],
             )
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-            let checkpointed = maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
-            tx.commit()
-                .map_err(|e| RuntimeError::State(e.to_string()))?;
-            if checkpointed {
-                self.checkpoint_debt_on_open = false;
-                self.checkpoint_failed_in_session = false;
-            }
+            commit_log_event(tx, &self.gateway_key, &epoch, now)?;
             return Ok(None);
         }
 
@@ -1066,13 +1051,7 @@ impl Gateway {
             params![now as i64],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let checkpointed = maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
-        tx.commit()
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        if checkpointed {
-            self.checkpoint_debt_on_open = false;
-            self.checkpoint_failed_in_session = false;
-        }
+        commit_log_event(tx, &self.gateway_key, &epoch, now)?;
 
         // Build invocation strictly from the verified submission's immutable call.
         let call = ToolCallRecord::decode_exact(sub.action().call_bytes())?;
@@ -1101,6 +1080,7 @@ impl Gateway {
         let revs = load_historical_revocations(&tx)?;
         let hwm = load_clock_hwm(&tx)?;
         let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
+        ensure_epoch_active_at(&tx, epoch.policy().epoch, now)?;
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
         ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
 
@@ -1161,13 +1141,7 @@ impl Gateway {
             params![now as i64],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let checkpointed = maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
-        tx.commit()
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        if checkpointed {
-            self.checkpoint_debt_on_open = false;
-            self.checkpoint_failed_in_session = false;
-        }
+        commit_log_event(tx, &self.gateway_key, &epoch, now)?;
         Ok(())
     }
 
@@ -1188,6 +1162,7 @@ impl Gateway {
         let trusted_kids = load_historical_trusted_kids(&tx)?;
         let hwm = load_clock_hwm(&tx)?;
         let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
+        ensure_epoch_active_at(&tx, epoch.policy().epoch, now)?;
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
         ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
 
@@ -1367,13 +1342,7 @@ impl Gateway {
             params![now as i64],
         )
         .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let checkpointed = maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
-        tx.commit()
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        if checkpointed {
-            self.checkpoint_debt_on_open = false;
-            self.checkpoint_failed_in_session = false;
-        }
+        commit_log_event(tx, &self.gateway_key, &epoch, now)?;
 
         Ok(ActionResult {
             auth_receipt_id,
@@ -1405,6 +1374,7 @@ impl Gateway {
             let revs = load_historical_revocations(&tx)?;
             let hwm = load_clock_hwm(&tx)?;
             let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
+            ensure_epoch_active_at(&tx, epoch.policy().epoch, now)?;
             epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
             ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
 
@@ -1503,13 +1473,10 @@ impl Gateway {
                 params![now as i64],
             )
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-            let checkpointed = maybe_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
-            tx.commit()
-                .map_err(|e| RuntimeError::State(e.to_string()))?;
-            if checkpointed {
-                self.checkpoint_debt_on_open = false;
-                self.checkpoint_failed_in_session = false;
-            }
+            // Recovery can start at a checkpoint that covered the authorization
+            // but not this outcome. Only a checkpoint covering the outcome counts.
+            let checkpointed = commit_log_event(tx, &self.gateway_key, &epoch, now)?;
+            self.checkpoint_required_for_admission = !checkpointed;
         }
         Ok((canceled, unknown))
     }
@@ -1527,46 +1494,15 @@ impl Gateway {
         let revs = load_historical_revocations(&tx)?;
         let hwm = load_clock_hwm(&tx)?;
         let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
+        ensure_epoch_active_at(&tx, epoch.policy().epoch, now)?;
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
         ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
 
-        let (prev_idx, prev_hash) = log_head(&tx)?;
-        let log_index = prev_idx
-            .checked_add(1)
-            .ok_or_else(|| RuntimeError::State("log_index overflow".into()))?;
-        let body = CheckpointRecordBody {
-            common: RecordCommon {
-                deployment: epoch.policy().deployment.clone(),
-                log_index,
-                recorded_at: now,
-                policy_digest: *epoch.policy_digest().as_bytes(),
-                signer_kid: gw_kid,
-                previous_record_hash: prev_hash,
-            },
-            record_count: prev_idx,
-            head_record_hash: prev_hash,
-        }
-        .to_bytes();
-        let (rec_bytes, rec_hash) =
-            sign_log_record(&self.gateway_key, RecordDomain::Checkpoint, &body)?;
-        insert_log_row(
-            &tx,
-            log_index,
-            RecordDomain::Checkpoint,
-            &rec_bytes,
-            rec_hash.as_bytes(),
-        )?;
-        tx.execute(
-            "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
-            params![now as i64],
-        )
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
-        // insert_log_row already atomically clears checkpoint_debt for RecordDomain::Checkpoint.
+        let checkpoint = append_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
         tx.commit()
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        self.checkpoint_debt_on_open = false;
-        self.checkpoint_failed_in_session = false;
-        Ok((log_index, rec_hash.into_bytes()))
+        self.checkpoint_required_for_admission = false;
+        Ok(checkpoint)
     }
 
     /// Export audit JSONL and sidecar bundle; rejects symlinks/aliases before writing,
@@ -1885,15 +1821,29 @@ fn create_unique_sidecar_temp(
     ))
 }
 
-fn maybe_checkpoint_in_tx(
-    tx: &rusqlite::Transaction<'_>,
+/// Commit a log event and any checkpoint due with it. The result reports whether
+/// the committed head is a checkpoint, so recovery can update admission atomically.
+fn commit_log_event(
+    tx: rusqlite::Transaction<'_>,
     gateway_key: &KeyPair,
     epoch: &capgate_crypto::ValidatedEpoch,
     now: u64,
 ) -> Result<bool, RuntimeError> {
-    if non_checkpoint_since_last_tx(tx)? < AUTO_CHECKPOINT_INTERVAL {
-        return Ok(false);
+    let checkpointed = non_checkpoint_since_last_tx(&tx)? >= AUTO_CHECKPOINT_INTERVAL;
+    if checkpointed {
+        append_checkpoint_in_tx(&tx, gateway_key, epoch, now)?;
     }
+    tx.commit()
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    Ok(checkpointed)
+}
+
+fn append_checkpoint_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    gateway_key: &KeyPair,
+    epoch: &capgate_crypto::ValidatedEpoch,
+    now: u64,
+) -> Result<(u64, [u8; 64]), RuntimeError> {
     let gw_kid = gateway_key.kid();
     let (prev_idx, prev_hash) = log_head(tx)?;
     let log_index = prev_idx
@@ -1925,7 +1875,7 @@ fn maybe_checkpoint_in_tx(
         params![now as i64],
     )
     .map_err(|e| RuntimeError::State(e.to_string()))?;
-    Ok(true)
+    Ok((log_index, rec_hash.into_bytes()))
 }
 
 pub(crate) fn root_binding_key(

@@ -857,7 +857,7 @@ fn wait_for(
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(RuntimeError::State("IPC deadline exceeded".into()));
+            return Err(RuntimeError::IpcDeadline);
         }
         let millis = left.as_millis().clamp(1, i32::MAX as u128) as i32;
         // SAFETY: pfd is a single live pollfd and stream owns its descriptor throughout.
@@ -1062,6 +1062,6 @@ mod tests {
         sender.write_all(&[0, 0, 0, 2, 1]).unwrap();
         let deadline = Instant::now() + Duration::from_millis(25);
         let error = read_frame(&mut receiver, MAX_REQUEST, deadline).unwrap_err();
-        assert!(error.to_string().contains("deadline"));
+        assert!(matches!(error, RuntimeError::IpcDeadline));
     }
 }

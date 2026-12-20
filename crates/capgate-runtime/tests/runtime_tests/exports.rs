@@ -251,7 +251,7 @@ fn renamed_workspace_prevents_admission_and_export() {
         );
         let err = mv_gw.submit_action(&mv_sub_after).unwrap_err();
         assert!(
-            matches!(err, capgate_runtime::RuntimeError::Conflict(m) if m.contains("workspace")),
+            matches!(err, capgate_runtime::RuntimeError::WorkspaceChanged),
             "expected workspace conflict, got: {err:?}"
         );
         assert_eq!(

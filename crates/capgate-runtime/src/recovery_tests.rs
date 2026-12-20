@@ -409,3 +409,26 @@ fn upgrade_indexes_pending_attempts_before_admission() {
     drop(gw);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn checkpoint_debt_failure_keeps_both_causes() {
+    let _guard = SPAWN_OR_REOPEN.lock().unwrap();
+    let dir = private_dir();
+    let (_, sub) = setup(&dir, 300);
+    let mut gw = open(&dir);
+    gw.submit_action(&sub).unwrap();
+    gw.store
+        .conn_mut()
+        .execute_batch("DROP TABLE checkpoint_debt")
+        .unwrap();
+    gw.clock = AnchoredClock::fixed_for_test(0);
+    let err = gw.finalize_checkpoint_or_halt().unwrap_err();
+    assert!(std::error::Error::source(&err).is_some());
+    let RuntimeError::CheckpointDebt { source, debt } = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(source.code(), ErrorCode::Clock);
+    assert_eq!(debt.code(), ErrorCode::State);
+    drop(gw);
+    fs::remove_dir_all(dir).unwrap();
+}

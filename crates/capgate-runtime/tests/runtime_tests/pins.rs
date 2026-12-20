@@ -175,7 +175,7 @@ fn workspace_identity_on_recovery() {
             Err(e) => e,
         };
         assert!(
-            matches!(err, capgate_runtime::RuntimeError::Conflict(m) if m.contains("workspace")),
+            matches!(err, capgate_runtime::RuntimeError::WorkspaceChanged),
             "expected workspace conflict, got: {err:?}"
         );
         // Restore original bound root: log is untouched and pending attempt recovers cleanly.

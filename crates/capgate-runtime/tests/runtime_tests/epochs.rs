@@ -1,4 +1,5 @@
 use super::*;
+use capgate_runtime::{EpochError, RuntimeError};
 
 #[test]
 fn epoch_activation_rejects_switching_enforcement_mode() {
@@ -474,20 +475,20 @@ fn epoch_windows_cover_activation_reopen_and_replay() {
         // Use a contiguous boundary so a gap cannot mask the clock check.
         assert!(matches!(
             s_fut.activate_epoch(&epoch2, &ep2_dig, t0 + 120, t0 + 240),
-            Err(capgate_runtime::RuntimeError::Conflict(m)) if m.contains("outside the new epoch")
+            Err(RuntimeError::Epoch(EpochError::InactiveNext))
         ));
         let mut gw_fut = new_gateway(s_fut);
         assert!(
             matches!(
                 gw_fut.submit_action(&signed_read(1, 0xE1)),
-                Err(capgate_runtime::RuntimeError::Conflict(m)) if m.contains("effective window")
+                Err(RuntimeError::Epoch(EpochError::InactiveCurrent))
             ),
             "P1-3d: action before epoch valid_from must fail closed"
         );
         assert!(
             matches!(
                 gw_fut.append_checkpoint(),
-                Err(capgate_runtime::RuntimeError::Conflict(m)) if m.contains("effective window")
+                Err(RuntimeError::Epoch(EpochError::InactiveCurrent))
             ),
             "P1-3d: checkpoint before epoch valid_from must fail closed"
         );
@@ -499,20 +500,20 @@ fn epoch_windows_cover_activation_reopen_and_replay() {
             StateStore::provision_with_window(&db_exp, &epoch1, &ws, t0 - 120, t0 - 1).unwrap();
         assert!(matches!(
             s_exp.activate_epoch(&epoch2, &ep2_dig, t0 - 1, t0),
-            Err(capgate_runtime::RuntimeError::Conflict(m)) if m.contains("outside the new epoch")
+            Err(RuntimeError::Epoch(EpochError::InactiveNext))
         ));
         let mut gw_exp = new_gateway(s_exp);
         assert!(
             matches!(
                 gw_exp.submit_action(&signed_read(1, 0xE2)),
-                Err(capgate_runtime::RuntimeError::Conflict(m)) if m.contains("effective window")
+                Err(RuntimeError::Epoch(EpochError::InactiveCurrent))
             ),
             "P1-3d: action after epoch valid_until must fail closed"
         );
         assert!(
             matches!(
                 gw_exp.append_checkpoint(),
-                Err(capgate_runtime::RuntimeError::Conflict(m)) if m.contains("effective window")
+                Err(RuntimeError::Epoch(EpochError::InactiveCurrent))
             ),
             "P1-3d: checkpoint after epoch valid_until must fail closed"
         );
@@ -547,7 +548,7 @@ fn epoch_windows_cover_activation_reopen_and_replay() {
         assert!(
             matches!(
                 s_rot2.activate_epoch(&epoch2, &ep2_dig, boundary + 1, boundary + 3600),
-                Err(capgate_runtime::RuntimeError::Conflict(m)) if m.contains("gap")
+                Err(RuntimeError::Epoch(EpochError::Gap))
             ),
             "P1-3d: gap between epoch windows must fail closed"
         );
@@ -555,7 +556,7 @@ fn epoch_windows_cover_activation_reopen_and_replay() {
         assert!(
             matches!(
                 s_rot2.activate_epoch(&epoch2, &ep2_dig, t0 - 60, boundary + 3600),
-                Err(capgate_runtime::RuntimeError::Conflict(m)) if m.contains("overlap")
+                Err(RuntimeError::Epoch(EpochError::Overlap))
             ),
             "P1-3d: overlapping epoch window must fail closed"
         );
@@ -638,34 +639,27 @@ fn check_window_migration(
     // Older stores may have no table, or an empty table from a prior open.
     for stmt in ["DROP TABLE epoch_windows", "DELETE FROM epoch_windows"] {
         sql(stmt);
-        assert!(
-            open()
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("migrate-epoch-windows")
-        );
+        assert!(matches!(
+            open(),
+            Err(RuntimeError::Epoch(EpochError::MissingSchedule))
+        ));
         assert!(migrate(&intervals[..1]).is_err());
         let mut wrong = intervals.to_vec();
         wrong[1].policy_digest[0] ^= 1;
-        assert!(migrate(&wrong).unwrap_err().to_string().contains("digest"));
+        assert!(matches!(
+            migrate(&wrong),
+            Err(RuntimeError::Epoch(EpochError::IntervalMismatch))
+        ));
         let mut gap = intervals.to_vec();
         gap[1].valid_from += 1;
-        assert!(
-            migrate(&gap)
-                .unwrap_err()
-                .to_string()
-                .contains("contiguous")
-        );
+        assert!(matches!(
+            migrate(&gap),
+            Err(RuntimeError::Epoch(EpochError::Discontinuous))
+        ));
         let mut misplaced = intervals.to_vec();
         misplaced[0].valid_until = misplaced[0].valid_from + 1;
         misplaced[1].valid_from = misplaced[0].valid_until;
-        assert!(
-            migrate(&misplaced)
-                .unwrap_err()
-                .to_string()
-                .contains("startup log replay")
-        );
+        assert!(matches!(migrate(&misplaced), Err(RuntimeError::Replay(_))));
         // The failed migrations rolled back. An independently correct schedule still works.
         migrate(intervals).unwrap();
         let store = open().unwrap();

@@ -16,9 +16,10 @@ impl Gateway {
             Ok(n) => n,
             Err(cnt_err) => {
                 if let Err(debt_err) = self.persist_checkpoint_halt() {
-                    return Err(RuntimeError::State(format!(
-                        "checkpoint count failed ({cnt_err}); persisting checkpoint debt also failed ({debt_err})"
-                    )));
+                    return Err(RuntimeError::CheckpointDebt {
+                        source: Box::new(cnt_err),
+                        debt: Box::new(debt_err),
+                    });
                 }
                 return Err(cnt_err);
             }
@@ -30,9 +31,10 @@ impl Gateway {
             Ok(_) => Ok(()),
             Err(cp_err) => {
                 if let Err(debt_err) = self.persist_checkpoint_halt() {
-                    return Err(RuntimeError::State(format!(
-                        "checkpoint failed ({cp_err}); persisting checkpoint debt also failed ({debt_err})"
-                    )));
+                    return Err(RuntimeError::CheckpointDebt {
+                        source: Box::new(cp_err),
+                        debt: Box::new(debt_err),
+                    });
                 }
                 Err(cp_err)
             }

@@ -50,9 +50,7 @@ pub(super) fn run_auth_job<T: Send + 'static>(
     budget: Duration,
     job: impl FnOnce() -> Result<T, RuntimeError> + Send + 'static,
 ) -> Result<T, RuntimeError> {
-    let timeout = || {
-        RuntimeError::Backend("authorization evaluation/signing exceeded bounded deadline".into())
-    };
+    let timeout = || RuntimeError::AuthorizationDeadline;
     if start.elapsed() >= budget {
         return Err(timeout());
     }
@@ -93,7 +91,7 @@ mod deadline_tests {
                 Ok(42)
             },
         );
-        assert!(matches!(result, Err(RuntimeError::Backend(ref s)) if s.contains("deadline")));
+        assert!(matches!(result, Err(RuntimeError::AuthorizationDeadline)));
         let worker = inflight.unwrap();
         assert!(!worker.is_finished());
         release.send(()).unwrap();

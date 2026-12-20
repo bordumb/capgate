@@ -1,4 +1,5 @@
 use super::*;
+use capgate_runtime::{EpochError, RuntimeError};
 
 #[test]
 fn recorded_leaf_cannot_be_promoted() {
@@ -125,7 +126,10 @@ fn recorded_leaf_cannot_be_promoted() {
             )
             .expect_err("P1-C: promoting recorded leaf into Root must fail");
         assert!(
-            promote_err.to_string().contains("delegated/leaf"),
+            matches!(
+                promote_err,
+                RuntimeError::Epoch(EpochError::DelegatedPromotion)
+            ),
             "expected delegated/leaf error, got: {promote_err}"
         );
         // 24b (P1-D): swapping root and receipt signer roles across epochs must fail.
@@ -154,7 +158,7 @@ fn recorded_leaf_cannot_be_promoted() {
             )
             .expect_err("P1-D: swapping trust roles for existing kids must fail");
         assert!(
-            swap_err.to_string().contains("trust role"),
+            matches!(swap_err, RuntimeError::Epoch(EpochError::RoleChange)),
             "expected trust role error, got: {swap_err}"
         );
         assert_eq!(s24_rot.current_epoch().unwrap().policy().epoch, 1);
@@ -364,10 +368,10 @@ fn rotation_after_same_second_event_is_rejected() {
         .unwrap();
         let bad_recs = vec![ep1_cp, bad_ep2_rec];
         assert!(
-            capgate_crypto::verify_log_for_store_reconciliation(&bad_recs, &deployment, &hist)
-                .unwrap_err()
-                .to_string()
-                .contains("same recorded_at"),
+            matches!(
+                capgate_crypto::verify_log_for_store_reconciliation(&bad_recs, &deployment, &hist),
+                Err(capgate_crypto::CryptoError::SameSecondEpoch { .. })
+            ),
             "P1-3c: same-second epoch advance must fail reconciliation"
         );
         verify_log_from_genesis(
@@ -627,7 +631,7 @@ fn reject_delegated_component_reuse() {
             )
             .expect_err("P1-G reverse: new root reusing recorded leaf component must fail");
         assert!(
-            ep3_err.to_string().contains("component"),
+            matches!(ep3_err, RuntimeError::Epoch(EpochError::ComponentReuse)),
             "expected component reuse error, got: {ep3_err}"
         );
     }
@@ -707,10 +711,10 @@ fn same_second_rotation_fails_reconciliation() {
         h01.insert(0, ep0);
         h01.insert(1, ep1_z);
         assert!(
-            capgate_crypto::verify_log_for_store_reconciliation(&[r1, r2], &deployment, &h01)
-                .unwrap_err()
-                .to_string()
-                .contains("same recorded_at"),
+            matches!(
+                capgate_crypto::verify_log_for_store_reconciliation(&[r1, r2], &deployment, &h01),
+                Err(capgate_crypto::CryptoError::SameSecondEpoch { .. })
+            ),
             "P1-3d: same-second epoch 0 -> 1 must fail reconciliation"
         );
     }

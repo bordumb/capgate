@@ -38,6 +38,19 @@ pub enum CryptoError {
     MissingTrustHistory {
         epoch: u64,
     },
+    SameSecondEpoch {
+        record: u64,
+        previous: u64,
+        next: u64,
+        recorded_at: u64,
+    },
+    StrictVerdictUnavailable,
+    MissingIntervals,
+    ReconstructedRequestMismatch {
+        record: u64,
+    },
+    UnmatchedOutput(capgate_protocol::ObjectId),
+    MissingAnchor,
     LogVerificationFailed(String),
 }
 
@@ -74,6 +87,12 @@ impl core::fmt::Display for CryptoError {
             Self::MissingTrustHistory { epoch } => {
                 write!(f, "missing trusted policy/bundle history for epoch {epoch}")
             }
+            Self::SameSecondEpoch { record, previous, next, recorded_at } => write!(f, "log verification failed: record {record}: epoch advanced from {previous} to {next} at same recorded_at {recorded_at}"),
+            Self::StrictVerdictUnavailable => f.write_str("log verification failed: strict_verdict requires Stage 1 verified Rattle release manifest evidence (not yet supported in v0.1)"),
+            Self::MissingIntervals => f.write_str("policy mismatch: effective_intervals schedule is required for offline log verification"),
+            Self::ReconstructedRequestMismatch { record } => write!(f, "log verification failed: record {record}: reconstructed CPGE request bytes mismatch"),
+            Self::UnmatchedOutput(id) => write!(f, "log verification failed: supplied output for {id:?} did not match any Succeeded Exec record"),
+            Self::MissingAnchor => f.write_str("log verification failed: trusted anchor checkpoint missing or truncated"),
             Self::LogVerificationFailed(m) => write!(f, "log verification failed: {m}"),
         }
     }

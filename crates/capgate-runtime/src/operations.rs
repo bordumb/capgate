@@ -333,20 +333,20 @@ fn publish_checkpoint_and_anchor(
     before_anchor: impl FnOnce(&ReservedOutputs) -> Result<(), String>,
 ) -> Result<Checkpoint, RuntimeError> {
     let (idx, hash) = gw.append_checkpoint()?;
-    let failed = |exports_published, detail| RuntimeError::Publication {
+    let failed = |exports_published, source| RuntimeError::Publication {
         index: idx,
         hash: Box::new(hash),
         exports_published,
-        detail,
+        source: Box::new(source),
     };
-    export(gw, paths).map_err(|e| failed(false, e.to_string()))?;
+    export(gw, paths).map_err(|e| failed(false, e))?;
     // Never unlink a committed export if a later anchor publication fails.
     reserved.release_cleanup("export jsonl");
     reserved.release_cleanup("export sidecar");
     if let Some(path) = anchor {
         before_anchor(&reserved)
             .and_then(|()| publish_anchor(&mut reserved, path, idx, &hash))
-            .map_err(|msg| failed(paths.is_some(), msg))?;
+            .map_err(|msg| failed(paths.is_some(), RuntimeError::Filesystem(msg)))?;
     }
     reserved.commit();
     Ok(Checkpoint { index: idx, hash })
@@ -491,7 +491,7 @@ mod tests {
                     exports_published: true,
                     ..
                 }
-            ) && err.to_string().contains("0600"),
+            ) && matches!(&err,RuntimeError::Publication{source,..} if matches!(source.as_ref(),RuntimeError::Filesystem(_))),
             "expected anchor mode 0600 error, got: {err}"
         );
         let records = gw.store().load_log_records().unwrap();

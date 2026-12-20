@@ -18,9 +18,7 @@ pub(super) fn merge(owners: &mut Owners, delegated: Owners) -> Result<(), Runtim
             .insert(component, kid)
             .is_some_and(|prev| prev != kid)
         {
-            return Err(RuntimeError::State(
-                "existing history reuses a component public key across key IDs".into(),
-            ));
+            return Err(RuntimeError::Epoch(crate::EpochError::SharedComponent));
         }
     }
     Ok(())
@@ -55,15 +53,11 @@ fn reconcile(conn: &Connection, expected: &Owners) -> Result<(), RuntimeError> {
         let component: Vec<u8> = row.get(0).map_err(storage)?;
         let kid: [u8; 32] = row.get(1).map_err(storage)?;
         if owners.next() != Some((&component, &kid)) {
-            return Err(RuntimeError::State(
-                "component ownership disagrees with replay".into(),
-            ));
+            return Err(RuntimeError::Epoch(crate::EpochError::OwnershipMismatch));
         }
     }
     if owners.next().is_some() {
-        return Err(RuntimeError::State(
-            "missing component ownership after replay".into(),
-        ));
+        return Err(RuntimeError::Epoch(crate::EpochError::MissingOwner));
     }
     Ok(())
 }
@@ -78,9 +72,7 @@ fn insert(conn: &Connection, component: &[u8], kid: &[u8; 32]) -> Result<(), Run
         .execute(params![component, kid])
         .map_err(storage)?;
     if changed == 0 && lookup(conn, component)? != Some(*kid) {
-        return Err(RuntimeError::State(
-            "conflicting component ownership".into(),
-        ));
+        return Err(RuntimeError::Epoch(crate::EpochError::ConflictingOwner));
     }
     Ok(())
 }

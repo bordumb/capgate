@@ -33,9 +33,7 @@ impl StateStore {
     ) -> Result<(), RuntimeError> {
         validate_window_bounds(valid_from, valid_until)?;
         if next.policy_digest().as_bytes() != expected_policy_digest {
-            return Err(RuntimeError::State(
-                "new epoch policy_digest does not match pinned expected_policy_digest".into(),
-            ));
+            return Err(RuntimeError::Epoch(crate::EpochError::DigestMismatch));
         }
         let tx = self
             .conn
@@ -43,17 +41,13 @@ impl StateStore {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         let current = load_current_epoch(&tx)?;
         if current.policy().deployment != next.policy().deployment {
-            return Err(RuntimeError::State("epoch deployment mismatch".into()));
+            return Err(RuntimeError::Epoch(crate::EpochError::DeploymentMismatch));
         }
         if current.policy().mode != next.policy().mode {
-            return Err(RuntimeError::State(
-                "enforcement mode cannot change after provisioning".into(),
-            ));
+            return Err(RuntimeError::Epoch(crate::EpochError::ModeChange));
         }
         if next.policy().epoch <= current.policy().epoch {
-            return Err(RuntimeError::State(
-                "new policy epoch must strictly increase".into(),
-            ));
+            return Err(RuntimeError::Epoch(crate::EpochError::NonIncreasing));
         }
         // Require persisted window on current epoch so partial epoch_windows can never occur.
         let (cur_from_i, cur_until_i): (i64, i64) = tx
@@ -64,28 +58,17 @@ impl StateStore {
             )
             .optional()
             .map_err(|e| RuntimeError::State(e.to_string()))?
-            .ok_or_else(|| {
-                RuntimeError::State(
-                    "current epoch has no persisted effective window; cannot activate rotation"
-                        .into(),
-                )
-            })?;
+            .ok_or_else(|| RuntimeError::Epoch(crate::EpochError::MissingCurrentWindow))?;
         if cur_from_i < 0 || cur_until_i < 0 || cur_from_i >= cur_until_i {
-            return Err(RuntimeError::State(
-                "corrupt persisted effective window on current epoch".into(),
-            ));
+            return Err(RuntimeError::Epoch(crate::EpochError::CorruptCurrentWindow));
         }
         let cur_from = cur_from_i as u64;
         let cur_until = cur_until_i as u64;
         if valid_from <= cur_from {
-            return Err(RuntimeError::Conflict(
-                "new epoch effective window overlaps or invalidates current epoch",
-            ));
+            return Err(RuntimeError::Epoch(crate::EpochError::Overlap));
         }
         if valid_from > cur_until {
-            return Err(RuntimeError::Conflict(
-                "new epoch effective window leaves a gap after current epoch",
-            ));
+            return Err(RuntimeError::Epoch(crate::EpochError::Gap));
         }
 
         // Enforce historical revocation cutoffs (§4.A.2), single role per kid (P1-D),
@@ -100,31 +83,21 @@ impl StateStore {
             if let Some(&prev_cut) = revs.get(&kid)
                 && (entry.revoked_at == 0 || entry.revoked_at > prev_cut)
             {
-                return Err(RuntimeError::State(
-                    "new epoch cannot clear or relax historical key revocation cutoff".into(),
-                ));
+                return Err(RuntimeError::Epoch(crate::EpochError::RelaxedCutoff));
             }
             if let Some(&prev_role) = role_by_kid.get(&kid)
                 && prev_role != entry.role
             {
-                return Err(RuntimeError::State(
-                    "new epoch cannot change trust role for an existing key ID".into(),
-                ));
+                return Err(RuntimeError::Epoch(crate::EpochError::RoleChange));
             }
             if recorded_delegated_kids.contains(&kid) {
-                return Err(RuntimeError::State(
-                    "new epoch cannot promote a previously delegated/leaf key into a trust role"
-                        .into(),
-                ));
+                return Err(RuntimeError::Epoch(crate::EpochError::DelegatedPromotion));
             }
             for comp in capgate_crypto::component_keys(&entry.key) {
                 if let Some(&owner_kid) = component_owner.get(&comp)
                     && owner_kid != kid
                 {
-                    return Err(RuntimeError::State(
-                        "new epoch reuses a component public key under a different key ID (RFC 10073 §9.3)"
-                            .into(),
-                    ));
+                    return Err(RuntimeError::Epoch(crate::EpochError::ComponentReuse));
                 }
             }
         }
@@ -141,9 +114,7 @@ impl StateStore {
             ));
         }
         if now_s < valid_from || now_s >= valid_until {
-            return Err(RuntimeError::Conflict(
-                "current time is outside the new epoch's pinned effective window",
-            ));
+            return Err(RuntimeError::Epoch(crate::EpochError::InactiveNext));
         }
 
         // For a nonempty log, every prior record must strictly precede the new epoch's valid_from
@@ -161,14 +132,10 @@ impl StateStore {
             let (_, body, _) = capgate_protocol::ParsedRecord::peek_header(&raw)?;
             let common = capgate_protocol::ParsedRecord::peek_common(&body)?;
             if common.recorded_at >= valid_from {
-                return Err(RuntimeError::Conflict(
-                    "new epoch valid_from must be strictly greater than the last recorded event timestamp",
-                ));
+                return Err(RuntimeError::Epoch(crate::EpochError::EventOverlap));
             }
             if now_s <= hwm || now_s <= common.recorded_at {
-                return Err(RuntimeError::Conflict(
-                    "new epoch cannot activate in the same second as a prior recorded event; wait for the next second",
-                ));
+                return Err(RuntimeError::Epoch(crate::EpochError::SameSecond));
             }
             tx.execute(
                 "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
@@ -234,14 +201,10 @@ pub(super) fn validate_window_bounds(
     valid_until: u64,
 ) -> Result<(), RuntimeError> {
     if valid_from >= valid_until {
-        return Err(RuntimeError::State(
-            "epoch effective window must satisfy valid_from < valid_until".into(),
-        ));
+        return Err(RuntimeError::Epoch(crate::EpochError::InvalidBounds));
     }
     if valid_from > i64::MAX as u64 || valid_until > i64::MAX as u64 {
-        return Err(RuntimeError::State(
-            "epoch effective window exceeds supported timestamp range".into(),
-        ));
+        return Err(RuntimeError::Epoch(crate::EpochError::TimestampOverflow));
     }
     Ok(())
 }
@@ -253,19 +216,17 @@ pub(super) fn default_epoch_window(epoch: &ValidatedEpoch) -> Result<(u64, u64),
         .iter()
         .map(|e| e.valid_from)
         .min()
-        .ok_or_else(|| RuntimeError::State("trust bundle has no entries".into()))?;
+        .ok_or_else(|| RuntimeError::Epoch(crate::EpochError::EmptyTrust))?;
     let max_vu = epoch
         .trust()
         .entries
         .iter()
         .map(|e| e.valid_until)
         .max()
-        .ok_or_else(|| RuntimeError::State("trust bundle has no entries".into()))?;
+        .ok_or_else(|| RuntimeError::Epoch(crate::EpochError::EmptyTrust))?;
     validate_window_bounds(min_vf, max_vu)?;
     Ok((min_vf, max_vu))
 }
-
-const MISSING_WINDOWS: &str = "missing epoch windows: use migrate-epoch-windows with independently pinned --effective-intervals";
 
 pub(super) fn install_epoch_windows(
     tx: &rusqlite::Transaction<'_>,
@@ -274,9 +235,7 @@ pub(super) fn install_epoch_windows(
 ) -> Result<(), RuntimeError> {
     let history = load_all_epochs(tx, deployment)?;
     if intervals.is_empty() || intervals.len() != history.len() {
-        return Err(RuntimeError::State(
-            "migration requires exactly one interval per stored epoch".into(),
-        ));
+        return Err(RuntimeError::Epoch(crate::EpochError::IntervalCount));
     }
     tx.execute_batch(CREATE_SCHEDULE_TABLES)
         .map_err(|e| RuntimeError::State(e.to_string()))?;
@@ -286,15 +245,11 @@ pub(super) fn install_epoch_windows(
         })
         .map_err(|e| RuntimeError::State(e.to_string()))?;
     if populated {
-        return Err(RuntimeError::State(
-            "refusing to replace existing epoch windows".into(),
-        ));
+        return Err(RuntimeError::Epoch(crate::EpochError::AlreadyInstalled));
     }
     for ((epoch, stored), iv) in history.iter().zip(intervals) {
         if *epoch != iv.epoch || stored.policy_digest().as_bytes() != &iv.policy_digest {
-            return Err(RuntimeError::State(
-                "pinned interval epoch or policy digest disagrees with stored history".into(),
-            ));
+            return Err(RuntimeError::Epoch(crate::EpochError::IntervalMismatch));
         }
         validate_window_bounds(iv.valid_from, iv.valid_until)?;
         tx.execute(
@@ -322,19 +277,14 @@ pub(crate) fn ensure_epoch_active_at(
         )
         .optional()
         .map_err(|e| RuntimeError::State(e.to_string()))?;
-    let (vf_i, vu_i) = row.ok_or_else(|| {
-        RuntimeError::State("active epoch is missing persisted effective window".into())
-    })?;
+    let (vf_i, vu_i) =
+        row.ok_or_else(|| RuntimeError::Epoch(crate::EpochError::MissingActiveWindow))?;
     if vf_i < 0 || vu_i < 0 || vf_i >= vu_i {
-        return Err(RuntimeError::State(
-            "corrupt persisted effective window on active epoch".into(),
-        ));
+        return Err(RuntimeError::Epoch(crate::EpochError::CorruptActiveWindow));
     }
     let (vf, vu) = (vf_i as u64, vu_i as u64);
     if now < vf || now >= vu {
-        return Err(RuntimeError::Conflict(
-            "current time is outside the active epoch's pinned effective window",
-        ));
+        return Err(RuntimeError::Epoch(crate::EpochError::InactiveCurrent));
     }
     Ok(())
 }
@@ -349,7 +299,7 @@ pub(super) fn load_verified_epoch_intervals(
         [], |row| row.get(0),
     ).map_err(|e| RuntimeError::State(e.to_string()))?;
     if !exists {
-        return Err(RuntimeError::State(MISSING_WINDOWS.into()));
+        return Err(RuntimeError::Epoch(crate::EpochError::MissingSchedule));
     }
     let mut stmt = conn
         .prepare("SELECT epoch, valid_from, valid_until FROM epoch_windows")
@@ -367,37 +317,29 @@ pub(super) fn load_verified_epoch_intervals(
     for r in rows {
         let (ep_i, vf_i, vu_i) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
         if vf_i < 0 || vu_i < 0 || vf_i >= vu_i {
-            return Err(RuntimeError::State(
-                "corrupt epoch_windows bounds (valid_from < valid_until required)".into(),
-            ));
+            return Err(RuntimeError::Epoch(crate::EpochError::CorruptBounds));
         }
         let ep_u = ep_i as u64;
         if windows.insert(ep_u, (vf_i as u64, vu_i as u64)).is_some() {
-            return Err(RuntimeError::State(
-                "duplicate epoch in epoch_windows".into(),
-            ));
+            return Err(RuntimeError::Epoch(crate::EpochError::DuplicateWindow));
         }
     }
     if windows.is_empty() {
-        return Err(RuntimeError::State(MISSING_WINDOWS.into()));
+        return Err(RuntimeError::Epoch(crate::EpochError::MissingSchedule));
     }
     if windows.len() != history.len() {
-        return Err(RuntimeError::State(
-            "epoch_windows does not match stored policy epochs 1-to-1".into(),
-        ));
+        return Err(RuntimeError::Epoch(crate::EpochError::ScheduleMismatch));
     }
     let mut intervals = Vec::with_capacity(history.len());
     let mut prev_until: Option<u64> = None;
     for (&ep_num, ep) in history {
-        let &(vf, vu) = windows.get(&ep_num).ok_or_else(|| {
-            RuntimeError::State("stored epoch missing entry in epoch_windows".into())
-        })?;
+        let &(vf, vu) = windows
+            .get(&ep_num)
+            .ok_or_else(|| RuntimeError::Epoch(crate::EpochError::MissingWindow))?;
         if let Some(pu) = prev_until
             && vf != pu
         {
-            return Err(RuntimeError::State(
-                "persisted epoch_windows are not contiguous and non-overlapping".into(),
-            ));
+            return Err(RuntimeError::Epoch(crate::EpochError::Discontinuous));
         }
         prev_until = Some(vu);
         intervals.push(EpochInterval {
@@ -477,9 +419,7 @@ pub(super) fn load_historical_trust_invariants(
             }
             if let Some(&prev_role) = role_by_kid.get(&kid) {
                 if prev_role != entry.role {
-                    return Err(RuntimeError::State(
-                        "existing epoch history changed trust role for a key ID".into(),
-                    ));
+                    return Err(RuntimeError::Epoch(crate::EpochError::HistoricalRoleChange));
                 }
             } else {
                 role_by_kid.insert(kid, entry.role);
@@ -487,9 +427,8 @@ pub(super) fn load_historical_trust_invariants(
             for comp in capgate_crypto::component_keys(&entry.key) {
                 if let Some(&owner_kid) = component_owner.get(&comp) {
                     if owner_kid != kid {
-                        return Err(RuntimeError::State(
-                            "existing epoch history reuses a component public key across key IDs"
-                                .into(),
+                        return Err(RuntimeError::Epoch(
+                            crate::EpochError::HistoricalComponentReuse,
                         ));
                     }
                 } else {
@@ -548,9 +487,8 @@ pub(super) fn load_recorded_delegated_identities(
         for comp in capgate_crypto::component_keys(&hop.body().child) {
             if let Some(&prev) = comp_owner.get(&comp) {
                 if prev != hkid {
-                    return Err(RuntimeError::State(
-                        "recorded delegated history reuses a component public key across key IDs"
-                            .into(),
+                    return Err(RuntimeError::Epoch(
+                        crate::EpochError::DelegatedComponentReuse,
                     ));
                 }
             } else {
@@ -612,19 +550,15 @@ pub(super) fn load_all_epochs(
         let t = TrustBundle::decode_exact(&t_b)?;
         let ep = ValidatedEpoch::validate(p, t)?;
         if ep.policy().epoch != ep_num as u64 {
-            return Err(RuntimeError::State(
-                "epochs.epoch key disagrees with encoded policy epoch".into(),
-            ));
+            return Err(RuntimeError::Epoch(crate::EpochError::EpochMismatch));
         }
         if ep.policy().deployment != *expected_deployment {
-            return Err(RuntimeError::State(
-                "epochs row deployment disagrees with expected deployment".into(),
+            return Err(RuntimeError::Epoch(
+                crate::EpochError::StoredDeploymentMismatch,
             ));
         }
         if db_digest.as_slice() != ep.policy_digest().as_bytes().as_slice() {
-            return Err(RuntimeError::State(
-                "cached epochs.policy_digest disagrees with policy bytes".into(),
-            ));
+            return Err(RuntimeError::Epoch(crate::EpochError::StoredDigestMismatch));
         }
         map.insert(ep_num as u64, ep);
     }

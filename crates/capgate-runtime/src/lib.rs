@@ -18,7 +18,7 @@ mod worker;
 
 use authorization::ParsedAction;
 use checkpoint::{commit_log_event, next_record_common};
-pub use error::{ErrorCode, RuntimeError};
+pub use error::{AttemptError, EpochError, ErrorCode, RuntimeError};
 use worker::{AuthJob, run_auth_job};
 pub mod classifier;
 pub mod executor;
@@ -108,9 +108,7 @@ impl Gateway {
             ))?;
             let actual_ws = executor.root_identity()?;
             if actual_ws != expected_ws {
-                return Err(RuntimeError::Conflict(
-                    "workspace directory identity does not match provisioned binding",
-                ));
+                return Err(RuntimeError::WorkspaceChanged);
             }
             // Also verify the live pathname so rename+replacement between open() and Gateway::new() fails closed on Linux.
             executor.verify_live_root_path(expected_ws)?;
@@ -178,9 +176,7 @@ impl Gateway {
                 ))?;
             let actual_ws = self.executor.root_identity()?;
             if actual_ws != expected_ws {
-                return Err(RuntimeError::Conflict(
-                    "bound workspace root directory changed or moved since gateway open",
-                ));
+                return Err(RuntimeError::WorkspaceChanged);
             }
             // On Linux, root_identity() fstats the pinned FD; also verify the live pathname!
             self.executor.verify_live_root_path(expected_ws)?;

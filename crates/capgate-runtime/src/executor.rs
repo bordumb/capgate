@@ -195,21 +195,17 @@ impl WorkspaceExecutor {
     ) -> Result<(), RuntimeError> {
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::symlink_metadata(&self.root).map_err(|e| {
-            RuntimeError::Conflict(if e.kind() == std::io::ErrorKind::NotFound {
-                "bound workspace root directory disappeared or was renamed"
+            if e.kind() == std::io::ErrorKind::NotFound {
+                RuntimeError::WorkspaceChanged
             } else {
-                "failed to stat bound workspace root directory"
-            })
+                RuntimeError::Conflict("failed to stat bound workspace root directory")
+            }
         })?;
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return Err(RuntimeError::Conflict(
-                "bound workspace root path is no longer a non-symlink directory",
-            ));
+            return Err(RuntimeError::WorkspaceChanged);
         }
         if (meta.dev(), meta.ino()) != expected_ws {
-            return Err(RuntimeError::Conflict(
-                "bound workspace root directory changed or moved since gateway open",
-            ));
+            return Err(RuntimeError::WorkspaceChanged);
         }
         Ok(())
     }

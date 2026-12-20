@@ -106,7 +106,7 @@ pub(super) fn verify_log_consistency(
         ..Default::default()
     };
     let report = verify_log_from_genesis(&records, expected_deployment, &history, &opts)
-        .map_err(|e| RuntimeError::State(format!("startup log replay failed: {e}")))?;
+        .map_err(RuntimeError::Replay)?;
 
     let policy_by_digest: BTreeMap<[u8; 64], &ValidatedEpoch> = history
         .values()

@@ -58,8 +58,154 @@ impl ErrorCode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpochError {
+    DigestMismatch,
+    DeploymentMismatch,
+    ModeChange,
+    NonIncreasing,
+    MissingCurrentWindow,
+    CorruptCurrentWindow,
+    Overlap,
+    Gap,
+    RelaxedCutoff,
+    RoleChange,
+    DelegatedPromotion,
+    ComponentReuse,
+    InactiveNext,
+    EventOverlap,
+    SameSecond,
+    InvalidBounds,
+    TimestampOverflow,
+    EmptyTrust,
+    IntervalCount,
+    AlreadyInstalled,
+    IntervalMismatch,
+    MissingActiveWindow,
+    CorruptActiveWindow,
+    InactiveCurrent,
+    CorruptBounds,
+    DuplicateWindow,
+    ScheduleMismatch,
+    MissingWindow,
+    Discontinuous,
+    HistoricalRoleChange,
+    HistoricalComponentReuse,
+    DelegatedComponentReuse,
+    EpochMismatch,
+    StoredDeploymentMismatch,
+    StoredDigestMismatch,
+    SharedComponent,
+    OwnershipMismatch,
+    MissingOwner,
+    ConflictingOwner,
+    MissingSchedule,
+}
+impl core::fmt::Display for EpochError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::DigestMismatch => "new epoch policy_digest does not match pinned expected_policy_digest",
+            Self::DeploymentMismatch => "epoch deployment mismatch",
+            Self::ModeChange => "enforcement mode cannot change after provisioning",
+            Self::NonIncreasing => "new policy epoch must strictly increase",
+            Self::MissingCurrentWindow => "current epoch has no persisted effective window; cannot activate rotation",
+            Self::CorruptCurrentWindow => "corrupt persisted effective window on current epoch",
+            Self::Overlap => "new epoch effective window overlaps or invalidates current epoch",
+            Self::Gap => "new epoch effective window leaves a gap after current epoch",
+            Self::RelaxedCutoff => "new epoch cannot clear or relax historical key revocation cutoff",
+            Self::RoleChange => "new epoch cannot change trust role for an existing key ID",
+            Self::DelegatedPromotion => "new epoch cannot promote a previously delegated/leaf key into a trust role",
+            Self::ComponentReuse => "new epoch reuses a component public key under a different key ID (RFC 10073 §9.3)",
+            Self::InactiveNext => "current time is outside the new epoch's pinned effective window",
+            Self::EventOverlap => "new epoch valid_from must be strictly greater than the last recorded event timestamp",
+            Self::SameSecond => "new epoch cannot activate in the same second as a prior recorded event; wait for the next second",
+            Self::InvalidBounds => "epoch effective window must satisfy valid_from < valid_until",
+            Self::TimestampOverflow => "epoch effective window exceeds supported timestamp range",
+            Self::EmptyTrust => "trust bundle has no entries",
+            Self::IntervalCount => "migration requires exactly one interval per stored epoch",
+            Self::AlreadyInstalled => "refusing to replace existing epoch windows",
+            Self::IntervalMismatch => "pinned interval epoch or policy digest disagrees with stored history",
+            Self::MissingActiveWindow => "active epoch is missing persisted effective window",
+            Self::CorruptActiveWindow => "corrupt persisted effective window on active epoch",
+            Self::InactiveCurrent => "current time is outside the active epoch's pinned effective window",
+            Self::CorruptBounds => "corrupt epoch_windows bounds (valid_from < valid_until required)",
+            Self::DuplicateWindow => "duplicate epoch in epoch_windows",
+            Self::ScheduleMismatch => "epoch_windows does not match stored policy epochs 1-to-1",
+            Self::MissingWindow => "stored epoch missing entry in epoch_windows",
+            Self::Discontinuous => "persisted epoch_windows are not contiguous and non-overlapping",
+            Self::HistoricalRoleChange => "existing epoch history changed trust role for a key ID",
+            Self::HistoricalComponentReuse => "existing epoch history reuses a component public key across key IDs",
+            Self::DelegatedComponentReuse => "recorded delegated history reuses a component public key across key IDs",
+            Self::EpochMismatch => "epochs.epoch key disagrees with encoded policy epoch",
+            Self::StoredDeploymentMismatch => "epochs row deployment disagrees with expected deployment",
+            Self::StoredDigestMismatch => "cached epochs.policy_digest disagrees with policy bytes",
+            Self::SharedComponent => "existing history reuses a component public key across key IDs",
+            Self::OwnershipMismatch => "component ownership disagrees with replay",
+            Self::MissingOwner => "missing component ownership after replay",
+            Self::ConflictingOwner => "conflicting component ownership",
+            Self::MissingSchedule => "missing epoch windows: use migrate-epoch-windows with independently pinned --effective-intervals",
+        })
+    }
+}
+impl EpochError {
+    const fn code(self) -> ErrorCode {
+        match self {
+            Self::Overlap
+            | Self::Gap
+            | Self::InactiveNext
+            | Self::EventOverlap
+            | Self::SameSecond
+            | Self::InactiveCurrent => ErrorCode::Conflict,
+            _ => ErrorCode::State,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptError {
+    IndexMismatch,
+    NegativeStart,
+    InvalidShape,
+    Missing,
+    NotPending,
+    EvidenceMismatch,
+    MissingIncomplete,
+    InvalidOutcome,
+}
+impl core::fmt::Display for AttemptError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::IndexMismatch => "incomplete attempt index disagrees with replay",
+            Self::NegativeStart => "negative attempt start time",
+            Self::InvalidShape => "inconsistent incomplete attempt",
+            Self::Missing => "missing attempt",
+            Self::NotPending => "attempt is no longer pending",
+            Self::EvidenceMismatch => "persisted attempt bytes do not match verified submission",
+            Self::MissingIncomplete => "missing incomplete attempt",
+            Self::InvalidOutcome => "invalid stored outcome",
+        })
+    }
+}
+impl AttemptError {
+    const fn code(self) -> ErrorCode {
+        match self {
+            Self::NotPending | Self::EvidenceMismatch => ErrorCode::Conflict,
+            _ => ErrorCode::State,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum RuntimeError {
+    Epoch(EpochError),
+    Attempt(AttemptError),
+    Replay(CryptoError),
+    WorkspaceChanged,
+    IpcDeadline,
+    AuthorizationDeadline,
+    CheckpointDebt {
+        source: Box<RuntimeError>,
+        debt: Box<RuntimeError>,
+    },
     Remote {
         code: ErrorCode,
         diagnostic: String,
@@ -93,7 +239,7 @@ pub enum RuntimeError {
         index: u64,
         hash: Box<[u8; 64]>,
         exports_published: bool,
-        detail: String,
+        source: Box<RuntimeError>,
     },
     Clock(&'static str),
     Backend(String),
@@ -106,6 +252,11 @@ pub enum RuntimeError {
 impl RuntimeError {
     pub const fn code(&self) -> ErrorCode {
         match self {
+            Self::Epoch(reason) => reason.code(),
+            Self::Attempt(reason) => reason.code(),
+            Self::Replay(_) | Self::CheckpointDebt { .. } | Self::IpcDeadline => ErrorCode::State,
+            Self::WorkspaceChanged => ErrorCode::Conflict,
+            Self::AuthorizationDeadline => ErrorCode::Backend,
             Self::Remote { code, .. } => *code,
             Self::Protocol(_) => ErrorCode::Protocol,
             Self::Crypto(_) => ErrorCode::Crypto,
@@ -152,13 +303,20 @@ impl From<JsonError> for RuntimeError {
 impl core::fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Remote{diagnostic,..}=>f.write_str(diagnostic),
-            Self::ExecutionUncertain{receipt,source}=>write!(f,"authorized receipt_id={} execution uncertain, reconcile before retrying: {source}",capgate_protocol::to_hex(receipt.auth_receipt_id.as_bytes())),
-            Self::CheckpointRequired=>f.write_str("conflict: pending required checkpoint must succeed before admitting new work"),
-            Self::PendingAttempts=>f.write_str("conflict: incomplete PENDING/CLAIMED attempts exist; run recover_incomplete before admitting new work"),
-            Self::WrongPrincipal=>f.write_str("conflict: authenticated peer does not match submission principal"),
-            Self::ActionIdReuse=>f.write_str("conflict: action_id reused with different signed bytes"),
-            Self::OrderIdReuse=>f.write_str("conflict: order_id reused with different signed bytes"),
+            Self::Epoch(reason) => write!(f, "epoch error: {reason}"),
+            Self::Attempt(reason) => write!(f, "attempt error: {reason}"),
+            Self::Replay(source) => write!(f, "startup log replay failed: {source}"),
+            Self::WorkspaceChanged => f.write_str("conflict: bound workspace root directory changed or moved since gateway open"),
+            Self::IpcDeadline => f.write_str("IPC deadline exceeded"),
+            Self::AuthorizationDeadline => f.write_str("authorization evaluation/signing exceeded bounded deadline"),
+            Self::CheckpointDebt { source, debt } => write!(f, "checkpoint failed ({source}), persisting checkpoint debt also failed ({debt})"),
+            Self::Remote { diagnostic, .. } => f.write_str(diagnostic),
+            Self::ExecutionUncertain { receipt, source } => write!(f, "authorized receipt_id={} execution uncertain, reconcile before retrying: {source}", capgate_protocol::to_hex(receipt.auth_receipt_id.as_bytes())),
+            Self::CheckpointRequired => f.write_str("conflict: pending required checkpoint must succeed before admitting new work"),
+            Self::PendingAttempts => f.write_str("conflict: incomplete PENDING/CLAIMED attempts exist; run recover_incomplete before admitting new work"),
+            Self::WrongPrincipal => f.write_str("conflict: authenticated peer does not match submission principal"),
+            Self::ActionIdReuse => f.write_str("conflict: action_id reused with different signed bytes"),
+            Self::OrderIdReuse => f.write_str("conflict: order_id reused with different signed bytes"),
             Self::Protocol(e) => write!(f, "protocol error: {e}"),
             Self::Crypto(e) => write!(f, "crypto error: {e}"),
             Self::Json(e) => write!(f, "json error: {e}"),
@@ -177,11 +335,11 @@ impl core::fmt::Display for RuntimeError {
             Self::Publication {
                 index,
                 exports_published,
-                detail,
+                source,
                 ..
             } => write!(
                 f,
-                "checkpoint {index} committed (exports published={exports_published}): {detail}"
+                "checkpoint {index} committed (exports published={exports_published}): {source}"
             ),
             Self::State(m) => write!(f, "state error: {m}"),
             Self::Clock(m) => write!(f, "clock error: {m}"),
@@ -201,9 +359,11 @@ impl std::error::Error for RuntimeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Protocol(e) => Some(e),
-            Self::Crypto(e) => Some(e),
+            Self::Crypto(e) | Self::Replay(e) => Some(e),
             Self::Json(e) => Some(e),
-            Self::ExecutionUncertain { source, .. }
+            Self::Publication { source, .. }
+            | Self::CheckpointDebt { source, .. }
+            | Self::ExecutionUncertain { source, .. }
             | Self::ExportPreflight(source)
             | Self::SubmissionUncertain(source)
             | Self::CommittedExport { source, .. } => Some(source.as_ref()),

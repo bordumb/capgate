@@ -48,9 +48,7 @@ pub(super) fn prepare_index(conn: &Connection) -> Result<(), RuntimeError> {
          WHERE status IN ('PENDING','CLAIMED') ORDER BY auth_receipt_id",
     )?;
     if expected != indexed {
-        return Err(RuntimeError::State(
-            "incomplete attempt index disagrees with replay".into(),
-        ));
+        return Err(RuntimeError::Attempt(crate::AttemptError::IndexMismatch));
     }
     Ok(())
 }
@@ -64,12 +62,10 @@ fn decode(row: &Row<'_>) -> Result<IncompleteAttempt, RuntimeError> {
         ("CLAIMED", Some(name), Some(started_at)) => AttemptPhase::Claimed {
             executor: CanonicalName::parse(&name)?,
             started_at: u64::try_from(started_at)
-                .map_err(|_| RuntimeError::State("negative attempt start time".into()))?,
+                .map_err(|_| RuntimeError::Attempt(crate::AttemptError::NegativeStart))?,
         },
         _ => {
-            return Err(RuntimeError::State(
-                "inconsistent incomplete attempt".into(),
-            ));
+            return Err(RuntimeError::Attempt(crate::AttemptError::InvalidShape));
         }
     };
     Ok(IncompleteAttempt {
@@ -90,7 +86,7 @@ pub(crate) fn load(conn: &Connection, id: ObjectId) -> Result<IncompleteAttempt,
     decode(
         rows.next()
             .map_err(storage)?
-            .ok_or_else(|| RuntimeError::State("missing attempt".into()))?,
+            .ok_or_else(|| RuntimeError::Attempt(crate::AttemptError::Missing))?,
     )
 }
 
@@ -109,17 +105,15 @@ pub(crate) fn pending_id(
     let row = rows
         .next()
         .map_err(storage)?
-        .ok_or_else(|| RuntimeError::State("missing attempt".into()))?;
+        .ok_or_else(|| RuntimeError::Attempt(crate::AttemptError::Missing))?;
     let attempt = decode(row)?;
     if attempt.phase != AttemptPhase::Pending {
-        return Err(RuntimeError::Conflict("attempt is no longer pending"));
+        return Err(RuntimeError::Attempt(crate::AttemptError::NotPending));
     }
     if row.get_ref("submission_bytes").map_err(storage)? != ValueRef::Blob(submission)
         || row.get_ref("call_bytes").map_err(storage)? != ValueRef::Blob(call)
     {
-        return Err(RuntimeError::Conflict(
-            "persisted attempt bytes do not match verified submission",
-        ));
+        return Err(RuntimeError::Attempt(crate::AttemptError::EvidenceMismatch));
     }
     Ok(attempt.attempt_id)
 }
@@ -220,7 +214,9 @@ pub(crate) fn finish(
         [id.as_bytes().as_slice()],
     ).map_err(storage)?;
     if changed != 1 {
-        return Err(RuntimeError::State("missing incomplete attempt".into()));
+        return Err(RuntimeError::Attempt(
+            crate::AttemptError::MissingIncomplete,
+        ));
     }
     record_outcome(tx, id, outcome)
 }
@@ -237,6 +233,6 @@ impl StateStore {
             )
             .map_err(storage)?;
         ExecOutcome::from_u8(value)
-            .ok_or_else(|| RuntimeError::State("invalid stored outcome".into()))
+            .ok_or_else(|| RuntimeError::Attempt(crate::AttemptError::InvalidOutcome))
     }
 }

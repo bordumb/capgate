@@ -21,8 +21,8 @@ use capgate_crypto::{
     KeyPair, key_id, policy_digest, raw_sha512, verify_chain, verify_channel_auth,
 };
 use capgate_protocol::{
-    DecisionFrameV1, DelegationChain, EncodedKey, ExecOutcome, ObjectId, PolicyRecord, Reader,
-    Writer,
+    DecisionFrameV1, DecisionKind, DelegationChain, EncodedKey, ExecOutcome, ObjectId,
+    PolicyRecord, Reader, Writer,
 };
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -509,14 +509,20 @@ impl<'a> GatewayClient<'a> {
         &mut self,
         bytes: &[u8],
     ) -> Result<PublishedSubmission, RuntimeError> {
-        decode_report(&self.call_method(METHOD_ACTION_REPORT, bytes)?)
+        decode_report(
+            METHOD_ACTION_REPORT,
+            &self.call_method(METHOD_ACTION_REPORT, bytes)?,
+        )
     }
 
     pub fn submit_revoke_report(
         &mut self,
         bytes: &[u8],
     ) -> Result<PublishedSubmission, RuntimeError> {
-        decode_report(&self.call_method(METHOD_REVOKE_REPORT, bytes)?)
+        decode_report(
+            METHOD_REVOKE_REPORT,
+            &self.call_method(METHOD_REVOKE_REPORT, bytes)?,
+        )
     }
 
     #[cfg(test)]
@@ -765,8 +771,8 @@ fn read_failure(r: &mut Reader<'_>) -> Result<RuntimeError, RuntimeError> {
     })
 }
 
-fn decode_report(body: &[u8]) -> Result<PublishedSubmission, RuntimeError> {
-    parse_report(body).map_err(|e| match e {
+fn decode_report(method: u8, body: &[u8]) -> Result<PublishedSubmission, RuntimeError> {
+    parse_report(method, body).map_err(|e| match e {
         RuntimeError::ExportPreflight(_)
         | RuntimeError::Remote { .. }
         | RuntimeError::ExecutionUncertain { .. } => e,
@@ -774,7 +780,7 @@ fn decode_report(body: &[u8]) -> Result<PublishedSubmission, RuntimeError> {
     })
 }
 
-fn parse_report(body: &[u8]) -> Result<PublishedSubmission, RuntimeError> {
+fn parse_report(method: u8, body: &[u8]) -> Result<PublishedSubmission, RuntimeError> {
     let mut r = Reader::new(body);
     if r.read_u8()? != REPORT_VERSION {
         return Err(RuntimeError::State(
@@ -798,7 +804,8 @@ fn parse_report(body: &[u8]) -> Result<PublishedSubmission, RuntimeError> {
         5 => {
             let source = read_failure(&mut r)?;
             let receipt = decode_action_reply(&body[r.position()..])?;
-            if receipt.decision.decision != capgate_protocol::DecisionKind::Allow
+            if method != METHOD_ACTION_REPORT
+                || receipt.decision.decision != DecisionKind::Allow
                 || receipt.replayed
                 || receipt.outcome.is_some()
                 || receipt.output.is_some()
@@ -812,10 +819,30 @@ fn parse_report(body: &[u8]) -> Result<PublishedSubmission, RuntimeError> {
         }
         _ => return Err(RuntimeError::State("invalid publication status".into())),
     };
-    Ok(PublishedSubmission {
-        receipt: decode_action_reply(&body[r.position()..])?,
-        export,
-    })
+    let receipt = decode_action_reply(&body[r.position()..])?;
+    let valid = match (method, receipt.decision.decision) {
+        (METHOD_ACTION_REPORT, DecisionKind::Allow) if receipt.replayed => {
+            // Earlier v2 gateways omitted the terminal outcome on exact retries.
+            receipt.output.is_none()
+        }
+        (METHOD_ACTION_REPORT, DecisionKind::Allow) => match receipt.outcome {
+            Some(ExecOutcome::Succeeded) => receipt.output.is_some(),
+            Some(_) => receipt.output.is_none(),
+            None => false,
+        },
+        (METHOD_ACTION_REPORT, DecisionKind::Deny)
+        | (METHOD_REVOKE_REPORT, DecisionKind::RevokedAck) => {
+            receipt.outcome.is_none() && receipt.output.is_none()
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(capgate_protocol::ProtocolError::DecisionMismatch(
+            "inconsistent method, decision, replay flag, outcome or output",
+        )
+        .into());
+    }
+    Ok(PublishedSubmission { receipt, export })
 }
 
 fn write_receipt(w: &mut Writer, res: &ActionResult) {
@@ -1027,6 +1054,54 @@ mod tests {
     }
 
     #[test]
+    fn report_requires_consistent_method_decision_and_effect() {
+        let check = |method, decision, replayed, outcome, output| {
+            let receipt = ActionResult {
+                auth_receipt_id: ObjectId::from_bytes([9; 16]).unwrap(),
+                decision,
+                replayed,
+                outcome,
+                output,
+            };
+            let report = PublishedSubmission {
+                receipt,
+                export: Ok(None),
+            };
+            let reply = encode_report(method, Ok(report)).unwrap();
+            decode_report(method, &reply[8..])
+        };
+        let allow = DecisionFrameV1::allow(1, 1, [1; 64]);
+        let deny = DecisionFrameV1::malformed();
+        let ack = DecisionFrameV1::revoked_ack([2; 64]);
+        let success = Some(ExecOutcome::Succeeded);
+        let action = METHOD_ACTION_REPORT;
+        let revoke = METHOD_REVOKE_REPORT;
+        assert!(check(action, allow.clone(), true, None, None).is_ok());
+        assert!(check(action, allow.clone(), true, success, None).is_ok());
+        assert!(check(action, allow.clone(), false, success, Some(vec![])).is_ok());
+        assert!(check(revoke, ack.clone(), true, None, None).is_ok());
+        for result in [
+            check(action, allow.clone(), true, success, Some(vec![])),
+            check(action, allow.clone(), false, None, None),
+            check(action, allow.clone(), false, success, None),
+            check(
+                action,
+                allow.clone(),
+                false,
+                Some(ExecOutcome::Failed),
+                Some(vec![1]),
+            ),
+            check(action, deny.clone(), false, success, None),
+            check(action, deny, true, None, Some(vec![1])),
+            check(revoke, ack.clone(), false, success, None),
+            check(action, ack, false, None, None),
+            check(revoke, allow, false, success, Some(vec![])),
+        ] {
+            assert!(matches!(result, Err(RuntimeError::SubmissionUncertain(_))));
+        }
+    }
+
+    #[test]
     fn report_rejects_bad_flags_and_inconsistent_output() {
         let receipt = ActionResult {
             auth_receipt_id: ObjectId::from_bytes([9; 16]).unwrap(),
@@ -1040,14 +1115,14 @@ mod tests {
         w.write_u8(0);
         write_receipt(&mut w, &receipt);
         let body = w.into_bytes();
-        assert!(decode_report(&body).is_ok());
+        assert!(decode_report(METHOD_ACTION_REPORT, &body).is_ok());
         // replayed, outcome, output presence and an empty length-prefixed blob
         let flags = body.len() - 7;
         for offset in 0..3 {
             let mut bad = body.clone();
             bad[flags + offset] = 255;
             assert!(matches!(
-                decode_report(&bad),
+                decode_report(METHOD_ACTION_REPORT, &bad),
                 Err(RuntimeError::SubmissionUncertain(_))
             ));
         }
@@ -1055,13 +1130,13 @@ mod tests {
         bad[flags + 3] = 1;
         bad.push(42);
         assert!(matches!(
-            decode_report(&bad),
+            decode_report(METHOD_ACTION_REPORT, &bad),
             Err(RuntimeError::SubmissionUncertain(_))
         ));
         let mut trailing = body;
         trailing.push(0);
         assert!(matches!(
-            decode_report(&trailing),
+            decode_report(METHOD_ACTION_REPORT, &trailing),
             Err(RuntimeError::SubmissionUncertain(_))
         ));
     }
@@ -1082,7 +1157,7 @@ mod tests {
             &[1, 1],
         ] {
             assert!(matches!(
-                decode_report(bytes),
+                decode_report(METHOD_ACTION_REPORT, bytes),
                 Err(RuntimeError::SubmissionUncertain(_))
             ));
         }
@@ -1103,7 +1178,10 @@ mod tests {
             ] {
                 let expected = error.code();
                 let reply = encode_report(method, Err(error)).unwrap();
-                assert_eq!(decode_report(&reply[8..]).unwrap_err().code(), expected);
+                assert_eq!(
+                    decode_report(method, &reply[8..]).unwrap_err().code(),
+                    expected
+                );
             }
         }
     }

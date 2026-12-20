@@ -3170,5 +3170,152 @@ fn codex_d26ef83_replay_hardlink_export_and_binding_regressions() {
         // Successful append_checkpoint clears checkpoint_debt atomically!
         gw27.append_checkpoint().unwrap();
         assert!(!gw27.store().is_checkpoint_required().unwrap());
+
+        // 28. Codex deedfaa P1-5e & P1-5f:
+        // 28a (P1-5f): legacy required=0 with an uncheckpointed non-checkpoint tail MUST block
+        // new admissions on reopen until append_checkpoint() commits.
+        let tail_sub = build_action_submission(
+            &chain_bytes,
+            &chain,
+            &leaf,
+            &deployment,
+            pol1_digest,
+            chain_id,
+            1,
+            ObjectId::from_bytes([0xF1; 16]).unwrap(),
+            now,
+            ToolCallRecord {
+                schema: SCHEMA_VERSION,
+                operation: CallOperation::ReadFile,
+                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                content: Vec::new(),
+            },
+        );
+        gw27.submit_action(&tail_sub).unwrap();
+        drop(gw27);
+        {
+            let c = rusqlite::Connection::open(&db27).unwrap();
+            c.execute(
+                "INSERT INTO checkpoint_debt (id, required) VALUES (1, 0) \
+                 ON CONFLICT(id) DO UPDATE SET required = 0",
+                [],
+            )
+            .unwrap();
+        }
+        let s28 = StateStore::open_existing(&db27, &deployment).unwrap();
+        assert!(s28.non_checkpoint_since_last().unwrap() > 0);
+        assert!(!s28.is_checkpoint_required().unwrap());
+        let e28 = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw28 = Gateway::new(
+            s28,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e28,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        let tail_sub2 = build_action_submission(
+            &chain_bytes,
+            &chain,
+            &leaf,
+            &deployment,
+            pol1_digest,
+            chain_id,
+            2,
+            ObjectId::from_bytes([0xF2; 16]).unwrap(),
+            now,
+            ToolCallRecord {
+                schema: SCHEMA_VERSION,
+                operation: CallOperation::ReadFile,
+                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                content: Vec::new(),
+            },
+        );
+        assert!(
+            gw28.submit_action(&tail_sub2).is_err(),
+            "P1-5f: uncheckpointed tail must block admission even with required=0"
+        );
+        gw28.append_checkpoint().unwrap();
+        assert!(!gw28.store().is_checkpoint_required().unwrap());
+        assert_eq!(gw28.store().non_checkpoint_since_last().unwrap(), 0);
+        gw28.submit_action(&tail_sub2).unwrap();
+        gw28.shutdown().unwrap();
+
+        // 28b (P1-5e): hitting the real 1,024-event auto-checkpoint clears checkpoint_debt
+        // atomically so shutdown + reopen admits the next action immediately.
+        let db28b = dir.join("p28b.db");
+        let s28b = StateStore::provision_with_root(&db28b, &epoch1, &ws).unwrap();
+        let e28b = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw28b = Gateway::new(
+            s28b,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e28b,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        for seq in 0u64..1024 {
+            let mut id_b = [0u8; 16];
+            id_b[..8].copy_from_slice(&seq.to_le_bytes());
+            id_b[8] = 0xAA;
+            let deny_sub = build_action_submission(
+                &chain_bytes,
+                &chain,
+                &leaf,
+                &deployment,
+                pol1_digest,
+                chain_id,
+                1,
+                ObjectId::from_bytes(id_b).unwrap(),
+                now,
+                ToolCallRecord {
+                    schema: SCHEMA_VERSION,
+                    operation: CallOperation::ReadFile,
+                    resource: ResourceScope::parse_fs(MatchMode::Exact, "other/denied.txt")
+                        .unwrap(),
+                    content: Vec::new(),
+                },
+            );
+            let r = gw28b.submit_action(&deny_sub).unwrap();
+            assert_eq!(r.decision.decision, DecisionKind::Deny);
+        }
+        assert_eq!(gw28b.store().non_checkpoint_since_last().unwrap(), 0);
+        assert!(
+            !gw28b.store().is_checkpoint_required().unwrap(),
+            "P1-5e: auto-checkpoint at 1024 events must clear checkpoint_debt atomically"
+        );
+        gw28b.shutdown().unwrap();
+
+        let s28b2 = StateStore::open_existing(&db28b, &deployment).unwrap();
+        let e28b2 = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw28b2 = Gateway::new(
+            s28b2,
+            EvaluatorBackend::ReferenceRust,
+            KeyPair::from_secret_bytes(&gw_secret_bytes).unwrap(),
+            e28b2,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        let next_ok = build_action_submission(
+            &chain_bytes,
+            &chain,
+            &leaf,
+            &deployment,
+            pol1_digest,
+            chain_id,
+            1,
+            ObjectId::from_bytes([0xF9; 16]).unwrap(),
+            now,
+            ToolCallRecord {
+                schema: SCHEMA_VERSION,
+                operation: CallOperation::ReadFile,
+                resource: ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+                content: Vec::new(),
+            },
+        );
+        assert_eq!(
+            gw28b2.submit_action(&next_ok).unwrap().decision.decision,
+            DecisionKind::Allow
+        );
     }
 }

@@ -2557,15 +2557,15 @@ pub(crate) fn insert_log_row(
         ],
     )
     .map_err(|e| RuntimeError::State(e.to_string()))?;
-    // Persist checkpoint debt atomically with every committed non-checkpoint record (P1-5c).
-    if domain != RecordDomain::Checkpoint {
-        tx.execute(
-            "INSERT INTO checkpoint_debt (id, required) VALUES (1, 1) \
-             ON CONFLICT(id) DO UPDATE SET required = 1",
-            [],
-        )
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
-    }
+    // Set checkpoint debt atomically for non-checkpoint records and clear it on EVERY
+    // checkpoint path (both manual append_checkpoint and auto maybe_checkpoint_in_tx, P1-5e).
+    let debt_val = i64::from(domain != RecordDomain::Checkpoint);
+    tx.execute(
+        "INSERT INTO checkpoint_debt (id, required) VALUES (1, ?1) \
+         ON CONFLICT(id) DO UPDATE SET required = excluded.required",
+        params![debt_val],
+    )
+    .map_err(|e| RuntimeError::State(e.to_string()))?;
     Ok(())
 }
 

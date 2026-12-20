@@ -142,7 +142,10 @@ impl Gateway {
         }
         ensure_outside_workspace_dir(store.db_path(), executor.root_path())?;
         let halted = store.is_export_halted()?;
-        let checkpoint_debt_on_open = store.is_checkpoint_required()?;
+        // Derive admission debt from EITHER explicit checkpoint_debt OR any uncheckpointed tail
+        // (closes upgraded legacy DBs where required=0 after a double failure, P1-5f).
+        let checkpoint_debt_on_open =
+            store.is_checkpoint_required()? || store.non_checkpoint_since_last()? > 0;
         let mut gw = Self {
             store,
             backend,

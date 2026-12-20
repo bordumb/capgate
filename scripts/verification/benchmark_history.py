@@ -13,18 +13,22 @@ ROOT = HERE.parents[1]
 def instrument(tree: Path) -> None:
     # Keep the allocator and counters out of shipped crates, including release builds.
     state = tree / "crates/capgate-runtime/src/state.rs"
+    epochs = state.with_suffix("") / "epochs.rs"
+    if epochs.exists():
+        state = epochs
     source = state.read_text()
     start = source.index("fn load_recorded_delegated_identities(")
     end = source.index("\n}", start)
     decode = "let auth = AuthRecordBody::decode_exact(&body)?;"
     if source[start:end].count(decode) != 1:
         raise ValueError("review the ownership scan before instrumenting this revision")
-    counter = "HISTORY_DECODED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);"
+    counter = "crate::HISTORY_DECODED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);"
     state.write_text(
         source[:start] + source[start:].replace(decode, counter + decode, 1)
-        + "\npub static HISTORY_DECODED: std::sync::atomic::AtomicU64 = "
-        "std::sync::atomic::AtomicU64::new(0);\n"
     )
+    with (tree / "crates/capgate-runtime/src/lib.rs").open("a") as lib:
+        lib.write("\npub static HISTORY_DECODED: std::sync::atomic::AtomicU64 = "
+        "std::sync::atomic::AtomicU64::new(0);\n")
 
     test = tree / "crates/capgate-cli/tests/library_workflow.rs"
     fixture = test.read_text()

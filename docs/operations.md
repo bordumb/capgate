@@ -134,8 +134,11 @@ executing the request. Clients never resubmit automatically.
   `receipt_id`, `decision`, `reason`, `outcome` and `replayed`. Keep these
   with the recovery record. An export status of `preflight_failed` means
   the submission was rejected before authorization. Error `-32006` means
-  the reply was lost or unusable. Check the log and the workspace before
-  deciding whether to issue another request.
+  either the reply was lost or unusable, or execution outcome could not be
+  confirmed after authorization (in which case `error.data` includes the
+  authorized `receipt_id` with `outcome: null` and `export: "not_attempted"`).
+  Check the log and the workspace before deciding whether to issue another
+  request.
 - For a lost leaf key, revoke its grant and issue a fresh leaf. Revocation
   prevents new claims. Work already claimed can finish. For signer replacement,
   stop admissions, retain the old history, provision a separately trusted

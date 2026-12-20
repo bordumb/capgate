@@ -162,6 +162,41 @@ pub struct GatewayConfig<'a> {
     pub exports: Option<ExportPaths<'a>>,
 }
 
+pub(crate) enum Startup {
+    Caller,
+    #[cfg(unix)]
+    Listener,
+}
+
+/// Attempt both independent duties even when serving or checkpointing failed.
+/// A failed publication at the end of an MCP request has already halted the
+/// writer. Keep its committed receipt and leave destination repair to recovery.
+pub(crate) fn finish_session<T>(
+    gw: &mut Gateway,
+    paths: Option<ExportPaths<'_>>,
+    operation: Result<T, RuntimeError>,
+) -> Result<T, RuntimeError> {
+    let checkpoint = gw
+        .check_worker_idle()
+        .and_then(|()| gw.finalize_checkpoint_or_halt());
+    let publication = if matches!(operation, Err(RuntimeError::CommittedExport { .. })) {
+        Ok(None)
+    } else {
+        export(gw, paths)
+    };
+    match (operation, checkpoint, publication) {
+        (Ok(value), Ok(()), Ok(_)) => Ok(value),
+        (Err(error), Ok(()), Ok(_)) | (Ok(_), Err(error), Ok(_)) | (Ok(_), Ok(()), Err(error)) => {
+            Err(error)
+        }
+        (operation, checkpoint, export) => Err(RuntimeError::Session {
+            operation: operation.err().map(Box::new),
+            checkpoint: checkpoint.err().map(Box::new),
+            export: export.err().map(Box::new),
+        }),
+    }
+}
+
 impl GatewayConfig<'_> {
     pub(crate) fn check_paths(&self, extra: &[(&str, &Path)]) -> Result<(), RuntimeError> {
         let mut paths = vec![("gateway key", self.gateway_key)];
@@ -203,6 +238,27 @@ impl GatewayConfig<'_> {
         Ok(gateway)
     }
 
+    /// Low-level open and explicit checkpoint commands leave the checkpoint
+    /// decision to their caller. Every request adapter settles recovery first.
+    pub(crate) fn open_for_requests<E: Display>(
+        &self,
+        load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
+        startup: Startup,
+    ) -> Result<Gateway, RuntimeError> {
+        let mut gw = self.open(load_key)?;
+        // A listener must also publish before binding an idle, clean store.
+        let publish = match startup {
+            Startup::Caller => gw.checkpoint_required_for_admission || gw.export_failed,
+            #[cfg(unix)]
+            Startup::Listener => true,
+        };
+        if publish {
+            finish_session(&mut gw, self.exports, Ok(()))?;
+        }
+        gw.ensure_admitting()?;
+        Ok(gw)
+    }
+
     /// Read before acquiring the gateway lock. Notify the caller after commit, before
     /// export. The observer should retain any presentation error and return normally.
     pub fn submit_file<E: Display>(
@@ -215,7 +271,7 @@ impl GatewayConfig<'_> {
         self.check_paths(&[("submission", input)])?;
         let bytes =
             read_bounded_regular_file(input, MAX_INPUT_BYTES, "submission").map_err(Filesystem)?;
-        let mut gw = self.open(load_key)?;
+        let mut gw = self.open_for_requests(load_key, Startup::Caller)?;
         let (PublishedSubmission { receipt, export }, checkpoint) = publish_submission(
             &mut gw,
             self.exports,
@@ -246,21 +302,14 @@ impl GatewayConfig<'_> {
     ) -> Result<u64, RuntimeError> {
         self.check_paths(&[("socket", socket)])?;
         ensure_outside_workspace("socket", socket, self.workspace).map_err(Filesystem)?;
-        let mut gw = self.open(load_key)?;
-        gw.finalize_checkpoint_or_halt()?;
-        export(&mut gw, self.exports)?;
+        let mut gw = self.open_for_requests(load_key, Startup::Listener)?;
         let exports = self.exports.map(|p| crate::ServerExportConfig {
             jsonl_path: p.jsonl.to_owned(),
             sidecar_path: p.sidecar.to_owned(),
         });
         let server = crate::GatewayServer::bind(&gw, socket, mode, exports)?;
         let served = server.serve(&mut gw, max_requests);
-        let checkpoint = gw.finalize_checkpoint_or_halt();
-        let published = export(&mut gw, self.exports);
-        let count = served?;
-        published?;
-        checkpoint?;
-        Ok(count)
+        finish_session(&mut gw, self.exports, served)
     }
 
     pub fn checkpoint<E: Display>(

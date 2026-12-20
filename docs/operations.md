@@ -126,6 +126,14 @@ executing the request. Clients never resubmit automatically.
   cancels unclaimed work. A claimed operation without a durable outcome becomes
   Unknown. Reconcile the external effect manually before any new request.
   An identical retry can return the original receipt without re-execution.
+  File submissions, the local MCP proxy and the socket listener settle
+  outstanding checkpoint debt and reconcile configured halted exports
+  before admitting requests. A failure blocks admission. The low-level
+  Rust `GatewayConfig::open` leaves checkpoint finalization to the caller.
+- On session exit the gateway attempts checkpointing and publication
+  independently. A failed request export retains its receipt and waits
+  for recovery. Rust callers can inspect simultaneous failures in the
+  `operation`, `checkpoint` and `export` fields of `RuntimeError::Session`.
 - An export or checkpoint failure can occur after a successful write. Preserve
   the receipt, restore the configured destinations, reconcile conflicts against
   retained evidence and rerun checkpoint. Never retry with a new ID to fix an

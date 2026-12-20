@@ -241,6 +241,12 @@ impl From<SidecarError> for RuntimeError {
 
 #[derive(Debug, Clone)]
 pub enum RuntimeError {
+    /// Multiple lifecycle steps failed. Single failures retain their original variant.
+    Session {
+        operation: Option<Box<RuntimeError>>,
+        checkpoint: Option<Box<RuntimeError>>,
+        export: Option<Box<RuntimeError>>,
+    },
     Sidecar(SidecarError),
     ExportConflict {
         record: u64,
@@ -301,6 +307,7 @@ pub enum RuntimeError {
 impl RuntimeError {
     pub const fn code(&self) -> ErrorCode {
         match self {
+            Self::Session { .. } => ErrorCode::State,
             Self::Epoch(reason) => reason.code(),
             Self::Attempt(reason) => reason.code(),
             Self::Replay(_) | Self::CheckpointDebt { .. } | Self::IpcDeadline => ErrorCode::State,
@@ -352,6 +359,15 @@ impl From<JsonError> for RuntimeError {
 impl core::fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::Session { operation, checkpoint, export } => {
+                f.write_str("gateway session failed")?;
+                for (stage, error) in [("operation", operation), ("checkpoint", checkpoint), ("export", export)] {
+                    if let Some(error) = error {
+                        write!(f, ", {stage}: {error}")?;
+                    }
+                }
+                Ok(())
+            }
             Self::Epoch(reason) => write!(f, "epoch error: {reason}"),
             Self::Attempt(reason) => write!(f, "attempt error: {reason}"),
             Self::Replay(source) => write!(f, "startup log replay failed: {source}"),
@@ -409,6 +425,15 @@ impl core::fmt::Display for RuntimeError {
 impl std::error::Error for RuntimeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Session {
+                operation,
+                checkpoint,
+                export,
+            } => operation
+                .as_deref()
+                .or(checkpoint.as_deref())
+                .or(export.as_deref())
+                .map(|error| error as &(dyn std::error::Error + 'static)),
             Self::Sidecar(reason) => Some(reason),
             Self::Protocol(e) => Some(e),
             Self::Crypto(e) | Self::Replay(e) => Some(e),

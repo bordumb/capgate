@@ -42,3 +42,14 @@ when changing Rust library versions. Rollback needs no data conversion.
   denial or an execution result, use the RPC code and the receipt's
   decision, reason and outcome directly. `outcome: null` means no confirmed
   outcome is supplied. Never infer a successful effect from an allow.
+
+## Recovery and failure reporting
+
+Rust consumers matching errors exhaustively must handle `Session`,
+`Sidecar` and `ExportConflict`. The latter carries the first conflicting
+record number. Sidecar errors retain policy, trust and epoch causes.
+The existing numeric State category still covers these errors on the
+socket. An uncertain MCP reply now includes the nested `cause_code`.
+No signed data, report version or database format changes. CLI clients
+using a socket must omit local deployment options, including
+`--audience` and `--workspace`. See the [recovery procedure](operations.md#recovery).

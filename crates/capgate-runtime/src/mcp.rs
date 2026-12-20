@@ -1,7 +1,7 @@
 //! Shared newline-framed JSON-RPC session for cooperative and split gateways.
 use crate::classifier::{json_str, rpc_id_json};
 use crate::files::{MAX_INPUT_BYTES, ensure_outside_workspace, read_bounded_regular_file};
-use crate::operations::{export, preflight, submit_and_publish};
+use crate::operations::{Startup, finish_session, preflight, submit_and_publish};
 use crate::{
     ExportPaths, Gateway, GatewayConfig, JsonError, MAX_MCP_MESSAGE_BYTES, McpMessage, RpcId,
     RuntimeError, classify_mcp_message_with_id,
@@ -83,7 +83,7 @@ impl<'a> McpSession<'a> {
     ) -> Result<Self, RuntimeError> {
         config.check_paths(&[("leaf key", leaf_path), ("chain", chain_path)])?;
         ensure_outside_workspace("leaf key", leaf_path, config.workspace).map_err(Filesystem)?;
-        let gw = config.open(&load_key)?;
+        let gw = config.open_for_requests(&load_key, Startup::Caller)?;
         let epoch = gw.store().current_epoch()?;
         if epoch.policy().mode != EnforcementMode::Cooperative {
             return Err(RuntimeError::Conflict(
@@ -145,20 +145,26 @@ impl<'a> McpSession<'a> {
         mut output: impl Write,
         sign: SignAction<E>,
     ) -> Result<(), RuntimeError> {
-        while let Some(line) = read_bounded_line(&mut input, MAX_MCP_MESSAGE_BYTES).map_err(Mcp)? {
-            if !line.iter().all(u8::is_ascii_whitespace) {
-                self.handle(&line, &mut output, sign)?;
-            }
-        }
+        let result = self.process_messages(&mut input, &mut output, sign);
         match self.endpoint {
             Endpoint::Local {
                 mut gw, exports, ..
-            } => {
-                gw.finalize_checkpoint_or_halt()?;
-                export(&mut gw, exports)?;
-            }
+            } => finish_session(&mut gw, exports, result),
             #[cfg(unix)]
-            Endpoint::Remote { .. } => {}
+            Endpoint::Remote { .. } => result,
+        }
+    }
+
+    fn process_messages<E: Display>(
+        &mut self,
+        input: &mut impl BufRead,
+        output: &mut impl Write,
+        sign: SignAction<E>,
+    ) -> Result<(), RuntimeError> {
+        while let Some(line) = read_bounded_line(input, MAX_MCP_MESSAGE_BYTES).map_err(Mcp)? {
+            if !line.iter().all(u8::is_ascii_whitespace) {
+                self.handle(&line, output, sign)?;
+            }
         }
         Ok(())
     }

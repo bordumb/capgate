@@ -1,5 +1,7 @@
 use super::*;
 
+mod lifecycle;
+
 thread_local! {
     pub(crate) static BREAK_EXPORT: Cell<bool> = const { Cell::new(false) };
     pub(crate) static DROP_REPLY: Cell<bool> = const { Cell::new(false) };

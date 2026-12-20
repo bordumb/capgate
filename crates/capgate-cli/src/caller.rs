@@ -210,11 +210,6 @@ pub(super) fn mcp_proxy(rest: &[String]) -> CliResult<()> {
         #[cfg(unix)]
         {
             p.remote()?;
-            for flag in ["--audience", "--workspace"] {
-                if p.opt(flag).is_some() {
-                    return Err(format!("{flag} is forbidden with --socket").into());
-                }
-            }
             let chain = capgate_protocol::DelegationChain::decode_exact(&read_input(chain)?)?;
             leaf = load_secret_key(leaf_path)?;
             let gw_pub = load_public_key(p.path("--gateway-pub")?)?;

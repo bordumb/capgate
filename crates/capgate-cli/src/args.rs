@@ -133,6 +133,8 @@ impl ParsedArgs {
     #[cfg(unix)]
     pub(super) fn remote(&self) -> CliResult<()> {
         for flag in [
+            "--audience",
+            "--workspace",
             "--state",
             "--gateway-key",
             "--workspace-dir",

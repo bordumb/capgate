@@ -75,34 +75,6 @@ fn malformed_options_leave_no_artifacts() {
     assert!(dir.read_dir().unwrap().next().is_none());
 }
 #[test]
-fn revoke_rejects_truncated_index() {
-    let CliScenario {
-        dir, pol, child, ..
-    } = granted();
-    // revoke --index 256 must fail (no silent u64 -> u8 truncation to 0)
-    assert_eq!(
-        capgate()
-            .args([
-                "revoke",
-                "--issuer-key",
-                dir.join("issuer.key").to_str().unwrap(),
-                "--target-chain",
-                child.to_str().unwrap(),
-                "--index",
-                "256",
-                "--policy",
-                pol.to_str().unwrap(),
-                "--out",
-                dir.join("bad_rev.bin").to_str().unwrap(),
-            ])
-            .status()
-            .unwrap()
-            .code(),
-        Some(2)
-    );
-}
-
-#[test]
 fn duplicate_suite_flag_fails() {
     let dir = temp_dir("keygen");
     assert_eq!(
@@ -125,68 +97,80 @@ fn duplicate_suite_flag_fails() {
     );
 }
 
+fn rejects_before_opening_inputs(args: &[&str], expected: &str) {
+    let dir = temp_dir("invalid-flag");
+    let result = capgate().current_dir(&dir).args(args).output().unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert!(message.contains(expected), "{message}");
+    assert!(result.stdout.is_empty());
+    assert!(dir.read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn revoke_rejects_truncated_index() {
+    rejects_before_opening_inputs(
+        &["revoke", "--index", "256", "--out", "bad_rev.bin"],
+        "--index out of range",
+    );
+}
+
 #[test]
 fn tool_arguments_require_exact_content() {
-    let CliScenario {
-        dir, pol, child, ..
-    } = granted();
-    assert_eq!(
-        capgate()
-            .args([
-                "sign-action",
-                "--chain",
-                child.to_str().unwrap(),
-                "--leaf-key",
-                dir.join("leaf.key").to_str().unwrap(),
-                "--policy",
-                pol.to_str().unwrap(),
-                "--seq",
-                "1",
-                "--tool",
-                "write_file",
-                "--path",
-                "src/auth/login.rs",
-                "--out",
-                dir.join("bad_w.bin").to_str().unwrap(),
-            ])
-            .status()
-            .unwrap()
-            .code(),
-        Some(2)
+    rejects_before_opening_inputs(
+        &[
+            "sign-action",
+            "--seq",
+            "1",
+            "--tool",
+            "write_file",
+            "--path",
+            "src/auth/login.rs",
+            "--out",
+            "bad_w.bin",
+        ],
+        "write content must be explicit",
     );
-    assert!(!dir.join("bad_w.bin").exists());
 }
 
 #[test]
 fn read_file_rejects_content() {
-    let CliScenario {
-        dir, pol, child, ..
-    } = granted();
-    assert_eq!(
-        capgate()
-            .args([
-                "sign-action",
-                "--chain",
-                child.to_str().unwrap(),
-                "--leaf-key",
-                dir.join("leaf.key").to_str().unwrap(),
-                "--policy",
-                pol.to_str().unwrap(),
-                "--seq",
-                "1",
-                "--tool",
-                "read_file",
-                "--path",
-                "src/auth/login.rs",
-                "--content",
-                "nope",
-                "--out",
-                dir.join("bad_r.bin").to_str().unwrap(),
-            ])
-            .status()
-            .unwrap()
-            .code(),
-        Some(2)
+    rejects_before_opening_inputs(
+        &[
+            "sign-action",
+            "--seq",
+            "1",
+            "--tool",
+            "read_file",
+            "--path",
+            "src/auth/login.rs",
+            "--content",
+            "nope",
+            "--out",
+            "bad_r.bin",
+        ],
+        "read/list content must be empty",
     );
-    assert!(!dir.join("bad_r.bin").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_commands_reject_local_gateway_options_before_io() {
+    for command in ["submit", "submit-revoke", "mcp-proxy"] {
+        for flag in [
+            "--audience",
+            "--workspace",
+            "--state",
+            "--gateway-key",
+            "--workspace-dir",
+            "--export-jsonl",
+            "--export-sidecar",
+        ] {
+            let mut args = vec![command, "--socket", "unused", flag, "unused"];
+            if command == "mcp-proxy" {
+                args.extend(["--chain", "unused", "--leaf-key", "unused"]);
+            }
+            rejects_before_opening_inputs(&args, &format!("{flag} is forbidden with --socket"));
+        }
+    }
 }

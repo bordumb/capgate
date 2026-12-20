@@ -77,8 +77,6 @@ pub(super) fn revoke(rest: &[String]) -> CliResult<()> {
         &[],
     )?;
 
-    let issuer = load_secret_key(p.path("--issuer-key")?)?;
-    let chain_bytes = read_input(p.path("--target-chain")?)?;
     let index_u64 = p.number("--index")?;
     let index = u8::try_from(index_u64)
         .map_err(|_| format!("--index out of range (0..=7): {index_u64}"))?;
@@ -86,6 +84,8 @@ pub(super) fn revoke(rest: &[String]) -> CliResult<()> {
         return Err(format!("--index out of range (0..=7): {index}").into());
     }
 
+    let issuer = load_secret_key(p.path("--issuer-key")?)?;
+    let chain_bytes = read_input(p.path("--target-chain")?)?;
     let policy = PolicyRecord::decode_exact(&read_input(p.path("--policy")?)?)?;
     let issued_at = p.issued_at()?;
     let bytes = sign_revoke_submission(&chain_bytes, index, &issuer, &policy, issued_at)?;

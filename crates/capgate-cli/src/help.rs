@@ -14,6 +14,7 @@ pub(super) fn print_help(usage: &str) -> CliResult<()> {
 
 pub(super) fn command_usage(cmd: &str) -> Option<&'static str> {
     match cmd {
+        "demo" => Some("Usage: capgate demo [--keep DIR] [--json]"),
         "keygen" => Some(
             "Usage: capgate keygen --suite <hybrid|cnsa2|ed25519|slh-dsa> --out-key PATH --out-pub PATH",
         ),

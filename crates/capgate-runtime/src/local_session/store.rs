@@ -342,6 +342,59 @@ impl LocalSessionStore {
         Ok(self.read_session_record(session_id)?.to_view())
     }
 
+    /// Stage an isolated writable `Include \ {Excludes}` candidate overlay against the current
+    /// workspace head without spawning an external shell subprocess (`Spec 0023 §3.1`, `Spec 0024 §3.2.3`).
+    pub fn create_staged_review_session(
+        &self,
+        workspace_name: &CanonicalName,
+        worker_chain_bytes: &[u8],
+        epoch: &ValidatedEpoch,
+        live_state: Option<&StateStore>,
+        now: u64,
+    ) -> Result<(LocalSessionView, PathBuf), RuntimeError> {
+        let _guard = self.lock_exclusive()?;
+        let (include, excludes) =
+            verify_worker_chain_live(worker_chain_bytes, epoch, live_state, now, true)?;
+        let chain = DelegationChain::decode_exact(worker_chain_bytes)?;
+        let leaf_pub = chain
+            .hops()
+            .last()
+            .ok_or(RuntimeError::Conflict("empty worker chain"))?
+            .body()
+            .child
+            .clone();
+        let (head, base_snap, _) =
+            self.load_workspace_head(workspace_name, epoch.policy().profile)?;
+        let session_id = random_object_id()?;
+        let sdir = self.session_dir(session_id);
+        create_private_dir_exact(&sdir, 0o700)?;
+        let view_dir = sdir.join("view");
+        base_snap
+            .project_authorized(&include, &excludes)
+            .materialize_to(&view_dir, false)?;
+        let rec = StoredSessionRecord {
+            session_id,
+            workspace_name: workspace_name.clone(),
+            base_revision: head.revision(),
+            base_effect_digest: *head.effect_digest(),
+            mode: epoch.policy().mode,
+            changes: SessionChangesMode::Review,
+            status: LocalSessionLifecycle::Active,
+            worker_leaf_pub: leaf_pub,
+            worker_chain_bytes: worker_chain_bytes.to_vec(),
+            policy_digest: *policy_digest(epoch.policy()).as_bytes(),
+            bound_state_deployment: live_state.map(|_| epoch.policy().deployment.clone()),
+            cmd_exit_code: Some(0),
+            review_id: None,
+            candidate_sha512: None,
+            last_test_exit_code: None,
+            published_revision: None,
+            decision_receipt_id: None,
+        };
+        self.save_session_record(&rec)?;
+        Ok((rec.to_view(), view_dir))
+    }
+
     /// Freeze a `review` session into an immutable [`FrozenCandidateManifest`] and verify 1-for-1
     /// rendered diff completeness (`Spec 0007 §4`, `Spec 0023 §3.1.3`).
     pub fn freeze_or_diff_session(

@@ -8,7 +8,7 @@ mod probe;
 mod snapshot;
 
 use capgate_session::{
-    gateway::Adapter,
+    gateway::{Adapter, SessionGrant},
     mount::{self, CLIENT},
     view::View,
 };
@@ -134,12 +134,15 @@ fn open_fuse(purpose: Purpose) -> Result<fs::File> {
     Ok(fd)
 }
 fn attach() -> Result<()> {
+    // Read and check the exact same grant used by the unprivileged signer.
+    // Never use the backing index to distinguish an invalid grant's target.
+    let grant = SessionGrant::read(Path::new("caller"))?;
     let entries = snapshot::index(Path::new("gw/ws"))?;
     let fd = open_fuse(Purpose::SignedRead)?;
     if fs::read_dir("gw/ws").is_ok() {
         return Err("adapter can reach backing root".into());
     }
-    let (adapter, scope) = Adapter::open(Path::new("caller"), "ipc/sock".into())?;
+    let (adapter, scope) = Adapter::connect(Path::new("caller"), "ipc/sock".into(), grant)?;
     let view = View::new(adapter, &scope, entries).map_err(|e| format!("snapshot: {e:?}"))?;
     mount::serve(view, fd)?;
     Ok(())

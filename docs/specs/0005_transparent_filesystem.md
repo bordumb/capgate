@@ -6,7 +6,9 @@ both real clients, interruption recovery and performance qualification remain op
 
 **Evidence** The [Linux experiment and timings](../../integrations/sessions/README.md#local-evidence)
 link the [shell and replay fixture](../../scripts/sessions/test_linux_view.sh)
-and [bounded view tests](../../integrations/sessions/tests/view.rs). The
+and [bounded view tests](../../integrations/sessions/tests/view.rs).
+[Mount admission tests](../../integrations/sessions/src/gateway/grant.rs)
+cover signed widening of paths, masks and time windows. The
 `capgate run` interface below remains proposed. The [required broker gate](../linux-broker-trial.md#required-broker-gate)
 covers a static client with no signing keys and a controlled local service.
 
@@ -246,6 +248,12 @@ root identity. The index is trusted host input, carries no content and cannot
 grant access. Refuse stale, mutable or inconsistent snapshots. Changing the
 snapshot requires a new binding and fresh sessions. Keep the index out of the
 agent namespace.
+
+Before inspecting the index, reject delegation edges that expand path,
+mask or time limits, non-delegating parents and inactive session grants.
+The gateway's authenticated sequence lookup checks the signer and chain.
+It defers attenuation decisions to action evaluation. Recheck the grant
+window before projection and use the same immutable chain for both steps.
 
 Use [0001 §B.2](0001_initial_spec.md#b2-resource-algebra) for every submitted
 path. Reject unrepresentable names, aliases, special files, links and nested

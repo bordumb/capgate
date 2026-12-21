@@ -1,12 +1,14 @@
 //! Single-session credentials stay in the adapter, outside the client process.
+mod grant;
 use crate::view::{Fault, Source};
 use capgate_crypto::KeyPair;
 use capgate_protocol::{
-    CallOperation, DecisionKind, DelegationChain, EnforcementMode, ExecOutcome, MatchMode,
-    PolicyRecord, ResourceScope, SCHEMA_VERSION, ToolCallRecord, to_hex,
+    CallOperation, DecisionKind, DelegationChain, EnforcementMode, ExecOutcome, PolicyRecord,
+    ResourceScope, SCHEMA_VERSION, ToolCallRecord, to_hex,
 };
 use capgate_runtime::GatewayClient;
 use capgate_sdk::{load_public_key, load_secret_key, read_input, sign_typed_action};
+pub use grant::SessionGrant;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,34 +26,36 @@ impl Adapter {
         directory: &Path,
         endpoint: PathBuf,
     ) -> Result<(Self, ResourceScope), Box<dyn std::error::Error>> {
-        let chain = DelegationChain::decode_exact(&read_input(&directory.join("chain"))?)?;
+        Self::connect(directory, endpoint, SessionGrant::read(directory)?)
+    }
+    pub fn connect(
+        directory: &Path,
+        endpoint: PathBuf,
+        grant: SessionGrant,
+    ) -> Result<(Self, ResourceScope), Box<dyn std::error::Error>> {
         let leaf = load_secret_key(&directory.join("leaf"))?;
-        let last = chain.hops().last().ok_or("missing leaf")?.body();
-        if last.can_delegate
-            || last.mask
-                != match last.scope.match_mode() {
-                    MatchMode::Exact => 1,
-                    MatchMode::PrefixSubtree => 3,
-                }
-            || leaf.public_key() != last.child
-        {
-            return Err("unsupported session grant".into());
+        let last = grant.0.hops().last().ok_or("missing leaf")?.body();
+        if leaf.public_key() != last.child {
+            return Err("session signer mismatch".into());
         }
         let gateway = load_public_key(&directory.join("gateway.pub"))?;
         let expected = PolicyRecord::decode_exact(&read_input(&directory.join("policy"))?)?;
         let mut client = GatewayClient::connect(&endpoint, &gateway, &leaf)?;
-        client.next_seq(chain.raw())?;
+        client.next_seq(grant.0.raw())?;
         if expected.mode != EnforcementMode::Enforced
             || *client.policy() != expected
             || expected.deployment != last.deployment
         {
             return Err("session requires pinned enforced policy".into());
         }
+        grant
+            .active(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+            .map_err(|reason| format!("session grant denied: {reason:?}"))?;
         let scope = last.scope;
         Ok((
             Self {
                 leaf,
-                chain,
+                chain: grant.0,
                 endpoint,
                 gateway,
                 policy: expected,

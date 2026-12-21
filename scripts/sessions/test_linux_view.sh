@@ -62,6 +62,18 @@ echo hidden >gw/ws/src/auth/.hidden
 printf '\000\377 ' >gw/ws/src/auth/binary
 dd if=/dev/zero of=gw/ws/src/large bs=1048576 count=16 2>/dev/null
 printf '*' | dd of=gw/ws/src/large bs=1 seek=16777215 conv=notrunc 2>/dev/null
+# An inactive grant must be refused before consulting even a malformed snapshot.
+./capgate keygen --suite hybrid --out-key witness/preflight --out-pub witness/preflight.pub
+preflight_grant() {
+    # shellcheck disable=SC2086
+    ./capgate grant $deployment --root-key witness/root --child-pub witness/preflight.pub \
+        --scope src/auth --match prefix --mask 3 --not-before "$1" --exp "$end" --out caller/chain
+}
+preflight_grant "$((now+300))"
+if ./session mount 2>witness/error; then exit 1; fi
+grep 'NotYetValid' witness/error
+rm caller/chain
+preflight_grant "$start"
 if ./session mount 2>witness/error; then exit 1; fi
 grep 'read-only tmpfs' witness/error
 echo too-big >>gw/ws/src/large
@@ -75,7 +87,7 @@ mount -o remount,ro gw/ws
 if ./session mount 2>witness/error; then exit 1; fi
 grep 'invalid snapshot entry' witness/error
 mount -o remount,rw gw/ws
-rm gw/ws/src/auth/link
+rm gw/ws/src/auth/link caller/chain witness/preflight witness/preflight.pub
 chmod 755 gw/ws/src gw/ws/src/auth
 chmod 644 gw/ws/src/auth/* gw/ws/src/auth/.hidden gw/ws/src/private.rs gw/ws/src/large
 mount -o remount,ro gw/ws

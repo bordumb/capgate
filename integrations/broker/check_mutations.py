@@ -29,8 +29,8 @@ CASES = [
         "revoked_origin_prevents_queued_and_new_reads_even_after_restart",
         "state.rs",
         [
-            ("self.origin(p, &r.intent, now)?", "p.session(&r.intent.session)?.origin.as_str()", 1),
-            ("self.origin(p, &s.intent, at)?", "p.session(&s.intent.session)?.origin.as_str()", 1),
+            ("self.live(Revocation::Session(intent.session.clone()))?;", "", 1),
+            ("self.live_chain(p, &p.session(&intent.session)?.origin)", "p.grant(&p.session(&intent.session)?.origin)", 1),
         ],
     ),
     (

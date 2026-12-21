@@ -165,52 +165,53 @@ impl State {
     fn live(&self, scope: Revocation) -> Result<()> {
         require(!self.revoked.contains(&scope), Error::Revoked)
     }
-    fn check_chain(&self, p: &Policy, id: &str, now: u64, deadline: u64) -> Result<()> {
+    // A pinned policy already enforces interval attenuation on every edge.
+    // Check all dependencies for revocation first. The leaves then give the
+    // exact effective intervals of both branches.
+    fn live_chain<'a>(&self, p: &'a Policy, id: &str) -> Result<&'a Grant> {
         for (node, grant) in p.chain(id)? {
             self.live(Revocation::Grant(node.to_owned()))?;
             self.live(Revocation::Key(grant.holder.clone()))?;
-            require(
-                grant.start <= now && now < deadline && deadline <= grant.until,
-                Error::Expired,
-            )?;
         }
-        Ok(())
+        p.grant(id)
     }
-    fn origin<'a>(&self, p: &'a Policy, intent: &Intent, now: u64) -> Result<&'a str> {
+    fn live_origin<'a>(&self, p: &'a Policy, intent: &Intent) -> Result<&'a Grant> {
         self.live(Revocation::Session(intent.session.clone()))?;
-        let session = p.session(&intent.session)?;
-        self.check_chain(p, &session.origin, now, intent.deadline)?;
-        Ok(&session.origin)
+        self.live_chain(p, &p.session(&intent.session)?.origin)
+    }
+    fn check_window(leaves: &[&Grant], now: u64, deadline: u64) -> Result<()> {
+        require(leaves.iter().all(|g| g.start <= now), Error::NotYetValid)?;
+        require(
+            now < deadline && leaves.iter().all(|g| deadline <= g.until),
+            Error::Expired,
+        )
     }
     fn allows(g: &Grant, t: &Terms) -> bool {
         g.operations.contains(&t.operation) && g.resources.contains(&t.resource)
     }
     fn check_review(&self, p: &Policy, r: &Request, now: u64) -> Result<()> {
-        let origin = self.origin(p, &r.intent, now)?;
+        let origin = self.live_origin(p, &r.intent)?;
         self.live(Revocation::Approval(r.id.clone()))?;
         let route = p.route(&r.intent.session)?;
-        self.check_chain(p, &route.pool, now, r.intent.deadline)?;
-        require(
-            Self::allows(p.grant(&route.pool)?, &r.intent.terms),
-            Error::Scope,
-        )?;
+        let pool = self.live_chain(p, &route.pool)?;
+        Self::check_window(&[origin, pool], now, r.intent.deadline)?;
+        require(Self::allows(pool, &r.intent.terms), Error::Scope)?;
         if route.reusable_inspection {
             require(
                 r.intent.terms.inspection
                     && !r.intent.terms.disclosure
                     && r.intent.terms.cost == 0
-                    && !Self::allows(p.grant(origin)?, &r.intent.terms),
+                    && !Self::allows(origin, &r.intent.terms),
                 Error::Scope,
             )?;
         }
         Ok(())
     }
     fn review_authority(&self, p: &Policy, a: &Approval, now: u64) -> Result<()> {
-        self.check_review(p, &a.request, now)?;
         for voter in a.votes.keys() {
             self.live(Revocation::Key(voter.clone()))?;
         }
-        Ok(())
+        self.check_review(p, &a.request, now)
     }
     pub fn review_status(&self, p: &Policy, id: &str, now: u64) -> Result<ReviewStatus> {
         require(now >= self.last_time, Error::Clock)?;
@@ -380,7 +381,6 @@ impl State {
 
     fn authority(&self, p: &Policy, s: &Submission, at: u64, claiming: bool) -> Result<String> {
         let t = &s.intent.terms;
-        let origin = self.origin(p, &s.intent, at)?;
         if let Some(id) = &s.approval {
             let a = self.approvals.get(id).ok_or(Error::ApprovalInvalid)?;
             require(s.intent == a.request.intent, Error::ApprovalInvalid)?;
@@ -397,9 +397,11 @@ impl State {
             require(a.state == need, Error::ApprovalRequired)?;
             Ok(route.pool.clone())
         } else {
-            require(Self::allows(p.grant(origin)?, t), Error::Scope)?;
+            let origin = self.live_origin(p, &s.intent)?;
+            Self::check_window(&[origin], at, s.intent.deadline)?;
+            require(Self::allows(origin, t), Error::Scope)?;
             require(!t.disclosure, Error::ApprovalRequired)?;
-            Ok(origin.to_owned())
+            Ok(p.session(&s.intent.session)?.origin.clone())
         }
     }
     pub fn next_sequence(&self, session: &str, approval: Option<&str>) -> Result<u64> {

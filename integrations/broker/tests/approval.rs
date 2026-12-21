@@ -300,3 +300,43 @@ fn bounded_requests_and_clock_rollback() {
     b.request(i.request("late", "", lab.keys.key("alice")).unwrap())
         .unwrap();
 }
+
+#[test]
+fn future_leaf_is_distinct_from_expiry_and_revoked_ancestor_precedes_both() {
+    let lab = Lab::new();
+    let mut cfg = lab.config();
+    cfg.grants.get_mut("qa").unwrap().start = 1100;
+    let mut b = lab.with(cfg, true).unwrap();
+    let submit = |b: &mut Pilot, id: &str| {
+        let signed = lab.direct(b, "analytics", id, 1, query(1));
+        b.authorize(signed).unwrap().status
+    };
+    assert_eq!(submit(&mut b, "early"), Status::Denied(Error::NotYetValid));
+    b.revoke(lab.order(&b, Revocation::Grant("rows".into())))
+        .unwrap();
+    assert_eq!(submit(&mut b, "revoked"), Status::Denied(Error::Revoked));
+    lab.at.set(1500);
+    assert_eq!(submit(&mut b, "late"), Status::Denied(Error::Revoked));
+    assert_eq!(replay(&b).records, 5);
+}
+
+#[test]
+fn review_revocation_precedes_the_same_calls_expired_deadline() {
+    let lab = Lab::new();
+    let mut b = lab.open(true);
+    let intent = lab.approve(&mut b, "analytics", "r", &query(201));
+    b.revoke(lab.order(&b, Revocation::Grant("exception".into())))
+        .unwrap();
+    lab.at.set(1500);
+    assert_eq!(b.status("r"), Ok(ReviewStatus::Revoked));
+    assert_eq!(
+        b.authorize(lab.sign(&intent, "op", 1, Some("r")))
+            .unwrap()
+            .status,
+        Status::Denied(Error::Revoked)
+    );
+    assert_eq!(
+        replay(&b).reviews_at_log_end["analytics:r"],
+        ReviewStatus::Revoked
+    );
+}

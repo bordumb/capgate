@@ -1,4 +1,4 @@
-CREATE TABLE workspace(id TEXT PRIMARY KEY, head INTEGER NOT NULL, clock INTEGER NOT NULL, owner INTEGER NOT NULL);
+CREATE TABLE workspace(id TEXT PRIMARY KEY, head INTEGER NOT NULL, clock INTEGER NOT NULL, owner INTEGER NOT NULL, reviewer BLOB NOT NULL);
 CREATE TABLE published(
     revision INTEGER NOT NULL, path TEXT NOT NULL, directory INTEGER NOT NULL,
     mode INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(revision,path)
@@ -21,7 +21,7 @@ CREATE TABLE history(
 CREATE INDEX history_by_session ON history(session);
 CREATE TABLE decision(
     request TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES session(id), actor INTEGER NOT NULL,
-    review TEXT NOT NULL, operation TEXT NOT NULL, result INTEGER NOT NULL
+    review TEXT NOT NULL, operation TEXT NOT NULL, result INTEGER NOT NULL, signature BLOB NOT NULL
 );
 CREATE TABLE test_run(
     run TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES session(id),

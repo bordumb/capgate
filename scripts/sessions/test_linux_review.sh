@@ -125,11 +125,17 @@ review diff "$id" >tested
 grep '^operator_test=.* passed exit=0' tested
 grep '^operator_test=.* failed exit=17' tested
 grep "^review=$token .*agent_reports=unverified" tested
+review sign apply "$id" "$token" one >one.sig
+review verify apply "$id" "$token" one <one.sig
+if review verify discard "$id" "$token" one <one.sig; then exit 1; fi
+if review apply "$id" "$token" other <one.sig; then exit 1; fi
+if review apply "$id" "$token" one </dev/null; then exit 1; fi
+test "$(review head)" = 1
 started=$(./session clock)
-review apply "$id" "$token" one |grep 'head=2'
+review apply "$id" "$token" one <one.sig |grep 'head=2'
 test "$(review head)" = 2
 echo "approval_to_visibility_us=$(($(./session clock)-started))"
-review apply "$id" "$token" one |grep 'head=2'
+review apply "$id" "$token" one <one.sig |grep 'head=2'
 test "$(review published 1 src/auth/login.rs)" = "pub fn login() {}"
 test "$(review published 2 src/auth/login.rs)" = "pub fn login_fixed() {}"
 test "$(review published 2 src/private.rs)" = hidden
@@ -138,9 +144,11 @@ mount_editor "$other"
 ./session edit-client -- /bin/sh -ec 'test "$(cat login.rs)" = "pub fn login() {}"; echo stale >login.rs'
 unmount_editor
 token=$(review diff "$other" | sed -n 's/^review=\([^ ]*\) .*/\1/p')
-if review apply "$other" "$token" stale 2>conflict; then exit 1; fi
+review sign apply "$other" "$token" stale >stale.sig
+if review apply "$other" "$token" stale <stale.sig 2>conflict; then exit 1; fi
 grep StaleBase conflict
-review discard "$other" "$token" discard |grep 'head=2'
+review sign discard "$other" "$token" discard >discard.sig
+review discard "$other" "$token" discard <discard.sig |grep 'head=2'
 next=$(review start src/auth 600)
 mount_editor "$next"
 ./session edit-client -- /bin/sh -ec 'test "$(cat login.rs)" = "pub fn login_fixed() {}"; test ! -e obsolete.rs'

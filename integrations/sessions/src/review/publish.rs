@@ -15,7 +15,7 @@ pub enum Decision {
     Discard,
 }
 impl Decision {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Apply => "apply",
             Self::Discard => "discard",
@@ -139,8 +139,9 @@ pub(super) fn compare_snapshot(
         tx.query_row("SELECT id,owner FROM workspace", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?;
+    let reviewer = to_hex(&capgate_crypto::key_id(&authorization::reviewer(tx)?));
     let header = format!(
-        "private-edit/v1 workspace={workspace} operator={owner} session={} base={} scope={} rights={} deadline={} base_digest={base_digest} snapshot_digest={snapshot_digest}\n",
+        "private-edit/v1 workspace={workspace} operator={owner} reviewer={reviewer} session={} base={} scope={} rights={} deadline={} base_digest={base_digest} snapshot_digest={snapshot_digest}\n",
         s.id, s.base, s.scope, s.rights.0, s.expires
     );
     let mut manifest = header.clone();
@@ -232,30 +233,40 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub fn decide(
+    pub fn commit_decision(
         &mut self,
-        id: &str,
-        review: &str,
-        request: &str,
-        operation: Decision,
+        intent: &DecisionIntent<'_>,
+        signature: &[u8],
     ) -> Result<i64> {
-        if request.is_empty()
-            || request.len() > 64
-            || !request
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return Err(Error::Invalid);
-        }
+        let DecisionIntent {
+            session: id,
+            review,
+            request,
+            operation,
+        } = *intent;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pinned = authorization::reviewer(&tx)?;
+        intent.verify(&pinned, signature)?;
         let label = operation.label();
-        let prior=tx.query_row(
-            "SELECT session=?2 AND actor=?3 AND review=?4 AND operation=?5,result FROM decision WHERE request=?1",
-            params![request,id,self.owner,review,label],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,i64>(1)?))).optional()?;
-        if let Some((matches, head)) = prior {
+        let prior = tx
+            .query_row(
+                "SELECT session=?2 AND actor=?3 AND review=?4 AND operation=?5, result, signature
+             FROM decision WHERE request=?1",
+                params![request, id, self.owner, review, label],
+                |r| {
+                    Ok((
+                        r.get::<_, bool>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((matches, head, stored)) = prior {
             return if matches {
+                intent.verify(&pinned, &stored)?;
                 Ok(head)
             } else {
                 Err(Error::Conflict)
@@ -299,8 +310,8 @@ impl Store {
             }
         }
         tx.execute(
-            "INSERT INTO decision VALUES (?,?,?,?,?,?)",
-            params![request, id, self.owner, review, label, head],
+            "INSERT INTO decision VALUES (?,?,?,?,?,?,?)",
+            params![request, id, self.owner, review, label, head, signature],
         )?;
         tx.execute(
             "UPDATE session SET terminal=?,result=? WHERE id=?",

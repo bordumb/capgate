@@ -9,6 +9,25 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::sync::Barrier;
 
+use capgate_crypto::KeyPair;
+use capgate_session::review::{DecisionIntent, Result};
+
+fn reviewer() -> &'static KeyPair {
+    static KEY: std::sync::OnceLock<KeyPair> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| KeyPair::generate(capgate_protocol::SuiteId::Ed25519Compat).unwrap())
+}
+
+// Run every existing transactional scenario with an authenticated decision.
+trait TestReviewer {
+    fn decide(&mut self, session: &str, review: &str, request: &str, op: Decision) -> Result<i64>;
+}
+impl TestReviewer for Store {
+    fn decide(&mut self, session: &str, review: &str, request: &str, op: Decision) -> Result<i64> {
+        let choice = DecisionIntent::new(session, review, request, op)?;
+        self.commit_decision(&choice, &choice.sign(reviewer())?)
+    }
+}
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
@@ -29,7 +48,7 @@ impl Fixture {
                 Object::file(0o600, b"private".to_vec()).unwrap(),
             ),
         ]);
-        Store::create(&path, base).unwrap();
+        Store::create(&path, base, &reviewer().public_key()).unwrap();
         Fixture(path)
     }
     fn store(&self) -> Store {
@@ -110,7 +129,7 @@ fn editor_replacement_is_scoped_and_review_covers_all_changed_bytes() {
     assert!(matches!(
         fixture
             .store()
-            .decide(&id, "different", "r1", Decision::Apply),
+            .decide(&id, &"0".repeat(128), "r1", Decision::Apply),
         Err(Error::Changed)
     ));
     assert_eq!(fixture.login(1).bytes(), b"before");
@@ -746,4 +765,89 @@ fn staged_byte_budget_is_shared_and_rolled_back_across_editors() {
     let db = rusqlite::Connection::open(fixture.0.join("workspace.sqlite")).unwrap();
     db.execute("UPDATE edit_usage SET bytes=0", []).unwrap();
     assert!(matches!(fixture.store().editor(&id), Err(Error::Changed)));
+}
+
+#[test]
+fn detached_choice_is_bound_to_the_frozen_review_and_rechecked_after_restart() {
+    let fixture = Fixture::new();
+    let (id, review) = fixture.frozen();
+    let apply = DecisionIntent::new(&id, &review, "one", Decision::Apply).unwrap();
+    let other = KeyPair::generate(capgate_protocol::SuiteId::Ed25519Compat).unwrap();
+    let signature = apply.sign(reviewer()).unwrap();
+    let key = reviewer().public_key();
+    apply.verify(&key, &signature).unwrap();
+    assert!(apply.verify(&other.public_key(), &signature).is_err());
+    let mut store = fixture.store();
+    for bad in [
+        vec![],
+        apply.sign(&other).unwrap(),
+        reviewer()
+            .sign_channel_auth(b"private-edit/decision/v1", b"apply")
+            .unwrap(),
+    ] {
+        assert!(matches!(
+            store.commit_decision(&apply, &bad),
+            Err(Error::Denied)
+        ));
+    }
+    let wrong_session = "0".repeat(32);
+    let wrong_review = "0".repeat(128);
+    for changed in [
+        DecisionIntent::new(&id, &review, "one", Decision::Discard),
+        DecisionIntent::new(&id, &review, "two", Decision::Apply),
+        DecisionIntent::new(&wrong_session, &review, "one", Decision::Apply),
+        DecisionIntent::new(&id, &wrong_review, "one", Decision::Apply),
+    ] {
+        assert!(matches!(
+            store.commit_decision(&changed.unwrap(), &signature),
+            Err(Error::Denied)
+        ));
+    }
+    assert_eq!(store.head().unwrap(), 1);
+    assert!(DecisionIntent::new(&id, &review, "one\ntwo", Decision::Apply).is_err());
+    assert_eq!(store.commit_decision(&apply, &signature).unwrap(), 2);
+    drop(store);
+    let mut store = fixture.store();
+    assert_eq!(store.commit_decision(&apply, &signature).unwrap(), 2);
+    assert!(matches!(
+        store.commit_decision(&apply, &[]),
+        Err(Error::Denied)
+    ));
+    fixture
+        .db()
+        .execute(
+            "UPDATE decision SET signature=zeroblob(length(signature))",
+            [],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.commit_decision(&apply, &signature),
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        store.with_accepted_head("one", |_| panic!("unverified approval")),
+        Err(Error::Denied)
+    ));
+}
+
+#[test]
+fn replacing_the_reviewer_invalidates_a_frozen_manifest() {
+    let fixture = Fixture::new();
+    let (id, review) = fixture.frozen();
+    let other = KeyPair::generate(capgate_protocol::SuiteId::Ed25519Compat).unwrap();
+    let choice = DecisionIntent::new(&id, &review, "apply", Decision::Apply).unwrap();
+    fixture
+        .db()
+        .execute(
+            "UPDATE workspace SET reviewer=?",
+            [other.public_key().to_bytes()],
+        )
+        .unwrap();
+    assert!(matches!(
+        fixture
+            .store()
+            .commit_decision(&choice, &choice.sign(&other).unwrap()),
+        Err(Error::Changed)
+    ));
+    assert_eq!(fixture.store().head().unwrap(), 1);
 }

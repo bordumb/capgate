@@ -25,6 +25,7 @@ impl Drop for Temp {
 
 pub struct Lab {
     pub keys: Keys,
+    pub reviewer: capgate_crypto::KeyPair,
     pub target: Publication,
     pub root: Temp,
     pub at: Rc<Cell<u64>>,
@@ -34,11 +35,14 @@ impl Lab {
         let keys = Keys::generate().unwrap();
         let root = Temp::new();
         let managed = root.0.join("managed");
-        create_demo_workspace(&managed).unwrap();
+        let reviewer =
+            capgate_crypto::KeyPair::generate(capgate_protocol::SuiteId::Ed25519Compat).unwrap();
+        create_demo_workspace(&managed, &reviewer).unwrap();
         let target =
             Publication::bind(&managed, DEMO_APPLY, DEMO_HEAD, keys.key("publisher")).unwrap();
         Self {
             keys,
+            reviewer,
             root,
             target,
             at: Rc::new(Cell::new(1000)),

@@ -133,7 +133,10 @@ The pilot's [managed revision tests](tests/managed.rs) use the same
 [session review store](../sessions/src/review/accepted.rs) as the private
 editing pilot. Both `demo` and `init` start with a synthetic workspace in
 `managed/`, edit a file, freeze its review and apply an automated decision
-on the known fixture. The broker no longer starts from a revision label.
+on the known fixture. A dedicated synthetic reviewer signs that choice.
+The provider rechecks its signature against the workspace pin before using
+the accepted revision. Bootstrapping still trusts the operator's store.
+Use a fresh pilot store after upgrading from unsigned edit decisions.
 
 To reference an existing, operator-owned test workspace instead, supply the
 decision request ID that **applied** its current revision and the controlled

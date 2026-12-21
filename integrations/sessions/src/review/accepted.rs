@@ -42,9 +42,9 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (workspace, head, id, review) = tx
+        let (workspace, head, id, review, signature) = tx
             .query_row(
-                "SELECT w.id,w.head,s.id,s.review FROM decision d
+                "SELECT w.id,w.head,s.id,s.review,d.signature FROM decision d
              JOIN session s ON s.id=d.session JOIN workspace w ON w.owner=d.actor
              WHERE d.request=?1 AND w.owner=?2 AND d.operation='apply' AND s.terminal='apply'
              AND d.review=s.review AND d.result=s.result AND s.revoked=0
@@ -56,11 +56,14 @@ impl Store {
                         r.get::<_, i64>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
                     ))
                 },
             )
             .optional()?
             .ok_or(Error::Conflict)?;
+        DecisionIntent::new(&id, &review, request, Decision::Apply)?
+            .verify(&authorization::reviewer(&tx)?, &signature)?;
         let session = Session::read(&tx, &id)?;
         let checked = compare_snapshot(&tx, &session, &Snapshot::published(&tx, head)?)?;
         if checked.id() != review {

@@ -1,7 +1,7 @@
 # Spec 0007 — Reviewable workspace changes
 
 **Status** In progress. A private Linux mount and a managed revision store
-support a local reviewer and scoped operator tests on frozen bytes. Both
+support signed local decisions and scoped operator tests on frozen bytes. Both
 installed clients, editor compatibility, grant-bound review, independently
 verifiable publication, crash trials and human review remain open.
 
@@ -17,14 +17,15 @@ its target directly. The [accepted-head check](../../integrations/sessions/src/r
 samples the workspace clock under its write reservation before the protected
 callback. A clock rollback prevents that callback from running.
 
-**Current boundary** The [local operator store](../../integrations/sessions/src/review/store.rs)
-trusts the host and its effective Unix UID. Every process with the owner's
-authority can act as that reviewer. The [decision transaction](../../integrations/sessions/src/review/publish.rs)
-checks local session rights, deadlines, revocation and the managed head.
-It does not check the originating signed grant or a reviewer signature.
-Hashes bind the preview to the local candidate. An offline reader cannot
-authenticate the approver or publication from this unsigned database alone.
-The commands below describe the intended experience.
+**Current boundary** The [operator store](../../integrations/sessions/src/review/store.rs)
+pins a reviewer at creation. The [detached signature](../../integrations/sessions/src/review/authorization.rs)
+covers the choice, session, operation ID and digest of the frozen manifest.
+The [transaction](../../integrations/sessions/src/review/publish.rs) checks it
+alongside local publication rules. An independent reader with the pinned
+public key and reviewed digest can verify that choice. Proving which
+revision became visible still depends on the host. The pilot lacks an
+independent reviewer revocation authority and a link to the originating
+gateway grant. The commands below describe the intended experience.
 
 ## 1. Let me see the result before I accept it
 
@@ -164,6 +165,9 @@ publication as distinct events for [incident review](0010_incident_reconstructio
 - [x] Freeze with an open writer on the private mount. Deny its next write.
   Block publication after the managed head advances or local session
   revocation in separate store tests.
+- [x] Require a signed local choice on apply and discard. Reject a substituted
+  reviewer, changed operation, session, request ID or digest. Refuse a
+  damaged approval on retry and before a provider uses the accepted head.
 - [ ] Bind approval to the authenticated reviewer and originating grant.
   Revoke each authority before commit in separate trials. Verify the
   signed decision and publication evidence offline with independent trust.

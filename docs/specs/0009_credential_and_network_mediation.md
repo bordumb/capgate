@@ -1,13 +1,15 @@
 # Spec 0009 — Credential and network mediation
 
 **Status** In progress. A controlled local provider accepts one typed
-publication bound to a current accepted workspace revision and signed
-disclosure approval. Human review, production service isolation and native
-client qualification remain open. Existing v1 grants authorize no network effects.
+publication bound to a current workspace revision, a signed local edit
+decision and a separate signed disclosure approval. Human review, production
+service isolation and native client qualification remain open. Existing v1
+grants authorize no network effects.
 
-**Evidence** [Managed revision binding](../../integrations/broker/README.md#bind-a-draft-to-an-accepted-edit),
+**Evidence** The [provider checks](../../integrations/broker/tests/managed.rs)
+reject a corrupted edit signature before using the revision.
+[Managed revision binding](../../integrations/broker/README.md#bind-a-draft-to-an-accepted-edit),
 [issuer-signed revocation tests](../../integrations/broker/tests/revocation.rs),
-[stale and unaccepted revision tests](../../integrations/broker/tests/managed.rs),
 [provider tests](../../integrations/broker/tests/provider.rs),
 [terminal and provider byte checks](../../integrations/broker/tests/cli.rs)
 and [local measurements and mutation results](../../integrations/broker/README.md#local-acceptance)

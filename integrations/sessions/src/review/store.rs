@@ -82,7 +82,11 @@ impl Store {
         db.execute_batch("PRAGMA foreign_keys=ON;PRAGMA trusted_schema=OFF;PRAGMA synchronous=FULL;PRAGMA secure_delete=ON;")?;
         Ok(Self { db, owner })
     }
-    pub fn create(directory: &Path, objects: BTreeMap<String, Object>) -> Result<Self> {
+    pub fn create(
+        directory: &Path,
+        objects: BTreeMap<String, Object>,
+        reviewer: &capgate_protocol::EncodedKey,
+    ) -> Result<Self> {
         if objects.len() > MAX_ENTRIES
             || objects.values().map(|o| o.data.len()).sum::<usize>() > MAX_TOTAL
         {
@@ -102,8 +106,8 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("schema.sql"))?;
         tx.execute(
-            "INSERT INTO workspace VALUES (?,1,0,?)",
-            params![nonce()?, store.owner],
+            "INSERT INTO workspace VALUES (?,1,0,?,?)",
+            params![nonce()?, store.owner, reviewer.to_bytes()],
         )?;
         for (name, obj) in objects {
             tx.execute(
@@ -111,6 +115,7 @@ impl Store {
                 params![name, obj.directory, obj.mode, obj.data],
             )?;
         }
+        authorization::reviewer(&tx)?;
         tick(&tx)?;
         tx.commit()?;
         Ok(store)
@@ -123,6 +128,8 @@ impl Store {
         if store.owner != owner {
             return Err(Error::UnsafeStore);
         }
+        // Never silently assign a reviewer to an older unsigned workspace.
+        authorization::reviewer(&store.db)?;
         migrate_edit_budget(&mut store.db)?;
         Ok(store)
     }

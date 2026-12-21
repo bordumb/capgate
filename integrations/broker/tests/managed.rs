@@ -5,7 +5,7 @@ use capgate_broker_lab::{
     pilot::*,
     *,
 };
-use capgate_session::review::{Decision as ReviewDecision, Edit, Rights, Store};
+use capgate_session::review::{Decision as ReviewDecision, DecisionIntent, Edit, Rights, Store};
 use common::*;
 use rusqlite::Connection;
 use std::{
@@ -33,12 +33,13 @@ fn freeze(directory: &Path) -> (String, String) {
     (session, reviewed.id().to_owned())
 }
 
-fn advance(directory: &Path) {
+fn advance(directory: &Path, reviewer: &capgate_crypto::KeyPair) {
     let (session, id) = freeze(directory);
     let mut store = Store::open(directory).unwrap();
+    let choice = DecisionIntent::new(&session, &id, "newer", ReviewDecision::Apply).unwrap();
     assert_eq!(
         store
-            .decide(&session, &id, "newer", ReviewDecision::Apply)
+            .commit_decision(&choice, &choice.sign(reviewer).unwrap())
             .unwrap(),
         3
     );
@@ -101,8 +102,9 @@ fn frozen_or_discarded_change_cannot_receive_a_mapping() {
     };
     invalid(&id);
     invalid("not-applied");
+    let choice = DecisionIntent::new(&session, &id, "discard", ReviewDecision::Discard).unwrap();
     store
-        .decide(&session, &id, "discard", ReviewDecision::Discard)
+        .commit_decision(&choice, &choice.sign(&lab.reviewer).unwrap())
         .unwrap();
     invalid("discard");
     assert_eq!(store.head().unwrap(), 2);
@@ -117,7 +119,7 @@ fn stale_accepted_revision_is_rejected_at_provider_commit() {
     let i = lab.approve(&mut b, "draft", "q", &lab.draft());
     let use_once = lab.sign(&i, "publish", 1, Some("q"));
     assert_eq!(b.authorize(use_once).unwrap().status, Status::Pending);
-    advance(&lab.root.0.join("managed"));
+    advance(&lab.root.0.join("managed"), &lab.reviewer);
     assert_eq!(
         b.dispatch("publish", &mut service).unwrap().status,
         Status::ConfirmedNoEffect
@@ -128,7 +130,7 @@ fn stale_accepted_revision_is_rejected_at_provider_commit() {
 
 #[test]
 fn provider_rechecks_workspace_identity_decision_and_snapshot_bytes() {
-    for change in ["workspace", "decision", "content", "mode"] {
+    for change in ["workspace", "decision", "signature", "content", "mode"] {
         let lab = Lab::new();
         let mut b = lab.open(true);
         let mut service = lab.service();
@@ -136,10 +138,11 @@ fn provider_rechecks_workspace_identity_decision_and_snapshot_bytes() {
         let directory = lab.root.0.join("managed");
         if change == "workspace" {
             std::fs::rename(&directory, lab.root.0.join("different")).unwrap();
-            create_demo_workspace(&directory).unwrap();
+            create_demo_workspace(&directory, &lab.reviewer).unwrap();
         } else {
             let db = Connection::open(directory.join("workspace.sqlite")).unwrap();
             let mutation = match change {
+                "signature" => "UPDATE decision SET signature=zeroblob(length(signature))",
                 "decision" => "UPDATE decision SET operation='discard' WHERE operation='apply'",
                 "content" => {
                     "UPDATE published SET data=X'6162' WHERE revision=2 AND path='src/login.rs'"
@@ -220,7 +223,7 @@ fn accepted_result_remains_reconcilable_when_local_head_advances() {
             .status,
         Status::Unknown
     );
-    advance(&lab.root.0.join("managed"));
+    advance(&lab.root.0.join("managed"), &lab.reviewer);
     drop(b);
     let mut b = lab.open(false);
     assert_eq!(

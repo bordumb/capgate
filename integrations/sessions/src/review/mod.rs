@@ -1,6 +1,8 @@
 //! Private, bounded editing for one managed workspace. This operator-local contract
 //! is independent of the v1 filesystem permissions and signed action ledger.
 mod accepted;
+mod authorization;
+pub use authorization::DecisionIntent;
 mod check;
 mod edit;
 mod publish;

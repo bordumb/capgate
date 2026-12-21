@@ -10,7 +10,7 @@ pub const DEMO_HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 /// Exercise the session store's edit, freeze, review and apply path. This is
 /// an automated decision on a known fixture, never a user's pending change.
-pub fn create_demo_workspace(directory: &Path) -> Result<()> {
+pub fn create_demo_workspace(directory: &Path, reviewer: &KeyPair) -> Result<()> {
     use capgate_session::review::{Decision as ApplyDecision, Edit, Object, Rights, Store};
     new_directory(directory)?;
     let base = BTreeMap::from([
@@ -23,7 +23,8 @@ pub fn create_demo_workspace(directory: &Path) -> Result<()> {
             Object::file(0o644, b"pub fn login() {}".to_vec()).map_err(|_| Error::Invalid)?,
         ),
     ]);
-    let mut store = Store::create(directory, base).map_err(|_| Error::Storage)?;
+    let mut store =
+        Store::create(directory, base, &reviewer.public_key()).map_err(|_| Error::Storage)?;
     let session = store
         .start("src", Rights::EDIT, 600)
         .map_err(|_| Error::Storage)?;
@@ -49,8 +50,16 @@ pub fn create_demo_workspace(directory: &Path) -> Result<()> {
         review.bytes("src/login.rs", true) == Some(fixed.as_slice()),
         Error::Evidence,
     )?;
+    let choice = capgate_session::review::DecisionIntent::new(
+        &session,
+        review.id(),
+        DEMO_APPLY,
+        ApplyDecision::Apply,
+    )
+    .map_err(|_| Error::ApprovalInvalid)?;
+    let sig = choice.sign(reviewer).map_err(|_| Error::ApprovalInvalid)?;
     store
-        .decide(&session, review.id(), DEMO_APPLY, ApplyDecision::Apply)
+        .commit_decision(&choice, &sig)
         .map_err(|_| Error::Storage)?;
     Ok(())
 }
@@ -286,7 +295,8 @@ pub fn load_key(path: &Path, role: &str) -> Result<KeyPair> {
 pub fn initialize(path: &Path, clock: impl Fn() -> u64 + 'static) -> Result<()> {
     new_directory(path)?;
     let workspace = path.join("managed");
-    create_demo_workspace(&workspace)?;
+    let reviewer = KeyPair::generate(SuiteId::Ed25519Compat).map_err(|_| Error::Identity)?;
+    create_demo_workspace(&workspace, &reviewer)?;
     let keys = Keys::generate()?;
     let target = Publication::bind(&workspace, DEMO_APPLY, DEMO_HEAD, keys.key("publisher"))?;
     configure(path, clock, keys, target, &workspace)

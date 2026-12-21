@@ -146,19 +146,32 @@ id=$(./session review start src/auth 600)
 umount jail/workspace
 ./session test "$id" "$review_id" -- /bin/busybox grep login_fixed login.rs
 ./session review diff "$id"
-./session review apply "$id" "$review_id" "$operation_id"
+./session review sign apply "$id" "$review_id" "$operation_id" >choice.sig
+./session review verify apply "$id" "$review_id" "$operation_id" <choice.sig
+./session review apply "$id" "$review_id" "$operation_id" <choice.sig
 ./session review status "$id"
 ```
 
 The fixture waits for the mount before launch. Copy the digest from the last
 line of the complete review before testing and choose a unique operation ID before applying.
-Replace `apply` with `discard` to decline. Repeat an uncertain decision
-with the **same** identifiers. A new generation is required after a stale
+Replace `apply` with `discard` in all three commands to decline. Repeat
+an uncertain decision with the **same** identifiers and signature. A new generation is required after a stale
 base. Use `review revoke` to block edits and publication or `review abandon`
 to dispose of an empty, binary or interrupted unfrozen generation.
 
+The fixture supervisor creates a dedicated Ed25519 compatibility key at
+initialization and keeps it outside the jail and operator directory. The
+store pins the public key. Use a fresh disposable store for this schema.
+The supervisor signs only on an explicit command. The [signature](src/review/authorization.rs)
+uses the durable pilot domain and role `private-edit/decision/v1` over
+`<apply|discard> <session> <review> <request>` followed by one LF. The
+verify command needs the trusted `reviewer.pub`, those identifiers and
+the detached signature. It reads no workspace database. Verification
+establishes the choice for that digest. It cannot establish that a human
+read the review, that test reports are authentic or that a commit succeeded.
+
 Freeze serializes against writers. The manifest binds the managed store,
-owner, session generation, scope, rights, deadline, full base and candidate
+owner, reviewer key ID, session generation, scope, rights, deadline, full base and candidate
 snapshot digests, and every changed
 path in byte order with operation, kind, mode, size and content digest.
 The report escapes every changed byte. Applying recomputes the digest and
@@ -194,9 +207,9 @@ assertions**, and agent reports remain unverified.
 ### Consumers of a published revision
 
 [Store::with_accepted_head](src/review/accepted.rs) accepts an apply request
-ID. It holds a SQLite write reservation across the callback, checks that
-the decision published the current head and rebuilds the review against
-the previous revision. Each [snapshot digest](src/review/snapshot.rs)
+ID. It holds a SQLite write reservation across the callback, verifies
+the stored reviewer signature, checks that the decision published the
+current head and rebuilds the review against the previous revision. Each [snapshot digest](src/review/snapshot.rs)
 covers all entries, including unchanged paths outside the edit scope. This
 lets an independent adapter check a revision without receiving file bytes.
 It conveys no additional permission to disclose data. Keep the callback
@@ -271,9 +284,12 @@ The starting snapshot stayed unchanged. Two scoped operator tests returned
 0 and 17 and appeared together on the same frozen review. Exhausting the
 384 KiB store mount returned ENOSPC. After extending the mount, the last
 saved file remained readable and the incomplete generation was abandoned.
-Freeze took 1,141 microseconds, the database occupied 65,536 bytes at
-freeze and approval to a separate head query took 2,005 microseconds in
-this single run.
+In one signed run, freeze took 1,164 microseconds and the database occupied
+77,824 bytes at freeze. Submitting a signed choice and querying the head
+took 2,754 microseconds, excluding signature generation. A changed operation,
+a changed request ID and an empty signature each failed before publication.
+Three separate test builds removed signature verification at admission,
+retry or accepted-head use. The detached-choice regression failed in each.
 [Transactional tests](tests/review.rs) exercise racing decisions,
 independent concurrent writers, omitted display blocks, expiry, tampering,
 revocation during tests, stale accepted heads, writer exclusion during

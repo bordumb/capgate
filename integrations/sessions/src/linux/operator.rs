@@ -1,7 +1,7 @@
 //! Trusted operator commands for a managed private workspace in the test VM.
 use super::{Result, restrict, snapshot};
 use capgate_session::{
-    review::{Decision, MAX_ENTRIES, MAX_FILE, MAX_TOTAL, Object, Rights, Store},
+    review::{Decision, DecisionIntent, MAX_ENTRIES, MAX_FILE, MAX_TOTAL, Object, Rights, Store},
     view::Kind,
 };
 use std::io::{Read, Write};
@@ -73,8 +73,17 @@ fn import() -> Result<()> {
         let obj = import_entry(&root.join(&name), kind, &mut remaining)?;
         objects.insert(name, obj);
     }
+    // The fixture supervisor owns this key outside the mount, operator UID and jail.
+    let reviewer = capgate_crypto::KeyPair::generate(capgate_protocol::SuiteId::Ed25519Compat)?;
+    capgate_sdk::save_keypair_exclusive(
+        Path::new("reviewer.key"),
+        Path::new("reviewer.pub"),
+        &reviewer,
+    )?;
+    let public = reviewer.public_key();
+    drop(reviewer);
     restrict(REVIEWER)?;
-    Store::create(Path::new(STORE), objects)?;
+    Store::create(Path::new(STORE), objects, &public)?;
     Ok(())
 }
 
@@ -86,26 +95,59 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
     if args == ["init"] {
         return import();
     }
+    let intent = |op, id, review, request| {
+        let operation = match op {
+            "apply" => Decision::Apply,
+            "discard" => Decision::Discard,
+            _ => return Err(capgate_session::review::Error::Invalid),
+        };
+        DecisionIntent::new(id, review, request, operation)
+    };
+    if let [verb @ ("sign" | "verify"), op, id, review, request] = args.as_slice() {
+        let choice = intent(*op, *id, *review, *request)?;
+        if *verb == "sign" {
+            let key = capgate_sdk::load_secret_key(Path::new("reviewer.key"))?;
+            std::io::stdout().write_all(&choice.sign(&key)?)?;
+        } else {
+            let pinned = capgate_sdk::load_public_key(Path::new("reviewer.pub"))?;
+            choice.verify(&pinned, &bounded_bytes(std::io::stdin(), 8192)?)?;
+        }
+        return Ok(());
+    }
+    // A store owner cannot redirect the supervisor's trust to a different reviewer.
+    let pinned = capgate_sdk::load_public_key(Path::new("reviewer.pub"))?;
     restrict(REVIEWER)?;
     let mut store = Store::open(Path::new(STORE))?;
-    match args.as_slice(){
-        ["start",scope,duration]=>println!("{}",store.start(scope,Rights::EDIT,duration.parse()?)?),
-        ["head"]=>println!("{}",store.head()?),
-        ["published",revision,path]=>std::io::stdout().write_all(store.published(revision.parse()?,path)?.bytes())?,
-        ["diff",id]=>{
-            let review=store.freeze(id)?;
-            let report=review.render();
+    match args.as_slice() {
+        ["start", scope, duration] => {
+            let id = store.start(scope, Rights::EDIT, duration.parse()?)?;
+            println!("{id}");
+        }
+        ["head"] => println!("{}", store.head()?),
+        ["published", revision, path] => {
+            let object = store.published(revision.parse()?, path)?;
+            std::io::stdout().write_all(object.bytes())?;
+        }
+        ["diff", id] => {
+            let review = store.freeze(id)?;
+            let report = review.render();
             review.check_rendered(&report)?;
             std::io::stdout().write_all(report.as_bytes())?;
         }
-        ["apply"|"discard",id,review,request]=>{
-            let op=if args[0]=="apply" {Decision::Apply}else{Decision::Discard};
-            println!("head={}",store.decide(id,review,request,op)?);
+        ["apply" | "discard", id, review, request] => {
+            let choice = intent(args[0], id, review, request)?;
+            let signature = bounded_bytes(std::io::stdin(), 8192)?;
+            choice.verify(&pinned, &signature)?;
+            println!("head={}", store.commit_decision(&choice, &signature)?);
         }
-        ["revoke",id]=>store.revoke(id)?,
-        ["abandon",id]=>store.abandon(id)?,
-        ["status",id]=>for event in store.history(id)? {println!("{event:?}");},
-        _=>return Err("expected init, start, head, published, diff, apply, discard, revoke, abandon or status".into())
+        ["revoke", id] => store.revoke(id)?,
+        ["abandon", id] => store.abandon(id)?,
+        ["status", id] => {
+            for event in store.history(id)? {
+                println!("{event:?}");
+            }
+        }
+        _ => return Err("expected init, start, head, published, diff, sign, verify, apply, discard, revoke, abandon or status".into()),
     }
     Ok(())
 }

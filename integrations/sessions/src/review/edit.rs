@@ -72,13 +72,38 @@ fn original_mode(db: &Connection, s: &Session, name: &str, directory: bool) -> R
     }
 }
 
-pub(super) fn check_bounds(db: &Connection, s: &Session) -> Result<()> {
+// Initialize the projection from canonical rows at editor open, never per
+// write. Concurrent editors compare it under the same writer reservation.
+// The independent staged snapshot still checks the bounds at freeze/apply.
+fn open_usage(db: &Connection, s: &Session) -> Result<()> {
+    db.execute_batch(include_str!("usage.sql"))?;
     let (entries,total):(i64,i64)=db.query_row(
-        "SELECT count(*),coalesce(sum(length(data)),0) FROM (
-             SELECT data FROM private_entry WHERE session=?1
-             UNION ALL SELECT data FROM published WHERE revision=?2 AND path<>?3 AND instr(path,?3||'/')<>1)",
+        "SELECT count(*),coalesce(sum(bytes),0) FROM (
+             SELECT length(data) AS bytes FROM private_entry WHERE session=?1
+             UNION ALL SELECT length(data) FROM published WHERE revision=?2 AND path<>?3 AND instr(path,?3||'/')<>1)",
         params![s.id,s.base,s.scope],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    if entries > MAX_ENTRIES as i64 || total > MAX_TOTAL as i64 {
+    db.execute(
+        "INSERT INTO edit_usage VALUES (?1,?2,?3) ON CONFLICT(session) DO NOTHING",
+        params![s.id, entries, total],
+    )?;
+    let stored: (i64, i64) = db.query_row(
+        "SELECT entries,bytes FROM edit_usage WHERE session=?",
+        [&s.id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if stored != (entries, total) {
+        return Err(Error::Changed);
+    }
+    adjust_usage(db, s, 0, 0)
+}
+
+fn adjust_usage(db: &Connection, s: &Session, entries: i64, bytes: i64) -> Result<()> {
+    let changed = db.execute(
+        "UPDATE edit_usage SET entries=entries+?2,bytes=bytes+?3 WHERE session=?1
+          AND entries+?2 BETWEEN 0 AND ?4 AND bytes+?3 BETWEEN 0 AND ?5",
+        params![s.id, entries, bytes, MAX_ENTRIES as i64, MAX_TOTAL as i64],
+    )?;
+    if changed != 1 {
         return Err(Error::Limit);
     }
     Ok(())
@@ -95,7 +120,7 @@ impl Editor {
             session: id.into(),
             root,
         };
-        editor.stat(root)?;
+        editor.access(|tx, s, _| open_usage(tx, s))?;
         Ok(editor)
     }
     pub fn root(&self) -> i64 {
@@ -167,7 +192,7 @@ impl Editor {
                 params![s.id, target, directory, mode],
             )?;
             let inode = tx.last_insert_rowid();
-            check_bounds(tx, s)?;
+            adjust_usage(tx, s, 1, 0)?;
             s.record_edit(tx, now, "create", &target)?;
             get(tx, s, inode)
         })
@@ -211,7 +236,7 @@ impl Editor {
                 "UPDATE private_entry SET data=? WHERE inode=?",
                 params![data, inode],
             )?;
-            check_bounds(tx, s)?;
+            adjust_usage(tx, s, 0, data.len() as i64 - entry.size)?;
             s.record_edit(tx, now, event, &entry.name)?;
             get(tx, s, inode)
         })
@@ -224,6 +249,7 @@ impl Editor {
             if entry.directory!=directory{return Err(Error::Invalid);}
             if directory && tx.query_row("SELECT EXISTS(SELECT 1 FROM private_entry WHERE session=? AND instr(path,?||'/')=1)",params![s.id,target],|r|r.get::<_,bool>(0))?{return Err(Error::NonEmpty);}
             tx.execute("DELETE FROM private_entry WHERE inode=?",[entry.inode])?;
+            adjust_usage(tx,s,-1,-entry.size)?;
             s.record_edit(tx,now,"remove",&target)
         })
     }
@@ -259,6 +285,7 @@ impl Editor {
             let mode = original_mode(tx, s, &target, false)?;
             if let Some(existing) = destination {
                 tx.execute("DELETE FROM private_entry WHERE inode=?", [existing.inode])?;
+                adjust_usage(tx, s, -1, -existing.size)?;
             }
             tx.execute(
                 "UPDATE private_entry SET path=?,mode=? WHERE inode=?",

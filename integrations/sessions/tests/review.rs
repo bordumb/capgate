@@ -704,3 +704,46 @@ fn preview_verifier_checks_object_bytes_escapes_metadata_and_line_boundaries() {
         Err(Error::Changed)
     ));
 }
+
+#[test]
+fn staged_byte_budget_is_shared_and_rolled_back_across_editors() {
+    use capgate_session::review::MAX_TOTAL;
+    let fixture = Fixture::new();
+    let (id, mut writer) = fixture.start();
+    let mut peer = fixture.store().editor(&id).unwrap();
+    let root = writer.root();
+    let mut files = Vec::new();
+    // The candidate includes "before" in scope and "private" outside it.
+    for index in 0..MAX_TOTAL / MAX_FILE {
+        let file = writer
+            .create(root, &format!("large{index}"), false)
+            .unwrap();
+        files.push(file.inode);
+        let size = if index + 1 == MAX_TOTAL / MAX_FILE {
+            MAX_FILE - 13
+        } else {
+            MAX_FILE
+        };
+        writer
+            .edit(file.inode, Edit::Truncate(size as u64))
+            .unwrap();
+    }
+    let empty = peer.lookup(root, "drop").unwrap();
+    assert!(matches!(
+        peer.edit(empty.inode, Edit::Truncate(1)),
+        Err(Error::Limit)
+    ));
+    assert_eq!(writer.stat(empty.inode).unwrap().size, 0);
+    writer.edit(files[0], Edit::Truncate(0)).unwrap();
+    peer.edit(empty.inode, Edit::Truncate(MAX_FILE as u64))
+        .unwrap();
+    writer.rename(root, "large0", "drop", false).unwrap();
+    peer.edit(files[0], Edit::Truncate(MAX_FILE as u64))
+        .unwrap();
+    peer.remove(root, "drop", false).unwrap();
+    let mut reopened = fixture.store().editor(&id).unwrap();
+    assert!(matches!(reopened.lookup(root, "drop"), Err(Error::Missing)));
+    let db = rusqlite::Connection::open(fixture.0.join("workspace.sqlite")).unwrap();
+    db.execute("UPDATE edit_usage SET bytes=0", []).unwrap();
+    assert!(matches!(fixture.store().editor(&id), Err(Error::Changed)));
+}

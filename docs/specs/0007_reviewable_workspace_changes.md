@@ -90,7 +90,11 @@ to recover or discard it.
 
 The [local store](../../integrations/sessions/src/review/mod.rs) caps one
 generation at 4,096 committed editing events, including repeated single-byte
-writes. The event reservation and edit commit together. At exhaustion the
+writes. [Concurrent editors](../../integrations/sessions/tests/review.rs)
+share the same byte and entry limits, including unchanged data outside the
+edit scope. Opening an editor reconciles those totals against the staged
+revision. Each edit then commits its size change, event reservation and
+content together without scanning the full workspace. At exhaustion the
 mount reports `ENOSPC` for further edits. Freeze and decide the existing
 candidate, or abandon an unreviewable generation. Operator-created sessions
 and retained published revisions still need a deployment storage budget.

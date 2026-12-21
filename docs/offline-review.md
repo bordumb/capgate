@@ -109,14 +109,17 @@ Suggestions require one standing policy, scope and mask at every hop.
 Renewed leaf keys and grant IDs may differ across sessions when each is
 independently mapped to the same role. Choose `--operation
 read_file` (default) or `--operation list_directory` separately. Listing
-can reveal names. A candidate replaces the whole leaf mask with the selected
-operation. An optional inventory is an authorized sorted distinct list of
+can reveal names. The operation selects training demand. The explicit
+`leaf_mask` retains existing read and list permissions by default and excludes
+writes. Review the whole mask when widening a scope. Set it to `"1"` for
+read only, `"2"` for listing only, or `"3"` for both. The mask must include
+the selected operation and fit every issuer. An optional inventory is an authorized sorted distinct list of
 canonical paths, one per line. Missing inventory means unknown exposure.
 Its fingerprint labels the snapshot. Observed objects must be present.
 Keep the proposal and captured JSON private. Existing proposals are never
 overwritten.
 
-Simulation accepts only the generated six-field TOML subset in canonical
+Simulation accepts only the generated format 2 TOML subset in canonical
 order. Edit the scope and match mode deliberately. The baseline binds the
 policy digest and every hop's mask and scope. The evaluator holds times,
 sequence, revocations and recorded actions fixed and rejects proposals

@@ -33,10 +33,14 @@ pub struct Dataset<'a> {
     mapping: String,
 }
 
+const READ_LIST: u64 =
+    CallOperation::ReadFile.required_mask() | CallOperation::ListDirectory.required_mask();
+
 pub struct Proposal {
     subject: CanonicalName,
     baseline: String,
     operation: CallOperation,
+    mask: u64,
     scope: ResourceScope,
 }
 
@@ -50,6 +54,9 @@ impl Proposal {
     pub fn operation(&self) -> CallOperation {
         self.operation
     }
+    pub fn leaf_mask(&self) -> u64 {
+        self.mask
+    }
     pub fn baseline(&self) -> &str {
         &self.baseline
     }
@@ -61,18 +68,19 @@ impl Proposal {
             MatchMode::PrefixSubtree => "prefix",
         };
         format!(
-            "format = 1\nsubject = \"{}\"\nbaseline = \"{}\"\noperation = \"{}\"\nmatch = \"{}\"\nscope = \"{}\"\n",
+            "format = 2\nsubject = \"{}\"\nbaseline = \"{}\"\noperation = \"{}\"\nleaf_mask = \"{}\"\nmatch = \"{}\"\nscope = \"{}\"\n",
             self.subject.as_str(),
             self.baseline,
             self.operation.tool_name(),
+            self.mask,
             mode,
             self.scope.path_str()
         )
     }
     pub fn parse(text: &str) -> Result<Self, SdkError> {
-        let bad = || SdkError::InvalidInput("expected canonical v1 proposal");
+        let bad = || SdkError::InvalidInput("expected canonical format 2 proposal");
         let mut lines = text.split_terminator('\n');
-        if lines.next() != Some("format = 1") {
+        if lines.next() != Some("format = 2") {
             return Err(bad());
         }
         let mut field = |name: &str| {
@@ -94,6 +102,10 @@ impl Proposal {
         if operation == CallOperation::WriteFile {
             return Err(bad());
         }
+        let mask = field("leaf_mask")?.parse::<u64>().map_err(|_| bad())?;
+        if mask & operation.required_mask() == 0 || mask & !READ_LIST != 0 {
+            return Err(bad());
+        }
         let mode = match field("match")? {
             "exact" => MatchMode::Exact,
             "prefix" => MatchMode::PrefixSubtree,
@@ -104,6 +116,7 @@ impl Proposal {
             subject,
             baseline,
             operation,
+            mask,
             scope,
         };
         if p.encode() != text {
@@ -158,7 +171,7 @@ fn hypothetical(a: &Action, p: &Proposal) -> Result<(bool, ReasonCode), SdkError
     let mut caps = *r.hop_caps();
     let mut scopes = *r.hop_scopes();
     let i = leaf(a);
-    let mask = p.operation.required_mask();
+    let mask = p.mask;
     // A single-hop chain has no authenticated wider issuer scope.
     for ancestor in 0..i.max(1) {
         if mask & !caps[ancestor] != 0 || !scopes[ancestor].unwrap().contains(&p.scope) {
@@ -245,6 +258,7 @@ impl Dataset<'_> {
         let proposal = Proposal {
             subject: self.subject.clone(),
             baseline: expected,
+            mask: first.request.hop_caps()[leaf(first)] & READ_LIST,
             operation,
             scope,
         };
@@ -271,8 +285,8 @@ impl Dataset<'_> {
                     "baseline changed, repeat comparison",
                 ));
             }
-            wider |= !a.leaf_scope().contains(&p.scope)
-                || a.request.hop_caps()[leaf(a)] & p.operation.required_mask() == 0;
+            wider |=
+                !a.leaf_scope().contains(&p.scope) || p.mask & !a.request.hop_caps()[leaf(a)] != 0;
             let result = if a.operation == CallOperation::WriteFile {
                 None
             } else {

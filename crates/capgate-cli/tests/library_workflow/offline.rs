@@ -358,7 +358,7 @@ fn held_out_recovery_matches_live_trial_and_does_not_change_the_source() {
     );
     // Fresh operator-issued candidate. Bring the sequence to the same
     // value with three permitted operations before the uncommon read.
-    let trial = Fixture::scoped(MatchMode::PrefixSubtree, "src/auth", 1);
+    let trial = Fixture::scoped(MatchMode::PrefixSubtree, "src/auth", 3);
     fs::create_dir_all(trial.workspace.join("src/auth")).unwrap();
     fs::create_dir_all(trial.workspace.join("src/authz")).unwrap();
     fs::write(trial.workspace.join("src/auth/a"), "ok").unwrap();
@@ -438,6 +438,42 @@ fn training_accepts_renewed_keys_only_under_the_same_standing_constraints() {
         } else {
             f.reject("suggest", SUGGEST);
         }
+    }
+}
+
+#[test]
+fn simulated_scope_change_preserves_listing_unless_explicitly_removed() {
+    let f = Fixture::scoped(MatchMode::PrefixSubtree, "src", 3);
+    let mut g = f.prepare();
+    fs::write(f.workspace.join("src/other"), "another").unwrap();
+    g.submit_action(&f.action(1, "src/data")).unwrap();
+    g.submit_action(&f.action(2, "src/other")).unwrap();
+    g.submit_action(&f.other_call(3, CallOperation::ListDirectory, "src", &[]))
+        .unwrap();
+    f.capture(&mut g, true);
+    f.tasks(6, 9);
+    assert_eq!(
+        f.report("suggest", SUGGEST)["suggestion"]["candidate_leaf_mask"],
+        3
+    );
+    assert_eq!(
+        f.report("simulate", SIMULATE)["simulation"]["same_allow"],
+        1
+    );
+    let path = f.dir.join("proposal.toml");
+    let original = fs::read_to_string(&path).unwrap();
+    let edit = |mask: u64| {
+        fs::write(
+            &path,
+            original.replace("leaf_mask = \"3\"", &format!("leaf_mask = \"{mask}\"")),
+        )
+        .unwrap()
+    };
+    edit(1);
+    assert_eq!(f.report("simulate", SIMULATE)["simulation"]["new_deny"], 1);
+    for invalid in [0, 2, 4, 5, 8] {
+        edit(invalid);
+        f.reject("simulate", SIMULATE);
     }
 }
 

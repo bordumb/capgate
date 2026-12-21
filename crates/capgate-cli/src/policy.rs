@@ -42,7 +42,7 @@ fn suggest(set: &Dataset<'_>, p: &ParsedArgs, report: &mut Value) -> CliResult<(
         .transpose()?;
     let bytes = proposal.encode();
     report["suggestion"] = json!({
-        "operation":operation.tool_name(),"successful_operations":suggestion.operations,"distinct":suggestion.distinct.len(),
+        "operation":operation.tool_name(),"candidate_leaf_mask":proposal.leaf_mask(),"successful_operations":suggestion.operations,"distinct":suggestion.distinct.len(),
         "current_match":format!("{:?}",suggestion.current.match_mode()),"current_scope":paths.then_some(suggestion.current.path_str()),
         "candidate_match":format!("{:?}",proposal.scope().match_mode()),"candidate_scope":paths.then_some(proposal.scope().path_str()),
         "no_exact_single_scope":suggestion.distinct.len()>1,"future_descendants":proposal.scope().match_mode()==MatchMode::PrefixSubtree,
@@ -69,7 +69,7 @@ fn simulate(
         "change":format!("{:?}",row.change),"independent_comparison":row.independent})
     }).collect::<Vec<_>>();
     report["simulation"] = json!({
-        "hypothetical":true,"first_divergence":c.first_divergence,"task_completion":"unknown",
+        "hypothetical":true,"candidate_leaf_mask":proposal.leaf_mask(),"first_divergence":c.first_divergence,"task_completion":"unknown",
         "same_allow":c.same_allow,"same_deny":c.same_deny,"new_allow":c.new_allow,"new_deny":c.new_deny,
         "incomparable":c.incomparable,"expands_leaf_authority":sim.wider,
         "baseline":proposal.baseline(),"candidate_sha512":digest(proposal.encode().as_bytes()),"decisions":rows

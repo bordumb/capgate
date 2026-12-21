@@ -2,8 +2,8 @@
 
 **Status** In progress. A private Linux mount and a managed revision store
 support a local reviewer and scoped operator tests on frozen bytes. Both
-installed clients, authenticated multi-user review, crash trials and human
-review remain open.
+installed clients, editor compatibility, grant-bound review, independently
+verifiable publication, crash trials and human review remain open.
 
 **Evidence** The [isolated editor fixture](../../scripts/sessions/test_linux_review.sh),
 [frozen test runner](../../integrations/sessions/README.md#operator-tests-on-a-frozen-review),
@@ -16,6 +16,15 @@ the operator-only preview. The existing v1 `write_file` tool still changes
 its target directly. The [accepted-head check](../../integrations/sessions/src/review/accepted.rs)
 samples the workspace clock under its write reservation before the protected
 callback. A clock rollback prevents that callback from running.
+
+**Current boundary** The [local operator store](../../integrations/sessions/src/review/store.rs)
+trusts the host and its effective Unix UID. Every process with the owner's
+authority can act as that reviewer. The [decision transaction](../../integrations/sessions/src/review/publish.rs)
+checks local session rights, deadlines, revocation and the managed head.
+It does not check the originating signed grant or a reviewer signature.
+Hashes bind the preview to the local candidate. An offline reader cannot
+authenticate the approver or publication from this unsigned database alone.
+The commands below describe the intended experience.
 
 ## 1. Let me see the result before I accept it
 
@@ -141,11 +150,19 @@ publication as distinct events for [incident review](0010_incident_reconstructio
 - [ ] Give the opening task to both supported clients. Compare the reviewed
   files, test inputs and final published bytes without trusting the agent's
   summary. Confirm another session sees no partial changes.
-- [x] Exercise editor saves, delete and recreate, empty files, concurrent
-  writers, ignored files, an unsupported change and exhausted storage.
-  Show each resulting path exactly once in the final review.
-- [x] Freeze with an open writer. Attempt another save, modify the base and
-  revoke the session in separate runs. No stale approval can publish.
+- [x] Exercise BusyBox `sed -i` replacement on the private mount, empty and
+  hidden files, unsupported operations and exhausted storage. Exercise
+  delete and recreate and concurrent writers in the store. Compare the
+  preview with each changed path in the frozen manifest exactly once.
+- [ ] Exercise real editor saves through both clients, including temporary
+  creation, flush, close, replacement, failed saves and recovery. Include
+  files ignored by the project's source control rules.
+- [x] Freeze with an open writer on the private mount. Deny its next write.
+  Block publication after the managed head advances or local session
+  revocation in separate store tests.
+- [ ] Bind approval to the authenticated reviewer and originating grant.
+  Revoke each authority before commit in separate trials. Verify the
+  signed decision and publication evidence offline with independent trust.
 - [ ] Race apply against discard and against a second reviewer. Interrupt
   every publication step and retry the exact request. Require one terminal
   result and either the complete old or complete new revision.

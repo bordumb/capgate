@@ -208,15 +208,17 @@ before mounting. Killing the daemon and stopping the gateway each produced
 ENOTCONN with no output. The [view tests](tests/view.rs) cover additional
 listing, handle and size limits.
 
-The measured run above verified 2,251 records including 747 successful
-allows, four denials, three revocations and three checkpoints. Pending and
+A baseline run without positive parent rechecks verified 2,251 records
+and 33,410,220 JSONL bytes. With fresh listings for hits and misses, the
+same workload verified 2,500 records including 830 successful allows,
+four denials, three revocations and three checkpoints. Pending and
 unknown were zero. The final anchor covered the entire prefix. JSONL size
-was 33,410,220 bytes. The verifier had no independently supplied outputs.
+was 37,097,910 bytes. The verifier had no independently supplied outputs.
 Gateway evidence describes whole-file actions. A one-byte response at the
 size limit alone required a 16 MiB gateway result, in addition to metadata
-and open checks. The prefix adapter's sampled peak RSS was 2,308 KiB.
-Mount start to first useful cat took 157,782 microseconds. The three
-revocation acknowledgments took 9,043, 7,915 and 9,601 microseconds.
+and open checks. The prefix adapter's sampled peak RSS was 2,328 KiB.
+Mount start to first useful cat took 128,348 microseconds. The three
+revocation acknowledgments took 9,751, 10,267 and 11,980 microseconds.
 
 The [measurements](src/linux/measure.rs) below are local microseconds,
 ten samples each over the same four-entry directory. Each cell shows
@@ -224,12 +226,13 @@ p50 / p95 / p99. With ten samples the last two are both the maximum.
 
 | Task | Native tmpfs | Direct signed gateway | Mounted |
 | --- | ---: | ---: | ---: |
-| Read stub | 1 / 7 / 7 | 15692 / 17972 / 17972 | 128679 / 164515 / 164515 |
-| List names | 4 / 11 / 11 | 19507 / 35383 / 35383 | 87162 / 127739 / 127739 |
-| Search four files | 11 / 15 / 15 | 80947 / 108171 / 108171 | 691222 / 815046 / 815046 |
+| Read stub | 1 / 9 / 9 | 17934 / 30373 / 30373 | 155459 / 165711 / 165711 |
+| List names | 4 / 22 / 22 | 17891 / 21202 / 21202 | 93759 / 99585 / 99585 |
+| Search four files | 11 / 39 / 39 | 89863 / 128087 / 128087 | 758852 / 799232 / 799232 |
 
-Even this tiny search took about 0.69 seconds at the median. A representative
-repository, cold-cache controls and a performance budget remain essential.
+Median mount search time was 0.69 seconds before and 0.76 seconds after.
+A representative repository, cold-cache controls and a performance budget
+remain essential.
 
 The private fixture ran `sed -i`, tested deletion, creation, empty and hidden
 entries, rejected links and mode changes, denied an open writer after freeze,
@@ -248,7 +251,7 @@ revision use and SQL aborts at seven publication transitions. SQL fault injectio
 does not establish power-loss behavior. No hosted clients or human review
 trials were run.
 
-In a follow-up run on the same guest, the [broker fixture](../../docs/linux-broker-trial.md)
+In an earlier run on the same guest, before the parent rechecks, the [broker fixture](../../docs/linux-broker-trial.md)
 and the two simultaneous mounts passed together. The exact reader could
 still read after the prefix reader lost access on both a held descriptor
 and a fresh open. Final replay verified 581 records with 191 successes,

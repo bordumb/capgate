@@ -117,26 +117,26 @@ impl<S: Source> View<S> {
     }
     pub fn lookup(&mut self, parent: u64, name: &str) -> Result<u64, Fault> {
         let dir = self.node(parent)?;
-        if let Some(&inode) = dir.children.get(name) {
-            return Ok(inode);
-        }
-        if dir.resource.is_none() || dir.kind != Kind::Directory {
-            return Err(Fault::Denied);
-        }
-        let mut path = dir.resource.as_ref().unwrap().path_bytes().to_vec();
-        path.push(b'/');
-        path.extend_from_slice(name.as_bytes());
-        if name.contains('/')
-            || ResourceScope::parse_fs(
-                MatchMode::Exact,
-                std::str::from_utf8(&path).map_err(|_| Fault::Denied)?,
-            )
-            .is_err()
+        let Some(directory) = dir.resource else {
+            // Virtual ancestors disclose only the next component of the grant.
+            return dir.children.get(name).copied().ok_or(Fault::Denied);
+        };
+        if dir.kind != Kind::Directory
+            || name.contains('/')
+            || name.len() > capgate_protocol::MAX_SCOPE_LEN
         {
             return Err(Fault::Denied);
         }
+        let path = format!("{}/{name}", directory.path_str());
+        ResourceScope::parse_fs(MatchMode::Exact, &path).map_err(|_| Fault::Denied)?;
+        // Consult the same fresh authorized listing for hits and misses. A
+        // positive index entry alone must never reveal a child after revoke.
         self.check_listing(parent)?;
-        Err(Fault::Missing)
+        self.node(parent)?
+            .children
+            .get(name)
+            .copied()
+            .ok_or(Fault::Missing)
     }
     fn check_listing(&mut self, inode: u64) -> Result<(), Fault> {
         let dir = self.node(inode)?;

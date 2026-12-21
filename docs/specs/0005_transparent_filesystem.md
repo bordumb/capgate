@@ -287,7 +287,9 @@ root grant. Never send an empty resource or widen a scope to implement `ls`.
 - Test `find .` and a recursive text search starting at the virtual root.
   Do not implement `readdirplus` by handing out unchecked child attributes.
 
-For missing entries, return `ENOENT` only when an authorized listing establishes
+For each lookup under a real directory, require a fresh listing of that
+parent matching the snapshot before consulting the child index. A hit
+still requires its own attribute check. For missing entries, return `ENOENT` only when an authorized listing establishes
 absence. Otherwise return `EACCES`. An editor that needs to discover real
 siblings requires a different grant.
 

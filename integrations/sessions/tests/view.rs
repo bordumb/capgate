@@ -51,6 +51,7 @@ fn exact_listing_is_synthetic_and_does_not_disclose_siblings() {
     let children = view.list(auth, handle, 0).unwrap();
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].name, "login.rs");
+    assert_eq!(view.lookup(auth, "login.rs"), Ok(children[0].inode));
     assert_eq!(view.lookup(auth, ".hidden"), Err(Fault::Denied));
     assert_eq!(view.lookup(auth, "absent"), Err(Fault::Denied));
     assert_eq!(view.lookup(src, "author"), Err(Fault::Denied));
@@ -141,4 +142,28 @@ fn invalid_or_overfull_snapshots_reject_instead_of_hiding_entries() {
         View::new(Answers(VecDeque::new()), &scope, large),
         Err(Fault::Invalid)
     ));
+}
+
+#[test]
+fn positive_lookup_requires_a_current_matching_directory_listing() {
+    let listing =
+        capgate_crypto::encode_directory_output(vec![b".hidden".to_vec(), b"login.rs".to_vec()])
+            .unwrap();
+    let calls = [
+        Ok(listing),
+        Err(Fault::Denied),
+        Ok(vec![0; 4]),
+        Err(Fault::Unavailable),
+    ]
+    .into_iter()
+    .map(|response| (CallOperation::ListDirectory, "src/auth", response))
+    .collect();
+    let scope = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap();
+    let mut view = View::new(Answers(calls), &scope, index()).unwrap();
+    let src = view.lookup(1, "src").unwrap();
+    let auth = view.lookup(src, "auth").unwrap();
+    assert!(view.lookup(auth, "login.rs").is_ok());
+    assert_eq!(view.lookup(auth, "login.rs"), Err(Fault::Denied));
+    assert_eq!(view.lookup(auth, "login.rs"), Err(Fault::Invalid));
+    assert_eq!(view.lookup(auth, "login.rs"), Err(Fault::Unavailable));
 }

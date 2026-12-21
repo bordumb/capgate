@@ -126,7 +126,7 @@ impl WorkspaceTreeSnapshot {
                     created_dirs.push(full);
                 }
                 SnapshotEntryKind::File => {
-                    let mode = if read_only_perms { 0o444 } else { obj.mode };
+                    let mode = effective_materialized_file_mode(obj.mode, read_only_perms);
                     write_regular_file_exact(&full, &obj.content, mode)?;
                 }
             }
@@ -189,7 +189,7 @@ impl WorkspaceTreeSnapshot {
                 continue;
             }
             insert_ancestor_dirs(path, &mut merged);
-            let mode = resolve_merged_mode(base.entries.get(path), obj);
+            let mode = resolve_merged_mode(obj);
             merged.insert(
                 path.clone(),
                 SnapshotObject {
@@ -454,13 +454,22 @@ fn validate_staged_within_grant(
     Ok(())
 }
 
-fn resolve_merged_mode(base_obj: Option<&SnapshotObject>, staged_obj: &SnapshotObject) -> u32 {
-    if staged_obj.kind == SnapshotEntryKind::Dir {
-        return 0o755;
+const fn effective_materialized_file_mode(base_mode: u32, read_only_perms: bool) -> u32 {
+    if !read_only_perms {
+        return base_mode;
     }
-    match base_obj {
-        Some(prev) if prev.kind == SnapshotEntryKind::File => prev.mode,
-        _ => 0o644,
+    if (base_mode & 0o111) != 0 {
+        0o555
+    } else {
+        0o444
+    }
+}
+
+fn resolve_merged_mode(staged_obj: &SnapshotObject) -> u32 {
+    if staged_obj.kind == SnapshotEntryKind::Dir || staged_obj.mode == 0o755 {
+        0o755
+    } else {
+        0o644
     }
 }
 
@@ -520,6 +529,9 @@ pub(crate) fn write_regular_file_exact(
     let mut f = opts.open(path).map_err(io_err)?;
     f.write_all(bytes).map_err(io_err)?;
     f.sync_all().map_err(io_err)?;
+    drop(f);
+    capgate_files::sync_parent_dir(path)
+        .map_err(|e| RuntimeError::Filesystem(format!("{}: {e}", path.display())))?;
     Ok(())
 }
 
@@ -541,7 +553,13 @@ pub(crate) fn lock_tree_read_only_in_place(root: &Path) -> Result<(), RuntimeErr
             std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o555))
                 .map_err(io_err)?;
         } else if meta.is_file() {
-            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o444))
+            use std::os::unix::fs::MetadataExt;
+            let locked_mode = if (meta.mode() & 0o111) != 0 {
+                0o555
+            } else {
+                0o444
+            };
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(locked_mode))
                 .map_err(io_err)?;
         }
     }

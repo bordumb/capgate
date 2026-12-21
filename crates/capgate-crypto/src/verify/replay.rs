@@ -136,7 +136,7 @@ struct Replay {
     used_attempt_ids: BTreeSet<ObjectId>,
     pending: BTreeMap<ObjectId, PendingAllow>,
     unresolved: BTreeMap<ObjectId, UnresolvedAttempt>,
-    active_root_hops: BTreeMap<TombstoneKey, u16>,
+    active_root_hops: BTreeMap<TombstoneKey, RootHopSummary>,
     quota_meta: BTreeMap<TombstoneKey, MeteredHopMeta>,
     quota_settled: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
     quota_reserved: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
@@ -369,7 +369,15 @@ impl Replay {
                 ) {
                     self.active_root_hops
                         .entry(root_tk.clone())
-                        .or_insert_with(|| hop0.namespace_id());
+                        .or_insert_with(|| RootHopSummary {
+                            namespace_id: hop0.namespace_id(),
+                            scope: hop0.body().scope,
+                            excludes: hop0.excludes().to_vec(),
+                            quotas: hop0.quotas().to_vec(),
+                            mask: hop0.body().mask,
+                            not_before: hop0.body().not_before,
+                            exp: hop0.body().exp,
+                        });
                 }
                 self.reserve_quota(&verified, req_cost, expected_index)?;
                 self.streams.insert(verified.stream().clone(), dec.next_seq);

@@ -3,22 +3,26 @@
 use super::manifest::FrozenCandidateManifest;
 use super::snapshot::{
     WorkspaceTreeSnapshot, create_private_dir_exact, io_err, lock_tree_read_only_in_place,
-    write_regular_file_exact,
+    unlock_tree_for_cleanup,
 };
-use crate::{RuntimeError, StateStore, random_object_id};
-use capgate_crypto::{ValidatedEpoch, compute_effect_digest, policy_digest, verify_chain};
-use capgate_files::{MAX_INPUT_BYTES, open_regular, read_bounded};
+use crate::{RuntimeError, StateBackend, StateStore, random_object_id};
+use capgate_crypto::{ValidatedEpoch, compute_effect_digest, policy_digest};
+use capgate_files::{
+    MAX_INPUT_BYTES, lock_private_file_exclusive, open_regular, read_bounded, sync_parent_dir,
+};
 use capgate_protocol::{
-    CallOperation, CanonicalName, DelegationChain, EncodedKey, EnforcementMode,
+    CallOperation, CanonicalName, DelegationChain, Deployment, EncodedKey, EnforcementMode,
     NAMESPACE_FILESYSTEM, ObjectId, ProfileId, Reader, ResourceScope, Writer, to_hex,
 };
 use sha2::{Digest, Sha512};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const HEAD_MAGIC: &[u8; 6] = b"CGWH\x01\0";
-const SESSION_MAGIC: &[u8; 6] = b"CGSM\x01\0";
+const HEAD_MAGIC: &[u8; 6] = b"CGWH\x02\0";
+const SESSION_MAGIC: &[u8; 6] = b"CGSM\x02\0";
 const LEDGER_MAGIC: &[u8; 6] = b"CGWL\x01\0";
+const MAX_COMMITTED_HEAD_KEYS: usize = 65_536;
+pub(crate) type CommittedHeadKeys = Vec<(u64, [u8; 32])>;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +184,7 @@ pub(crate) struct StoredSessionRecord {
     pub worker_leaf_pub: EncodedKey,
     pub worker_chain_bytes: Vec<u8>,
     pub policy_digest: [u8; 64],
+    pub bound_state_deployment: Option<Deployment>,
     pub cmd_exit_code: Option<i32>,
     pub review_id: Option<ObjectId>,
     pub candidate_sha512: Option<[u8; 64]>,
@@ -238,6 +243,11 @@ impl LocalSessionStore {
         &self.root
     }
 
+    pub(crate) fn lock_exclusive(&self) -> Result<std::fs::File, RuntimeError> {
+        lock_private_file_exclusive(&self.root.join("store.lock"))
+            .map_err(|e| RuntimeError::Filesystem(format!("lock session store: {e}")))
+    }
+
     pub fn revision_snapshot_path(&self, workspace: &CanonicalName, revision: u64) -> PathBuf {
         self.workspace_dir(workspace)
             .join("revisions")
@@ -266,6 +276,7 @@ impl LocalSessionStore {
         source_dir: &Path,
         profile: ProfileId,
     ) -> Result<WorkspaceHeadView, RuntimeError> {
+        let _guard = self.lock_exclusive()?;
         let ws_dir = self.workspace_dir(name);
         if ws_dir.exists() || std::fs::symlink_metadata(&ws_dir).is_ok() {
             return Err(RuntimeError::Conflict(
@@ -281,9 +292,9 @@ impl LocalSessionStore {
         create_private_dir_exact(&ws_dir.join("ledger"), 0o700)?;
         let snap_path = self.revision_snapshot_path(name, 1);
         let tree_path = self.revision_tree_path(name, 1);
-        write_regular_file_exact(&snap_path, &snap_bytes, 0o600)?;
+        write_atomic_private(&snap_path, &snap_bytes)?;
         snapshot.materialize_to(&tree_path, false)?;
-        self.write_head_atomic(name, 1, &snap_sha512)?;
+        self.write_head_atomic(name, 1, &snap_sha512, &[])?;
         Ok(WorkspaceHeadView {
             workspace_name: name.clone(),
             revision: 1,
@@ -305,7 +316,7 @@ impl LocalSessionStore {
     ) -> Result<(WorkspaceHeadView, WorkspaceTreeSnapshot, Vec<u8>), RuntimeError> {
         let head_path = self.workspace_dir(name).join("head.bin");
         let head_raw = read_regular_bytes(&head_path)?;
-        let (revision, expected_sha) = decode_head_bytes(&head_raw)?;
+        let (revision, expected_sha, _) = decode_head_bytes(&head_raw)?;
         let snap_path = self.revision_snapshot_path(name, revision);
         let snap_bytes = read_regular_bytes(&snap_path)?;
         let actual_sha: [u8; 64] = Sha512::digest(&snap_bytes).into();
@@ -340,6 +351,7 @@ impl LocalSessionStore {
         live_state: Option<&StateStore>,
         now: Option<u64>,
     ) -> Result<(LocalSessionView, FrozenCandidateManifest, String), RuntimeError> {
+        let _guard = self.lock_exclusive()?;
         let mut rec = self.read_session_record(session_id)?;
         if rec.changes != SessionChangesMode::Review {
             return Err(RuntimeError::Conflict(
@@ -371,6 +383,7 @@ impl LocalSessionStore {
                 "supplied policy disagrees with session's pinned policy digest",
             ));
         }
+        verify_bound_state_on_freeze(rec, live_state)?;
         let (include, excludes) =
             verify_worker_chain_live(&rec.worker_chain_bytes, epoch, live_state, now, true)?;
         let view_dir = self.session_dir(rec.session_id).join("view");
@@ -486,15 +499,79 @@ impl LocalSessionStore {
         workspace: &CanonicalName,
         revision: u64,
         snapshot_sha512: &[u8; 64],
+        committed_keys: &[(u64, [u8; 32])],
     ) -> Result<(), RuntimeError> {
         let mut w = Writer::new();
         w.write_bytes(HEAD_MAGIC);
         w.write_u64(revision);
         w.write_bytes(snapshot_sha512);
+        w.write_u32(committed_keys.len() as u32);
+        for (rev, key) in committed_keys {
+            w.write_u64(*rev);
+            w.write_bytes(key);
+        }
         write_atomic_private(
             &self.workspace_dir(workspace).join("head.bin"),
             &w.into_bytes(),
         )
+    }
+
+    pub(crate) fn load_committed_apply_keys(
+        &self,
+        workspace: &CanonicalName,
+    ) -> Result<(u64, CommittedHeadKeys), RuntimeError> {
+        let head_raw = read_regular_bytes(&self.workspace_dir(workspace).join("head.bin"))?;
+        let (rev, _, keys) = decode_head_bytes(&head_raw)?;
+        Ok((rev, keys))
+    }
+
+    pub(crate) fn is_apply_key_committed(
+        &self,
+        workspace: &CanonicalName,
+        expected_revision: u64,
+        idempotency_key: &[u8; 32],
+    ) -> Result<bool, RuntimeError> {
+        let (_, keys) = self.load_committed_apply_keys(workspace)?;
+        Ok(keys.contains(&(expected_revision, *idempotency_key)))
+    }
+
+    pub(crate) fn clean_uncommitted_revision_artifacts(
+        &self,
+        workspace: &CanonicalName,
+        revision: u64,
+    ) -> Result<(), RuntimeError> {
+        let (head_rev, _) = self.load_committed_apply_keys(workspace)?;
+        if head_rev >= revision {
+            return Ok(());
+        }
+        let snap_path = self.revision_snapshot_path(workspace, revision);
+        match std::fs::remove_file(&snap_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(e)),
+        }
+        let tree_path = self.revision_tree_path(workspace, revision);
+        if tree_path.exists() || std::fs::symlink_metadata(&tree_path).is_ok() {
+            unlock_tree_for_cleanup(&tree_path);
+            std::fs::remove_dir_all(&tree_path).map_err(io_err)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_ledger_entry(
+        &self,
+        workspace: &CanonicalName,
+        idempotency_key: &[u8; 32],
+    ) -> Result<(), RuntimeError> {
+        let path = self
+            .workspace_dir(workspace)
+            .join("ledger")
+            .join(format!("{}.bin", to_hex(idempotency_key)));
+        match std::fs::remove_file(&path) {
+            Ok(()) => sync_parent_dir(&path).map_err(|e| RuntimeError::Filesystem(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io_err(e)),
+        }
     }
 
     pub(crate) fn read_ledger_entry(
@@ -541,6 +618,25 @@ impl LocalSessionStore {
     }
 }
 
+fn verify_bound_state_on_freeze(
+    rec: &StoredSessionRecord,
+    live_state: Option<&StateStore>,
+) -> Result<(), RuntimeError> {
+    let Some(ref expected_dep) = rec.bound_state_deployment else {
+        return Ok(());
+    };
+    let store = live_state.ok_or(RuntimeError::Conflict(
+        "session was started with --state; freezing requires --state for live revocation verification",
+    ))?;
+    let store_dep = store.current_epoch()?.policy().deployment.clone();
+    if &store_dep != expected_dep {
+        return Err(RuntimeError::Conflict(
+            "supplied --state deployment disagrees with session's bound state deployment",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_worker_chain_live(
     chain_bytes: &[u8],
     epoch: &ValidatedEpoch,
@@ -549,13 +645,9 @@ pub(crate) fn verify_worker_chain_live(
     require_write: bool,
 ) -> Result<(ResourceScope, Vec<ResourceScope>), RuntimeError> {
     let chain = DelegationChain::decode_exact(chain_bytes)?;
-    let verified = verify_chain(&chain, epoch, now)?;
-    if let Some(store) = live_state
-        && store.has_any_tombstone(verified.revocation_tombstones())?
-    {
-        return Err(RuntimeError::Conflict(
-            "worker session grant has been revoked",
-        ));
+    let _ = capgate_crypto::verify_chain(&chain, epoch, now)?;
+    if let Some(store) = live_state {
+        StateBackend::verify_chain_liveness_at(store, epoch, &chain, now)?;
     }
     let leaf = chain
         .hops()
@@ -587,6 +679,16 @@ fn ensure_private_dir(path: &Path) -> Result<(), RuntimeError> {
                     "session store path must be a non-symlink directory".into(),
                 ));
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if (meta.mode() & 0o077) != 0 {
+                    return Err(RuntimeError::Filesystem(
+                        "session store directory must be owner-private (mode 0700 without group/other permissions)"
+                            .into(),
+                    ));
+                }
+            }
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_private_dir_exact(path, 0o700),
@@ -602,8 +704,16 @@ pub(crate) fn read_regular_bytes(path: &Path) -> Result<Vec<u8>, RuntimeError> {
 }
 
 pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), RuntimeError> {
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
+    let nonce = random_object_id()?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("atomic");
+    let tmp = parent.join(format!(".{fname}.{}.tmp", to_hex(nonce.as_bytes())));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -612,14 +722,24 @@ pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), Runt
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut f = opts.open(&tmp).map_err(io_err)?;
-    f.write_all(bytes).map_err(io_err)?;
-    f.sync_all().map_err(io_err)?;
+    if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io_err(err));
+    }
     drop(f);
-    std::fs::rename(&tmp, path).map_err(io_err)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io_err(err));
+    }
+    sync_parent_dir(path)
+        .map_err(|e| RuntimeError::Filesystem(format!("{}: {e}", path.display())))?;
     Ok(())
 }
 
-fn decode_head_bytes(raw: &[u8]) -> Result<(u64, [u8; 64]), RuntimeError> {
+type HeadDecoded = (u64, [u8; 64], Vec<(u64, [u8; 32])>);
+
+fn decode_head_bytes(raw: &[u8]) -> Result<HeadDecoded, RuntimeError> {
     let mut r = Reader::new(raw);
     if r.read_exact(6)? != HEAD_MAGIC {
         return Err(RuntimeError::Filesystem(
@@ -628,8 +748,20 @@ fn decode_head_bytes(raw: &[u8]) -> Result<(u64, [u8; 64]), RuntimeError> {
     }
     let rev = r.read_u64()?;
     let sha = r.read_array::<64>()?;
+    let count = r.read_u32()? as usize;
+    if count > MAX_COMMITTED_HEAD_KEYS {
+        return Err(RuntimeError::Filesystem(
+            "workspace head.bin committed key count out of bounds".into(),
+        ));
+    }
+    let mut keys = Vec::with_capacity(count);
+    for _ in 0..count {
+        let r_num = r.read_u64()?;
+        let idk = r.read_array::<32>()?;
+        keys.push((r_num, idk));
+    }
     r.finish()?;
-    Ok((rev, sha))
+    Ok((rev, sha, keys))
 }
 
 fn encode_session_record(rec: &StoredSessionRecord) -> Vec<u8> {
@@ -645,6 +777,7 @@ fn encode_session_record(rec: &StoredSessionRecord) -> Vec<u8> {
     w.write_blob(&rec.worker_leaf_pub.to_bytes());
     w.write_blob(&rec.worker_chain_bytes);
     w.write_bytes(&rec.policy_digest);
+    write_opt_deployment(&mut w, rec.bound_state_deployment.as_ref());
     write_opt_i32(&mut w, rec.cmd_exit_code);
     write_opt_id(&mut w, rec.review_id);
     write_opt_arr64(&mut w, rec.candidate_sha512.as_ref());
@@ -680,6 +813,7 @@ fn decode_session_record(raw: &[u8]) -> Result<StoredSessionRecord, RuntimeError
         .read_blob(capgate_protocol::MAX_CHAIN_BYTES, "session.chain")?
         .to_vec();
     let policy_digest = r.read_array::<64>()?;
+    let bound_state_deployment = read_opt_deployment(&mut r)?;
     let cmd_exit_code = read_opt_i32(&mut r)?;
     let review_id = read_opt_id(&mut r)?;
     let candidate_sha512 = read_opt_arr64(&mut r)?;
@@ -698,6 +832,7 @@ fn decode_session_record(raw: &[u8]) -> Result<StoredSessionRecord, RuntimeError
         worker_leaf_pub,
         worker_chain_bytes,
         policy_digest,
+        bound_state_deployment,
         cmd_exit_code,
         review_id,
         candidate_sha512,
@@ -803,6 +938,32 @@ fn read_opt_arr64(r: &mut Reader<'_>) -> Result<Option<[u8; 64]>, RuntimeError> 
         1 => Ok(Some(r.read_array::<64>()?)),
         _ => Err(RuntimeError::Filesystem(
             "invalid optional [u8; 64] tag".into(),
+        )),
+    }
+}
+
+fn write_opt_deployment(w: &mut Writer, v: Option<&Deployment>) {
+    match v {
+        Some(dep) => {
+            w.write_u8(1);
+            w.write_blob(&dep.to_bytes());
+        }
+        None => w.write_u8(0),
+    }
+}
+
+fn read_opt_deployment(r: &mut Reader<'_>) -> Result<Option<Deployment>, RuntimeError> {
+    match r.read_u8()? {
+        0 => Ok(None),
+        1 => {
+            let raw = r.read_blob(256, "session.bound_deployment")?;
+            let mut dr = Reader::new(raw);
+            let dep = Deployment::decode(&mut dr)?;
+            dr.finish()?;
+            Ok(Some(dep))
+        }
+        _ => Err(RuntimeError::Filesystem(
+            "invalid optional Deployment tag".into(),
         )),
     }
 }

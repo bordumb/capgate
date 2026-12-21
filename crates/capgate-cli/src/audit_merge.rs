@@ -7,14 +7,19 @@ use super::{
     policy::load_unit_catalog,
 };
 use capgate_protocol::{CanonicalName, MAX_QUOTA_SLOTS, NAMESPACE_FILESYSTEM, to_hex};
+use capgate_runtime::local_session::{
+    NAMESPACE_LOCAL_WORKSPACE_REVISION, derive_local_workspace_revision_cost,
+};
 use capgate_sdk::{
-    EnclaveBundleInput, EnclaveMergeReport, MissionAuthority, ReceiptBundle, UnitCatalog,
-    VerificationRequirements, load_mission_trust_keys, read_input, verify_and_merge_enclaves,
+    AdapterCostVerifier, EnclaveBundleInput, EnclaveMergeReport, MissionAuthority, ReceiptBundle,
+    UnitCatalog, VerificationRequirements, load_mission_trust_keys, read_input,
+    verify_and_merge_enclaves_with_options,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub(super) fn run_merge_enclaves(flags: &[String]) -> CliResult<()> {
     let p = ParsedArgs::parse_with_multi(
@@ -26,7 +31,12 @@ pub(super) fn run_merge_enclaves(flags: &[String]) -> CliResult<()> {
             "--unit-catalog",
         ],
         &["--mission-quota", "--enclave", "--trust", "--label"],
-        &["--require-final-anchor", "--require-anchor", "--json"],
+        &[
+            "--require-final-anchor",
+            "--require-anchor",
+            "--allow-host-asserted-costs",
+            "--json",
+        ],
     )?;
     let mission = parse_mission_authority(&p)?;
     let units = load_unit_catalog(&p)?;
@@ -50,8 +60,23 @@ pub(super) fn run_merge_enclaves(flags: &[String]) -> CliResult<()> {
         require_anchor: p.has("--require-anchor") || p.has("--require-final-anchor"),
         require_final_anchor: p.has("--require-final-anchor"),
     };
-    let report = verify_and_merge_enclaves(&mission, &inputs, reqs, Default::default())?;
+    let report = verify_and_merge_enclaves_with_options(
+        &mission,
+        &inputs,
+        reqs,
+        default_cli_cost_verifiers(),
+        p.has("--allow-host-asserted-costs"),
+    )?;
     print_merge_report(&report, &units, p.has("--json"))
+}
+
+fn default_cli_cost_verifiers() -> BTreeMap<u16, AdapterCostVerifier> {
+    let mut map: BTreeMap<u16, AdapterCostVerifier> = BTreeMap::new();
+    map.insert(
+        NAMESPACE_LOCAL_WORKSPACE_REVISION,
+        Arc::new(|call| derive_local_workspace_revision_cost(call).map_err(|e| e.to_string())),
+    );
+    map
 }
 
 struct ResolvedEnclavePaths {
@@ -225,6 +250,7 @@ fn format_merge_json(report: &EnclaveMergeReport, units: &UnitCatalog) -> Value 
                 "settled": [e.settled()[0].to_string(), e.settled()[1].to_string()],
                 "reserved": [e.reserved()[0].to_string(), e.reserved()[1].to_string()],
                 "released": [e.released()[0].to_string(), e.released()[1].to_string()],
+                "host_assertions": e.host_assertions(),
             })
         })
         .collect();
@@ -232,6 +258,8 @@ fn format_merge_json(report: &EnclaveMergeReport, units: &UnitCatalog) -> Value 
         "format": "capgate-enclave-merge-1",
         "namespace_id": report.namespace_id(),
         "quota_units": slot_units,
+        "costs_independently_verified": report.costs_independently_verified(),
+        "total_host_assertions": report.total_host_assertions(),
         "mission_ceiling": report.mission_ceiling(),
         "allocated_ceiling_sum": [
             report.allocated_ceiling_sum()[0].to_string(),
@@ -272,9 +300,11 @@ fn print_merge_report(
     let slot_units = units.slot_labels(report.namespace_id());
     writeln!(
         out,
-        "MERGED enclaves={} namespace={} total_unanchored_suffix={} cross_enclave_wall_clock_order=false",
+        "MERGED enclaves={} namespace={} costs_verified={} host_assertions={} total_unanchored_suffix={} cross_enclave_wall_clock_order=false",
         report.enclaves().len(),
         report.namespace_id(),
+        report.costs_independently_verified(),
+        report.total_host_assertions(),
         report.total_unanchored_suffix_records(),
     )?;
     for (s, unit) in slot_units.iter().enumerate() {

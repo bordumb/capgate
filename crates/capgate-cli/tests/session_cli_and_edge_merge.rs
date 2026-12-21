@@ -6,18 +6,23 @@ use capgate_protocol::{
     TrustEntry, TrustRole, TypedToolCall, to_hex,
 };
 use capgate_runtime::{
-    AdapterExecOutcome, AnchoredClock, EvaluatorBackend, Gateway, HostContainmentCapabilities,
-    ResourceAdapter, RuntimeError, StateStore, WorkspaceExecutor,
+    AdapterExecOutcome, AdapterReconcileOutcome, AnchoredClock, EvaluatorBackend, Gateway,
+    HostContainmentCapabilities, ResourceAdapter, RuntimeError, StateStore, WorkspaceExecutor,
     local_session::{
-        FrozenCandidateManifest, NAMESPACE_LOCAL_WORKSPACE_REVISION, WorkspaceTreeSnapshot,
-        derive_local_workspace_revision_cost, verify_session_mode_preflight,
+        FrozenCandidateManifest, LocalSessionLifecycle, LocalSessionStore,
+        LocalWorkspaceRevisionAdapter, NAMESPACE_LOCAL_WORKSPACE_REVISION, OP_BIT_WORKSPACE_APPLY,
+        ScrubbedEnvAllowlist, SessionChangesMode, SessionRunParams, WorkspaceRevisionCallPayload,
+        WorkspaceRevisionCallSpec, WorkspaceTreeSnapshot, derive_local_workspace_revision_cost,
+        run_bounded_subprocess_session, verify_session_mode_preflight,
+        verify_session_mode_with_supervisor,
     },
 };
 use capgate_sdk::{
-    CustodyEpochInput, EnclaveBundleInput, GrantV2Params, MergeVerificationError, MissionAuthority,
-    ReceiptBundle, SdkError, VerificationRequirements, build_adapter_call_v2, init_custody_dir,
-    mint_root_grant_v2, save_public_key, save_secret_key, sign_revoke_submission,
-    sign_typed_action, verify_and_merge_enclaves,
+    AdapterCostVerifier, CustodyEpochInput, EnclaveBundleInput, GrantV2Params,
+    MergeVerificationError, MissionAuthority, ReceiptBundle, SdkError, VerificationRequirements,
+    attenuate_grant_v2, build_adapter_call_v2, init_custody_dir, mint_root_grant_v2,
+    save_public_key, save_secret_key, sign_revoke_submission, sign_typed_action,
+    verify_and_merge_enclaves,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -188,24 +193,30 @@ fn honest_containment_preflight_zero_silent_downgrade_and_cooperative_projection
     // 1. Deterministic library preflight across every missing-prerequisite combination:
     let full_linux = HostContainmentCapabilities::from_parts("linux", true, true, true, true, true);
     assert!(full_linux.enforced_ready());
+    // Without an attached kernel mount supervisor, `verify_session_mode_preflight` MUST fail closed
+    // even on `enforced_ready == true` Linux rather than claiming `Enforced` on a projected directory!
+    assert!(verify_session_mode_preflight(None, EnforcementMode::Enforced, &full_linux).is_err());
     assert_eq!(
-        verify_session_mode_preflight(None, EnforcementMode::Enforced, &full_linux).unwrap(),
+        verify_session_mode_with_supervisor(None, EnforcementMode::Enforced, &full_linux, true)
+            .unwrap(),
         EnforcementMode::Enforced
     );
     // Mode mismatch (`--mode cooperative` against `Policy.mode == Enforced` or vice versa) MUST fail closed!
     assert!(
-        verify_session_mode_preflight(
+        verify_session_mode_with_supervisor(
             Some(EnforcementMode::Cooperative),
             EnforcementMode::Enforced,
-            &full_linux
+            &full_linux,
+            true,
         )
         .is_err()
     );
     assert!(
-        verify_session_mode_preflight(
+        verify_session_mode_with_supervisor(
             Some(EnforcementMode::Enforced),
             EnforcementMode::Cooperative,
-            &full_linux
+            &full_linux,
+            true,
         )
         .is_err()
     );
@@ -290,31 +301,68 @@ fn honest_containment_preflight_zero_silent_downgrade_and_cooperative_projection
     if !host_enforced_ready {
         let req_err = run_cli_err(dir, &["session", "check", "--require-enforced"]);
         assert!(req_err.contains("enforced"));
-        // `capgate run --demo --mode enforced` MUST fail closed BEFORE creating `enf_store`!
-        let run_enf_err = run_cli_err(
-            dir,
-            &[
-                "run",
-                "--demo",
-                "--session-store",
-                "enf_store",
-                "--grant",
-                "worker_ro.cap",
-                "--policy",
-                "enf_policy.bin",
-                "--trust",
-                "enf_trust.bin",
-                "--mode",
-                "enforced",
-                "--",
-                "/bin/sh",
-                "-c",
-                "true",
-            ],
-        );
-        assert!(run_enf_err.contains("refusing silent fallback"));
-        assert!(!dir.join("enf_store").exists());
     }
+    // `capgate run --demo --mode enforced` MUST fail closed BEFORE creating `enf_store` on EVERY host
+    // whenever no kernel mount supervisor is attached (zero false `"mode": "enforced"` on projected views)!
+    let run_enf_err = run_cli_err(
+        dir,
+        &[
+            "run",
+            "--demo",
+            "--session-store",
+            "enf_store",
+            "--grant",
+            "worker_ro.cap",
+            "--policy",
+            "enf_policy.bin",
+            "--trust",
+            "enf_trust.bin",
+            "--mode",
+            "enforced",
+            "--",
+            "/bin/sh",
+            "-c",
+            "true",
+        ],
+    );
+    assert!(
+        run_enf_err.contains("refusing silent fallback")
+            || run_enf_err.contains("enforced kernel mount supervisor is not attached"),
+        "unexpected run_enf_err: {run_enf_err}"
+    );
+    assert!(!dir.join("enf_store").exists());
+
+    // Direct library check with `full_linux` (`enforced_ready == true`): `run_bounded_subprocess_session`
+    // MUST still fail closed for `Enforced` with zero session record created!
+    let lib_store = LocalSessionStore::open_or_init(&dir.join("lib_enf_check")).unwrap();
+    let demo_ws = capgate_runtime::local_session::ensure_demo_workspace_initialized(
+        &lib_store,
+        ProfileId::Default,
+    )
+    .unwrap();
+    let forced_sid = random_object_id().unwrap();
+    let allowlist = ScrubbedEnvAllowlist::default();
+    let cmd_vec = vec!["/bin/sh".to_owned(), "-c".to_owned(), "true".to_owned()];
+    assert!(
+        run_bounded_subprocess_session(
+            &lib_store,
+            SessionRunParams {
+                workspace_name: demo_ws,
+                requested_mode: Some(EnforcementMode::Enforced),
+                changes: SessionChangesMode::ReadOnly,
+                session_id: Some(forced_sid),
+                worker_chain_bytes: &worker_chain,
+                epoch: &enf_epoch,
+                live_state: None,
+                host_caps: &full_linux,
+                env_allowlist: &allowlist,
+                now,
+                command: &cmd_vec,
+            },
+        )
+        .is_err()
+    );
+    assert!(lib_store.inspect_session(forced_sid).is_err());
 
     // 3. Cooperative `capgate session init-workspace` + `capgate run --mode cooperative`:
     let coop_epoch = build_epoch(
@@ -744,7 +792,11 @@ fn staged_cow_review_diff_completeness_isolated_test_revocation_cas_conflict_and
     let review_a = diff_a["review_id"].as_str().unwrap().to_owned();
     let cand_sha_a = diff_a["candidate_sha512"].as_str().unwrap().to_owned();
 
-    // Negative control on diff completeness verifier: dropping a summary line MUST fail closed!
+    // Negative control on diff completeness verifier:
+    // 1) Dropping a summary line fails closed;
+    // 2) Smuggling `D  src/auth/obsolete.rs` inside a hunk body (`+D  src/auth/obsolete.rs`) while
+    //    omitting it from the summary header fails closed;
+    // 3) Mismatching summary op (`A` vs `modify`) or tampering `mode=` metadata fails closed!
     let manifest_a_bytes = fs::read(
         dir.join("sstore/sessions")
             .join(&sid_a)
@@ -758,6 +810,38 @@ fn staged_cow_review_diff_completeness_isolated_test_revocation_cas_conflict_and
         manifest_a
             .verify_diff_completeness(&truncated_diff)
             .is_err()
+    );
+    let smuggled_in_body = format!("{truncated_diff}+D  src/auth/obsolete.rs\n");
+    assert!(
+        manifest_a
+            .verify_diff_completeness(&smuggled_in_body)
+            .is_err()
+    );
+    let mismatched_op = diff_txt.replace("M  src/auth/login.rs\n", "A  src/auth/login.rs\n");
+    assert!(manifest_a.verify_diff_completeness(&mismatched_op).is_err());
+    let tampered_mode = diff_txt.replace("mode=0644->0644", "mode=0644->0755");
+    assert!(manifest_a.verify_diff_completeness(&tampered_mode).is_err());
+
+    // Negative Control (Defect 2c): `sid_b` was started with `--state state.sqlite`, so attempting to
+    // `freeze` WITHOUT `--state` MUST fail closed!
+    let missing_state_freeze_err = run_cli_err(
+        dir,
+        &[
+            "session",
+            "freeze",
+            "--session-store",
+            "sstore",
+            "--session",
+            &sid_b,
+            "--policy",
+            "policy.bin",
+            "--trust",
+            "trust.bin",
+        ],
+    );
+    assert!(
+        missing_state_freeze_err.contains("requires --state"),
+        "unexpected missing_state_freeze_err: {missing_state_freeze_err}"
     );
 
     let diff_b = run_cli_json(
@@ -773,6 +857,8 @@ fn staged_cow_review_diff_completeness_isolated_test_revocation_cas_conflict_and
             "policy.bin",
             "--trust",
             "trust.bin",
+            "--state",
+            "state.sqlite",
             "--json",
         ],
     );
@@ -791,6 +877,8 @@ fn staged_cow_review_diff_completeness_isolated_test_revocation_cas_conflict_and
             "policy.bin",
             "--trust",
             "trust.bin",
+            "--state",
+            "state.sqlite",
             "--json",
         ],
     );
@@ -857,6 +945,75 @@ fn staged_cow_review_diff_completeness_isolated_test_revocation_cas_conflict_and
     assert!(
         self_err.contains("self-approval forbidden"),
         "unexpected self_err: {self_err}"
+    );
+
+    // Negative Control A2 (Defect 2a): Sockpuppet delegation `root -> worker_a -> sockpuppet` MUST
+    // ALSO fail closed (worker cannot attenuate a review grant to a fresh keypair to self-approve)!
+    let sockpuppet = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    save_secret_key(&dir.join("sockpuppet.key"), &sockpuppet).unwrap();
+    let delegable_worker_rev = mint_root_grant_v2(
+        &root,
+        &worker_a.public_key(),
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_LOCAL_WORKSPACE_REVISION,
+            scope: ResourceScope::parse_resource(MatchMode::Exact, "workspaces/payments").unwrap(),
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: 0x03,
+            can_delegate: true,
+            not_before: now - 60,
+            exp: now + 1800,
+        },
+    )
+    .unwrap();
+    let sockpuppet_chain = attenuate_grant_v2(
+        &worker_a,
+        &delegable_worker_rev,
+        &sockpuppet.public_key(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_LOCAL_WORKSPACE_REVISION,
+            scope: ResourceScope::parse_resource(MatchMode::Exact, "workspaces/payments").unwrap(),
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: 0x01,
+            can_delegate: false,
+            not_before: now - 50,
+            exp: now + 1700,
+        },
+    )
+    .unwrap();
+    fs::write(dir.join("sockpuppet.cap"), &sockpuppet_chain).unwrap();
+    let sock_err = run_cli_err(
+        dir,
+        &[
+            "session",
+            "apply",
+            "--session-store",
+            "sstore",
+            "--session",
+            &sid_a,
+            "--review",
+            &review_a,
+            "--reviewer-chain",
+            "sockpuppet.cap",
+            "--reviewer-key",
+            "sockpuppet.key",
+            "--audience",
+            "spec-0023-review",
+            "--workspace",
+            &ws_hex,
+            "--state",
+            "state.sqlite",
+            "--gateway-key",
+            "gw.key",
+            "--workspace-dir",
+            "gw_ws",
+        ],
+    );
+    assert!(
+        sock_err.contains("self-approval forbidden"),
+        "unexpected sock_err: {sock_err}"
     );
 
     // Negative Control B: Revoking `worker_rev`'s grant blocks `apply` of `sid_rev`!
@@ -1630,12 +1787,39 @@ fn three_enclave_disconnected_merge_across_two_domains_and_fault_injected_negati
     assert_eq!(merge_fs["cross_enclave_wall_clock_order"], false);
     assert_eq!(merge_fs["enclaves"][1]["highest_activated_epoch"], 2);
 
-    // 2. Verify CLI `capgate audit merge-enclaves` on Domain 2 (`ResourcePath`, `namespace_id = 2`, including unresolved `Unknown` `15` reservation!) + `--unit-catalog`!
+    // 2. Verify CLI `capgate audit merge-enclaves` on Domain 2 (`ResourcePath`, `namespace_id = 2`):
+    // Without `--allow-host-asserted-costs` (or a registered `AdapterCostVerifier`), external
+    // `namespace_id >= 2` MUST fail closed rather than silently trusting gateway `req_cost`!
     fs::write(
         dir.join("edge_units.json"),
         "{\"2\": {\"0\": \"bursts\", \"1\": \"packets\"}}\n",
     )
     .unwrap();
+    let unverified_ns2_err = run_cli_err(
+        dir,
+        &[
+            "audit",
+            "merge-enclaves",
+            "--mission-trust",
+            "mission_root.pub",
+            "--namespace",
+            "2",
+            "--mission-quota",
+            "1:200",
+            "--unit-catalog",
+            "edge_units.json",
+            "--enclave",
+            ev1.to_str().unwrap(),
+            "--trust",
+            cu1.to_str().unwrap(),
+            "--require-final-anchor",
+        ],
+    );
+    assert!(
+        unverified_ns2_err.contains("AdapterCostVerifier"),
+        "unexpected unverified_ns2_err: {unverified_ns2_err}"
+    );
+
     let merge_ns2 = run_cli_json(
         dir,
         &[
@@ -1649,6 +1833,7 @@ fn three_enclave_disconnected_merge_across_two_domains_and_fault_injected_negati
             "1:200",
             "--unit-catalog",
             "edge_units.json",
+            "--allow-host-asserted-costs",
             "--enclave",
             ev1.to_str().unwrap(),
             "--trust",
@@ -1666,6 +1851,14 @@ fn three_enclave_disconnected_merge_across_two_domains_and_fault_injected_negati
         ],
     );
     assert_eq!(merge_ns2["namespace_id"], 2);
+    assert_eq!(merge_ns2["costs_independently_verified"], false);
+    assert!(merge_ns2["total_host_assertions"].as_u64().unwrap() > 0);
+    assert!(
+        !merge_ns2["enclaves"][0]["host_assertions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         merge_ns2["quota_units"],
         serde_json::json!(["bursts", "packets"])
@@ -1674,6 +1867,52 @@ fn three_enclave_disconnected_merge_across_two_domains_and_fault_injected_negati
     assert_eq!(merge_ns2["settled_sum"][1], "130");
     assert_eq!(merge_ns2["reserved_sum"][1], "15");
     assert_eq!(merge_ns2["active_sum"][1], "145");
+
+    // SDK `verify_and_merge_enclaves` on `namespace_id = 2` fails closed with `UnverifiedNamespaceCost`
+    // when no verifier is registered, and passes with `costs_independently_verified == true` once registered!
+    let ns2_mission = MissionAuthority::from_pinned_envelope(
+        vec![mission_root.public_key()],
+        2,
+        [None, Some(200)],
+    )
+    .unwrap();
+    let ns2_inputs = [EnclaveBundleInput {
+        label: CanonicalName::parse("alpha").unwrap(),
+        deployment: dep1.clone(),
+        bundle: ReceiptBundle {
+            jsonl: &ev1.join("audit.jsonl"),
+            sidecar: &ev1.join("sidecar.bin"),
+            trusted_history: &cu1.join("history.bin"),
+            effective_intervals: &cu1.join("intervals.txt"),
+            anchor: Some(&cu1.join("anchor")),
+        },
+    }];
+    let ns2_reqs = VerificationRequirements {
+        strict_verdict: false,
+        require_anchor: true,
+        require_final_anchor: true,
+    };
+    assert!(matches!(
+        verify_and_merge_enclaves(&ns2_mission, &ns2_inputs, ns2_reqs, Default::default()),
+        Err(SdkError::MergeVerificationFailed(
+            MergeVerificationError::UnverifiedNamespaceCost { namespace_id: 2 }
+        ))
+    ));
+    let mut ns2_verifiers: BTreeMap<u16, AdapterCostVerifier> = BTreeMap::new();
+    ns2_verifiers.insert(
+        2,
+        Arc::new(|call| {
+            let body = call
+                .adapter_v2()
+                .ok_or_else(|| "missing adapter_v2".to_owned())?
+                .adapter_body();
+            let units = u64::from_le_bytes(body[1..9].try_into().map_err(|_| "bad len")?);
+            Ok([1, units])
+        }),
+    );
+    let ns2_verified_rep =
+        verify_and_merge_enclaves(&ns2_mission, &ns2_inputs, ns2_reqs, ns2_verifiers).unwrap();
+    assert!(ns2_verified_rep.costs_independently_verified());
 
     // --- Negative Control 1: Over-allocated sub-grants (`80 + 70 + 51 = 201 > 200`) MUST fail closed! ---
     let dep3_over = Deployment {
@@ -1923,4 +2162,778 @@ fn three_enclave_disconnected_merge_across_two_domains_and_fault_injected_negati
         ],
     );
     assert!(trunc_err.contains("unanchored trailing record"));
+}
+
+#[test]
+fn executable_file_modes_crash_linearizability_and_private_session_store_guards() {
+    let tmp = TempDir::new("modes-and-crash");
+    let dir = tmp.path();
+
+    // 1. Defect 4c: Pre-existing 0777 or symlinked `--session-store` MUST fail closed!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let world_dir = dir.join("world_accessible_store");
+        fs::create_dir_all(&world_dir).unwrap();
+        fs::set_permissions(&world_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(LocalSessionStore::open_or_init(&world_dir).is_err());
+
+        let real_dir = dir.join("real_private_store");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let sym_dir = dir.join("symlink_store");
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+        assert!(LocalSessionStore::open_or_init(&sym_dir).is_err());
+    }
+
+    // 2. Defect 5a + Defect 4a/4b: `0755` executable file preservation AND crash-consistent `reconcile`!
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let root = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let gw_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let worker = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let dep = Deployment {
+        audience: CanonicalName::parse("spec-0023-crash").unwrap(),
+        workspace: random_object_id().unwrap(),
+    };
+    let epoch = build_epoch(
+        dep.clone(),
+        1,
+        ProfileId::Default,
+        EnforcementMode::Cooperative,
+        root.public_key(),
+        gw_kp.public_key(),
+        (now - 300, now + 3600),
+    );
+    let worker_chain = mint_root_grant_v2(
+        &root,
+        &worker.public_key(),
+        dep,
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap(),
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: 0x07,
+            can_delegate: false,
+            not_before: now - 60,
+            exp: now + 1800,
+        },
+    )
+    .unwrap();
+
+    let src = dir.join("src_tree");
+    fs::create_dir_all(src.join("src/auth")).unwrap();
+    fs::write(src.join("src/auth/login.rs"), "#!/bin/sh\necho old\n").unwrap();
+
+    let store = LocalSessionStore::open_or_init(&dir.join("cstore")).unwrap();
+    let ws_name = CanonicalName::parse("payments").unwrap();
+    let head1 = store
+        .init_workspace(&ws_name, &src, ProfileId::Default)
+        .unwrap();
+    assert_eq!(head1.revision(), 1);
+
+    // Worker creates a new `0755` script `src/auth/hook.sh` and toggles `+x` (`0644 -> 0755`) on `src/auth/login.rs`!
+    let allowlist = ScrubbedEnvAllowlist::default();
+    let host_caps = HostContainmentCapabilities::probe();
+    let cmd = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "printf '#!/bin/sh\\necho hook\\n' > src/auth/hook.sh && chmod 755 src/auth/hook.sh src/auth/login.rs"
+            .to_owned(),
+    ];
+    let run_view = run_bounded_subprocess_session(
+        &store,
+        SessionRunParams {
+            workspace_name: ws_name.clone(),
+            requested_mode: Some(EnforcementMode::Cooperative),
+            changes: SessionChangesMode::Review,
+            session_id: None,
+            worker_chain_bytes: &worker_chain,
+            epoch: &epoch,
+            live_state: None,
+            host_caps: &host_caps,
+            env_allowlist: &allowlist,
+            now,
+            command: &cmd,
+        },
+    )
+    .unwrap();
+    let sid = run_view.session_id();
+    let (frozen_view, manifest, rendered) = store
+        .freeze_or_diff_session(sid, Some(&epoch), None, Some(now))
+        .unwrap();
+    assert_eq!(frozen_view.status(), LocalSessionLifecycle::Frozen);
+    #[cfg(unix)]
+    {
+        assert!(
+            rendered.contains("@@ add src/auth/hook.sh mode=0000->0755 @@"),
+            "rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("@@ modify src/auth/login.rs mode=0644->0755 @@"),
+            "rendered={rendered}"
+        );
+    }
+
+    // Build canonical `apply` `TypedToolCall` (`namespace_id = 4`):
+    let payload = WorkspaceRevisionCallPayload::from_spec(WorkspaceRevisionCallSpec {
+        op_bit: OP_BIT_WORKSPACE_APPLY,
+        workspace_name: ws_name.clone(),
+        session_id: sid,
+        review_id: manifest.review_id(),
+        base_revision: 1,
+        candidate_sha512: *manifest.candidate_sha512(),
+        changed_paths: manifest.changes().len() as u32,
+        changed_bytes: manifest.changed_bytes(),
+    });
+    let apply_call = build_adapter_call_v2(
+        SuiteId::HybridEd25519MlDsa65,
+        NAMESPACE_LOCAL_WORKSPACE_REVISION,
+        OP_BIT_WORKSPACE_APPLY,
+        ResourceScope::parse_resource(MatchMode::Exact, "workspaces/payments").unwrap(),
+        Some(*head1.effect_digest()),
+        payload.to_bytes(),
+    )
+    .unwrap();
+
+    // Simulate Crash Scenario A: `rev_2.snap`, `rev_2_tree`, and `ledger/<K1>.bin` were written to disk,
+    // THEN process crashed BEFORE `head.bin` rename (`head.bin` is still at `r1` without `K1`)!
+    let k1 = [0x11u8; 32];
+    let rev2_snap = store.revision_snapshot_path(&ws_name, 2);
+    let rev2_tree = dir.join("cstore/workspaces/payments/revisions/rev_2_tree");
+    let cand_snap_bytes = fs::read(
+        dir.join("cstore/sessions")
+            .join(to_hex(sid.as_bytes()))
+            .join("candidate.snap"),
+    )
+    .unwrap();
+    fs::write(&rev2_snap, &cand_snap_bytes).unwrap();
+    fs::create_dir_all(&rev2_tree).unwrap();
+    fs::write(rev2_tree.join("orphan.txt"), b"orphan").unwrap();
+    let mut lw = capgate_protocol::Writer::new();
+    lw.write_bytes(b"CGWL\x01\0");
+    lw.write_u8(OP_BIT_WORKSPACE_APPLY);
+    lw.write_bytes(sid.as_bytes());
+    lw.write_bytes(manifest.review_id().as_bytes());
+    lw.write_u64(2);
+    lw.write_bytes(&[0xAAu8; 64]);
+    lw.write_blob(b"staged-uncommitted\n");
+    let k1_ledger_path = dir
+        .join("cstore/workspaces/payments/ledger")
+        .join(format!("{}.bin", to_hex(&k1)));
+    fs::write(&k1_ledger_path, lw.into_bytes()).unwrap();
+
+    let adapter = LocalWorkspaceRevisionAdapter::new(store.clone());
+    // `reconcile(k1)` MUST observe `(2, k1)` is NOT committed in `head.bin`, clean up uncommitted
+    // `ledger/k1.bin` + orphan `rev_2.*`, and return `ConfirmedNoEffect`!
+    assert_eq!(
+        adapter
+            .reconcile(&k1, &apply_call, ProfileId::Default)
+            .unwrap(),
+        AdapterReconcileOutcome::ConfirmedNoEffect
+    );
+    assert!(!k1_ledger_path.exists());
+    assert!(!rev2_snap.exists());
+    assert!(!rev2_tree.exists());
+
+    // Save `Frozen` `meta.bin` snapshot so we can also simulate Crash Scenario B right after `head.bin` commits!
+    let meta_path = dir
+        .join("cstore/sessions")
+        .join(to_hex(sid.as_bytes()))
+        .join("meta.bin");
+    let frozen_meta_bytes = fs::read(&meta_path).unwrap();
+
+    // Fresh `execute(k2)` now succeeds cleanly (`r1 -> r2`) with zero `EEXIST`!
+    let k2 = [0x22u8; 32];
+    match adapter.execute(&k2, &apply_call, ProfileId::Default) {
+        AdapterExecOutcome::Succeeded { effect_digest, .. } => {
+            assert!(effect_digest.is_some());
+        }
+        other => panic!("expected Succeeded on k2 after orphan cleanup, got {other:?}"),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let hook_mode = fs::symlink_metadata(rev2_tree.join("src/auth/hook.sh"))
+            .unwrap()
+            .mode()
+            & 0o777;
+        let login_mode = fs::symlink_metadata(rev2_tree.join("src/auth/login.rs"))
+            .unwrap()
+            .mode()
+            & 0o777;
+        assert_eq!(hook_mode, 0o755);
+        assert_eq!(login_mode, 0o755);
+    }
+
+    // Simulate Crash Scenario B: `head.bin` committed `(2, k2)` and `ledger/k2.bin` is durable,
+    // THEN process crashed BEFORE `meta.bin` updated from `Frozen` to `Applied`!
+    fs::write(&meta_path, &frozen_meta_bytes).unwrap();
+    assert_eq!(
+        store.inspect_session(sid).unwrap().status(),
+        LocalSessionLifecycle::Frozen
+    );
+    match adapter
+        .reconcile(&k2, &apply_call, ProfileId::Default)
+        .unwrap()
+    {
+        AdapterReconcileOutcome::Succeeded { effect_digest, .. } => {
+            assert!(effect_digest.is_some());
+        }
+        other => panic!("expected Succeeded on k2 after head.bin commit, got {other:?}"),
+    }
+    let healed = store.inspect_session(sid).unwrap();
+    assert_eq!(healed.status(), LocalSessionLifecycle::Applied);
+    assert_eq!(healed.published_revision(), Some(2));
+}
+
+#[test]
+fn direct_gateway_submit_sockpuppet_retroactive_root_cutoff_and_mission_grant_narrowing_guards() {
+    let tmp = TempDir::new("direct-gw-and-mission");
+    let dir = tmp.path();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // Part 1: Direct `Gateway::submit_action` bypass checks + retroactive `epoch 2` root cutoff!
+    let worker_root = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let reviewer_root = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let gw_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let gw_sec = gw_kp.to_secret_bytes();
+    let worker_rev = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let worker_cut = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let sockpuppet = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let reviewer = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+
+    let dep = Deployment {
+        audience: CanonicalName::parse("spec-0023-direct-gw").unwrap(),
+        workspace: random_object_id().unwrap(),
+    };
+    let make_two_root_epoch =
+        |ep_num: u64, worker_root_revoked_at: u64, (vf, vu): (u64, u64)| -> ValidatedEpoch {
+            let gw_pub = KeyPair::from_secret_bytes(&gw_sec).unwrap().public_key();
+            let mut entries = vec![
+                TrustEntry {
+                    role: TrustRole::Root,
+                    key: worker_root.public_key(),
+                    valid_from: now - 300,
+                    valid_until: now + 7200,
+                    revoked_at: worker_root_revoked_at,
+                },
+                TrustEntry {
+                    role: TrustRole::Root,
+                    key: reviewer_root.public_key(),
+                    valid_from: now - 300,
+                    valid_until: now + 7200,
+                    revoked_at: 0,
+                },
+                TrustEntry {
+                    role: TrustRole::ReceiptSigner,
+                    key: gw_pub,
+                    valid_from: now - 300,
+                    valid_until: now + 7200,
+                    revoked_at: 0,
+                },
+            ];
+            entries.sort_by_key(|e| (e.role, capgate_crypto::key_id(&e.key)));
+            let _ = (vf, vu);
+            let trust = TrustBundle {
+                epoch: ep_num,
+                entries,
+            };
+            let policy = PolicyRecord {
+                deployment: dep.clone(),
+                epoch: ep_num,
+                profile: ProfileId::Default,
+                mode: EnforcementMode::Cooperative,
+                ttl_limit: 3600,
+                skew: 30,
+                schema: SCHEMA_VERSION_V2,
+                trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &trust),
+            };
+            ValidatedEpoch::validate(policy, trust).unwrap()
+        };
+
+    let ep1_from = now - 300;
+    let ep1_until = now + 3600;
+    let ep1 = make_two_root_epoch(1, 0, (ep1_from, ep1_until));
+    let gw_ws = dir.join("gw_ws");
+    fs::create_dir_all(&gw_ws).unwrap();
+    let db_path = dir.join("state.sqlite");
+    let state_store =
+        StateStore::provision_with_window(&db_path, &ep1, &gw_ws, ep1_from, ep1_until).unwrap();
+
+    let src = dir.join("checkout");
+    fs::create_dir_all(src.join("src/auth")).unwrap();
+    fs::write(src.join("src/auth/login.rs"), "pub fn v1() {}\n").unwrap();
+    let sstore = LocalSessionStore::open_or_init(&dir.join("sstore")).unwrap();
+    let ws_name = CanonicalName::parse("payments").unwrap();
+    let head1 = sstore
+        .init_workspace(&ws_name, &src, ProfileId::Default)
+        .unwrap();
+
+    let chain_rev = mint_root_grant_v2(
+        &worker_root,
+        &worker_rev.public_key(),
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap(),
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: 0x07,
+            can_delegate: false,
+            not_before: now - 60,
+            exp: now + 1800,
+        },
+    )
+    .unwrap();
+    let chain_cut = mint_root_grant_v2(
+        &worker_root,
+        &worker_cut.public_key(),
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap(),
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: 0x07,
+            can_delegate: false,
+            not_before: now - 60,
+            exp: now + 1800,
+        },
+    )
+    .unwrap();
+
+    let allowlist = ScrubbedEnvAllowlist::default();
+    let host_caps = HostContainmentCapabilities::probe();
+    let edit_cmd = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "printf 'pub fn patched() {}\\n' > src/auth/login.rs".to_owned(),
+    ];
+    let v_rev = run_bounded_subprocess_session(
+        &sstore,
+        SessionRunParams {
+            workspace_name: ws_name.clone(),
+            requested_mode: Some(EnforcementMode::Cooperative),
+            changes: SessionChangesMode::Review,
+            session_id: None,
+            worker_chain_bytes: &chain_rev,
+            epoch: &ep1,
+            live_state: Some(&state_store),
+            host_caps: &host_caps,
+            env_allowlist: &allowlist,
+            now,
+            command: &edit_cmd,
+        },
+    )
+    .unwrap();
+    let v_cut = run_bounded_subprocess_session(
+        &sstore,
+        SessionRunParams {
+            workspace_name: ws_name.clone(),
+            requested_mode: Some(EnforcementMode::Cooperative),
+            changes: SessionChangesMode::Review,
+            session_id: None,
+            worker_chain_bytes: &chain_cut,
+            epoch: &ep1,
+            live_state: Some(&state_store),
+            host_caps: &host_caps,
+            env_allowlist: &allowlist,
+            now,
+            command: &edit_cmd,
+        },
+    )
+    .unwrap();
+    let (_, m_rev, _) = sstore
+        .freeze_or_diff_session(
+            v_rev.session_id(),
+            Some(&ep1),
+            Some(&state_store),
+            Some(now),
+        )
+        .unwrap();
+    let (_, m_cut, _) = sstore
+        .freeze_or_diff_session(
+            v_cut.session_id(),
+            Some(&ep1),
+            Some(&state_store),
+            Some(now),
+        )
+        .unwrap();
+
+    let exec = WorkspaceExecutor::open(&gw_ws, EnforcementMode::Cooperative, "local").unwrap();
+    let mut gw = Gateway::new(
+        state_store,
+        EvaluatorBackend::ReferenceRust,
+        gw_kp,
+        exec,
+        AnchoredClock::from_system_checked(0).unwrap(),
+    )
+    .unwrap();
+    gw.register_adapter(Arc::new(LocalWorkspaceRevisionAdapter::with_sqlite_state(
+        sstore.clone(),
+        db_path,
+    )))
+    .unwrap();
+
+    // Direct `Gateway::submit_action` with sockpuppet chain `reviewer_root -> worker_rev -> sockpuppet`
+    // MUST be rejected inside `LocalWorkspaceRevisionAdapter::execute` (`ExecOutcome::Failed`)!
+    let worker_rev_ns4 = mint_root_grant_v2(
+        &reviewer_root,
+        &worker_rev.public_key(),
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_LOCAL_WORKSPACE_REVISION,
+            scope: ResourceScope::parse_resource(MatchMode::Exact, "workspaces/payments").unwrap(),
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: 0x03,
+            can_delegate: true,
+            not_before: now - 60,
+            exp: now + 1800,
+        },
+    )
+    .unwrap();
+    let sock_ns4_raw = attenuate_grant_v2(
+        &worker_rev,
+        &worker_rev_ns4,
+        &sockpuppet.public_key(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_LOCAL_WORKSPACE_REVISION,
+            scope: ResourceScope::parse_resource(MatchMode::Exact, "workspaces/payments").unwrap(),
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: 0x01,
+            can_delegate: false,
+            not_before: now - 50,
+            exp: now + 1700,
+        },
+    )
+    .unwrap();
+    let sock_ns4 = DelegationChain::decode_exact(&sock_ns4_raw).unwrap();
+    let call_for = |sid: ObjectId, m: &FrozenCandidateManifest| {
+        let p = WorkspaceRevisionCallPayload::from_spec(WorkspaceRevisionCallSpec {
+            op_bit: OP_BIT_WORKSPACE_APPLY,
+            workspace_name: ws_name.clone(),
+            session_id: sid,
+            review_id: m.review_id(),
+            base_revision: 1,
+            candidate_sha512: *m.candidate_sha512(),
+            changed_paths: m.changes().len() as u32,
+            changed_bytes: m.changed_bytes(),
+        });
+        build_adapter_call_v2(
+            SuiteId::HybridEd25519MlDsa65,
+            NAMESPACE_LOCAL_WORKSPACE_REVISION,
+            OP_BIT_WORKSPACE_APPLY,
+            ResourceScope::parse_resource(MatchMode::Exact, "workspaces/payments").unwrap(),
+            Some(*head1.effect_digest()),
+            p.to_bytes(),
+        )
+        .unwrap()
+    };
+    let sock_sub = sign_typed_action(
+        &sock_ns4,
+        &sockpuppet,
+        ep1.policy(),
+        1,
+        now,
+        call_for(v_rev.session_id(), &m_rev),
+    )
+    .unwrap();
+    let sock_res = gw.submit_action(&sock_sub).unwrap();
+    assert_eq!(sock_res.outcome, Some(ExecOutcome::Failed));
+    assert_eq!(
+        sstore
+            .load_workspace_head(&ws_name, ProfileId::Default)
+            .unwrap()
+            .0
+            .revision(),
+        1
+    );
+
+    // Tombstone-revoke `chain_rev`, then submit directly via `Gateway::submit_action` using disjoint `reviewer` -> MUST fail!
+    let rev_sub = sign_revoke_submission(&chain_rev, 0, &worker_root, ep1.policy(), now).unwrap();
+    let _ = gw.submit_revoke(&rev_sub).unwrap();
+
+    let reviewer_ns4_raw = mint_root_grant_v2(
+        &reviewer_root,
+        &reviewer.public_key(),
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_LOCAL_WORKSPACE_REVISION,
+            scope: ResourceScope::parse_resource(MatchMode::Exact, "workspaces/payments").unwrap(),
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: 0x03,
+            can_delegate: false,
+            not_before: now - 60,
+            exp: now + 1800,
+        },
+    )
+    .unwrap();
+    let reviewer_ns4 = DelegationChain::decode_exact(&reviewer_ns4_raw).unwrap();
+    let direct_revoked_sub = sign_typed_action(
+        &reviewer_ns4,
+        &reviewer,
+        ep1.policy(),
+        1,
+        now,
+        call_for(v_rev.session_id(), &m_rev),
+    )
+    .unwrap();
+    assert_eq!(
+        gw.submit_action(&direct_revoked_sub).unwrap().outcome,
+        Some(ExecOutcome::Failed)
+    );
+
+    // Rotate `epoch 1 -> epoch 2` setting `revoked_at = now2` on `worker_root`:
+    // `v_cut` (whose worker grant was NOT tombstone-revoked, only its `worker_root` was retroactively cut off in `epoch 2`!)
+    // MUST fail closed on `submit_reviewed_session_decision` AND direct `Gateway::submit_action`!
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let now2 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let ep2 = make_two_root_epoch(2, now2, (now2, now2 + 3600));
+    gw.store_mut()
+        .activate_epoch(&ep2, ep2.policy_digest().as_bytes(), now2, now2 + 3600)
+        .unwrap();
+    assert!(
+        capgate_runtime::local_session::submit_reviewed_session_decision(
+            &sstore,
+            &mut gw,
+            capgate_runtime::local_session::SessionDecisionParams {
+                session_id: v_cut.session_id(),
+                expected_review_id: Some(m_cut.review_id()),
+                op_bit: OP_BIT_WORKSPACE_APPLY,
+                reviewer_chain_bytes: &reviewer_ns4_raw,
+                reviewer_key: &reviewer,
+                now: now2,
+            },
+        )
+        .is_err()
+    );
+    let direct_cut_sub = sign_typed_action(
+        &reviewer_ns4,
+        &reviewer,
+        ep2.policy(),
+        2,
+        now2,
+        call_for(v_cut.session_id(), &m_cut),
+    )
+    .unwrap();
+    assert_eq!(
+        gw.submit_action(&direct_cut_sub).unwrap().outcome,
+        Some(ExecOutcome::Failed)
+    );
+    assert_eq!(
+        sstore
+            .load_workspace_head(&ws_name, ProfileId::Default)
+            .unwrap()
+            .0
+            .revision(),
+        1
+    );
+
+    // Part 2: Defect 3a (`MissionGrantConstraintViolation`) across scope, excludes, mask, exp, and max_per_call!
+    let mission_root = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let mission_delegator = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let m_nb = now2 - 60;
+    let m_exp = now2 + 1200;
+    let mission_grant = mint_root_grant_v2(
+        &mission_root,
+        &mission_delegator.public_key(),
+        Deployment {
+            audience: CanonicalName::parse("mission-hq").unwrap(),
+            workspace: random_object_id().unwrap(),
+        },
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "intel").unwrap(),
+            excludes: vec![
+                ResourceScope::parse_fs(MatchMode::PrefixSubtree, "intel/classified").unwrap(),
+            ],
+            quotas: vec![
+                QuotaLimit::new(0, 10, 50).unwrap(),
+                QuotaLimit::new(1, 40, 200).unwrap(),
+            ],
+            mask: 0x03,
+            can_delegate: true,
+            not_before: m_nb,
+            exp: m_exp,
+        },
+    )
+    .unwrap();
+    let mission_auth =
+        MissionAuthority::from_mission_grant(vec![mission_root.public_key()], &mission_grant)
+            .unwrap();
+
+    let run_bad_enclave = |tag: &str,
+                           scope_str: &str,
+                           read_target: &str,
+                           keep_exclude: bool,
+                           mask: u64,
+                           exp: u64,
+                           per_call_slot1: u64|
+     -> Result<_, SdkError> {
+        let ed = dir.join(format!("bad_enc_{tag}"));
+        let ws = ed.join("ws");
+        let ev = ed.join("ev");
+        let cu = ed.join("cu");
+        fs::create_dir_all(ws.join("intel")).unwrap();
+        fs::create_dir_all(ws.join("other")).unwrap();
+        fs::write(ws.join("intel/map.bin"), vec![b'X'; 64]).unwrap();
+        fs::write(ws.join("other/map.bin"), vec![b'Y'; 64]).unwrap();
+        fs::create_dir_all(&ev).unwrap();
+
+        let edep = Deployment {
+            audience: CanonicalName::parse(&format!("bad-{tag}")).unwrap(),
+            workspace: random_object_id().unwrap(),
+        };
+        let egw_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+        let eep = build_epoch(
+            edep.clone(),
+            1,
+            ProfileId::Default,
+            EnforcementMode::Cooperative,
+            mission_delegator.public_key(),
+            egw_kp.public_key(),
+            (now2 - 300, now2 + 3600),
+        );
+        let est = StateStore::provision_with_window(
+            &ed.join("state.sqlite"),
+            &eep,
+            &ws,
+            now2 - 300,
+            now2 + 3600,
+        )
+        .unwrap();
+        let eex = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut egw = Gateway::new(
+            est,
+            EvaluatorBackend::ReferenceRust,
+            egw_kp,
+            eex,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        let eleaf = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+        let excludes = if keep_exclude {
+            vec![ResourceScope::parse_fs(MatchMode::PrefixSubtree, "intel/classified").unwrap()]
+        } else {
+            Vec::new()
+        };
+        let echain_raw = mint_root_grant_v2(
+            &mission_delegator,
+            &eleaf.public_key(),
+            edep.clone(),
+            GrantV2Params {
+                namespace_id: NAMESPACE_FILESYSTEM,
+                scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, scope_str).unwrap(),
+                excludes,
+                quotas: vec![
+                    QuotaLimit::new(0, 10, 20).unwrap(),
+                    QuotaLimit::new(1, per_call_slot1, 80).unwrap(),
+                ],
+                mask,
+                can_delegate: false,
+                not_before: m_nb,
+                exp,
+            },
+        )
+        .unwrap();
+        let echain = DelegationChain::decode_exact(&echain_raw).unwrap();
+        let call = TypedToolCall::new_read_slice(
+            ResourceScope::parse_fs(MatchMode::Exact, read_target).unwrap(),
+            ReadSlice::new(0, 16).unwrap(),
+        )
+        .unwrap();
+        let sub = sign_typed_action(&echain, &eleaf, eep.policy(), 1, now2, call).unwrap();
+        assert_eq!(
+            egw.submit_action(&sub).unwrap().outcome,
+            Some(ExecOutcome::Succeeded)
+        );
+        let (cp_i, cp_h) = egw.append_checkpoint().unwrap();
+        egw.export_bundle(&ev.join("audit.jsonl"), &ev.join("sidecar.bin"))
+            .unwrap();
+        let anc = ed.join("anc");
+        fs::write(&anc, format!("{cp_i} {}\n", to_hex(&cp_h))).unwrap();
+        init_custody_dir(
+            &edep,
+            &[CustodyEpochInput {
+                policy_bytes: eep.policy_bytes(),
+                trust_bytes: eep.trust_bytes(),
+                valid_from: now2 - 300,
+                valid_until: now2 + 3600,
+            }],
+            Some(&anc),
+            &cu,
+        )
+        .unwrap();
+        verify_and_merge_enclaves(
+            &mission_auth,
+            &[EnclaveBundleInput {
+                label: CanonicalName::parse("unit").unwrap(),
+                deployment: edep,
+                bundle: ReceiptBundle {
+                    jsonl: &ev.join("audit.jsonl"),
+                    sidecar: &ev.join("sidecar.bin"),
+                    trusted_history: &cu.join("history.bin"),
+                    effective_intervals: &cu.join("intervals.txt"),
+                    anchor: Some(&cu.join("anchor")),
+                },
+            }],
+            VerificationRequirements {
+                strict_verdict: false,
+                require_anchor: true,
+                require_final_anchor: true,
+            },
+            Default::default(),
+        )
+    };
+
+    // Baseline compliant enclave minted by `mission_delegator` succeeds!
+    assert!(run_bad_enclave("valid", "intel", "intel/map.bin", true, 0x03, m_exp, 40).is_ok());
+    // 1) Widened scope (`"other"` outside `"intel"`):
+    assert!(matches!(
+        run_bad_enclave("scope", "other", "other/map.bin", false, 0x03, m_exp, 40),
+        Err(SdkError::MergeVerificationFailed(
+            MergeVerificationError::MissionGrantConstraintViolation { .. }
+        ))
+    ));
+    // 2) Dropped carve-out exclude (`intel/classified` omitted):
+    assert!(matches!(
+        run_bad_enclave("drop-exc", "intel", "intel/map.bin", false, 0x03, m_exp, 40),
+        Err(SdkError::MergeVerificationFailed(
+            MergeVerificationError::MissionGrantConstraintViolation { .. }
+        ))
+    ));
+    // 3) Widened capability mask (`0x07` write bit vs `0x03` read+list):
+    assert!(matches!(
+        run_bad_enclave("mask", "intel", "intel/map.bin", true, 0x07, m_exp, 40),
+        Err(SdkError::MergeVerificationFailed(
+            MergeVerificationError::MissionGrantConstraintViolation { .. }
+        ))
+    ));
+    // 4) Exceeded `exp` (`m_exp + 60 > m_exp`):
+    assert!(matches!(
+        run_bad_enclave("exp", "intel", "intel/map.bin", true, 0x03, m_exp + 60, 40),
+        Err(SdkError::MergeVerificationFailed(
+            MergeVerificationError::MissionGrantConstraintViolation { .. }
+        ))
+    ));
+    // 5) Exceeded `max_per_call` (`60 > 40` on slot 1):
+    assert!(matches!(
+        run_bad_enclave("per-call", "intel", "intel/map.bin", true, 0x03, m_exp, 60),
+        Err(SdkError::MergeVerificationFailed(
+            MergeVerificationError::MissionGrantConstraintViolation { .. }
+        ))
+    ));
 }

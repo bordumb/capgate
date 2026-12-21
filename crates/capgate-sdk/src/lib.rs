@@ -16,12 +16,13 @@ pub use capgate_crypto::stage2::{
     VerifiedStage2Output, derive_stage2_obligations, verify_stage2_obligations,
 };
 pub use capgate_crypto::{
-    AdapterCostVerifier, AuditVerificationReport, KeyPair, ValidatedEpoch, VerifiedReleaseManifest,
-    compute_effect_digest, sign_release_manifest, verify_release_manifest,
+    AdapterCostVerifier, AuditVerificationReport, KeyPair, RootHopSummary, ValidatedEpoch,
+    VerifiedReleaseManifest, compute_effect_digest, sign_release_manifest, verify_release_manifest,
 };
 pub use enclave::{
     EnclaveBundleInput, EnclaveMergeReport, EnclaveSummary, MergeVerificationError,
     MissionAuthority, load_mission_trust_keys, verify_and_merge_enclaves,
+    verify_and_merge_enclaves_with_options,
 };
 pub use evidence::{
     CustodyEpochInput, EventStreamVerificationReport, ReceiptBundle, VerificationRequirements,

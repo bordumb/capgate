@@ -1130,6 +1130,19 @@ fn validate_directory_output_bytes(bytes: &[u8]) -> Result<(), ProtocolError> {
 mod history;
 mod replay;
 
+/// Full authenticated constraint summary of a root delegation hop (`hop_index == 0`) observed
+/// during offline log replay (`Spec 0023 §3.2.1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootHopSummary {
+    pub namespace_id: u16,
+    pub scope: capgate_protocol::ResourceScope,
+    pub excludes: Vec<capgate_protocol::ResourceScope>,
+    pub quotas: Vec<capgate_protocol::QuotaLimit>,
+    pub mask: u64,
+    pub not_before: u64,
+    pub exp: u64,
+}
+
 /// Metadata describing an authenticated metered hop observed during offline log replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeteredHopMeta {
@@ -1165,7 +1178,7 @@ pub struct AuditVerificationReport {
     pub verified_effect_ids: BTreeSet<ObjectId>,
     pub highest_activated_epoch: Option<u64>,
     pub stream_heads: BTreeMap<StreamKey, u64>,
-    pub active_root_hops: BTreeMap<TombstoneKey, u16>,
+    pub active_root_hops: BTreeMap<TombstoneKey, RootHopSummary>,
     pub quota_meta: BTreeMap<TombstoneKey, MeteredHopMeta>,
     pub quota_settled: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
     pub quota_reserved: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,

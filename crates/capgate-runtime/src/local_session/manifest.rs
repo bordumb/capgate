@@ -37,6 +37,23 @@ impl CandidateChangeOp {
             Self::Deleted => "D",
         }
     }
+
+    pub const fn hunk_word(self) -> &'static str {
+        match self {
+            Self::Added => "add",
+            Self::Modified => "modify",
+            Self::Deleted => "delete",
+        }
+    }
+
+    fn from_hunk_word(word: &str) -> Option<Self> {
+        match word {
+            "add" => Some(Self::Added),
+            "modify" => Some(Self::Modified),
+            "delete" => Some(Self::Deleted),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,22 +265,20 @@ impl FrozenCandidateManifest {
         out
     }
 
-    /// Independent 1-for-1 completeness check ensuring every changed path and operation in
-    /// `self.changes` appears in both the summary table and hunk sections of `rendered` (`Spec 0023 §3.1.3`).
+    /// Independent two-phase 1-for-1 completeness check ensuring every changed path, operation,
+    /// and mode transition in `self.changes` appears once in the summary header (before the divider)
+    /// and once in the hunk section (after the divider) of `rendered` (`Spec 0023 §3.1.3`).
     pub fn verify_diff_completeness(&self, rendered: &str) -> Result<(), RuntimeError> {
-        let mut summary_ops: BTreeMap<&str, CandidateChangeOp> = BTreeMap::new();
-        let mut hunk_paths: BTreeSet<&str> = BTreeSet::new();
-        for line in rendered.lines() {
-            parse_diff_verification_line(line, &mut summary_ops, &mut hunk_paths)?;
-        }
-        if summary_ops.len() != self.changes.len() || hunk_paths.len() != self.changes.len() {
+        let (summary_ops, hunk_entries) = parse_two_phase_diff(rendered)?;
+        if summary_ops.len() != self.changes.len() || hunk_entries.len() != self.changes.len() {
             return Err(RuntimeError::Filesystem(
                 "rendered diff completeness check failed: path count mismatch".into(),
             ));
         }
         for c in &self.changes {
+            let expected_hunk = (c.op, c.old_mode, c.new_mode);
             if summary_ops.get(c.path.as_str()) != Some(&c.op)
-                || !hunk_paths.contains(c.path.as_str())
+                || hunk_entries.get(c.path.as_str()) != Some(&expected_hunk)
             {
                 return Err(RuntimeError::Filesystem(format!(
                     "rendered diff completeness check failed for path '{}'",
@@ -375,7 +390,13 @@ fn append_change_hunk(
     old_obj: Option<&SnapshotObject>,
     new_obj: Option<&SnapshotObject>,
 ) {
-    out.push_str(&format!("@@ {} {} @@\n", c.op.code(), c.path));
+    out.push_str(&format!(
+        "@@ {} {} mode={:04o}->{:04o} @@\n",
+        c.op.hunk_word(),
+        c.path,
+        c.old_mode,
+        c.new_mode
+    ));
     if let Some(o) = old_obj
         && o.kind() == SnapshotEntryKind::File
     {
@@ -421,33 +442,98 @@ fn escape_control_chars(line: &str) -> String {
     escaped
 }
 
-fn parse_diff_verification_line<'a>(
-    line: &'a str,
-    summary_ops: &mut BTreeMap<&'a str, CandidateChangeOp>,
-    hunk_paths: &mut BTreeSet<&'a str>,
-) -> Result<(), RuntimeError> {
+type HunkMetaMap<'a> = BTreeMap<&'a str, (CandidateChangeOp, u32, u32)>;
+
+fn parse_two_phase_diff(
+    rendered: &str,
+) -> Result<(BTreeMap<&str, CandidateChangeOp>, HunkMetaMap<'_>), RuntimeError> {
+    let mut lines = rendered.lines();
+    let Some(first) = lines.next() else {
+        return Err(RuntimeError::Filesystem("empty rendered diff".into()));
+    };
+    if !first.starts_with("Review ") {
+        return Err(RuntimeError::Filesystem(
+            "missing Review header in diff".into(),
+        ));
+    }
+    let mut summary_ops = BTreeMap::new();
+    let mut saw_divider = false;
+    for line in &mut lines {
+        if line.ends_with(" · no changes published") {
+            saw_divider = true;
+            break;
+        }
+        let (op, path) = parse_summary_row(line)?;
+        if summary_ops.insert(path, op).is_some() {
+            return Err(RuntimeError::Filesystem(
+                "duplicate path in diff summary".into(),
+            ));
+        }
+    }
+    if !saw_divider {
+        return Err(RuntimeError::Filesystem(
+            "missing summary divider in diff".into(),
+        ));
+    }
+    let hunks = parse_hunk_section(lines)?;
+    Ok((summary_ops, hunks))
+}
+
+fn parse_summary_row(line: &str) -> Result<(CandidateChangeOp, &str), RuntimeError> {
     for (prefix, op) in [
         ("A  ", CandidateChangeOp::Added),
         ("M  ", CandidateChangeOp::Modified),
         ("D  ", CandidateChangeOp::Deleted),
     ] {
         if let Some(path) = line.strip_prefix(prefix) {
-            if summary_ops.insert(path, op).is_some() {
-                return Err(RuntimeError::Filesystem(
-                    "duplicate path in diff summary".into(),
-                ));
-            }
-            return Ok(());
+            return Ok((op, path));
         }
     }
-    if let Some(rest) = line.strip_prefix("@@ ")
-        && let Some(inner) = rest.strip_suffix(" @@")
-        && let Some((_, path)) = inner.split_once(' ')
-        && !hunk_paths.insert(path)
-    {
-        return Err(RuntimeError::Filesystem(
-            "duplicate hunk section in rendered diff".into(),
-        ));
+    Err(RuntimeError::Filesystem(
+        "unexpected line in diff summary header".into(),
+    ))
+}
+
+fn parse_hunk_section<'a>(
+    lines: impl Iterator<Item = &'a str>,
+) -> Result<HunkMetaMap<'a>, RuntimeError> {
+    let mut hunks: HunkMetaMap<'a> = BTreeMap::new();
+    let mut active_hunk = false;
+    for line in lines {
+        if let Some(inner) = line.strip_prefix("@@ ").and_then(|s| s.strip_suffix(" @@")) {
+            let (op, path, old_m, new_m) = parse_hunk_header(inner)?;
+            if hunks.insert(path, (op, old_m, new_m)).is_some() {
+                return Err(RuntimeError::Filesystem(
+                    "duplicate hunk section in diff".into(),
+                ));
+            }
+            active_hunk = true;
+            continue;
+        }
+        if !active_hunk || (!line.starts_with('+') && !line.starts_with('-')) {
+            return Err(RuntimeError::Filesystem(
+                "unprefixed or stray line in diff hunk section".into(),
+            ));
+        }
     }
-    Ok(())
+    Ok(hunks)
+}
+
+fn parse_hunk_header(inner: &str) -> Result<(CandidateChangeOp, &str, u32, u32), RuntimeError> {
+    let (word, rest) = inner
+        .split_once(' ')
+        .ok_or_else(|| RuntimeError::Filesystem("malformed hunk header".into()))?;
+    let op = CandidateChangeOp::from_hunk_word(word)
+        .ok_or_else(|| RuntimeError::Filesystem("unknown hunk change kind".into()))?;
+    let (path, mode_spec) = rest
+        .rsplit_once(" mode=")
+        .ok_or_else(|| RuntimeError::Filesystem("missing mode metadata in hunk header".into()))?;
+    let (old_s, new_s) = mode_spec
+        .split_once("->")
+        .ok_or_else(|| RuntimeError::Filesystem("malformed mode transition in hunk".into()))?;
+    let old_m = u32::from_str_radix(old_s, 8)
+        .map_err(|_| RuntimeError::Filesystem("invalid octal old_mode in hunk".into()))?;
+    let new_m = u32::from_str_radix(new_s, 8)
+        .map_err(|_| RuntimeError::Filesystem("invalid octal new_mode in hunk".into()))?;
+    Ok((op, path, old_m, new_m))
 }

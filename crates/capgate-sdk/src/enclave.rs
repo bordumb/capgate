@@ -12,11 +12,12 @@ use crate::{
     AdapterCostVerifier, ChildHopSpec, ReceiptBundle, SdkError, VerificationRequirements,
     check_parent_to_child_narrowing, read_input,
 };
-use capgate_crypto::{AuditVerificationReport, digest_slot, key_id, verify_domain};
+use capgate_crypto::{AuditVerificationReport, RootHopSummary, digest_slot, key_id, verify_domain};
 use capgate_files::open_regular;
 use capgate_protocol::{
-    CanonicalName, DelegationChain, Deployment, DomainId, EncodedKey, MAX_QUOTA_SLOTS, ObjectId,
-    ParsedSignedHop, Reader, TrustBundle, TrustRole, to_hex,
+    CanonicalName, DelegationChain, Deployment, DomainId, EncodedKey, MAX_QUOTA_SLOTS,
+    NAMESPACE_FILESYSTEM, ObjectId, ParsedSignedHop, Reader, ResourceScope, TrustBundle, TrustRole,
+    carve_out_rule_contains, to_hex,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -58,6 +59,13 @@ pub enum MergeVerificationError {
         slot: u8,
         active_sum: u128,
         mission_ceiling: u64,
+    },
+    MissionGrantConstraintViolation {
+        enclave: usize,
+        reason: &'static str,
+    },
+    UnverifiedNamespaceCost {
+        namespace_id: u16,
     },
 }
 
@@ -130,6 +138,16 @@ impl MergeVerificationError {
                 f,
                 "combined cross-enclave consumption on slot {slot} is {active_sum}, exceeding mission ceiling {mission_ceiling}"
             ),
+            Self::MissionGrantConstraintViolation { enclave, reason } => {
+                write!(
+                    f,
+                    "enclave {enclave} violates mission grant constraint: {reason}"
+                )
+            }
+            Self::UnverifiedNamespaceCost { namespace_id } => write!(
+                f,
+                "namespace_id {namespace_id} requires a registered AdapterCostVerifier for independent quota replay (or explicit --allow-host-asserted-costs)"
+            ),
             _ => Ok(()),
         }
     }
@@ -137,12 +155,23 @@ impl MergeVerificationError {
 
 impl std::error::Error for MergeVerificationError {}
 
+#[derive(Debug, Clone)]
+struct MissionHopRule {
+    scope: ResourceScope,
+    excludes: Vec<ResourceScope>,
+    mask: u64,
+    not_before: u64,
+    exp: u64,
+    max_per_call: [Option<u64>; MAX_QUOTA_SLOTS],
+}
+
 /// Externally pinned mission authority descriptor (`Spec 0023 §3.2.1`).
 #[derive(Debug, Clone)]
 pub struct MissionAuthority {
     authority_keys: BTreeMap<[u8; 32], EncodedKey>,
     namespace_id: u16,
     ceiling: [Option<u64>; MAX_QUOTA_SLOTS],
+    grant_rules: Vec<MissionHopRule>,
 }
 
 impl MissionAuthority {
@@ -171,11 +200,13 @@ impl MissionAuthority {
             authority_keys,
             namespace_id,
             ceiling,
+            grant_rules: Vec::new(),
         })
     }
 
     /// Construct a mission authority by cryptographically verifying a signed mission `.cap` parent
-    /// grant against `trusted_roots`, deriving `namespace_id`, effective slot ceilings, and
+    /// grant against `trusted_roots`, deriving `namespace_id`, effective slot ceilings, full
+    /// `(scope, excludes, mask, [not_before, exp], max_per_call)` attenuation constraints, and
     /// permitted enclave root keys (`root` plus the delegating leaf key of `mission_chain_bytes`).
     pub fn from_mission_grant(
         trusted_roots: Vec<EncodedKey>,
@@ -199,20 +230,15 @@ impl MissionAuthority {
                 "mission parent grant must carry can_delegate",
             ));
         }
-        let mut ceiling = [None; MAX_QUOTA_SLOTS];
-        for hop in hops {
-            for q in hop.quotas() {
-                let s = q.slot_id() as usize;
-                ceiling[s] =
-                    Some(ceiling[s].map_or(q.max_total(), |prev: u64| prev.min(q.max_total())));
-            }
-        }
+        let (ceiling, grant_rules) = extract_mission_grant_rules(hops);
         let mut allowed = vec![root_key.clone()];
         let leaf_kid = key_id(&last.body().child);
         if leaf_kid != hop0.body().parent_kid {
             allowed.push(last.body().child.clone());
         }
-        Self::from_pinned_envelope(allowed, hop0.namespace_id(), ceiling)
+        let mut auth = Self::from_pinned_envelope(allowed, hop0.namespace_id(), ceiling)?;
+        auth.grant_rules = grant_rules;
+        Ok(auth)
     }
 
     pub const fn namespace_id(&self) -> u16 {
@@ -300,6 +326,7 @@ pub struct EnclaveSummary {
     settled: [u128; MAX_QUOTA_SLOTS],
     reserved: [u128; MAX_QUOTA_SLOTS],
     released: [u128; MAX_QUOTA_SLOTS],
+    host_assertions: Vec<String>,
 }
 
 impl EnclaveSummary {
@@ -342,6 +369,9 @@ impl EnclaveSummary {
     pub const fn released(&self) -> &[u128; MAX_QUOTA_SLOTS] {
         &self.released
     }
+    pub fn host_assertions(&self) -> &[String] {
+        &self.host_assertions
+    }
 }
 
 /// Verified cross-enclave conservation report (`Spec 0023 §3.2.4`).
@@ -352,6 +382,8 @@ impl EnclaveSummary {
 pub struct EnclaveMergeReport {
     namespace_id: u16,
     mission_ceiling: [Option<u64>; MAX_QUOTA_SLOTS],
+    costs_independently_verified: bool,
+    total_host_assertions: usize,
     enclaves: Vec<EnclaveSummary>,
     allocated_ceiling_sum: [u128; MAX_QUOTA_SLOTS],
     settled_sum: [u128; MAX_QUOTA_SLOTS],
@@ -367,6 +399,12 @@ impl EnclaveMergeReport {
     }
     pub const fn mission_ceiling(&self) -> &[Option<u64>; MAX_QUOTA_SLOTS] {
         &self.mission_ceiling
+    }
+    pub const fn costs_independently_verified(&self) -> bool {
+        self.costs_independently_verified
+    }
+    pub const fn total_host_assertions(&self) -> usize {
+        self.total_host_assertions
     }
     pub fn enclaves(&self) -> &[EnclaveSummary] {
         &self.enclaves
@@ -395,26 +433,62 @@ impl EnclaveMergeReport {
 }
 
 /// Replay every enclave bundle from genesis and verify cross-enclave partition and conservation
-/// invariants (`Spec 0023 §3.2`).
+/// invariants (`Spec 0023 §3.2`), requiring an independent [`AdapterCostVerifier`] whenever
+/// `mission.namespace_id() >= 2`.
 pub fn verify_and_merge_enclaves(
     mission: &MissionAuthority,
     enclaves: &[EnclaveBundleInput<'_>],
     requirements: VerificationRequirements,
     cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
 ) -> Result<EnclaveMergeReport, SdkError> {
+    verify_and_merge_enclaves_with_options(mission, enclaves, requirements, cost_verifiers, false)
+}
+
+/// Replay every enclave bundle from genesis with explicit control over whether unverified
+/// gateway-asserted `req_cost` values are accepted for custom `namespace_id >= 2`.
+pub fn verify_and_merge_enclaves_with_options(
+    mission: &MissionAuthority,
+    enclaves: &[EnclaveBundleInput<'_>],
+    requirements: VerificationRequirements,
+    cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
+    allow_host_asserted_costs: bool,
+) -> Result<EnclaveMergeReport, SdkError> {
     if enclaves.is_empty() {
         return Err(SdkError::MergeVerificationFailed(
             MergeVerificationError::EmptyEnclaveSet,
         ));
     }
+    let costs_verified = mission.namespace_id == NAMESPACE_FILESYSTEM
+        || cost_verifiers.contains_key(&mission.namespace_id);
+    if !costs_verified && !allow_host_asserted_costs {
+        return Err(SdkError::MergeVerificationFailed(
+            MergeVerificationError::UnverifiedNamespaceCost {
+                namespace_id: mission.namespace_id,
+            },
+        ));
+    }
+    merge_verified_enclave_list(
+        mission,
+        enclaves,
+        requirements,
+        &cost_verifiers,
+        costs_verified,
+    )
+}
+
+fn merge_verified_enclave_list(
+    mission: &MissionAuthority,
+    enclaves: &[EnclaveBundleInput<'_>],
+    requirements: VerificationRequirements,
+    cost_verifiers: &BTreeMap<u16, AdapterCostVerifier>,
+    costs_independently_verified: bool,
+) -> Result<EnclaveMergeReport, SdkError> {
     let mut seen_deployments: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
     let mut seen_chain_ids: BTreeMap<ObjectId, (usize, [u8; 32])> = BTreeMap::new();
     let mut summaries = Vec::with_capacity(enclaves.len());
-    let mut allocated_sum = [0u128; MAX_QUOTA_SLOTS];
-    let mut settled_sum = [0u128; MAX_QUOTA_SLOTS];
-    let mut reserved_sum = [0u128; MAX_QUOTA_SLOTS];
-    let mut released_sum = [0u128; MAX_QUOTA_SLOTS];
+    let mut totals = EnclaveQuotaTotals::default();
     let mut total_unanchored = 0u64;
+    let mut total_host_assertions = 0usize;
 
     for (idx, enc) in enclaves.iter().enumerate() {
         check_unique_deployment(&mut seen_deployments, idx, &enc.deployment)?;
@@ -427,28 +501,61 @@ pub fn verify_and_merge_enclaves(
         check_disjoint_streams(&mut seen_chain_ids, idx, &report)?;
         let summary = tally_enclave_mission_usage(mission, idx, enc, &report)?;
         for s in 0..MAX_QUOTA_SLOTS {
-            allocated_sum[s] += summary.allocated_ceiling[s];
-            settled_sum[s] += summary.settled[s];
-            reserved_sum[s] += summary.reserved[s];
-            released_sum[s] += summary.released[s];
+            totals.allocated[s] += summary.allocated_ceiling[s];
+            totals.settled[s] += summary.settled[s];
+            totals.reserved[s] += summary.reserved[s];
+            totals.released[s] += summary.released[s];
         }
         total_unanchored = total_unanchored.saturating_add(report.unanchored_suffix_records);
+        total_host_assertions = total_host_assertions.saturating_add(summary.host_assertions.len());
         summaries.push(summary);
     }
 
-    let active_sum =
-        enforce_mission_conservation(mission, &allocated_sum, &settled_sum, &reserved_sum)?;
+    let active_sum = enforce_mission_conservation(
+        mission,
+        &totals.allocated,
+        &totals.settled,
+        &totals.reserved,
+    )?;
     Ok(EnclaveMergeReport {
         namespace_id: mission.namespace_id,
         mission_ceiling: mission.ceiling,
+        costs_independently_verified,
+        total_host_assertions,
         enclaves: summaries,
-        allocated_ceiling_sum: allocated_sum,
-        settled_sum,
-        reserved_sum,
+        allocated_ceiling_sum: totals.allocated,
+        settled_sum: totals.settled,
+        reserved_sum: totals.reserved,
         active_sum,
-        released_sum,
+        released_sum: totals.released,
         total_unanchored_suffix_records: total_unanchored,
     })
+}
+
+fn extract_mission_grant_rules(
+    hops: &[ParsedSignedHop],
+) -> ([Option<u64>; MAX_QUOTA_SLOTS], Vec<MissionHopRule>) {
+    let mut ceiling = [None; MAX_QUOTA_SLOTS];
+    let mut rules = Vec::with_capacity(hops.len());
+    for hop in hops {
+        let mut max_per_call = [None; MAX_QUOTA_SLOTS];
+        for q in hop.quotas() {
+            let s = q.slot_id() as usize;
+            ceiling[s] =
+                Some(ceiling[s].map_or(q.max_total(), |prev: u64| prev.min(q.max_total())));
+            max_per_call[s] = Some(q.max_per_call());
+        }
+        let b = hop.body();
+        rules.push(MissionHopRule {
+            scope: b.scope,
+            excludes: hop.excludes().to_vec(),
+            mask: b.mask,
+            not_before: b.not_before,
+            exp: b.exp,
+            max_per_call,
+        });
+    }
+    (ceiling, rules)
 }
 
 fn index_unique_authority_keys(
@@ -631,6 +738,7 @@ fn tally_enclave_mission_usage(
         settled: totals.settled,
         reserved: totals.reserved,
         released: totals.released,
+        host_assertions: report.host_assertions.clone(),
     })
 }
 
@@ -647,8 +755,8 @@ fn collect_mission_root_grants(
     report: &AuditVerificationReport,
 ) -> BTreeSet<capgate_crypto::TombstoneKey> {
     let mut root_grants = BTreeSet::new();
-    for (tk, &ns) in &report.active_root_hops {
-        if ns == namespace_id {
+    for (tk, summary) in &report.active_root_hops {
+        if summary.namespace_id == namespace_id {
             root_grants.insert(tk.clone());
         }
     }
@@ -658,6 +766,58 @@ fn collect_mission_root_grants(
         }
     }
     root_grants
+}
+
+fn verify_root_hop_against_mission_rules(
+    mission: &MissionAuthority,
+    enclave_idx: usize,
+    summary: &RootHopSummary,
+) -> Result<(), SdkError> {
+    for rule in &mission.grant_rules {
+        let reason = if !carve_out_rule_contains(
+            &rule.scope,
+            &rule.excludes,
+            &summary.scope,
+            &summary.excludes,
+        ) {
+            Some("enclave root grant widens mission grant scope or drops mission carve-out exclude")
+        } else if (summary.mask & !rule.mask) != 0 {
+            Some("enclave root grant widens mission grant capability mask")
+        } else if summary.not_before < rule.not_before || summary.exp > rule.exp {
+            Some("enclave root grant validity window exceeds mission grant [not_before, exp]")
+        } else {
+            check_per_call_narrowing(rule, summary)
+        };
+        if let Some(reason) = reason {
+            return Err(SdkError::MergeVerificationFailed(
+                MergeVerificationError::MissionGrantConstraintViolation {
+                    enclave: enclave_idx,
+                    reason,
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_per_call_narrowing(
+    rule: &MissionHopRule,
+    summary: &RootHopSummary,
+) -> Option<&'static str> {
+    for (s, lim_opt) in rule.max_per_call.iter().enumerate() {
+        let Some(mission_per_call) = *lim_opt else {
+            continue;
+        };
+        let sub_per_call = summary
+            .quotas
+            .iter()
+            .find(|q| usize::from(q.slot_id()) == s)
+            .map(|q| q.max_per_call());
+        if sub_per_call.is_none_or(|v| v > mission_per_call) {
+            return Some("enclave root grant exceeds mission grant max_per_call limit");
+        }
+    }
+    None
 }
 
 fn accumulate_root_grant_usage(
@@ -675,7 +835,34 @@ fn accumulate_root_grant_usage(
             },
         ));
     }
-    let meta = report.quota_meta.get(tk);
+    accumulate_root_ceilings(
+        mission,
+        enclave_idx,
+        report.quota_meta.get(tk),
+        &mut totals.allocated,
+    )?;
+    if !mission.grant_rules.is_empty() {
+        let summary = report
+            .active_root_hops
+            .get(tk)
+            .ok_or(SdkError::MergeVerificationFailed(
+                MergeVerificationError::MissionGrantConstraintViolation {
+                    enclave: enclave_idx,
+                    reason: "missing root hop constraint summary during replay",
+                },
+            ))?;
+        verify_root_hop_against_mission_rules(mission, enclave_idx, summary)?;
+    }
+    accumulate_pool_counters(report, tk, totals);
+    Ok(())
+}
+
+fn accumulate_root_ceilings(
+    mission: &MissionAuthority,
+    enclave_idx: usize,
+    meta: Option<&capgate_crypto::MeteredHopMeta>,
+    allocated: &mut [u128; MAX_QUOTA_SLOTS],
+) -> Result<(), SdkError> {
     for (s, m_lim_opt) in mission.ceiling.iter().enumerate() {
         match (*m_lim_opt, meta.and_then(|m| m.ceiling[s])) {
             (Some(m_lim), None) => {
@@ -687,10 +874,18 @@ fn accumulate_root_grant_usage(
                     },
                 ));
             }
-            (_, Some(c)) => totals.allocated[s] += u128::from(c),
+            (_, Some(c)) => allocated[s] += u128::from(c),
             (None, None) => {}
         }
     }
+    Ok(())
+}
+
+fn accumulate_pool_counters(
+    report: &AuditVerificationReport,
+    tk: &capgate_crypto::TombstoneKey,
+    totals: &mut EnclaveQuotaTotals,
+) {
     let st = report
         .quota_settled
         .get(tk)
@@ -711,7 +906,6 @@ fn accumulate_root_grant_usage(
         totals.reserved[s] += u128::from(rv[s]);
         totals.released[s] += u128::from(rl[s]);
     }
-    Ok(())
 }
 
 fn enforce_mission_conservation(

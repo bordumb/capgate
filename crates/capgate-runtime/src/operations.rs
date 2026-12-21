@@ -305,7 +305,10 @@ impl GatewayConfig<'_> {
         self.check_paths(&[])?;
         let mut gw = self.open_for_requests(load_key, Startup::Caller)?;
         gw.register_adapter(std::sync::Arc::new(
-            crate::local_session::LocalWorkspaceRevisionAdapter::new(session_store.clone()),
+            crate::local_session::LocalWorkspaceRevisionAdapter::with_sqlite_state(
+                session_store.clone(),
+                self.state.to_path_buf(),
+            ),
         ))?;
         let mut view_slot = None;
         let (PublishedSubmission { receipt, export }, checkpoint) = publish_submission(
@@ -365,10 +368,8 @@ impl GatewayConfig<'_> {
             jsonl_path: p.jsonl.to_owned(),
             sidecar_path: p.sidecar.to_owned(),
         });
-        let mut server = crate::GatewayServer::bind(&gw, socket, mode, exports)?;
-        if let Some(ev) = events_jsonl {
-            server = server.with_event_stream(&gw, ev)?;
-        }
+        let server =
+            crate::GatewayServer::bind_with_events(&gw, socket, mode, exports, events_jsonl)?;
         let served = server.serve(&mut gw, max_requests);
         match finish_session(&mut gw, self.exports, served) {
             Ok(count) => {

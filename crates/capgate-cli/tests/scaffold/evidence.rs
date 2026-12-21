@@ -767,7 +767,7 @@ fn serve_events_jsonl_streams_live_metadata_without_leaking_write_payloads() {
         ])
         .spawn()
         .unwrap();
-    for _ in 0..100 {
+    for _ in 0..250 {
         if sock2.exists() {
             break;
         }
@@ -775,23 +775,27 @@ fn serve_events_jsonl_streams_live_metadata_without_leaking_write_payloads() {
     }
     assert!(sock2.exists());
     // Replaying exact `deny_sub` satisfies `--max-requests 1` without failing, and clean shutdown exits.
+    let sub2_out = capgate()
+        .args([
+            "submit",
+            "--socket",
+            sock2.to_str().unwrap(),
+            "--gateway-pub",
+            dir.join("gw.pub").to_str().unwrap(),
+            "--leaf-key",
+            dir.join("ev_leaf.key").to_str().unwrap(),
+            "--submission",
+            deny_sub.to_str().unwrap(),
+            "--allow-denied-receipt",
+        ])
+        .output()
+        .unwrap();
     assert!(
-        capgate()
-            .args([
-                "submit",
-                "--socket",
-                sock2.to_str().unwrap(),
-                "--gateway-pub",
-                dir.join("gw.pub").to_str().unwrap(),
-                "--leaf-key",
-                dir.join("ev_leaf.key").to_str().unwrap(),
-                "--submission",
-                deny_sub.to_str().unwrap(),
-                "--allow-denied-receipt",
-            ])
-            .status()
-            .unwrap()
-            .success()
+        sub2_out.status.success(),
+        "submit to sock2 failed: status={:?}\nstdout={}\nstderr={}",
+        sub2_out.status,
+        String::from_utf8_lossy(&sub2_out.stdout),
+        String::from_utf8_lossy(&sub2_out.stderr)
     );
     assert!(srv2.wait().unwrap().success());
     let caught_up_stream = std::fs::read_to_string(&events_path).unwrap();

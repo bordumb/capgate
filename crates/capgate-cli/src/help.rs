@@ -134,7 +134,7 @@ capgate audit explain INCIDENT --trust CUSTODY [--path PATH] [--operation TOOL] 
 [--effect-for RECEIPT --effect FILE] [--unit-catalog PATH] [--show-paths] [--require-final-anchor] \
 [--strict-verdict --release-manifest PATH --publisher-key PATH] [--json]\n  \
 capgate audit merge-enclaves --mission-trust PATH (--mission-grant PATH | [--namespace ID] --mission-quota SLOT:TOTAL ...) \
---enclave DIR ... --trust DIR ... [--label NAME ...] [--unit-catalog PATH] [--require-final-anchor] [--json]",
+--enclave DIR ... --trust DIR ... [--label NAME ...] [--unit-catalog PATH] [--allow-host-asserted-costs] [--require-final-anchor] [--json]",
         ),
         "policy" => Some(
             "Usage:\n  \

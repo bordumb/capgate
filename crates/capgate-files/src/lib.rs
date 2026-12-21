@@ -117,6 +117,55 @@ pub fn is_char_device_no_follow(path: &Path) -> bool {
     }
 }
 
+/// Open or create a private (`0600`, single-link, non-symlink) advisory lockfile and acquire an
+/// exclusive OS `flock` (`LOCK_EX`), releasing the lock automatically when the returned `File` drops.
+pub fn lock_private_file_exclusive(path: &Path) -> Result<File, InputError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    check_single_link(&file.metadata()?, true).map_err(InputError::Invalid)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            // SAFETY: `file.as_raw_fd()` is a valid open descriptor owned by `file`.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(InputError::Io(err));
+            }
+        }
+    }
+    Ok(file)
+}
+
+/// Flush directory entry updates (`rename` / `create_new`) to durable storage on Unix.
+pub fn sync_parent_dir(path: &Path) -> Result<(), InputError> {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir_meta = std::fs::symlink_metadata(parent)?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(InputError::Invalid("parent path must be a real directory"));
+        }
+        File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Structured host OS containment preflight snapshot (`Spec 0005 §1–§3`, `Spec 0023 §3.1.1`).
 ///
 /// Never silently downgrades `Enforced` containment to `Cooperative`.

@@ -44,12 +44,27 @@ impl Drop for EphemeralDirGuard {
     }
 }
 
-/// Validate requested session `EnforcementMode` against `epoch.policy().mode` and host OS
-/// containment prerequisites with **zero** silent downgrade (`Spec 0023 §2`, `§3.1.1–2`).
+/// Validate requested session `EnforcementMode` against `epoch.policy().mode`, host OS
+/// containment prerequisites, and whether an enforced kernel mount supervisor is actually attached
+/// (`Spec 0000 §3`, `Spec 0023 §2`, `§3.1.1–2`).
+///
+/// Never claims `EnforcementMode::Enforced` on an unmounted projected staging directory, and never
+/// silently downgrades `Enforced` to `Cooperative`.
 pub fn verify_session_mode_preflight(
     requested_mode: Option<EnforcementMode>,
     policy_mode: EnforcementMode,
     caps: &HostContainmentCapabilities,
+) -> Result<EnforcementMode, RuntimeError> {
+    verify_session_mode_with_supervisor(requested_mode, policy_mode, caps, false)
+}
+
+/// Validate session mode when `enforced_supervisor_attached` indicates whether a real Linux kernel
+/// FUSE + `openat2` + `seccomp_unotify` mount supervisor mediates the subprocess.
+pub fn verify_session_mode_with_supervisor(
+    requested_mode: Option<EnforcementMode>,
+    policy_mode: EnforcementMode,
+    caps: &HostContainmentCapabilities,
+    enforced_supervisor_attached: bool,
 ) -> Result<EnforcementMode, RuntimeError> {
     if !caps.unprivileged_caller() {
         return Err(RuntimeError::Filesystem(
@@ -62,12 +77,19 @@ pub fn verify_session_mode_preflight(
             "requested --mode disagrees with pinned Policy.mode; refusing silent mode downgrade or mismatch",
         ));
     }
-    if effective == EnforcementMode::Enforced && !caps.enforced_ready() {
-        let missing = caps.missing_enforced_prerequisites().join(", ");
-        return Err(RuntimeError::Filesystem(format!(
-            "enforced session containment unavailable on host '{}' (missing: {missing}); refusing silent fallback to cooperative mode",
-            caps.os()
-        )));
+    if effective == EnforcementMode::Enforced {
+        if !caps.enforced_ready() {
+            let missing = caps.missing_enforced_prerequisites().join(", ");
+            return Err(RuntimeError::Filesystem(format!(
+                "enforced session containment unavailable on host '{}' (missing: {missing}); refusing silent fallback to cooperative mode",
+                caps.os()
+            )));
+        }
+        if !enforced_supervisor_attached {
+            return Err(RuntimeError::Conflict(
+                "enforced kernel mount supervisor is not attached; refusing to claim EnforcementMode::Enforced on a projected directory or silently downgrade to cooperative mode",
+            ));
+        }
     }
     Ok(effective)
 }
@@ -84,15 +106,23 @@ pub struct ScrubbedEnvAllowlist {
 impl ScrubbedEnvAllowlist {
     pub fn new(path: String, lang: String, lc_all: String, term: String) -> Self {
         Self {
-            path: if path.is_empty() {
-                "/usr/bin:/bin".to_owned()
-            } else {
-                path
-            },
+            path: sanitize_search_path(&path),
             lang: sanitize_token(lang, "C.UTF-8"),
             lc_all: sanitize_token(lc_all, "C.UTF-8"),
             term: sanitize_token(term, "dumb"),
         }
+    }
+}
+
+fn sanitize_search_path(raw: &str) -> String {
+    let cleaned: Vec<&str> = raw
+        .split(':')
+        .filter(|seg| seg.starts_with('/') && !seg.contains(".."))
+        .collect();
+    if cleaned.is_empty() {
+        "/usr/bin:/bin".to_owned()
+    } else {
+        cleaned.join(":")
     }
 }
 
@@ -194,6 +224,9 @@ pub fn run_bounded_subprocess_session(
         worker_leaf_pub: leaf_pub,
         worker_chain_bytes: params.worker_chain_bytes.to_vec(),
         policy_digest: *policy_digest(params.epoch.policy()).as_bytes(),
+        bound_state_deployment: params
+            .live_state
+            .map(|_| params.epoch.policy().deployment.clone()),
         cmd_exit_code: Some(exit_code),
         review_id: None,
         candidate_sha512: None,
@@ -201,6 +234,7 @@ pub fn run_bounded_subprocess_session(
         published_revision: None,
         decision_receipt_id: None,
     };
+    let _guard = store.lock_exclusive()?;
     store.save_session_record(&rec)?;
     Ok(rec.to_view())
 }
@@ -218,6 +252,7 @@ fn prepare_session_view(
     ),
     RuntimeError,
 > {
+    let _guard = store.lock_exclusive()?;
     let require_write = params.changes == SessionChangesMode::Review;
     let (include, excludes) = verify_worker_chain_live(
         params.worker_chain_bytes,
@@ -266,7 +301,7 @@ pub fn test_frozen_candidate(
             "capgate session test requires a command after '--'".into(),
         ));
     }
-    let mut rec = store.read_session_record(session_id)?;
+    let rec = store.read_session_record(session_id)?;
     if rec.status != LocalSessionLifecycle::Frozen {
         return Err(RuntimeError::Conflict(
             "session must be frozen before running isolated candidate tests",
@@ -284,9 +319,11 @@ pub fn test_frozen_candidate(
             "frozen candidate bytes changed during isolated test execution".into(),
         ));
     }
-    rec.last_test_exit_code = Some(exit_code);
-    store.save_session_record(&rec)?;
-    Ok((rec.to_view(), exit_code))
+    let _guard = store.lock_exclusive()?;
+    let mut latest = store.read_session_record(session_id)?;
+    latest.last_test_exit_code = Some(exit_code);
+    store.save_session_record(&latest)?;
+    Ok((latest.to_view(), exit_code))
 }
 
 fn spawn_scrubbed_in_view(
@@ -314,7 +351,10 @@ fn spawn_scrubbed_in_view(
         .env("TMPDIR", &tmp_dir)
         .env("CARGO_NET_OFFLINE", "true")
         .env("PIP_NO_INDEX", "1")
-        .env("NPM_CONFIG_OFFLINE", "true");
+        .env("NPM_CONFIG_OFFLINE", "true")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HTTP_PROXY", "http://127.0.0.1:0")
+        .env("HTTPS_PROXY", "http://127.0.0.1:0");
     let status = cmd.status().map_err(|e| {
         RuntimeError::Filesystem(format!("failed to execute '{}': {e}", command[0]))
     })?;

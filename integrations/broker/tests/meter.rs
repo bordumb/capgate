@@ -316,3 +316,22 @@ fn threshold_denial_becomes_final_when_quorum_is_impossible() {
         ReviewStatus::Denied
     );
 }
+
+#[test]
+fn query_limit_reaches_sqlite_without_wrapping_or_losing_the_bound() {
+    let lab = Lab::new();
+    let mut provider = lab.service();
+    for invalid in [10_001, u64::MAX] {
+        let bytes = serde_json::to_vec(&query(invalid)).unwrap();
+        assert!(matches!(TypedCall::parse(&bytes), Err(Error::Invalid)));
+    }
+    for (limit, expected) in [(1, 1), (10_000, 250)] {
+        let call = TypedCall::parse(&serde_json::to_vec(&query(limit)).unwrap()).unwrap();
+        assert_eq!(
+            provider.execute(&call, &format!("query-{limit}")),
+            Outcome::Succeeded
+        );
+        let rows: Vec<String> = serde_json::from_slice(&provider.take_output().unwrap()).unwrap();
+        assert_eq!(rows.len(), expected);
+    }
+}

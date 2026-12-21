@@ -228,8 +228,11 @@ impl Fixture {
             TypedCall::Query { dataset, .. } if dataset == "triage" => {
                 let mut query =
                     tx.prepare("SELECT value FROM diagnostic ORDER BY row_id LIMIT ?1")?;
+                // A negative SQLite LIMIT means unlimited. Keep this boundary
+                // checked even if the adapter's current 10,000 row cap changes.
+                let limit = i64::try_from(terms.cost).map_err(|_| Error::Invalid)?;
                 let rows = query
-                    .query_map([terms.cost as i64], |r| r.get::<_, String>(0))?
+                    .query_map([limit], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Some(encode(&rows)?)
             }

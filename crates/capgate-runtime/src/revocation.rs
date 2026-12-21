@@ -3,19 +3,61 @@ use super::*;
 use capgate_crypto::ValidatedEpoch;
 
 impl Gateway {
-    /// Principal-bound revocation submission (§4.A.4:119): requires the authenticated channel peer
-    /// `peer_kid` to equal `Order.issuer_kid` BEFORE checking `order_ids` for exact retry lookup.
+    /// Principal-bound revocation submission (§4.A.4:119, Spec 0018): requires the authenticated
+    /// channel peer `peer_kid` to equal `Order.issuer_kid` (or to be an authenticated member key
+    /// inside a `ThresholdV1` quorum issuer) BEFORE checking `order_ids` for exact retry lookup.
     pub fn submit_revoke_as(
         &mut self,
         peer_kid: &[u8; 32],
         revoke_bytes: &[u8],
     ) -> Result<ActionResult, RuntimeError> {
         let sub = ParsedRevoke::parse(revoke_bytes)?;
-        if &sub.submission.order().issuer_kid != peer_kid {
+        if !self.peer_matches_revoke_issuer(peer_kid, &sub.submission)? {
             return Err(RuntimeError::WrongPrincipal);
         }
         self.ensure_admitting_and_catchup()?;
         self.submit_parsed_revoke(&sub)
+    }
+
+    fn peer_matches_revoke_issuer(
+        &self,
+        peer_kid: &[u8; 32],
+        sub: &RevokeSubmission,
+    ) -> Result<bool, RuntimeError> {
+        let issuer_kid = &sub.order().issuer_kid;
+        if issuer_kid == peer_kid {
+            return Ok(true);
+        }
+        let hops = sub.target_chain().hops();
+        let idx = sub.order().index as usize;
+        let epoch = self.store.current_epoch()?;
+        let candidate_key = if issuer_kid == &hops[0].body().parent_kid {
+            epoch
+                .entries()
+                .iter()
+                .find(|e| {
+                    e.role == TrustRole::Root && &capgate_crypto::key_id(&e.key) == issuer_kid
+                })
+                .map(|e| &e.key)
+        } else if idx > 0
+            && idx < hops.len()
+            && issuer_kid == &hops[idx].body().parent_kid
+            && &capgate_crypto::key_id(&hops[idx - 1].body().child) == issuer_kid
+        {
+            Some(&hops[idx - 1].body().child)
+        } else {
+            None
+        };
+        if let Some(key) = candidate_key
+            && key.suite == capgate_protocol::SuiteId::ThresholdV1
+        {
+            let tp = capgate_crypto::decode_canonical_threshold_key(key)?;
+            return Ok(tp
+                .members()
+                .iter()
+                .any(|m| &capgate_crypto::key_id(m) == peer_kid));
+        }
+        Ok(false)
     }
 
     /// Submit a signed `RevokeSubmission` in a single `BEGIN IMMEDIATE` transaction.
@@ -39,7 +81,7 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
 
         let epoch = load_current_epoch(&tx)?;
-        let trust_state = trust::for_chain(&tx, gw_kid, sub.target_chain())?;
+        let trust_state = trust::for_chain(&tx, gw_kid, &epoch, sub.target_chain())?;
         let now = self
             .clock
             .sample_checked(load_clock_hwm(&tx)?, epoch.policy().skew)?;
@@ -152,19 +194,23 @@ fn verify_revoke_against_snapshot(
     let verified = verify_revoke_submission(sub, epoch, now)?;
     let rev_comp_owners = ownership::for_hops(tx, sub.target_chain().hops())?;
     ensure_delegated_components_valid(&rev_comp_owners, sub.target_chain().hops())?;
-    // Check historical trust-role exclusion on ALL target hops before commit (P1-H2);
-    // keep time and revocation-cutoff checks scoped to the issuer prefix only.
+    // Check historical trust-role exclusion on ALL target hops (and any ThresholdV1 members)
+    // before commit (P1-H2); keep time and revocation-cutoff checks scoped to the issuer prefix only.
     for hop in sub.target_chain().hops() {
-        let hkid = capgate_crypto::key_id(&hop.body().child);
-        if trust_state.trusted.contains(&hkid) {
-            return Err(RuntimeError::Crypto(
-                capgate_crypto::CryptoError::InvalidDelegation(
-                    "revocation target-chain key collides with historically trusted root or receipt key",
-                ),
-            ));
+        for ekid in capgate_crypto::expand_key_kids(&hop.body().child) {
+            if trust_state.trusted.contains(&ekid) {
+                return Err(RuntimeError::Crypto(
+                    capgate_crypto::CryptoError::InvalidDelegation(
+                        "revocation target-chain key collides with historically trusted root or receipt key",
+                    ),
+                ));
+            }
         }
     }
-    ensure_not_retroactively_revoked(&trust_state.revoked, verified.root_kid(), now)?;
+    let root_entry = epoch.lookup_key(verified.root_kid(), TrustRole::Root, now)?;
+    for rkid in capgate_crypto::expand_key_kids(&root_entry.key) {
+        ensure_not_retroactively_revoked(&trust_state.revoked, &rkid, now)?;
+    }
     if !verified.signed_by_root() {
         ensure_delegated_kids_valid(
             &trust_state.revoked,
@@ -178,7 +224,7 @@ fn verify_revoke_against_snapshot(
             .hops()
             .iter()
             .take(target_idx)
-            .map(|h| capgate_crypto::key_id(&h.body().child))
+            .flat_map(|h| capgate_crypto::expand_key_kids(&h.body().child))
             .collect();
         ensure_delegated_kids_valid(
             &trust_state.revoked,

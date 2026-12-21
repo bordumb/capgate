@@ -3,9 +3,9 @@
 use crate::{
     BackendId, CallOperation, CanonicalDigest64, EnforcementMode, ExecOutcome, HashAlgId,
     MAX_CALL_BYTES, MAX_CHAIN_BYTES, MAX_HOPS, MAX_NAME_BYTES, MAX_READ_SLICE_BYTES,
-    MAX_RECORD_BYTES, MAX_SCOPE_LEN, MAX_SKEW_S, MAX_TRUST_ENTRIES, MAX_TTL_LIMIT_S,
-    MIN_TTL_LIMIT_S, PROTOCOL_VERSION, ProfileId, ProtocolError, RecordDomain, RequestKind,
-    SCHEMA_VERSION, SCHEMA_VERSION_V2, SCOPE_BYTES, SuiteId, TrustRole,
+    MAX_RECORD_BYTES, MAX_SCOPE_LEN, MAX_SKEW_S, MAX_THRESHOLD_MEMBERS, MAX_TRUST_ENTRIES,
+    MAX_TTL_LIMIT_S, MIN_TTL_LIMIT_S, PROTOCOL_VERSION, ProfileId, ProtocolError, RecordDomain,
+    RequestKind, SCHEMA_VERSION, SCHEMA_VERSION_V2, SCOPE_BYTES, SuiteId, TrustRole,
 };
 
 /// Checked little-endian byte reader that enforces exact lengths without overflow or panic.
@@ -112,6 +112,36 @@ impl<'a> Reader<'a> {
             return Err(ProtocolError::UnsupportedSchema(s));
         }
         Ok(s)
+    }
+
+    /// Read canonical signature bytes for `suite` (fixed-length for base suites `1..=3`,
+    /// self-delimiting `bitmap:u8 | member_sig[popcount(bitmap)]` for `ThresholdV1`).
+    pub fn read_signature_for_suite(&mut self, suite: SuiteId) -> Result<Vec<u8>, ProtocolError> {
+        if let Some(fixed_len) = suite.fixed_signature_len() {
+            return Ok(self.read_exact(fixed_len)?.to_vec());
+        }
+        let start = self.pos;
+        let bitmap = self.read_u8()?;
+        if bitmap == 0 || (bitmap >> MAX_THRESHOLD_MEMBERS) != 0 {
+            return Err(ProtocolError::InvalidPolicy(
+                "threshold signature bitmap must select 1..=4 member slots",
+            ));
+        }
+        let count = bitmap.count_ones() as usize;
+        for _ in 0..count {
+            let msuite_raw = self.read_u8()?;
+            let msuite = SuiteId::from_u8(msuite_raw).ok_or(ProtocolError::InvalidEnum {
+                field: "threshold.member_suite",
+                value: msuite_raw,
+            })?;
+            let Some(msig_len) = msuite.fixed_signature_len() else {
+                return Err(ProtocolError::InvalidPolicy(
+                    "nested threshold signature suites are forbidden",
+                ));
+            };
+            let _ = self.read_exact(msig_len)?;
+        }
+        Ok(self.bytes[start..self.pos].to_vec())
     }
 }
 
@@ -444,6 +474,158 @@ impl Deployment {
     }
 }
 
+/// Decoded `ThresholdV1` public key payload (`k:u8 | n:u8 | member_key[n]`, Spec 0018).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThresholdPublicKeyPayload {
+    threshold: u8,
+    members: Vec<EncodedKey>,
+}
+
+impl ThresholdPublicKeyPayload {
+    pub fn new(threshold: u8, members: Vec<EncodedKey>) -> Result<Self, ProtocolError> {
+        let n = members.len();
+        if threshold == 0
+            || (threshold as usize) > n
+            || n > MAX_THRESHOLD_MEMBERS
+            || members.iter().any(|m| !m.suite.is_base_suite())
+        {
+            return Err(ProtocolError::InvalidPolicy(
+                "threshold public key requires 1 <= k <= n <= 4 base-suite members",
+            ));
+        }
+        Ok(Self { threshold, members })
+    }
+
+    pub const fn threshold(&self) -> u8 {
+        self.threshold
+    }
+
+    pub fn members(&self) -> &[EncodedKey] {
+        &self.members
+    }
+
+    pub fn decode_exact(raw: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(raw);
+        let payload = Self::decode(&mut r)?;
+        r.finish()?;
+        Ok(payload)
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, ProtocolError> {
+        let k = r.read_u8()?;
+        let n = r.read_u8()?;
+        if k == 0 || k > n || (n as usize) > MAX_THRESHOLD_MEMBERS {
+            return Err(ProtocolError::InvalidPolicy(
+                "threshold public key requires 1 <= k <= n <= 4",
+            ));
+        }
+        let mut members = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let msuite_raw = r.read_u8()?;
+            let msuite = SuiteId::from_u8(msuite_raw).ok_or(ProtocolError::InvalidEnum {
+                field: "threshold.member_suite",
+                value: msuite_raw,
+            })?;
+            let Some(mpk_len) = msuite.fixed_public_key_len() else {
+                return Err(ProtocolError::InvalidPolicy(
+                    "nested threshold public keys are forbidden",
+                ));
+            };
+            let mraw = r.read_exact(mpk_len)?.to_vec();
+            members.push(EncodedKey {
+                suite: msuite,
+                raw: mraw,
+            });
+        }
+        Self::new(k, members)
+    }
+
+    pub fn to_raw_bytes(&self) -> Result<Vec<u8>, ProtocolError> {
+        let mut w = Writer::new();
+        w.write_u8(self.threshold);
+        w.write_u8(self.members.len() as u8);
+        for m in &self.members {
+            m.encode(&mut w);
+        }
+        Ok(w.into_bytes())
+    }
+}
+
+/// Decoded `ThresholdV1` signature payload (`bitmap:u8 | (member_suite:u8 | sig)[popcount]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThresholdSignaturePayload {
+    bitmap: u8,
+    shares: Vec<(SuiteId, Vec<u8>)>,
+}
+
+impl ThresholdSignaturePayload {
+    pub fn new(bitmap: u8, shares: Vec<(SuiteId, Vec<u8>)>) -> Result<Self, ProtocolError> {
+        if bitmap == 0
+            || (bitmap >> MAX_THRESHOLD_MEMBERS) != 0
+            || bitmap.count_ones() as usize != shares.len()
+        {
+            return Err(ProtocolError::InvalidPolicy(
+                "threshold signature bitmap disagrees with share count",
+            ));
+        }
+        for (suite, sig) in &shares {
+            if suite.fixed_signature_len() != Some(sig.len()) {
+                return Err(ProtocolError::LengthOutOfBounds {
+                    field: "threshold.member_signature",
+                    len: sig.len(),
+                });
+            }
+        }
+        Ok(Self { bitmap, shares })
+    }
+
+    pub const fn bitmap(&self) -> u8 {
+        self.bitmap
+    }
+
+    pub fn shares(&self) -> &[(SuiteId, Vec<u8>)] {
+        &self.shares
+    }
+
+    pub fn decode_exact(raw: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(raw);
+        let bitmap = r.read_u8()?;
+        if bitmap == 0 || (bitmap >> MAX_THRESHOLD_MEMBERS) != 0 {
+            return Err(ProtocolError::InvalidPolicy(
+                "threshold signature bitmap must select 1..=4 member slots",
+            ));
+        }
+        let count = bitmap.count_ones() as usize;
+        let mut shares = Vec::with_capacity(count);
+        for _ in 0..count {
+            let msuite_raw = r.read_u8()?;
+            let msuite = SuiteId::from_u8(msuite_raw).ok_or(ProtocolError::InvalidEnum {
+                field: "threshold.member_suite",
+                value: msuite_raw,
+            })?;
+            let Some(msig_len) = msuite.fixed_signature_len() else {
+                return Err(ProtocolError::InvalidPolicy(
+                    "nested threshold signature suites are forbidden",
+                ));
+            };
+            let sig = r.read_exact(msig_len)?.to_vec();
+            shares.push((msuite, sig));
+        }
+        r.finish()?;
+        Self::new(bitmap, shares)
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ProtocolError> {
+        let mut w = Writer::new();
+        w.write_u8(self.bitmap);
+        for (suite, sig) in &self.shares {
+            w.write_u8(suite.as_u8());
+            w.write_bytes(sig);
+        }
+        Ok(w.into_bytes())
+    }
+}
+
 /// `Key = suite:u8 | raw_public_key`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EncodedKey {
@@ -453,11 +635,15 @@ pub struct EncodedKey {
 
 impl EncodedKey {
     pub fn new(suite: SuiteId, raw: Vec<u8>) -> Result<Self, ProtocolError> {
-        if raw.len() != suite.public_key_len() {
-            return Err(ProtocolError::LengthOutOfBounds {
-                field: "public_key",
-                len: raw.len(),
-            });
+        if let Some(fixed_len) = suite.fixed_public_key_len() {
+            if raw.len() != fixed_len {
+                return Err(ProtocolError::LengthOutOfBounds {
+                    field: "public_key",
+                    len: raw.len(),
+                });
+            }
+        } else {
+            let _ = ThresholdPublicKeyPayload::decode_exact(&raw)?;
         }
         Ok(Self { suite, raw })
     }
@@ -468,8 +654,25 @@ impl EncodedKey {
             field: "suite",
             value: suite_raw,
         })?;
-        let raw = r.read_exact(suite.public_key_len())?.to_vec();
+        let raw = if let Some(fixed_len) = suite.fixed_public_key_len() {
+            r.read_exact(fixed_len)?.to_vec()
+        } else {
+            let start = r.position();
+            let _ = ThresholdPublicKeyPayload::decode(r)?;
+            r.bytes[start..r.position()].to_vec()
+        };
         Ok(Self { suite, raw })
+    }
+
+    /// Return the effective base suites (`1..=3`) represented by this key (1 for base suites,
+    /// `n` member suites for `ThresholdV1`).
+    pub fn effective_base_suites(&self) -> Result<Vec<SuiteId>, ProtocolError> {
+        if self.suite.is_base_suite() {
+            Ok(vec![self.suite])
+        } else {
+            let tp = ThresholdPublicKeyPayload::decode_exact(&self.raw)?;
+            Ok(tp.members.into_iter().map(|m| m.suite).collect())
+        }
     }
 
     pub fn encode(&self, w: &mut Writer) {
@@ -499,7 +702,7 @@ impl SignedObject {
         field: &'static str,
     ) -> Result<Self, ProtocolError> {
         let body = r.read_blob(max_body, field)?.to_vec();
-        let signature = r.read_exact(suite.signature_len())?.to_vec();
+        let signature = r.read_signature_for_suite(suite)?;
         Ok(Self { body, signature })
     }
 
@@ -856,8 +1059,7 @@ impl DelegationChain {
             if i == 0 && body.previous != [0u8; 64] {
                 return Err(ProtocolError::NonZeroReserved);
             }
-            let sig_len = body.parent_suite.signature_len();
-            let signature = r.read_exact(sig_len)?.to_vec();
+            let signature = r.read_signature_for_suite(body.parent_suite)?;
             let end = r.position();
             hops.push(ParsedSignedHop {
                 body,
@@ -1458,6 +1660,11 @@ impl ActionSubmission {
         let chain_bytes = r.read_blob(MAX_CHAIN_BYTES, "submission.chain")?;
         let chain = DelegationChain::decode_exact(chain_bytes)?;
         let leaf_suite = chain.leaf_suite();
+        if !leaf_suite.is_base_suite() {
+            return Err(ProtocolError::InvalidPolicy(
+                "ActionPoP leaf suite must be a base suite (ThresholdV1 is restricted to delegating authorities)",
+            ));
+        }
         let signed_start = r.position();
         let signed = SignedObject::decode_with_suite(
             &mut r,
@@ -1604,7 +1811,7 @@ impl RevokeSubmission {
                 "revoke order issuer_kid matches neither parent nor root",
             ));
         };
-        let signature = r.read_exact(issuer_suite.signature_len())?.to_vec();
+        let signature = r.read_signature_for_suite(issuer_suite)?;
         let signed_end = r.position();
         r.finish()?;
         Ok(Self {
@@ -1980,16 +2187,21 @@ impl ParsedRecord {
     /// Verify exact signature length for the resolved signer suite.
     pub fn finish_with_suite(bytes: &[u8], suite: SuiteId) -> Result<Self, ProtocolError> {
         let (domain, body, sig) = Self::peek_header(bytes)?;
-        if sig.len() != suite.signature_len() {
-            return Err(ProtocolError::LengthOutOfBounds {
-                field: "record.signature",
-                len: sig.len(),
-            });
-        }
+        let mut sr = Reader::new(sig);
+        let parsed_sig =
+            sr.read_signature_for_suite(suite)
+                .map_err(|_| ProtocolError::LengthOutOfBounds {
+                    field: "record.signature",
+                    len: sig.len(),
+                })?;
+        sr.finish().map_err(|_| ProtocolError::LengthOutOfBounds {
+            field: "record.signature",
+            len: sig.len(),
+        })?;
         Ok(Self {
             domain,
             body,
-            signature: sig.to_vec(),
+            signature: parsed_sig,
             raw: bytes.to_vec(),
         })
     }

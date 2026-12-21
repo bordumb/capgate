@@ -160,7 +160,7 @@ fn all_three_suites_sign_verify_and_fail_both_branches() {
         let sig = kp
             .sign_domain(DomainId::ActionPoP, b"test-payload")
             .unwrap();
-        assert_eq!(sig.len(), suite.signature_len());
+        assert_eq!(Some(sig.len()), suite.fixed_signature_len());
         verify_domain(&kp.public_key(), DomainId::ActionPoP, b"test-payload", &sig).unwrap();
 
         // Wrong domain fails.
@@ -536,4 +536,229 @@ fn activation_boundary_belongs_to_the_next_epoch() {
     assert!(
         matches!(replay_first_record(1000, &[0]), Err(CryptoError::LogVerificationFailed(msg)) if msg.contains("active epoch is 2"))
     );
+}
+
+#[test]
+fn threshold_v1_quorum_enforces_k_of_n_anti_transplant_and_rfc10073_separation() {
+    use capgate_crypto::{
+        assemble_threshold_public_key, assemble_threshold_signature, sign_threshold_member_share,
+        validate_key_for_profile,
+    };
+    use capgate_protocol::{ProfileId, ThresholdSignaturePayload};
+
+    let m1 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let m2 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let m3 = KeyPair::generate(SuiteId::Cnsa2MlDsa87).unwrap();
+
+    // 2-of-3 mixed PQ quorum (Suite 1 + Suite 2) is valid under ProfileId::Default!
+    let q23 =
+        assemble_threshold_public_key(2, vec![m3.public_key(), m1.public_key(), m2.public_key()])
+            .unwrap();
+    validate_key_for_profile(&q23, ProfileId::Default).unwrap();
+    assert!(validate_key_for_profile(&q23, ProfileId::Cnsa2).is_err());
+    assert!(validate_key_for_profile(&q23, ProfileId::Ed25519Compat).is_err());
+
+    let msg = b"break-glass-hop-payload";
+    let s1 = sign_threshold_member_share(&q23, &m1, DomainId::DelegationHop, msg).unwrap();
+    let s2 = sign_threshold_member_share(&q23, &m2, DomainId::DelegationHop, msg).unwrap();
+    let s3 = sign_threshold_member_share(&q23, &m3, DomainId::DelegationHop, msg).unwrap();
+
+    // Every 2-member combination verifies.
+    for pair in [
+        &[s1.clone(), s2.clone()],
+        &[s1.clone(), s3.clone()],
+        &[s2.clone(), s3.clone()],
+    ] {
+        let sig = assemble_threshold_signature(&q23, DomainId::DelegationHop, msg, pair).unwrap();
+        verify_domain(&q23, DomainId::DelegationHop, msg, &sig).unwrap();
+    }
+
+    // 1-of-3 (sub-quorum), duplicate slot, and 3-of-3 (non-canonical over-signing) all fail closed!
+    assert!(
+        assemble_threshold_signature(
+            &q23,
+            DomainId::DelegationHop,
+            msg,
+            std::slice::from_ref(&s1)
+        )
+        .is_err()
+    );
+    assert!(
+        assemble_threshold_signature(
+            &q23,
+            DomainId::DelegationHop,
+            msg,
+            &[s1.clone(), s1.clone()]
+        )
+        .is_err()
+    );
+    assert!(
+        assemble_threshold_signature(
+            &q23,
+            DomainId::DelegationHop,
+            msg,
+            &[s1.clone(), s2.clone(), s3.clone()]
+        )
+        .is_err()
+    );
+    // Forged raw 1-bit bitmap directly fed into `verify_domain` also fails closed.
+    let sub_quorum_raw =
+        ThresholdSignaturePayload::new(1u8 << s1.0, vec![(m1.suite(), s1.1.clone())])
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+    assert!(verify_domain(&q23, DomainId::DelegationHop, msg, &sub_quorum_raw).is_err());
+
+    // Anti-transplant: member 1's share signed for `q23` CANNOT verify under a different `2-of-2`
+    // quorum `q22` containing `m1` and `m2`, nor as a standalone `m1` signature!
+    let q22 = assemble_threshold_public_key(2, vec![m1.public_key(), m2.public_key()]).unwrap();
+    let s2_for_q22 = sign_threshold_member_share(&q22, &m2, DomainId::DelegationHop, msg).unwrap();
+    let s1_slot_in_q22 = sign_threshold_member_share(&q22, &m1, DomainId::DelegationHop, msg)
+        .unwrap()
+        .0;
+    assert!(
+        assemble_threshold_signature(
+            &q22,
+            DomainId::DelegationHop,
+            msg,
+            &[(s1_slot_in_q22, s1.1.clone()), s2_for_q22]
+        )
+        .is_err()
+    );
+    assert!(verify_domain(&m1.public_key(), DomainId::DelegationHop, msg, &s1.1).is_err());
+    // Domain separation: `s1.1` is signed strictly under `DomainId::ThresholdShare = 17` over the
+    // length-delimited `qpayload`, so even feeding `qpayload` itself to standalone `verify_domain`
+    // under the outer `DomainId::DelegationHop` MUST fail closed!
+    let qpayload = capgate_crypto::quorum_member_payload(
+        DomainId::DelegationHop,
+        &capgate_crypto::key_id(&q23),
+        s1.0,
+        msg,
+    );
+    assert!(verify_domain(&m1.public_key(), DomainId::DelegationHop, &qpayload, &s1.1).is_err());
+    verify_domain(&m1.public_key(), DomainId::ThresholdShare, &qpayload, &s1.1).unwrap();
+    assert!(sign_threshold_member_share(&q23, &m1, DomainId::ThresholdShare, msg).is_err());
+
+    // RFC 10073 §9.3: smuggling an Ed25519 component from `m1` as a standalone member or
+    // smuggling an Ed25519Compat member into `ProfileId::Default` must fail closed!
+    let ed_only = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let q_mixed_ed =
+        assemble_threshold_public_key(2, vec![m1.public_key(), ed_only.public_key()]).unwrap();
+    assert!(validate_key_for_profile(&q_mixed_ed, ProfileId::Default).is_err());
+
+    let reused_ed_pk = capgate_protocol::EncodedKey::new(
+        SuiteId::Ed25519Compat,
+        m1.public_key().raw[1952..].to_vec(),
+    )
+    .unwrap();
+    assert!(assemble_threshold_public_key(2, vec![m1.public_key(), reused_ed_pk]).is_err());
+
+    // Role-specific SuitePolicy: ThresholdV1 MUST be rejected on `TrustRole::ReceiptSigner`
+    // and on non-delegating leaf hops (`can_delegate = false`)!
+    let valid_root = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let mut bad_entries = vec![
+        capgate_protocol::TrustEntry {
+            role: TrustRole::Root,
+            key: valid_root.public_key(),
+            valid_from: 100,
+            valid_until: 5000,
+            revoked_at: 0,
+        },
+        capgate_protocol::TrustEntry {
+            role: TrustRole::ReceiptSigner,
+            key: q23.clone(),
+            valid_from: 100,
+            valid_until: 5000,
+            revoked_at: 0,
+        },
+    ];
+    bad_entries.sort_by_key(|e| (e.role, capgate_crypto::key_id(&e.key)));
+    let bad_trust = TrustBundle {
+        epoch: 1,
+        entries: bad_entries,
+    };
+    let dep = capgate_protocol::Deployment {
+        audience: capgate_protocol::CanonicalName::parse("role.guard").unwrap(),
+        workspace: capgate_protocol::ObjectId::from_bytes([0x71; 16]).unwrap(),
+    };
+    let bad_pol = PolicyRecord {
+        deployment: dep.clone(),
+        profile: ProfileId::Default,
+        mode: capgate_protocol::EnforcementMode::Cooperative,
+        epoch: 1,
+        ttl_limit: 3600,
+        skew: 30,
+        schema: capgate_protocol::SCHEMA_VERSION,
+        trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &bad_trust),
+    };
+    assert_eq!(
+        ValidatedEpoch::validate(bad_pol, bad_trust).unwrap_err(),
+        CryptoError::KeyRoleMismatch
+    );
+
+    let valid_gw = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let mut ok_entries = vec![
+        capgate_protocol::TrustEntry {
+            role: TrustRole::Root,
+            key: valid_root.public_key(),
+            valid_from: 100,
+            valid_until: 5000,
+            revoked_at: 0,
+        },
+        capgate_protocol::TrustEntry {
+            role: TrustRole::ReceiptSigner,
+            key: valid_gw.public_key(),
+            valid_from: 100,
+            valid_until: 5000,
+            revoked_at: 0,
+        },
+    ];
+    ok_entries.sort_by_key(|e| (e.role, capgate_crypto::key_id(&e.key)));
+    let ok_trust = TrustBundle {
+        epoch: 1,
+        entries: ok_entries,
+    };
+    let ok_pol = PolicyRecord {
+        deployment: dep.clone(),
+        profile: ProfileId::Default,
+        mode: capgate_protocol::EnforcementMode::Cooperative,
+        epoch: 1,
+        ttl_limit: 3600,
+        skew: 30,
+        schema: capgate_protocol::SCHEMA_VERSION,
+        trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &ok_trust),
+    };
+    let ok_epoch = ValidatedEpoch::validate(ok_pol, ok_trust).unwrap();
+
+    let non_delegating_hop = capgate_protocol::HopBody {
+        chain_id: capgate_protocol::ObjectId::from_bytes([0x82; 16]).unwrap(),
+        index: 0,
+        revocation_id: capgate_protocol::ObjectId::from_bytes([0x83; 16]).unwrap(),
+        parent_kid: valid_root.kid(),
+        parent_suite: valid_root.suite(),
+        child: q23,
+        deployment: dep,
+        scope: capgate_protocol::ResourceScope::parse_fs(
+            capgate_protocol::MatchMode::Exact,
+            "src/a",
+        )
+        .unwrap(),
+        mask: 1,
+        can_delegate: false,
+        not_before: 200,
+        exp: 600,
+        previous: [0u8; 64],
+    };
+    let hop_bytes = non_delegating_hop.to_bytes();
+    let hop_sig = valid_root
+        .sign_domain(DomainId::RootGrant, &hop_bytes)
+        .unwrap();
+    let mut hw = capgate_protocol::Writer::new();
+    hw.write_blob(&hop_bytes);
+    hw.write_bytes(&hop_sig);
+    let bad_chain = capgate_protocol::DelegationChain::decode_exact(
+        &capgate_protocol::DelegationChain::encode_from_signed(&[hw.into_bytes()]).unwrap(),
+    )
+    .unwrap();
+    assert!(capgate_crypto::verify_chain(&bad_chain, &ok_epoch, 300).is_err());
 }

@@ -241,7 +241,7 @@ impl Replay {
         let expected_index = common.log_index;
         let sub = ActionSubmission::decode_exact(&auth.evidence)?;
         let verified = verify_action_submission(&sub, epoch, common.recorded_at)?;
-        trust.check_action(&verified)?;
+        trust.check_action(&verified, epoch)?;
         let root_key = (verified.chain().root_kid, verified.chain().chain_id);
         let hop0_bytes = sub.chain().hops()[0].raw_signed();
         self.bind_root(root_key, hop0_bytes, expected_index, "for lineage")?;
@@ -298,7 +298,7 @@ impl Replay {
         let expected_index = common.log_index;
         let sub = RevokeSubmission::decode_exact(&auth.evidence)?;
         let verified = verify_revoke_submission(&sub, epoch, common.recorded_at)?;
-        trust.check_revoke(&verified, common.recorded_at)?;
+        trust.check_revoke(&verified, epoch, common.recorded_at)?;
         let root_key = (*verified.root_kid(), verified.chain_id());
         let hop0_bytes = sub.target_chain().hops()[0].raw_signed();
         self.bind_root(root_key, hop0_bytes, expected_index, "in revoke")?;
@@ -362,7 +362,7 @@ impl Replay {
         }
         let disp_verified =
             verify_action_submission(entry.verified.submission(), epoch, common.recorded_at)?;
-        trust.check_action(&disp_verified)?;
+        trust.check_action(&disp_verified, epoch)?;
         if entry
             .verified
             .chain()

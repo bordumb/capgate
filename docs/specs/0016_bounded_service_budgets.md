@@ -20,7 +20,8 @@ and offline accounting. The pilot changes no v1 contract.
 This proposal adds consumable quantitative limits and multi-party
 approvals across resource adapters, building on
 [v1 state linearization](0001_initial_spec.md#d2-state-and-dispatch),
-[cross-branch requests](0006_dynamic_access_requests.md) and
+[cross-branch requests](0006_dynamic_access_requests.md),
+[stateless threshold quorum keys](0018_threshold_quorum_keys.md) and
 [brokered effects](0009_credential_and_network_mediation.md).
 
 ## 1. Bound how much, not just which operation

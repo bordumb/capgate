@@ -7,6 +7,7 @@ pub mod ipc;
 pub mod keyring;
 pub mod policy;
 mod provisioning;
+pub mod threshold;
 mod verified_inputs;
 
 pub use evidence::{
@@ -21,6 +22,11 @@ pub use keyring::{
     select_unambiguous_chain,
 };
 pub use provisioning::Provisioning;
+pub use threshold::{
+    ThresholdIntentKind, assemble_threshold_intent, build_threshold_public_key,
+    prepare_threshold_attenuation, prepare_threshold_revocation, prepare_threshold_root_grant,
+    public_key_id, sign_threshold_intent_share,
+};
 
 use capgate_crypto::{CryptoError, KeyPair, digest_slot, random_object_id};
 use capgate_protocol::{
@@ -304,6 +310,11 @@ pub fn mint_root_grant(
     deployment: Deployment,
     params: GrantParams,
 ) -> Result<Vec<u8>, SdkError> {
+    if child.suite == capgate_protocol::SuiteId::ThresholdV1 && !params.can_delegate {
+        return Err(SdkError::InvalidInput(
+            "ThresholdV1 child hop requires --can-delegate (leaf ActionPoP requires a base suite)",
+        ));
+    }
     let chain_id = random_object_id()?;
     let revocation_id = random_object_id()?;
     let body = HopBody {
@@ -338,6 +349,11 @@ pub fn attenuate_grant(
     child: &EncodedKey,
     params: GrantParams,
 ) -> Result<Vec<u8>, SdkError> {
+    if child.suite == capgate_protocol::SuiteId::ThresholdV1 && !params.can_delegate {
+        return Err(SdkError::InvalidInput(
+            "ThresholdV1 child hop requires --can-delegate (leaf ActionPoP requires a base suite)",
+        ));
+    }
     let parent_chain = DelegationChain::decode_exact(parent_chain_bytes)?;
     let last = parent_chain
         .hops()

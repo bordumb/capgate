@@ -15,7 +15,7 @@ Inspection reports the earliest approved deadline. The tests cover delayed
 delivery, reopen, dispatch at expiry and replay. The pilot signs a separate route over its own
 pinned policy. It does not issue or install a v1 delegation chain.
 The commands below remain the proposed
-product interface. Existing grants and denials keep their v1 meaning.
+product interface. Multi-party approvals may also co-sign bounded delegation hops directly using stateless `ThresholdV1` quorum keys ([Spec 0018](0018_threshold_quorum_keys.md)). Existing grants and denials keep their v1 meaning.
 
 ## 1. Keep the review moving
 

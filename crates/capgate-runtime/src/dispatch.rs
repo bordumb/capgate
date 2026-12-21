@@ -23,7 +23,7 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
 
         let epoch = load_current_epoch(&tx)?;
-        let trust_state = trust::for_chain(&tx, gw_kid, sub.chain())?;
+        let trust_state = trust::for_chain(&tx, gw_kid, &epoch, sub.chain())?;
         if epoch.policy().mode != exec_mode {
             return Err(RuntimeError::Conflict(
                 "executor mode does not match active policy mode",
@@ -188,12 +188,24 @@ fn check_dispatch_eligibility(
     let Ok(verified) = verify_action_submission(sub, epoch, now) else {
         return Ok(false);
     };
-    if ensure_not_retroactively_revoked(&trust_state.revoked, &verified.chain().root_kid, now)
-        .is_err()
+    let root_ok = epoch
+        .lookup_key(&verified.chain().root_kid, TrustRole::Root, now)
+        .is_ok_and(|re| {
+            capgate_crypto::expand_key_kids(&re.key).iter().all(|rkid| {
+                ensure_not_retroactively_revoked(&trust_state.revoked, rkid, now).is_ok()
+            })
+        });
+    let expanded_hop_kids: Vec<[u8; 32]> = sub
+        .chain()
+        .hops()
+        .iter()
+        .flat_map(|h| capgate_crypto::expand_key_kids(&h.body().child))
+        .collect();
+    if !root_ok
         || ensure_delegated_kids_valid(
             &trust_state.revoked,
             &trust_state.trusted,
-            &verified.chain().hop_kids,
+            &expanded_hop_kids,
             now,
         )
         .is_err()

@@ -120,7 +120,7 @@ impl Gateway {
 
         // Load all mutable inputs strictly AFTER acquiring BEGIN IMMEDIATE.
         let epoch = load_current_epoch(&tx)?;
-        let trust_state = trust::for_chain(&tx, gw_kid, sub.chain())?;
+        let trust_state = trust::for_chain(&tx, gw_kid, &epoch, sub.chain())?;
         let comp_owners = ownership::for_hops(&tx, sub.chain().hops())?;
         if epoch.policy().mode != exec_mode {
             return Err(RuntimeError::Conflict(
@@ -206,11 +206,20 @@ fn verify_action_against_snapshot(
     epoch.lookup_key(gw_kid, TrustRole::ReceiptSigner, now)?;
     ensure_not_retroactively_revoked(&trust_state.revoked, gw_kid, now)?;
     let verified = verify_action_submission(sub, epoch, now)?;
-    ensure_not_retroactively_revoked(&trust_state.revoked, &verified.chain().root_kid, now)?;
+    let root_entry = epoch.lookup_key(&verified.chain().root_kid, TrustRole::Root, now)?;
+    for rkid in capgate_crypto::expand_key_kids(&root_entry.key) {
+        ensure_not_retroactively_revoked(&trust_state.revoked, &rkid, now)?;
+    }
+    let expanded_hop_kids: Vec<[u8; 32]> = sub
+        .chain()
+        .hops()
+        .iter()
+        .flat_map(|h| capgate_crypto::expand_key_kids(&h.body().child))
+        .collect();
     ensure_delegated_kids_valid(
         &trust_state.revoked,
         &trust_state.trusted,
-        &verified.chain().hop_kids,
+        &expanded_hop_kids,
         now,
     )?;
     ensure_delegated_components_valid(comp_owners, sub.chain().hops())?;

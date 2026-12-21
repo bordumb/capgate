@@ -25,6 +25,13 @@ fn subcommand_help_prints_usage_and_rejects_extra_arguments() {
     let cases: &[(&[&str], &str)] = &[
         (&["keygen", "--help"], "--suite"),
         (&["keygen", "-h"], "--out-key"),
+        (&["threshold-key", "--help"], "--threshold"),
+        (&["cosign", "--help"], "prepare-grant"),
+        (&["cosign", "prepare-grant", "--help"], "--threshold-pub"),
+        (&["cosign", "prepare-attenuate", "--help"], "--parent-chain"),
+        (&["cosign", "prepare-revoke", "--help"], "--target-chain"),
+        (&["cosign", "sign-share", "--help"], "--signer-key"),
+        (&["cosign", "assemble", "--help"], "--share"),
         (&["custody", "--help"], "custody init"),
         (&["custody", "init", "--help"], "--valid-from"),
         (
@@ -383,4 +390,300 @@ fn symbolic_ops_flag_mints_identical_masks_and_rejects_conflicts_or_unknowns() {
         capgate_protocol::DelegationChain::decode_exact(&std::fs::read(&c_cap).unwrap()).unwrap();
     assert_eq!(decoded.hops()[0].body().mask, 7);
     assert_eq!(decoded.hops()[1].body().mask, 5);
+}
+
+#[test]
+fn cli_threshold_key_and_cosign_execute_2_of_3_break_glass_and_quorum_revocation() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        pol,
+        ..
+    } = provisioned();
+    keypair(&dir, "cust_a");
+    keypair(&dir, "cust_b");
+    keypair(&dir, "cust_c");
+    keypair(&dir, "worker_bg");
+
+    let quorum_pub = dir.join("quorum23.pub");
+    let tk_out = capgate()
+        .args([
+            "threshold-key",
+            "--threshold",
+            "2",
+            "--member",
+            dir.join("cust_a.pub").to_str().unwrap(),
+            "--member",
+            dir.join("cust_b.pub").to_str().unwrap(),
+            "--member",
+            dir.join("cust_c.pub").to_str().unwrap(),
+            "--out",
+            quorum_pub.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(tk_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&tk_out.stdout).contains("assembled ThresholdV1 key k=2 n=3 kid=")
+    );
+
+    // 1. Root delegates `src` (`can_delegate`) to the `2-of-3` break-glass quorum.
+    let quorum_cap = dir.join("quorum_parent.cap");
+    assert!(
+        capgate()
+            .args([
+                "grant",
+                "--root-key",
+                dir.join("root.key").to_str().unwrap(),
+                "--child-pub",
+                quorum_pub.to_str().unwrap(),
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--match",
+                "prefix",
+                "--scope",
+                "src",
+                "--ops",
+                "read_file,write_file",
+                "--can-delegate",
+                "--not-before",
+                &(now - 30).to_string(),
+                "--exp",
+                &(now + 300).to_string(),
+                "--out",
+                quorum_cap.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 2. Custodians A and C co-sign (`2-of-3`) a narrowed child hop to `worker_bg` from separate shares.
+    let att_intent = dir.join("att.intent");
+    let share_a = dir.join("att_a.share");
+    let share_c = dir.join("att_c.share");
+    let worker_cap = dir.join("worker_bg.cap");
+    assert!(
+        capgate()
+            .args([
+                "cosign",
+                "prepare-attenuate",
+                "--threshold-pub",
+                quorum_pub.to_str().unwrap(),
+                "--parent-chain",
+                quorum_cap.to_str().unwrap(),
+                "--child-pub",
+                dir.join("worker_bg.pub").to_str().unwrap(),
+                "--match",
+                "exact",
+                "--scope",
+                "src/auth/login.rs",
+                "--ops",
+                "read_file",
+                "--not-before",
+                &(now - 20).to_string(),
+                "--exp",
+                &(now + 180).to_string(),
+                "--out",
+                att_intent.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (sk, out_share) in [("cust_a.key", &share_a), ("cust_c.key", &share_c)] {
+        assert!(
+            capgate()
+                .args([
+                    "cosign",
+                    "sign-share",
+                    "--intent",
+                    att_intent.to_str().unwrap(),
+                    "--signer-key",
+                    dir.join(sk).to_str().unwrap(),
+                    "--out",
+                    out_share.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    // 1 share alone fails closed!
+    assert_eq!(
+        capgate()
+            .args([
+                "cosign",
+                "assemble",
+                "--intent",
+                att_intent.to_str().unwrap(),
+                "--share",
+                share_a.to_str().unwrap(),
+                "--out",
+                dir.join("bad_1of3.cap").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    // 2 shares (`cust_a` + `cust_c`) assemble cleanly into a valid `.cap`!
+    assert!(
+        capgate()
+            .args([
+                "cosign",
+                "assemble",
+                "--intent",
+                att_intent.to_str().unwrap(),
+                "--share",
+                share_c.to_str().unwrap(),
+                "--share",
+                share_a.to_str().unwrap(),
+                "--out",
+                worker_cap.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 3. `worker_bg` executes at normal 1-of-1 speed against the gateway!
+    let act_sub = dir.join("bg_read.sub");
+    assert!(
+        capgate()
+            .args([
+                "sign-action",
+                "--chain",
+                worker_cap.to_str().unwrap(),
+                "--leaf-key",
+                dir.join("worker_bg.key").to_str().unwrap(),
+                "--policy",
+                pol.to_str().unwrap(),
+                "--seq",
+                "1",
+                "--issued-at",
+                &now.to_string(),
+                "--tool",
+                "read_file",
+                "--path",
+                "src/auth/login.rs",
+                "--out",
+                act_sub.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "submit",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--submission",
+                act_sub.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 4. Custodians B and C co-sign (`2-of-3`) a quorum revocation of `worker_bg`'s hop (`index = 1`)!
+    let rev_intent = dir.join("rev.intent");
+    let rev_b = dir.join("rev_b.share");
+    let rev_c = dir.join("rev_c.share");
+    let rev_bin = dir.join("quorum_rev.bin");
+    assert!(
+        capgate()
+            .args([
+                "cosign",
+                "prepare-revoke",
+                "--threshold-pub",
+                quorum_pub.to_str().unwrap(),
+                "--target-chain",
+                worker_cap.to_str().unwrap(),
+                "--index",
+                "1",
+                "--policy",
+                pol.to_str().unwrap(),
+                "--issued-at",
+                &now.to_string(),
+                "--out",
+                rev_intent.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (sk, out_share) in [("cust_b.key", &rev_b), ("cust_c.key", &rev_c)] {
+        assert!(
+            capgate()
+                .args([
+                    "cosign",
+                    "sign-share",
+                    "--intent",
+                    rev_intent.to_str().unwrap(),
+                    "--signer-key",
+                    dir.join(sk).to_str().unwrap(),
+                    "--out",
+                    out_share.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    assert!(
+        capgate()
+            .args([
+                "cosign",
+                "assemble",
+                "--intent",
+                rev_intent.to_str().unwrap(),
+                "--share",
+                rev_b.to_str().unwrap(),
+                "--share",
+                rev_c.to_str().unwrap(),
+                "--out",
+                rev_bin.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "submit-revoke",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--revocation",
+                rev_bin.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
 }

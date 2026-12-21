@@ -4,11 +4,15 @@
 //! - Suite 3: Strict RFC 8032 §5.1.7 Ed25519 (`M=SHA-512(T)`, canonical A/R/S, no small-order, uncofactored)
 
 use crate::{CryptoError, digest_slot, key_id, raw_sha512};
-use capgate_protocol::{DomainId, EncodedKey, SuiteId, build_transcript};
+use capgate_protocol::{
+    DomainId, EncodedKey, SuiteId, ThresholdPublicKeyPayload, ThresholdSignaturePayload,
+    build_transcript,
+};
 use ed25519_dalek::{Signature as EdSig, Signer as _, SigningKey as EdSk, VerifyingKey as EdVk};
 use ml_dsa::{
     Keypair as _, MlDsa65, MlDsa87, Signature as MlSig, SigningKey as MlSk, VerifyingKey as MlVk,
 };
+use std::collections::BTreeSet;
 use zeroize::Zeroize;
 
 pub const RFC10073_PREFIX: &[u8] = b"CompositeAlgorithmSignatures2025";
@@ -32,6 +36,174 @@ const MLDSA87_PK_LEN: usize = 2592;
 const MLDSA87_SIG_LEN: usize = 4627;
 const ED25519_LEN: usize = 32;
 const ED25519_SIG_LEN: usize = 64;
+
+/// Extract visible component public keys from an `EncodedKey` to detect RFC 10073 §9.3 reuse.
+pub fn component_keys(key: &EncodedKey) -> Vec<Vec<u8>> {
+    match key.suite {
+        SuiteId::HybridEd25519MlDsa65 => {
+            if key.raw.len() == MLDSA65_PK_LEN + ED25519_LEN {
+                let (ml, ed) = key.raw.split_at(MLDSA65_PK_LEN);
+                vec![ml.to_vec(), ed.to_vec()]
+            } else {
+                vec![key.raw.clone()]
+            }
+        }
+        SuiteId::Cnsa2MlDsa87 | SuiteId::Ed25519Compat => vec![key.raw.clone()],
+        SuiteId::ThresholdV1 => match ThresholdPublicKeyPayload::decode_exact(&key.raw) {
+            Ok(tp) => tp.members().iter().flat_map(component_keys).collect(),
+            Err(_) => vec![key.raw.clone()],
+        },
+    }
+}
+
+/// Build the length-delimited quorum-bound member payload
+/// `enclosing_domain:u8 || threshold_kid:b32 || slot_index:u8 || len_u64_le(payload) || payload`
+/// signed strictly under `DomainId::ThresholdShare = 17` (Spec 0018 §2).
+pub fn quorum_member_payload(
+    enclosing_domain: DomainId,
+    threshold_kid: &[u8; 32],
+    slot_index: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 32 + 1 + 8 + payload.len());
+    out.push(enclosing_domain as u8);
+    out.extend_from_slice(threshold_kid);
+    out.push(slot_index);
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Validate canonical `ThresholdV1` public key invariants: `1 <= k <= n <= 4`, base-suite members,
+/// strict ascending `kid(member)` sort order, and internal RFC 10073 §9.3 component disjointness.
+pub fn decode_canonical_threshold_key(
+    key: &EncodedKey,
+) -> Result<ThresholdPublicKeyPayload, CryptoError> {
+    if key.suite != SuiteId::ThresholdV1 {
+        return Err(CryptoError::InvalidKeyEncoding(
+            "expected ThresholdV1 public key",
+        ));
+    }
+    let tp = ThresholdPublicKeyPayload::decode_exact(&key.raw)?;
+    let mut prev_kid: Option<[u8; 32]> = None;
+    let mut seen_components = BTreeSet::new();
+    for m in tp.members() {
+        let mkid = key_id(m);
+        if let Some(prev) = prev_kid
+            && mkid <= prev
+        {
+            return Err(CryptoError::InvalidKeyEncoding(
+                "threshold member keys must be strictly sorted by kid with no duplicates",
+            ));
+        }
+        for comp in component_keys(m) {
+            if !seen_components.insert(comp) {
+                return Err(CryptoError::InvalidKeyEncoding(
+                    "component public key reused across threshold members (RFC 10073 §9.3)",
+                ));
+            }
+        }
+        prev_kid = Some(mkid);
+    }
+    Ok(tp)
+}
+
+/// Assemble a canonical `SuiteId::ThresholdV1` public key from `1..=4` distinct base-suite member
+/// keys, sorting members strictly by `kid` and checking RFC 10073 §9.3 component disjointness.
+pub fn assemble_threshold_public_key(
+    threshold: u8,
+    mut members: Vec<EncodedKey>,
+) -> Result<EncodedKey, CryptoError> {
+    let n = members.len();
+    if threshold == 0
+        || (threshold as usize) > n
+        || n > capgate_protocol::MAX_THRESHOLD_MEMBERS
+        || members.iter().any(|m| !m.suite.is_base_suite())
+    {
+        return Err(CryptoError::InvalidKeyEncoding(
+            "threshold public key requires 1 <= k <= n <= 4 base-suite member keys",
+        ));
+    }
+    members.sort_by_key(key_id);
+    let payload = ThresholdPublicKeyPayload::new(threshold, members)?;
+    let raw = payload.to_raw_bytes()?;
+    let encoded = EncodedKey::new(SuiteId::ThresholdV1, raw)?;
+    let _ = decode_canonical_threshold_key(&encoded)?;
+    Ok(encoded)
+}
+
+/// Sign a detached quorum share `(slot_index, member_signature)` for `threshold_key` using a member
+/// `KeyPair` over `domain` and `payload` (Spec 0018 §2).
+pub fn sign_threshold_member_share(
+    threshold_key: &EncodedKey,
+    signer: &KeyPair,
+    domain: DomainId,
+    payload: &[u8],
+) -> Result<(u8, Vec<u8>), CryptoError> {
+    if domain == DomainId::ThresholdShare {
+        return Err(CryptoError::InvalidSignatureEncoding(
+            "ThresholdShare domain cannot wrap a nested threshold domain",
+        ));
+    }
+    let tp = decode_canonical_threshold_key(threshold_key)?;
+    let signer_kid = signer.kid();
+    let slot = tp
+        .members()
+        .iter()
+        .position(|m| key_id(m) == signer_kid && m.suite == signer.suite())
+        .ok_or(CryptoError::UntrustedKey)? as u8;
+    let tkid = key_id(threshold_key);
+    let qpayload = quorum_member_payload(domain, &tkid, slot, payload);
+    let sig = signer.sign_domain(DomainId::ThresholdShare, &qpayload)?;
+    Ok((slot, sig))
+}
+
+/// Assemble and cryptographically verify an exact `k`-of-`n` `ThresholdV1` signature from detached
+/// `(slot_index, member_signature)` shares.
+pub fn assemble_threshold_signature(
+    threshold_key: &EncodedKey,
+    domain: DomainId,
+    payload: &[u8],
+    shares: &[(u8, Vec<u8>)],
+) -> Result<Vec<u8>, CryptoError> {
+    if domain == DomainId::ThresholdShare {
+        return Err(CryptoError::InvalidSignatureEncoding(
+            "ThresholdShare domain cannot wrap a nested threshold domain",
+        ));
+    }
+    let tp = decode_canonical_threshold_key(threshold_key)?;
+    if shares.len() != tp.threshold() as usize {
+        return Err(CryptoError::InvalidSignatureEncoding(
+            "threshold signature requires exact k distinct member shares",
+        ));
+    }
+    let mut ordered: Vec<(u8, Vec<u8>)> = shares.to_vec();
+    ordered.sort_by_key(|(slot, _)| *slot);
+    let mut bitmap: u8 = 0;
+    let mut payload_shares = Vec::with_capacity(ordered.len());
+    let tkid = key_id(threshold_key);
+    for (slot, sig) in ordered {
+        if (slot as usize) >= tp.members().len() {
+            return Err(CryptoError::InvalidSignatureEncoding(
+                "threshold share slot index out of bounds",
+            ));
+        }
+        let bit = 1u8 << slot;
+        if (bitmap & bit) != 0 {
+            return Err(CryptoError::InvalidSignatureEncoding(
+                "duplicate member slot in threshold shares",
+            ));
+        }
+        bitmap |= bit;
+        let member = &tp.members()[slot as usize];
+        let qpayload = quorum_member_payload(domain, &tkid, slot, payload);
+        verify_domain(member, DomainId::ThresholdShare, &qpayload, &sig)?;
+        payload_shares.push((member.suite, sig));
+    }
+    let raw_sig = ThresholdSignaturePayload::new(bitmap, payload_shares)?.to_bytes()?;
+    verify_domain(threshold_key, domain, payload, &raw_sig)?;
+    Ok(raw_sig)
+}
 
 /// RFC 10073 message representative:
 /// `M' = Prefix || Label || len(ctx):u8 || ctx || SHA-512(M)`.
@@ -157,7 +329,12 @@ fn verify_framed(
     payload: &[u8],
     signature: &[u8],
 ) -> Result<(), CryptoError> {
-    if signature.len() != key.suite.signature_len() {
+    if !key.suite.is_base_suite() {
+        return Err(CryptoError::InvalidKeyEncoding(
+            "framed channel/broker authentication requires a base suite",
+        ));
+    }
+    if Some(signature.len()) != key.suite.fixed_signature_len() {
         return Err(CryptoError::InvalidSignatureEncoding(
             "suite signature length mismatch",
         ));
@@ -209,6 +386,7 @@ fn verify_framed(
             let prehash = raw_sha512(&transcript);
             verify_ed25519_strict(&key.raw, &prehash, signature)
         }
+        SuiteId::ThresholdV1 => unreachable!("handled above"),
     }
 }
 
@@ -219,7 +397,42 @@ pub fn verify_domain(
     payload: &[u8],
     signature: &[u8],
 ) -> Result<(), CryptoError> {
-    if signature.len() != key.suite.signature_len() {
+    if key.suite == SuiteId::ThresholdV1 {
+        if domain == DomainId::ThresholdShare {
+            return Err(CryptoError::InvalidSignatureEncoding(
+                "ThresholdShare domain cannot wrap a nested threshold domain",
+            ));
+        }
+        let tp = decode_canonical_threshold_key(key)?;
+        let sig = ThresholdSignaturePayload::decode_exact(signature)?;
+        let n = tp.members().len();
+        if (sig.bitmap() >> n) != 0 || sig.bitmap().count_ones() as u8 != tp.threshold() {
+            return Err(CryptoError::InvalidSignatureEncoding(
+                "threshold signature bitmap does not match required k-of-n quorum",
+            ));
+        }
+        let tkid = key_id(key);
+        let mut share_iter = sig.shares().iter();
+        for (slot, member) in tp.members().iter().enumerate() {
+            if (sig.bitmap() & (1u8 << slot)) == 0 {
+                continue;
+            }
+            let (msuite, msig) = share_iter
+                .next()
+                .ok_or(CryptoError::InvalidSignatureEncoding(
+                    "missing threshold share",
+                ))?;
+            if *msuite != member.suite {
+                return Err(CryptoError::InvalidSignatureEncoding(
+                    "threshold share suite disagrees with member public key",
+                ));
+            }
+            let qpayload = quorum_member_payload(domain, &tkid, slot as u8, payload);
+            verify_domain(member, DomainId::ThresholdShare, &qpayload, msig)?;
+        }
+        return Ok(());
+    }
+    if Some(signature.len()) != key.suite.fixed_signature_len() {
         return Err(CryptoError::InvalidSignatureEncoding(
             "suite signature length mismatch",
         ));
@@ -273,6 +486,7 @@ pub fn verify_domain(
             let digest = digest_slot(SuiteId::Ed25519Compat, domain, payload);
             verify_ed25519_strict(&key.raw, digest.as_bytes(), signature)
         }
+        SuiteId::ThresholdV1 => unreachable!("handled above"),
     }
 }
 
@@ -336,6 +550,9 @@ impl KeyPair {
                 getrandom::fill(&mut ed_seed).map_err(|_| CryptoError::RandomFailure)?;
                 Ok(Self(KeyPairInner::Ed25519Compat { ed_seed }))
             }
+            SuiteId::ThresholdV1 => Err(CryptoError::InvalidKeyEncoding(
+                "ThresholdV1 public keys are assembled from member public keys",
+            )),
         }
     }
 
@@ -406,6 +623,9 @@ impl KeyPair {
                 })?;
                 Ok(Self(KeyPairInner::Ed25519Compat { ed_seed }))
             }
+            SuiteId::ThresholdV1 => Err(CryptoError::InvalidKeyEncoding(
+                "ThresholdV1 has no monolithic secret key",
+            )),
         }
     }
 

@@ -48,7 +48,18 @@ pub(super) fn rotate(
     next: &ValidatedEpoch,
 ) -> Result<(), RuntimeError> {
     for entry in &next.trust().entries {
-        record(tx, &capgate_crypto::key_id(&entry.key), entry.revoked_at)?;
+        let entry_kid = capgate_crypto::key_id(&entry.key);
+        record(tx, &entry_kid, entry.revoked_at)?;
+        for mkid in capgate_crypto::expand_key_kids(&entry.key) {
+            if mkid != entry_kid {
+                tx.execute(
+                    "INSERT INTO temp.historical_trust(kid,cutoff) VALUES(?1,?2)
+                     ON CONFLICT(kid) DO NOTHING",
+                    params![mkid, 0u64.to_le_bytes()],
+                )
+                .map_err(storage)?;
+            }
+        }
     }
     Ok(())
 }
@@ -83,15 +94,25 @@ fn lookup(conn: &Connection, keys: impl IntoIterator<Item = Kid>) -> Result<Trus
 pub(crate) fn for_chain(
     conn: &Connection,
     signer: Kid,
+    epoch: &ValidatedEpoch,
     chain: &DelegationChain,
 ) -> Result<Trust, RuntimeError> {
     let hops = chain.hops();
-    lookup(
-        conn,
-        [signer, hops[0].body().parent_kid]
-            .into_iter()
-            .chain(hops.iter().map(|h| capgate_crypto::key_id(&h.body().child))),
-    )
+    let root_kid = hops[0].body().parent_kid;
+    let mut keys = Vec::new();
+    keys.push(signer);
+    keys.push(root_kid);
+    if let Some(root_entry) = epoch
+        .entries()
+        .iter()
+        .find(|e| e.role == TrustRole::Root && capgate_crypto::key_id(&e.key) == root_kid)
+    {
+        keys.extend(capgate_crypto::expand_key_kids(&root_entry.key));
+    }
+    for h in hops {
+        keys.extend(capgate_crypto::expand_key_kids(&h.body().child));
+    }
+    lookup(conn, keys)
 }
 
 pub(crate) fn check_signer(conn: &Connection, signer: Kid, now: u64) -> Result<(), RuntimeError> {

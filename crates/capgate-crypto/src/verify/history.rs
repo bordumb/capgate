@@ -39,17 +39,20 @@ impl<'a> ReplayHistory<'a> {
                     "duplicate policy digest in history",
                 ));
             }
-            // Enforce one role per kid (P1-D) and global component key ownership (P1-E) across all epochs.
+            // Enforce one role per kid (including ThresholdV1 member custodians, P1-D) and global
+            // base-key component ownership (P1-E, Spec 0018 §2) across all epochs.
             for entry in &epoch.trust().entries {
                 let kid = key_id(&entry.key);
-                if let Some(&prev_role) = role_by_kid.get(&kid) {
-                    if prev_role != entry.role {
-                        return Err(CryptoError::PolicyMismatch(
-                            "key ID changed trust role across policy epochs",
-                        ));
+                for ekid in expand_key_kids(&entry.key) {
+                    if let Some(&prev_role) = role_by_kid.get(&ekid) {
+                        if prev_role != entry.role {
+                            return Err(CryptoError::PolicyMismatch(
+                                "key ID changed trust role across policy epochs",
+                            ));
+                        }
+                    } else {
+                        role_by_kid.insert(ekid, entry.role);
                     }
-                } else {
-                    role_by_kid.insert(kid, entry.role);
                 }
                 if entry.revoked_at != 0 {
                     cutoffs
@@ -60,7 +63,6 @@ impl<'a> ReplayHistory<'a> {
                 claim_components(
                     &mut component_owner,
                     &entry.key,
-                    kid,
                     "component public key reused under a different key ID across policy epochs (RFC 10073 §9.3)",
                 )?;
             }
@@ -131,25 +133,34 @@ impl<'a> ReplayHistory<'a> {
         Ok(())
     }
 
-    /// Enforce historical revocation cutoffs on the root key and EVERY delegated hop key, forbid
-    /// any delegated (intermediate/leaf) key from reusing a historically trusted root or receipt key,
-    /// and enforce global component public-key ownership across trusted epochs and delegated hops.
-    pub(super) fn check_action(&mut self, verified: &VerifiedAction) -> Result<(), CryptoError> {
+    /// Enforce historical revocation cutoffs on the root key (and any ThresholdV1 root members)
+    /// and EVERY delegated hop key (and any ThresholdV1 intermediate members), forbid any
+    /// delegated key/member from reusing a historically trusted root or receipt key, and enforce
+    /// global base-key component ownership across trusted epochs and delegated hops.
+    pub(super) fn check_action(
+        &mut self,
+        verified: &VerifiedAction,
+        epoch: &ValidatedEpoch,
+    ) -> Result<(), CryptoError> {
         let chain = verified.chain();
         let hops = verified.submission().chain().hops();
         let at = verified.evaluated_at();
-        self.check_cutoff(&chain.root_kid, at)?;
-        for (hop, kid) in hops.iter().zip(chain.hop_kids.iter()) {
-            if self.role_by_kid.contains_key(kid) {
-                return Err(CryptoError::InvalidDelegation(
-                    "delegated key collides with historically trusted root or receipt key",
-                ));
+        let root_entry = epoch.lookup_key(&chain.root_kid, TrustRole::Root, at)?;
+        for rkid in expand_key_kids(&root_entry.key) {
+            self.check_cutoff(&rkid, at)?;
+        }
+        for hop in hops {
+            for ekid in expand_key_kids(&hop.body().child) {
+                if self.role_by_kid.contains_key(&ekid) {
+                    return Err(CryptoError::InvalidDelegation(
+                        "delegated key collides with historically trusted root or receipt key",
+                    ));
+                }
+                self.check_cutoff(&ekid, at)?;
             }
-            self.check_cutoff(kid, at)?;
             claim_components(
                 &mut self.component_owner,
                 &hop.body().child,
-                *kid,
                 "delegated component public key reused under a different key ID (RFC 10073 §9.3)",
             )?;
         }
@@ -161,22 +172,26 @@ impl<'a> ReplayHistory<'a> {
     pub(super) fn check_revoke(
         &mut self,
         verified: &VerifiedRevocation,
+        epoch: &ValidatedEpoch,
         at: u64,
     ) -> Result<(), CryptoError> {
         let sub = verified.submission();
-        self.check_cutoff(verified.root_kid(), at)?;
+        let root_entry = epoch.lookup_key(verified.root_kid(), TrustRole::Root, at)?;
+        for rkid in expand_key_kids(&root_entry.key) {
+            self.check_cutoff(&rkid, at)?;
+        }
         // Track global component ownership and role separation for ALL hops (including target hop).
         for hop in sub.target_chain().hops() {
-            let hkid = key_id(&hop.body().child);
-            if self.role_by_kid.contains_key(&hkid) {
-                return Err(CryptoError::InvalidDelegation(
-                    "revocation target-chain key collides with historically trusted root or receipt key",
-                ));
+            for ekid in expand_key_kids(&hop.body().child) {
+                if self.role_by_kid.contains_key(&ekid) {
+                    return Err(CryptoError::InvalidDelegation(
+                        "revocation target-chain key collides with historically trusted root or receipt key",
+                    ));
+                }
             }
             claim_components(
                 &mut self.component_owner,
                 &hop.body().child,
-                hkid,
                 "revocation target-chain component reused under a different key ID (RFC 10073 §9.3)",
             )?;
         }
@@ -190,23 +205,23 @@ impl<'a> ReplayHistory<'a> {
             self.check_cutoff(issuer_kid, at)?;
             let target_idx = sub.order().index as usize;
             for hop in sub.target_chain().hops().iter().take(target_idx) {
-                let hkid = key_id(&hop.body().child);
-                self.check_cutoff(&hkid, at)?;
+                for ekid in expand_key_kids(&hop.body().child) {
+                    self.check_cutoff(&ekid, at)?;
+                }
             }
         }
         Ok(())
     }
 }
 
-// A repeated component is valid only for the original complete key.
+// A repeated component is valid only for the original complete base key.
 fn claim_components(
     owners: &mut BTreeMap<Vec<u8>, [u8; 32]>,
     key: &EncodedKey,
-    kid: [u8; 32],
     conflict: &'static str,
 ) -> Result<(), CryptoError> {
-    for component in component_keys(key) {
-        if *owners.entry(component).or_insert(kid) != kid {
+    for (component, base_kid) in owned_base_components(key) {
+        if *owners.entry(component).or_insert(base_kid) != base_kid {
             return Err(CryptoError::InvalidKeyEncoding(conflict));
         }
     }

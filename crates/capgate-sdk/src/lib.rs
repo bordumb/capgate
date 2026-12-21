@@ -27,9 +27,9 @@ pub use keyring::{
 pub use provisioning::Provisioning;
 pub use threshold::{
     ThresholdIntentKind, assemble_threshold_intent, build_threshold_public_key,
-    prepare_threshold_attenuation, prepare_threshold_attenuation_v2, prepare_threshold_revocation,
-    prepare_threshold_root_grant, prepare_threshold_root_grant_v2, public_key_id,
-    sign_threshold_intent_share,
+    decode_threshold_attenuation_hop, prepare_threshold_attenuation,
+    prepare_threshold_attenuation_v2, prepare_threshold_revocation, prepare_threshold_root_grant,
+    prepare_threshold_root_grant_v2, public_key_id, sign_threshold_intent_share,
 };
 
 use capgate_crypto::{CryptoError, digest_slot, random_object_id};

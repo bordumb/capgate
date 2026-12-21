@@ -101,6 +101,7 @@ dependencies = [
  "capgate-crypto",
  "capgate-ee-broker",
  "capgate-ee-postgres",
+ "capgate-ee-sessions",
  "capgate-files",
  "capgate-protocol",
  "capgate-runtime",
@@ -119,6 +120,21 @@ dependencies = [
  "capgate-runtime",
  "libc",
  "postgres",
+]
+
+[[package]]
+name = "capgate-ee-sessions"
+version = "0.1.1"
+dependencies = [
+ "capgate-crypto",
+ "capgate-ee-broker",
+ "capgate-ee-postgres",
+ "capgate-protocol",
+ "capgate-runtime",
+ "capgate-sdk",
+ "postgres",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

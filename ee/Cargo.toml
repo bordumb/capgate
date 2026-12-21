@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/capgate-ee-postgres",
     "crates/capgate-ee-broker",
+    "crates/capgate-ee-sessions",
     "crates/capgate-ee-cli",
 ]
 

@@ -15,7 +15,7 @@ use capgate_ee_postgres::PostgresStateBackend;
 use capgate_protocol::{
     DelegationChain, Deployment, EncodedKey, ObjectId, Reader, SuiteId, Writer,
 };
-use capgate_runtime::{RuntimeError, random_object_id};
+use capgate_runtime::{EpochError, RuntimeError, random_object_id};
 use capgate_sdk::{
     GrantV2Params, assemble_threshold_intent, prepare_threshold_attenuation_v2,
     sign_threshold_intent_share,
@@ -107,6 +107,27 @@ impl ThresholdApprovalCoordinator {
         justification_sha512: [u8; 64],
         sla_window: (u64, u64),
     ) -> Result<ObjectId, RuntimeError> {
+        self.submit_escalation_with_excluded_keys(
+            (deployment, parent_chain_bytes, child_pub),
+            requested_grant,
+            justification_sha512,
+            sla_window,
+            &[],
+        )
+    }
+
+    /// Submit a bounded child-grant escalation request while also prohibiting any custodian key
+    /// overlapping `extra_forbidden_keys` (such as the authoring leaf of a frozen workspace review)
+    /// from supplying one of the `k` quorum approval shares (`EE Spec 0002 §3.4`).
+    pub fn submit_escalation_with_excluded_keys(
+        &self,
+        lineage: (&Deployment, &[u8], &EncodedKey),
+        requested_grant: GrantV2Params,
+        justification_sha512: [u8; 64],
+        sla_window: (u64, u64),
+        extra_forbidden_keys: &[EncodedKey],
+    ) -> Result<ObjectId, RuntimeError> {
+        let (deployment, parent_chain_bytes, child_pub) = lineage;
         let (now, expires_at) = sla_window;
         if expires_at <= now {
             return Err(RuntimeError::Conflict(
@@ -114,10 +135,8 @@ impl ThresholdApprovalCoordinator {
             ));
         }
         let prep = prepare_validated_escalation(
-            &self.conn_str,
-            deployment,
-            parent_chain_bytes,
-            child_pub,
+            (&self.conn_str, deployment),
+            (parent_chain_bytes, child_pub, extra_forbidden_keys),
             requested_grant,
             now,
         )?;
@@ -177,15 +196,15 @@ impl ThresholdApprovalCoordinator {
             .transaction()
             .map_err(|e| RuntimeError::State(format!("approval tx: {e}")))?;
         let req = load_locked_request(&mut tx, request_id, now)?;
-        if let Some(terminal) = req.terminal_state {
-            tx.commit()
-                .map_err(|e| RuntimeError::State(format!("commit expired: {e}")))?;
-            return Ok(terminal);
-        }
         ensure_member_in_quorum(&req.threshold_pub, &member_key.kid())?;
         ensure_not_self_approver(&req.forbidden_principals, member_key)?;
         let share = sign_threshold_intent_share(&req.intent_bytes, member_key)
-            .map_err(|_| RuntimeError::Conflict("failed to sign threshold approval share"))?;
+            .map_err(|_| RuntimeError::WrongPrincipal)?;
+        if let Some(terminal) = resolve_terminal_state(&mut tx, request_id, &req, now)? {
+            tx.commit()
+                .map_err(|e| RuntimeError::State(format!("commit terminal approval: {e}")))?;
+            return Ok(terminal);
+        }
         insert_member_vote(
             &mut tx,
             request_id,
@@ -213,15 +232,14 @@ impl ThresholdApprovalCoordinator {
             .transaction()
             .map_err(|e| RuntimeError::State(format!("rejection tx: {e}")))?;
         let req = load_locked_request(&mut tx, request_id, now)?;
-        if let Some(terminal) = req.terminal_state {
-            tx.commit()
-                .map_err(|e| RuntimeError::State(format!("commit expired: {e}")))?;
-            return Ok(terminal);
-        }
         ensure_member_in_quorum(&req.threshold_pub, &member_key.kid())?;
-        // Exercise private-key possession against the quorum member entry before recording rejection.
         let _proof = sign_threshold_intent_share(&req.intent_bytes, member_key)
             .map_err(|_| RuntimeError::WrongPrincipal)?;
+        if let Some(terminal) = resolve_terminal_state(&mut tx, request_id, &req, now)? {
+            tx.commit()
+                .map_err(|e| RuntimeError::State(format!("commit terminal rejection: {e}")))?;
+            return Ok(terminal);
+        }
         insert_member_vote(&mut tx, request_id, &member_key.kid(), false, None, now)?;
         let state = evaluate_quorum_progress(&mut tx, request_id, &req)?;
         tx.commit()
@@ -236,13 +254,13 @@ impl ThresholdApprovalCoordinator {
 }
 
 fn prepare_validated_escalation(
-    conn_str: &str,
-    deployment: &Deployment,
-    parent_chain_bytes: &[u8],
-    child_pub: &EncodedKey,
+    target_db: (&str, &Deployment),
+    principals: (&[u8], &EncodedKey, &[EncodedKey]),
     requested_grant: GrantV2Params,
     now: u64,
 ) -> Result<PreparedEscalation, RuntimeError> {
+    let (conn_str, deployment) = target_db;
+    let (parent_chain_bytes, child_pub, extra_forbidden_keys) = principals;
     let parent_chain = DelegationChain::decode_exact(parent_chain_bytes)?;
     let last = parent_chain
         .hops()
@@ -267,7 +285,7 @@ fn prepare_validated_escalation(
         now,
     )?;
     let tp = decode_canonical_threshold_key(&threshold_pub)?;
-    let forbidden = collect_forbidden_principals(&parent_chain, child_pub);
+    let forbidden = collect_forbidden_principals(&parent_chain, child_pub, extra_forbidden_keys);
     let eligible = tp
         .members()
         .iter()
@@ -300,6 +318,7 @@ struct ForbiddenPrincipals {
 fn collect_forbidden_principals(
     parent_chain: &DelegationChain,
     child_pub: &EncodedKey,
+    extra_forbidden_keys: &[EncodedKey],
 ) -> ForbiddenPrincipals {
     let mut kids = BTreeSet::new();
     let mut components = BTreeSet::new();
@@ -313,6 +332,9 @@ fn collect_forbidden_principals(
         }
     };
     add_key(child_pub);
+    for extra in extra_forbidden_keys {
+        add_key(extra);
+    }
     let hops = parent_chain.hops();
     for hop in &hops[..hops.len().saturating_sub(1)] {
         add_key(&hop.body().child);
@@ -377,7 +399,10 @@ struct LockedApprovalReq {
     forbidden_principals: ForbiddenPrincipals,
     k: u8,
     n: u8,
-    terminal_state: Option<ApprovalState>,
+    hwm: u64,
+    exp: u64,
+    status: String,
+    chain_opt: Option<Vec<u8>>,
 }
 
 fn load_locked_request(
@@ -388,52 +413,88 @@ fn load_locked_request(
     let rid = request_id.as_bytes().as_slice();
     let row = tx
         .query_opt(
-            "SELECT threshold_pub_bytes, intent_bytes, forbidden_principals, quorum_k, \
-                    member_count, expires_at, status, assembled_chain \
+            "SELECT deployment_bytes, threshold_pub_bytes, intent_bytes, forbidden_principals, \
+                    quorum_k, member_count, expires_at, status, assembled_chain \
              FROM ee_approval_requests WHERE request_id = $1 FOR UPDATE",
             &[&rid],
         )
         .map_err(|e| RuntimeError::State(format!("query approval request: {e}")))?
         .ok_or(RuntimeError::Conflict("unknown approval request_id"))?;
-    let mut r = Reader::new(row.get(0));
+    let dep_bytes: &[u8] = row.get(0);
+    let hwm = verify_approval_clock_and_epoch_bounds(tx, dep_bytes, now)?;
+    let mut r = Reader::new(row.get(1));
     let threshold_pub = EncodedKey::decode(&mut r)?;
     r.finish()?;
-    let intent_bytes: Vec<u8> = row.get(1);
-    let forbidden_principals = decode_forbidden_principals(row.get(2))?;
-    let k = row.get::<_, i16>(3) as u8;
-    let n = row.get::<_, i16>(4) as u8;
-    let exp = row.get::<_, i64>(5) as u64;
-    let status: &str = row.get(6);
-    let chain_opt: Option<Vec<u8>> = row.get(7);
-    let terminal_state = resolve_terminal_state(tx, request_id, status, exp, now, chain_opt)?;
+    let intent_bytes: Vec<u8> = row.get(2);
+    let forbidden_principals = decode_forbidden_principals(row.get(3))?;
+    let k = row.get::<_, i16>(4) as u8;
+    let n = row.get::<_, i16>(5) as u8;
+    let exp = row.get::<_, i64>(6) as u64;
+    let status: String = row.get(7);
+    let chain_opt: Option<Vec<u8>> = row.get(8);
     Ok(LockedApprovalReq {
         threshold_pub,
         intent_bytes,
         forbidden_principals,
         k,
         n,
-        terminal_state,
+        hwm,
+        exp,
+        status,
+        chain_opt,
     })
+}
+
+fn verify_approval_clock_and_epoch_bounds(
+    tx: &mut postgres::Transaction<'_>,
+    dep_bytes: &[u8],
+    now: u64,
+) -> Result<u64, RuntimeError> {
+    let row = tx
+        .query_opt(
+            "SELECT dh.clock_hwm, ep.valid_from, ep.valid_until \
+             FROM deployment_heads dh \
+             JOIN epochs ep ON ep.deployment_bytes = dh.deployment_bytes AND ep.epoch = dh.current_epoch \
+             WHERE dh.deployment_bytes = $1",
+            &[&dep_bytes],
+        )
+        .map_err(|e| RuntimeError::State(format!("query deployment clock/epoch bounds: {e}")))?
+        .ok_or_else(|| RuntimeError::State("unprovisioned deployment in postgres".into()))?;
+    let dec = |col: usize| -> Result<u64, RuntimeError> {
+        let raw: [u8; 8] = row
+            .get::<_, &[u8]>(col)
+            .try_into()
+            .map_err(|_| RuntimeError::State("corrupt u64 timestamp in postgres".into()))?;
+        Ok(u64::from_le_bytes(raw))
+    };
+    let hwm = dec(0)?;
+    if now < hwm {
+        return Err(RuntimeError::Clock(
+            "clock rollback below deployment clock_hwm",
+        ));
+    }
+    if now < dec(1)? || now >= dec(2)? {
+        return Err(RuntimeError::Epoch(EpochError::InactiveCurrent));
+    }
+    Ok(hwm)
 }
 
 fn resolve_terminal_state(
     tx: &mut postgres::Transaction<'_>,
     request_id: ObjectId,
-    status: &str,
-    exp: u64,
+    req: &LockedApprovalReq,
     now: u64,
-    chain_opt: Option<Vec<u8>>,
 ) -> Result<Option<ApprovalState>, RuntimeError> {
     let rid = request_id.as_bytes().as_slice();
-    match status {
+    match req.status.as_str() {
         "APPROVED" => Ok(Some(ApprovalState::Approved {
-            chain_bytes: chain_opt.unwrap_or_default(),
+            chain_bytes: req.chain_opt.clone().unwrap_or_default(),
         })),
         "DENIED" => Ok(Some(ApprovalState::FinalDenied {
             rejections: count_rejections(tx, request_id)?,
         })),
         "EXPIRED" => Ok(Some(ApprovalState::Expired)),
-        "PENDING" if now >= exp => {
+        "PENDING" if req.hwm >= req.exp => {
             tx.execute(
                 "UPDATE ee_approval_requests SET status = 'EXPIRED' WHERE request_id = $1",
                 &[&rid],
@@ -441,6 +502,7 @@ fn resolve_terminal_state(
             .map_err(|e| RuntimeError::State(format!("expire approval request: {e}")))?;
             Ok(Some(ApprovalState::Expired))
         }
+        "PENDING" if now >= req.exp => Ok(Some(ApprovalState::Expired)),
         _ => Ok(None),
     }
 }

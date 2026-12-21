@@ -1,0 +1,929 @@
+//! PostgreSQL-backed multi-user fleet session registry, honest OS mode enforcement, principal
+//! proof-of-possession, and fleet-wide teardown (`EE Spec 0002 §3.2`).
+
+use crate::manifest::{load_published_tree, snapshot_sha512};
+use capgate_crypto::{KeyPair, key_id, terminal_hop_digest, verify_broker_record};
+use capgate_ee_postgres::PostgresStateBackend;
+use capgate_protocol::{
+    CallOperation, CanonicalName, DelegationChain, Deployment, EncodedKey, EnforcementMode,
+    MatchMode, NAMESPACE_FILESYSTEM, ObjectId, ParsedSignedHop, ResourceScope, ScopeKind, Writer,
+    carve_out_rule_contains, carve_out_rule_matches,
+};
+use capgate_runtime::{EpochError, RuntimeError, random_object_id};
+use postgres::{Client, NoTls, Transaction};
+
+const SESSION_POP_ROLE: &[u8] = b"capgate/ee/session-pop/v1";
+const SESSION_OPERATOR_ROLE: &[u8] = b"capgate/ee/session-operator/v1";
+
+const SESSION_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS ee_fleet_sessions (
+    session_id BYTEA PRIMARY KEY,
+    deployment_bytes BYTEA NOT NULL,
+    workspace_name TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    leaf_kid BYTEA NOT NULL,
+    leaf_pub_bytes BYTEA NOT NULL,
+    chain_bytes BYTEA NOT NULL,
+    terminal_hop_digest BYTEA NOT NULL,
+    edit_scope TEXT,
+    edit_rights_v1 BIGINT NOT NULL DEFAULT 0,
+    base_revision BIGINT NOT NULL,
+    base_manifest_digest BYTEA NOT NULL,
+    session_mode TEXT NOT NULL,
+    lease_expires_at BIGINT NOT NULL,
+    edit_count BIGINT NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    frozen_review_digest BYTEA
+);
+"#;
+
+/// Versioned v1 private staged editing permissions (`Spec 0007 §3`, `EE Spec 0002 §3.2`).
+/// Never confers publication (`Apply` / `Discard`) authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedEditRights(u32);
+
+impl StagedEditRights {
+    pub const VERSION: u16 = 1;
+    pub const CREATE_FILE: Self = Self(1 << 0);
+    pub const MODIFY_FILE: Self = Self(1 << 1);
+    pub const REMOVE_FILE: Self = Self(1 << 2);
+    pub const CREATE_DIR: Self = Self(1 << 3);
+    pub const REMOVE_DIR: Self = Self(1 << 4);
+    pub const ALL_V1: Self = Self(0x1f);
+
+    pub fn from_bits(bits: u32) -> Result<Self, RuntimeError> {
+        if bits == 0 || (bits & !Self::ALL_V1.0) != 0 {
+            return Err(RuntimeError::Conflict(
+                "invalid or zero StagedEditRights v1 bitmask",
+            ));
+        }
+        Ok(Self(bits))
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, required: Self) -> bool {
+        (self.0 & required.0) == required.0
+    }
+}
+
+/// Session access contract (`ReadOnly` transparent view vs. `StagedReview` private overlay).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMode {
+    ReadOnly,
+    StagedReview,
+}
+
+impl SessionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "READ_ONLY",
+            Self::StagedReview => "STAGED_REVIEW",
+        }
+    }
+
+    pub(crate) fn parse_db(raw: &str) -> Result<Self, RuntimeError> {
+        match raw {
+            "READ_ONLY" => Ok(Self::ReadOnly),
+            "STAGED_REVIEW" => Ok(Self::StagedReview),
+            _ => Err(RuntimeError::State(
+                "corrupt session_mode in postgres".into(),
+            )),
+        }
+    }
+}
+
+/// Lifecycle state of an enterprise fleet session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStatus {
+    Active,
+    Frozen,
+    Applied,
+    Discarded,
+    Revoked,
+    Expired,
+}
+
+impl SessionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "ACTIVE",
+            Self::Frozen => "FROZEN",
+            Self::Applied => "APPLIED",
+            Self::Discarded => "DISCARDED",
+            Self::Revoked => "REVOKED",
+            Self::Expired => "EXPIRED",
+        }
+    }
+
+    pub(crate) fn parse_db(raw: &str) -> Result<Self, RuntimeError> {
+        match raw {
+            "ACTIVE" => Ok(Self::Active),
+            "FROZEN" => Ok(Self::Frozen),
+            "APPLIED" => Ok(Self::Applied),
+            "DISCARDED" => Ok(Self::Discarded),
+            "REVOKED" => Ok(Self::Revoked),
+            "EXPIRED" => Ok(Self::Expired),
+            _ => Err(RuntimeError::State(
+                "corrupt session status in postgres".into(),
+            )),
+        }
+    }
+}
+
+/// Honest OS containment prerequisite verdict (`Spec 0005 §1–§3`, `EE Spec 0002 §3.2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostModeVerdict {
+    os: &'static str,
+    mode: EnforcementMode,
+    complete_os_mediation: bool,
+}
+
+impl HostModeVerdict {
+    pub fn os(&self) -> &'static str {
+        self.os
+    }
+    pub fn mode(&self) -> EnforcementMode {
+        self.mode
+    }
+    pub fn complete_os_mediation(&self) -> bool {
+        self.complete_os_mediation
+    }
+}
+
+/// Validated parameters for registering an enterprise fleet session.
+pub struct SessionRegisterParams<'a> {
+    deployment: &'a Deployment,
+    workspace_name: CanonicalName,
+    principal_id: CanonicalName,
+    chain_bytes: &'a [u8],
+    edit_scope: Option<ResourceScope>,
+    edit_rights: Option<StagedEditRights>,
+    base_revision: u64,
+    base_manifest_digest: [u8; 64],
+    mode: SessionMode,
+    lease_expires_at: u64,
+}
+
+impl<'a> SessionRegisterParams<'a> {
+    fn validate_and_build(
+        deployment: &'a Deployment,
+        names: (CanonicalName, CanonicalName),
+        chain_bytes: &'a [u8],
+        edit: Option<(ResourceScope, StagedEditRights)>,
+        base: (u64, [u8; 64]),
+        mode: SessionMode,
+        lease_expires_at: u64,
+    ) -> Result<Self, RuntimeError> {
+        let (workspace_name, principal_id) = names;
+        if workspace_name.as_str().len() > 32 {
+            return Err(RuntimeError::Conflict(
+                "managed workspace_name must be <= 32 bytes",
+            ));
+        }
+        let (edit_scope, edit_rights) = match (mode, edit) {
+            (SessionMode::ReadOnly, None) => (None, None),
+            (SessionMode::StagedReview, Some((sc, rights))) => {
+                if sc.kind() != ScopeKind::FsPath || sc.match_mode() != MatchMode::PrefixSubtree {
+                    return Err(RuntimeError::Conflict(
+                        "StagedReview edit_scope must be a canonical FsPath PrefixSubtree",
+                    ));
+                }
+                (Some(sc), Some(rights))
+            }
+            _ => {
+                return Err(RuntimeError::Conflict(
+                    "StagedReview requires edit_scope + StagedEditRights; ReadOnly forbids them",
+                ));
+            }
+        };
+        Ok(Self {
+            deployment,
+            workspace_name,
+            principal_id,
+            chain_bytes,
+            edit_scope,
+            edit_rights,
+            base_revision: base.0,
+            base_manifest_digest: base.1,
+            mode,
+            lease_expires_at,
+        })
+    }
+
+    pub fn read_only(
+        deployment: &'a Deployment,
+        workspace_name: CanonicalName,
+        principal_id: CanonicalName,
+        chain_bytes: &'a [u8],
+        base: (u64, [u8; 64]),
+        lease_expires_at: u64,
+    ) -> Result<Self, RuntimeError> {
+        Self::validate_and_build(
+            deployment,
+            (workspace_name, principal_id),
+            chain_bytes,
+            None,
+            base,
+            SessionMode::ReadOnly,
+            lease_expires_at,
+        )
+    }
+
+    pub fn staged_review(
+        deployment: &'a Deployment,
+        workspace_name: CanonicalName,
+        principal_id: CanonicalName,
+        chain_bytes: &'a [u8],
+        edit_scope: ResourceScope,
+        base: (u64, [u8; 64]),
+        lease_expires_at: u64,
+    ) -> Result<Self, RuntimeError> {
+        Self::staged_review_with_rights(
+            deployment,
+            (workspace_name, principal_id),
+            chain_bytes,
+            (edit_scope, StagedEditRights::ALL_V1),
+            base,
+            lease_expires_at,
+        )
+    }
+
+    pub fn staged_review_with_rights(
+        deployment: &'a Deployment,
+        names: (CanonicalName, CanonicalName),
+        chain_bytes: &'a [u8],
+        edit: (ResourceScope, StagedEditRights),
+        base: (u64, [u8; 64]),
+        lease_expires_at: u64,
+    ) -> Result<Self, RuntimeError> {
+        Self::validate_and_build(
+            deployment,
+            names,
+            chain_bytes,
+            Some(edit),
+            base,
+            SessionMode::StagedReview,
+            lease_expires_at,
+        )
+    }
+}
+
+/// Newly registered session summary returned to the trusted session launcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredSession {
+    session_id: ObjectId,
+    principal_id: CanonicalName,
+    workspace_name: CanonicalName,
+    leaf_kid: [u8; 32],
+    base_revision: u64,
+    mode: SessionMode,
+    lease_expires_at: u64,
+}
+
+impl RegisteredSession {
+    pub fn session_id(&self) -> ObjectId {
+        self.session_id
+    }
+    pub fn principal_id(&self) -> &CanonicalName {
+        &self.principal_id
+    }
+    pub fn workspace_name(&self) -> &CanonicalName {
+        &self.workspace_name
+    }
+    pub fn leaf_kid(&self) -> &[u8; 32] {
+        &self.leaf_kid
+    }
+    pub fn base_revision(&self) -> u64 {
+        self.base_revision
+    }
+    pub fn mode(&self) -> SessionMode {
+        self.mode
+    }
+    pub fn lease_expires_at(&self) -> u64 {
+        self.lease_expires_at
+    }
+}
+
+/// Operator inspection record for an active or retired fleet session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInspection {
+    session_id: ObjectId,
+    workspace_name: CanonicalName,
+    principal_id: CanonicalName,
+    leaf_kid: [u8; 32],
+    edit_scope: Option<String>,
+    base_revision: u64,
+    mode: SessionMode,
+    status: SessionStatus,
+    lease_expires_at: u64,
+    edit_count: u64,
+    frozen_review_digest: Option<[u8; 64]>,
+}
+
+impl SessionInspection {
+    pub fn session_id(&self) -> ObjectId {
+        self.session_id
+    }
+    pub fn workspace_name(&self) -> &CanonicalName {
+        &self.workspace_name
+    }
+    pub fn principal_id(&self) -> &CanonicalName {
+        &self.principal_id
+    }
+    pub fn leaf_kid(&self) -> &[u8; 32] {
+        &self.leaf_kid
+    }
+    pub fn edit_scope(&self) -> Option<&str> {
+        self.edit_scope.as_deref()
+    }
+    pub fn base_revision(&self) -> u64 {
+        self.base_revision
+    }
+    pub fn mode(&self) -> SessionMode {
+        self.mode
+    }
+    pub fn status(&self) -> SessionStatus {
+        self.status
+    }
+    pub fn lease_expires_at(&self) -> u64 {
+        self.lease_expires_at
+    }
+    pub fn edit_count(&self) -> u64 {
+        self.edit_count
+    }
+    pub fn frozen_review_digest(&self) -> Option<&[u8; 64]> {
+        self.frozen_review_digest.as_ref()
+    }
+}
+
+/// Multi-user fleet session lifecycle supervisor backed by PostgreSQL.
+pub struct FleetSessionSupervisor {
+    conn_str: String,
+}
+
+impl FleetSessionSupervisor {
+    pub fn initialize(conn_str: &str) -> Result<Self, RuntimeError> {
+        let mut client = Client::connect(conn_str, NoTls)
+            .map_err(|e| RuntimeError::State(format!("session db connect: {e}")))?;
+        let mut tx = client
+            .transaction()
+            .map_err(|e| RuntimeError::State(format!("session schema tx: {e}")))?;
+        tx.batch_execute("SELECT pg_advisory_xact_lock(4855490659958572111)")
+            .map_err(|e| RuntimeError::State(format!("session schema lock: {e}")))?;
+        tx.batch_execute(SESSION_SCHEMA_SQL)
+            .map_err(|e| RuntimeError::State(format!("session schema init: {e}")))?;
+        tx.commit()
+            .map_err(|e| RuntimeError::State(format!("session schema commit: {e}")))?;
+        Ok(Self {
+            conn_str: conn_str.to_owned(),
+        })
+    }
+
+    pub fn connection_string(&self) -> &str {
+        &self.conn_str
+    }
+
+    /// Fail-closed host OS and mode check (`Spec 0005 §1–§3`): refuses root execution and refuses
+    /// `EnforcementMode::Enforced` unless Linux `/dev/fuse` prerequisites are present. Never falls
+    /// back silently to cooperative or MCP mode.
+    pub fn check_host_mode_with_inputs(
+        os: &'static str,
+        mode: EnforcementMode,
+        fuse_device_present: bool,
+        unprivileged_caller: bool,
+    ) -> Result<HostModeVerdict, RuntimeError> {
+        if !unprivileged_caller {
+            return Err(RuntimeError::Conflict(
+                "refusing to run agent session as root (UID 0)",
+            ));
+        }
+        let enforced_ok = os == "linux" && fuse_device_present;
+        if mode == EnforcementMode::Enforced && !enforced_ok {
+            return Err(RuntimeError::Conflict(
+                "enforced transparent session isolation requires Linux FUSE + mount/user namespaces + openat2; refusing silent fallback to cooperative mode",
+            ));
+        }
+        Ok(HostModeVerdict {
+            os,
+            mode,
+            complete_os_mediation: mode == EnforcementMode::Enforced && enforced_ok,
+        })
+    }
+
+    /// Register a new isolated fleet session bound to a cryptographically verified, non-delegating
+    /// leaf `DelegationChain`.
+    pub fn register_session(
+        &self,
+        params: SessionRegisterParams<'_>,
+        now: u64,
+    ) -> Result<RegisteredSession, RuntimeError> {
+        let chain = DelegationChain::decode_exact(params.chain_bytes)?;
+        let last = chain
+            .hops()
+            .last()
+            .ok_or(RuntimeError::Conflict("empty session delegation chain"))?;
+        validate_leaf_grant_for_session(last, params.mode, params.edit_scope.as_ref())?;
+        if params.lease_expires_at <= now || params.lease_expires_at > last.body().exp {
+            return Err(RuntimeError::Conflict(
+                "session lease_expires_at must fall within (now, leaf_grant.exp]",
+            ));
+        }
+        PostgresStateBackend::verify_active_delegation_chain(
+            &self.conn_str,
+            params.deployment,
+            &chain,
+            now,
+        )?;
+        self.verify_pinned_base_revision(&params)?;
+        let session_id = random_object_id()?;
+        let leaf_pub = last.body().child.clone();
+        let leaf_kid = key_id(&leaf_pub);
+        self.insert_session_row(session_id, &params, &chain, &leaf_pub, &leaf_kid)?;
+        Ok(RegisteredSession {
+            session_id,
+            principal_id: params.principal_id,
+            workspace_name: params.workspace_name,
+            leaf_kid,
+            base_revision: params.base_revision,
+            mode: params.mode,
+            lease_expires_at: params.lease_expires_at,
+        })
+    }
+
+    fn verify_pinned_base_revision(
+        &self,
+        params: &SessionRegisterParams<'_>,
+    ) -> Result<(), RuntimeError> {
+        let mut client = self.connect()?;
+        let mut tx = client
+            .transaction()
+            .map_err(|e| RuntimeError::State(format!("verify base revision tx: {e}")))?;
+        let dep = params.deployment.to_bytes();
+        let row = tx
+            .query_opt(
+                "SELECT head_revision FROM ee_managed_workspaces \
+                 WHERE deployment_bytes = $1 AND workspace_name = $2",
+                &[&dep.as_slice(), &params.workspace_name.as_str()],
+            )
+            .map_err(|e| RuntimeError::State(format!("query managed workspace: {e}")))?
+            .ok_or(RuntimeError::Conflict("unknown managed workspace"))?;
+        let head_rev = row.get::<_, i64>(0) as u64;
+        if params.base_revision == 0 || params.base_revision > head_rev {
+            return Err(RuntimeError::Conflict("session base_revision out of range"));
+        }
+        let tree = load_published_tree(
+            &mut tx,
+            &dep,
+            params.workspace_name.as_str(),
+            params.base_revision,
+        )?;
+        if snapshot_sha512(&tree) != params.base_manifest_digest {
+            return Err(RuntimeError::Conflict(
+                "session base_manifest_digest disagrees with published workspace revision",
+            ));
+        }
+        tx.commit()
+            .map_err(|e| RuntimeError::State(format!("commit base revision check: {e}")))
+    }
+
+    fn insert_session_row(
+        &self,
+        session_id: ObjectId,
+        params: &SessionRegisterParams<'_>,
+        chain: &DelegationChain,
+        leaf_pub: &EncodedKey,
+        leaf_kid: &[u8; 32],
+    ) -> Result<(), RuntimeError> {
+        let mut client = self.connect()?;
+        let dep = params.deployment.to_bytes();
+        let pub_bytes = leaf_pub.to_bytes();
+        let term_hop = terminal_hop_digest(chain);
+        let scope_txt = params.edit_scope.map(|s| s.path_str().to_owned());
+        let rights_i64 = i64::from(params.edit_rights.map_or(0, StagedEditRights::bits));
+        let base_i64 = i64::try_from(params.base_revision)
+            .map_err(|_| RuntimeError::Conflict("base_revision overflow"))?;
+        let exp_i64 = i64::try_from(params.lease_expires_at)
+            .map_err(|_| RuntimeError::Conflict("lease_expires_at overflow"))?;
+        client
+            .execute(
+                "INSERT INTO ee_fleet_sessions \
+                 (session_id, deployment_bytes, workspace_name, principal_id, leaf_kid, \
+                  leaf_pub_bytes, chain_bytes, terminal_hop_digest, edit_scope, edit_rights_v1, \
+                  base_revision, base_manifest_digest, session_mode, lease_expires_at, edit_count, status) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, 'ACTIVE')",
+                &[
+                    &session_id.as_bytes().as_slice(),
+                    &dep.as_slice(),
+                    &params.workspace_name.as_str(),
+                    &params.principal_id.as_str(),
+                    &leaf_kid.as_slice(),
+                    &pub_bytes.as_slice(),
+                    &params.chain_bytes,
+                    &term_hop.as_slice(),
+                    &scope_txt,
+                    &rights_i64,
+                    &base_i64,
+                    &params.base_manifest_digest.as_slice(),
+                    &params.mode.as_str(),
+                    &exp_i64,
+                ],
+            )
+            .map_err(|e| RuntimeError::State(format!("insert fleet session: {e}")))?;
+        Ok(())
+    }
+
+    /// Inspect a session under authenticated root or delegating-issuer authority (`Spec 0005 §1`:
+    /// possession of `session_id` alone confers zero inspection authority). Never persists
+    /// `'EXPIRED'` when `clock_hwm < lease_expires_at`, preventing premature expiry poisoning.
+    pub fn inspect_session(
+        &self,
+        deployment: &Deployment,
+        session_id: ObjectId,
+        operator_key: &KeyPair,
+        now: u64,
+    ) -> Result<SessionInspection, RuntimeError> {
+        let mut client = self.connect()?;
+        let mut tx = client
+            .transaction()
+            .map_err(|e| RuntimeError::State(format!("inspect tx: {e}")))?;
+        let hwm = verify_clock_and_epoch_bounds(&mut tx, deployment, now)?;
+        let row = load_session_row_for_update(&mut tx, deployment, session_id)?;
+        verify_operator_or_principal_pop(
+            deployment,
+            session_id,
+            &row.chain_bytes,
+            &row.leaf_pub,
+            operator_key,
+            now,
+        )?;
+        let db_status =
+            refresh_expiry_if_needed(&mut tx, session_id, row.status, row.lease_expires_at, hwm)?;
+        let reported = if matches!(db_status, SessionStatus::Active | SessionStatus::Frozen)
+            && now >= row.lease_expires_at
+        {
+            SessionStatus::Expired
+        } else {
+            db_status
+        };
+        tx.commit()
+            .map_err(|e| RuntimeError::State(format!("commit inspect: {e}")))?;
+        Ok(row.into_inspection(reported))
+    }
+
+    /// Tear down / retire a fleet session across all replicas under authenticated issuer/root authority.
+    pub fn teardown_session(
+        &self,
+        deployment: &Deployment,
+        session_id: ObjectId,
+        operator_key: &KeyPair,
+        now: u64,
+    ) -> Result<SessionInspection, RuntimeError> {
+        let mut client = self.connect()?;
+        let mut tx = client
+            .transaction()
+            .map_err(|e| RuntimeError::State(format!("teardown tx: {e}")))?;
+        let _ = verify_clock_and_epoch_bounds(&mut tx, deployment, now)?;
+        let row = load_session_row_for_update(&mut tx, deployment, session_id)?;
+        verify_issuer_or_root_pop(deployment, session_id, &row.chain_bytes, operator_key, now)?;
+        let next_status = match row.status {
+            SessionStatus::Applied | SessionStatus::Discarded => row.status,
+            _ => {
+                tx.execute(
+                    "UPDATE ee_fleet_sessions SET status = 'REVOKED' WHERE session_id = $1",
+                    &[&session_id.as_bytes().as_slice()],
+                )
+                .map_err(|e| RuntimeError::State(format!("teardown update: {e}")))?;
+                SessionStatus::Revoked
+            }
+        };
+        tx.commit()
+            .map_err(|e| RuntimeError::State(format!("commit teardown: {e}")))?;
+        Ok(row.into_inspection(next_status))
+    }
+
+    fn connect(&self) -> Result<Client, RuntimeError> {
+        Client::connect(&self.conn_str, NoTls)
+            .map_err(|e| RuntimeError::State(format!("session db connect: {e}")))
+    }
+}
+
+pub(crate) struct LoadedSessionRow {
+    pub session_id: ObjectId,
+    pub workspace_name: CanonicalName,
+    pub principal_id: CanonicalName,
+    pub leaf_kid: [u8; 32],
+    pub leaf_pub: EncodedKey,
+    pub chain_bytes: Vec<u8>,
+    pub terminal_hop_digest: [u8; 64],
+    pub edit_scope: Option<String>,
+    pub edit_rights: Option<StagedEditRights>,
+    pub base_revision: u64,
+    pub base_manifest_digest: [u8; 64],
+    pub mode: SessionMode,
+    pub lease_expires_at: u64,
+    pub edit_count: u64,
+    pub status: SessionStatus,
+    pub frozen_review_digest: Option<[u8; 64]>,
+}
+
+impl LoadedSessionRow {
+    fn into_inspection(self, status: SessionStatus) -> SessionInspection {
+        SessionInspection {
+            session_id: self.session_id,
+            workspace_name: self.workspace_name,
+            principal_id: self.principal_id,
+            leaf_kid: self.leaf_kid,
+            edit_scope: self.edit_scope,
+            base_revision: self.base_revision,
+            mode: self.mode,
+            status,
+            lease_expires_at: self.lease_expires_at,
+            edit_count: self.edit_count,
+            frozen_review_digest: self.frozen_review_digest,
+        }
+    }
+}
+
+pub(crate) fn load_session_row_for_update(
+    tx: &mut Transaction<'_>,
+    deployment: &Deployment,
+    session_id: ObjectId,
+) -> Result<LoadedSessionRow, RuntimeError> {
+    let dep = deployment.to_bytes();
+    let r = tx
+        .query_opt(
+            "SELECT workspace_name, principal_id, leaf_kid, leaf_pub_bytes, chain_bytes, \
+                    terminal_hop_digest, edit_scope, base_revision, base_manifest_digest, \
+                    session_mode, lease_expires_at, edit_count, status, frozen_review_digest, \
+                    edit_rights_v1 \
+             FROM ee_fleet_sessions \
+             WHERE session_id = $1 AND deployment_bytes = $2 FOR UPDATE",
+            &[&session_id.as_bytes().as_slice(), &dep.as_slice()],
+        )
+        .map_err(|e| RuntimeError::State(format!("load fleet session: {e}")))?
+        .ok_or(RuntimeError::Conflict("unknown fleet session_id"))?;
+    decode_loaded_session(session_id, &r)
+}
+
+fn decode_loaded_session(
+    session_id: ObjectId,
+    r: &postgres::Row,
+) -> Result<LoadedSessionRow, RuntimeError> {
+    let mut pr = capgate_protocol::Reader::new(r.get(3));
+    let leaf_pub = EncodedKey::decode(&mut pr)?;
+    pr.finish()?;
+    let leaf_kid: [u8; 32] = r
+        .get::<_, &[u8]>(2)
+        .try_into()
+        .map_err(|_| RuntimeError::State("corrupt session leaf_kid".into()))?;
+    let term_hop: [u8; 64] = r
+        .get::<_, &[u8]>(5)
+        .try_into()
+        .map_err(|_| RuntimeError::State("corrupt session terminal_hop_digest".into()))?;
+    let base_dig: [u8; 64] = r
+        .get::<_, &[u8]>(8)
+        .try_into()
+        .map_err(|_| RuntimeError::State("corrupt session base_manifest_digest".into()))?;
+    let frozen_opt = match r.get::<_, Option<Vec<u8>>>(13) {
+        Some(v) => Some(
+            v.try_into()
+                .map_err(|_| RuntimeError::State("corrupt frozen_review_digest".into()))?,
+        ),
+        None => None,
+    };
+    let mode = SessionMode::parse_db(r.get(9))?;
+    let raw_rights = u32::try_from(r.get::<_, i64>(14))
+        .map_err(|_| RuntimeError::State("corrupt session edit_rights_v1".into()))?;
+    let edit_rights = match mode {
+        SessionMode::ReadOnly => None,
+        SessionMode::StagedReview => Some(StagedEditRights::from_bits(raw_rights)?),
+    };
+    Ok(LoadedSessionRow {
+        session_id,
+        workspace_name: CanonicalName::parse(r.get(0))?,
+        principal_id: CanonicalName::parse(r.get(1))?,
+        leaf_kid,
+        leaf_pub,
+        chain_bytes: r.get(4),
+        terminal_hop_digest: term_hop,
+        edit_scope: r.get(6),
+        edit_rights,
+        base_revision: r.get::<_, i64>(7) as u64,
+        base_manifest_digest: base_dig,
+        mode,
+        lease_expires_at: r.get::<_, i64>(10) as u64,
+        edit_count: r.get::<_, i64>(11) as u64,
+        status: SessionStatus::parse_db(r.get(12))?,
+        frozen_review_digest: frozen_opt,
+    })
+}
+
+fn verify_clock_and_epoch_bounds(
+    tx: &mut Transaction<'_>,
+    deployment: &Deployment,
+    now: u64,
+) -> Result<u64, RuntimeError> {
+    let dep = deployment.to_bytes();
+    let row = tx
+        .query_opt(
+            "SELECT dh.clock_hwm, ep.valid_from, ep.valid_until \
+             FROM deployment_heads dh \
+             JOIN epochs ep ON ep.deployment_bytes = dh.deployment_bytes AND ep.epoch = dh.current_epoch \
+             WHERE dh.deployment_bytes = $1",
+            &[&dep.as_slice()],
+        )
+        .map_err(|e| RuntimeError::State(format!("query deployment clock/epoch bounds: {e}")))?
+        .ok_or_else(|| RuntimeError::State("unprovisioned deployment in postgres".into()))?;
+    let dec = |col: usize| -> Result<u64, RuntimeError> {
+        let arr: [u8; 8] = row
+            .get::<_, &[u8]>(col)
+            .try_into()
+            .map_err(|_| RuntimeError::State("corrupt u64 timestamp in postgres".into()))?;
+        Ok(u64::from_le_bytes(arr))
+    };
+    let hwm = dec(0)?;
+    if now < hwm {
+        return Err(RuntimeError::Clock(
+            "clock rollback below deployment clock_hwm",
+        ));
+    }
+    if now < dec(1)? || now >= dec(2)? {
+        return Err(RuntimeError::Epoch(EpochError::InactiveCurrent));
+    }
+    Ok(hwm)
+}
+
+pub(crate) fn authenticate_live_session_owner(
+    conn_str: &str,
+    tx: &mut Transaction<'_>,
+    deployment: &Deployment,
+    session_id: ObjectId,
+    caller_key: &KeyPair,
+    now: u64,
+) -> Result<LoadedSessionRow, RuntimeError> {
+    let _ = verify_clock_and_epoch_bounds(tx, deployment, now)?;
+    let row = load_session_row_for_update(tx, deployment, session_id)?;
+    if caller_key.kid() != row.leaf_kid {
+        return Err(RuntimeError::WrongPrincipal);
+    }
+    let payload = build_session_pop_payload(deployment, session_id, now);
+    let sig = caller_key.sign_broker_record(SESSION_POP_ROLE, &payload)?;
+    verify_broker_record(&row.leaf_pub, SESSION_POP_ROLE, &payload, &sig)?;
+    let status = refresh_expiry_if_needed(tx, session_id, row.status, row.lease_expires_at, now)?;
+    if status == SessionStatus::Expired {
+        return Err(RuntimeError::Conflict("fleet session lease has expired"));
+    }
+    if status == SessionStatus::Revoked {
+        return Err(RuntimeError::Conflict("fleet session has been torn down"));
+    }
+    let chain = DelegationChain::decode_exact(&row.chain_bytes)?;
+    PostgresStateBackend::verify_active_delegation_chain(conn_str, deployment, &chain, now)?;
+    Ok(row)
+}
+
+fn refresh_expiry_if_needed(
+    tx: &mut Transaction<'_>,
+    session_id: ObjectId,
+    current: SessionStatus,
+    lease_expires_at: u64,
+    now: u64,
+) -> Result<SessionStatus, RuntimeError> {
+    if matches!(current, SessionStatus::Active | SessionStatus::Frozen) && now >= lease_expires_at {
+        tx.execute(
+            "UPDATE ee_fleet_sessions SET status = 'EXPIRED' WHERE session_id = $1",
+            &[&session_id.as_bytes().as_slice()],
+        )
+        .map_err(|e| RuntimeError::State(format!("expire fleet session: {e}")))?;
+        return Ok(SessionStatus::Expired);
+    }
+    Ok(current)
+}
+
+fn validate_leaf_grant_for_session(
+    hop: &ParsedSignedHop,
+    mode: SessionMode,
+    edit_scope: Option<&ResourceScope>,
+) -> Result<(), RuntimeError> {
+    let leaf = hop.body();
+    if leaf.can_delegate || !leaf.child.suite.is_base_suite() {
+        return Err(RuntimeError::Conflict(
+            "fleet session leaf must be a non-delegating base-suite key",
+        ));
+    }
+    if hop.namespace_id() != NAMESPACE_FILESYSTEM || leaf.scope.kind() != ScopeKind::FsPath {
+        return Err(RuntimeError::Conflict(
+            "fleet session leaf grant must authorize NAMESPACE_FILESYSTEM FsPath scope",
+        ));
+    }
+    let read_or_list =
+        CallOperation::ReadFile.required_mask() | CallOperation::ListDirectory.required_mask();
+    match mode {
+        SessionMode::ReadOnly => {
+            if (leaf.mask & read_or_list) == 0 {
+                return Err(RuntimeError::Conflict(
+                    "ReadOnly session leaf grant requires read_file or list_directory authority",
+                ));
+            }
+        }
+        SessionMode::StagedReview => {
+            let Some(sc) = edit_scope else {
+                return Err(RuntimeError::Conflict("missing StagedReview edit_scope"));
+            };
+            if (leaf.mask & CallOperation::WriteFile.required_mask()) == 0 {
+                return Err(RuntimeError::Conflict(
+                    "StagedReview session leaf grant requires write_file authority",
+                ));
+            }
+            if !carve_out_rule_contains(&leaf.scope, hop.excludes(), sc, &[]) {
+                return Err(RuntimeError::Conflict(
+                    "StagedReview edit_scope exceeds session leaf grant scope or overlaps an exclude",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_chain_allows_fs_path(
+    chain_bytes: &[u8],
+    path: &str,
+    required_op: CallOperation,
+) -> Result<(), RuntimeError> {
+    let target = ResourceScope::parse_fs(MatchMode::Exact, path)?;
+    let chain = DelegationChain::decode_exact(chain_bytes)?;
+    let hop = chain
+        .hops()
+        .last()
+        .ok_or(RuntimeError::Conflict("empty session chain"))?;
+    let leaf = hop.body();
+    if hop.namespace_id() != NAMESPACE_FILESYSTEM
+        || (leaf.mask & required_op.required_mask()) == 0
+        || !carve_out_rule_matches(&leaf.scope, hop.excludes(), &target)
+    {
+        return Err(RuntimeError::Conflict(
+            "session leaf grant denies requested filesystem operation or path",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_issuer_or_root_pop(
+    deployment: &Deployment,
+    session_id: ObjectId,
+    chain_bytes: &[u8],
+    operator_key: &KeyPair,
+    now: u64,
+) -> Result<(), RuntimeError> {
+    let chain = DelegationChain::decode_exact(chain_bytes)?;
+    let op_kid = operator_key.kid();
+    let authorized = chain.hops()[0].body().parent_kid == op_kid
+        || chain
+            .hops()
+            .iter()
+            .take(chain.hops().len().saturating_sub(1))
+            .any(|h| key_id(&h.body().child) == op_kid);
+    if !authorized {
+        return Err(RuntimeError::WrongPrincipal);
+    }
+    let payload = build_session_pop_payload(deployment, session_id, now);
+    let sig = operator_key.sign_broker_record(SESSION_OPERATOR_ROLE, &payload)?;
+    verify_broker_record(
+        &operator_key.public_key(),
+        SESSION_OPERATOR_ROLE,
+        &payload,
+        &sig,
+    )?;
+    Ok(())
+}
+
+fn verify_operator_or_principal_pop(
+    deployment: &Deployment,
+    session_id: ObjectId,
+    chain_bytes: &[u8],
+    leaf_pub: &EncodedKey,
+    caller_key: &KeyPair,
+    now: u64,
+) -> Result<(), RuntimeError> {
+    if caller_key.kid() == key_id(leaf_pub) {
+        let payload = build_session_pop_payload(deployment, session_id, now);
+        let sig = caller_key.sign_broker_record(SESSION_POP_ROLE, &payload)?;
+        verify_broker_record(leaf_pub, SESSION_POP_ROLE, &payload, &sig)?;
+        return Ok(());
+    }
+    verify_issuer_or_root_pop(deployment, session_id, chain_bytes, caller_key, now)
+}
+
+fn build_session_pop_payload(deployment: &Deployment, session_id: ObjectId, now: u64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_blob(&deployment.to_bytes());
+    w.write_bytes(session_id.as_bytes());
+    w.write_u64(now);
+    w.into_bytes()
+}

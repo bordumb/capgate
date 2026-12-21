@@ -3,9 +3,13 @@
 use capgate_crypto::ValidatedEpoch;
 use capgate_ee_broker::{RowMeteredSqlAdapter, SecretlessHttpBrokerAdapter, SecretlessVault};
 use capgate_ee_postgres::{PostgresBackendOptions, PostgresStateBackend};
-use capgate_files::{check_single_link, open_regular, read_bounded};
+use capgate_ee_sessions::{FleetSessionSupervisor, ReviewedWorkspaceAdapter, StagedWorkspaceStore};
+use capgate_files::{
+    check_single_link, is_char_device_no_follow, is_unprivileged_euid, open_regular, read_bounded,
+};
 use capgate_protocol::{
-    CanonicalName, Deployment, ObjectId, PolicyRecord, TrustBundle, parse_lower_hex, to_hex,
+    CanonicalName, Deployment, EnforcementMode, ObjectId, PolicyRecord, TrustBundle,
+    parse_lower_hex, to_hex,
 };
 use capgate_runtime::{AnchoredClock, EvaluatorBackend, Gateway, StateBackend, WorkspaceExecutor};
 use capgate_sdk::{load_secret_key, read_input};
@@ -40,6 +44,9 @@ fn dispatch(args: &[String]) -> EeCliResult<()> {
         "reconcile" => cmd_reconcile(rest),
         "recover-replica" => cmd_recover_replica(rest),
         "export-bundle" => cmd_export_bundle(rest),
+        "session-check" => cmd_session_check(rest),
+        "session-inspect" => cmd_session_inspect(rest),
+        "session-teardown" => cmd_session_teardown(rest),
         #[cfg(unix)]
         "serve-replica" => cmd_serve_replica(rest),
         _ => Err(format!("unknown or unsupported subcommand: {cmd}\n{}", usage()).into()),
@@ -47,7 +54,7 @@ fn dispatch(args: &[String]) -> EeCliResult<()> {
 }
 
 fn usage() -> &'static str {
-    "usage: capgate-ee <provision-postgres|serve-replica|recover-replica|checkpoint|reconcile|export-bundle> [flags]"
+    "usage: capgate-ee <provision-postgres|serve-replica|recover-replica|checkpoint|reconcile|export-bundle|session-check|session-inspect|session-teardown> [flags]"
 }
 
 struct Flags<'a> {
@@ -180,6 +187,12 @@ fn open_replica_gateway(f: &Flags<'_>) -> EeCliResult<Gateway<PostgresStateBacke
         Duration::from_secs(5),
     )))?;
     gw.register_adapter(Arc::new(RowMeteredSqlAdapter::initialize(pg_url)?))?;
+    let _ = FleetSessionSupervisor::initialize(pg_url)?;
+    let _ = StagedWorkspaceStore::initialize(pg_url)?;
+    gw.register_adapter(Arc::new(ReviewedWorkspaceAdapter::new(
+        pg_url,
+        f.deployment()?,
+    )))?;
     Ok(gw)
 }
 
@@ -322,4 +335,105 @@ fn write_exclusive_anchor(path: &Path, bytes: &[u8]) -> EeCliResult<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
+}
+
+fn resolve_operator_now(
+    pg_url: &str,
+    dep: &Deployment,
+    explicit_now: Option<&str>,
+) -> EeCliResult<u64> {
+    let hwm = PostgresStateBackend::read_deployment_clock_hwm(pg_url, dep)?;
+    match explicit_now {
+        Some(raw) => {
+            let parsed = raw.parse::<u64>()?;
+            if parsed < hwm {
+                return Err("clock rollback: --now is below deployment clock_hwm".into());
+            }
+            Ok(parsed)
+        }
+        None => {
+            let clock = AnchoredClock::from_system_checked(hwm)?;
+            Ok(clock.sample_checked(hwm, capgate_protocol::MAX_SKEW_S)?)
+        }
+    }
+}
+
+fn cmd_session_check(rest: &[String]) -> EeCliResult<()> {
+    let f = Flags::parse(rest, &["--mode"])?;
+    let mode = match f.req("--mode")? {
+        "cooperative" => EnforcementMode::Cooperative,
+        "enforced" => EnforcementMode::Enforced,
+        other => {
+            return Err(format!("invalid --mode {other} (expected cooperative|enforced)").into());
+        }
+    };
+    let verdict = FleetSessionSupervisor::check_host_mode_with_inputs(
+        std::env::consts::OS,
+        mode,
+        is_char_device_no_follow(Path::new("/dev/fuse")),
+        is_unprivileged_euid(),
+    )?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "os": verdict.os(),
+            "mode": format!("{:?}", verdict.mode()),
+            "complete_os_mediation": verdict.complete_os_mediation(),
+        })
+    );
+    Ok(())
+}
+
+fn cmd_session_inspect(rest: &[String]) -> EeCliResult<()> {
+    run_session_operator_cmd(rest, false)
+}
+
+fn cmd_session_teardown(rest: &[String]) -> EeCliResult<()> {
+    run_session_operator_cmd(rest, true)
+}
+
+fn run_session_operator_cmd(rest: &[String], teardown: bool) -> EeCliResult<()> {
+    let f = Flags::parse(
+        rest,
+        &[
+            "--pg-url",
+            "--audience",
+            "--workspace",
+            "--session-id",
+            "--operator-key",
+            "--now",
+        ],
+    )?;
+    let pg_url = f.req("--pg-url")?;
+    let dep = f.deployment()?;
+    let now = resolve_operator_now(pg_url, &dep, f.opt("--now"))?;
+    let sup = FleetSessionSupervisor::initialize(pg_url)?;
+    let op_key = load_secret_key(Path::new(f.req("--operator-key")?))?;
+    let sid = parse_object_id(f.req("--session-id")?)?;
+    let info = if teardown {
+        sup.teardown_session(&dep, sid, &op_key, now)?
+    } else {
+        sup.inspect_session(&dep, sid, &op_key, now)?
+    };
+    print_session_info(&info);
+    Ok(())
+}
+
+fn print_session_info(info: &capgate_ee_sessions::SessionInspection) {
+    println!(
+        "{}",
+        serde_json::json!({
+            "session_id": to_hex(info.session_id().as_bytes()),
+            "workspace_name": info.workspace_name().as_str(),
+            "principal_id": info.principal_id().as_str(),
+            "leaf_kid": to_hex(info.leaf_kid()),
+            "edit_scope": info.edit_scope(),
+            "base_revision": info.base_revision(),
+            "mode": info.mode().as_str(),
+            "status": info.status().as_str(),
+            "lease_expires_at": info.lease_expires_at(),
+            "edit_count": info.edit_count(),
+            "frozen_review_digest": info.frozen_review_digest().map(|d| to_hex(d)),
+        })
+    );
 }

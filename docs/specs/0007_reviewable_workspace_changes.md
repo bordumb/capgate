@@ -15,7 +15,11 @@ verifiable publication, crash trials and human review remain open.
 the operator-only preview. The existing v1 `write_file` tool still changes
 its target directly. The [accepted-head check](../../integrations/sessions/src/review/accepted.rs)
 samples the workspace clock under its write reservation before the protected
-callback. A clock rollback prevents that callback from running.
+callback. A clock rollback prevents that callback from running. Schema-v2
+`expected_pre_state` compare-and-swap preconditions and `effect_digest`
+post-state commitments in [library_workflow.rs](../../crates/capgate-cli/tests/library_workflow.rs)
+allow external adapters to bind reviewed workspace state transitions into
+canonical signed gateway receipts verifiable offline.
 
 **Current boundary** The [operator store](../../integrations/sessions/src/review/store.rs)
 pins a reviewer at creation. The [detached signature](../../integrations/sessions/src/review/authorization.rs)

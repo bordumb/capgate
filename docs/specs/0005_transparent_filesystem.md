@@ -14,7 +14,10 @@ verify signed `ReadSlice` execution and offline replay without altering `schema 
 [Directory pagination](../../integrations/sessions/tests/directory_pages.rs)
 checks authorization through EOF at the 10,000-entry limit.
 [Mount admission tests](../../integrations/sessions/src/gateway/grant.rs)
-cover signed widening of paths, masks and time windows. The
+cover signed widening of paths, masks and time windows, and
+[honest platform boundary tests](../../integrations/sessions/tests/platform_boundaries.rs)
+verify fail-closed refusal of `Enforced` session requests on non-Linux or
+missing-`/dev/fuse` hosts without silent fallback to cooperative or MCP mode. The
 [adapter tests](../../integrations/sessions/src/gateway.rs) distinguish
 terminal execution failures from uncertain submissions and check sequence
 exhaustion. The shell fixture forces a competing submission and verifies

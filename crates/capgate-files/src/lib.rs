@@ -88,6 +88,35 @@ pub fn read_bounded(file: File, limit: u64) -> Result<Vec<u8>, InputError> {
     Ok(bytes)
 }
 
+/// Return `true` iff the calling process runs under an unprivileged effective UID (`euid != 0`).
+pub fn is_unprivileged_euid() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions and reads the calling process effective UID.
+        unsafe { libc::geteuid() != 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Return `true` iff `path` exists as a direct character-device node without following symlinks.
+pub fn is_char_device_no_follow(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_char_device())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +135,16 @@ mod tests {
             Err(InputError::Invalid(_))
         ));
         assert!(open_regular(path.parent().unwrap()).is_err());
+        assert!(!is_char_device_no_follow(&path));
+        assert!(!is_char_device_no_follow(path.parent().unwrap()));
+        #[cfg(unix)]
+        {
+            assert!(is_char_device_no_follow(Path::new("/dev/null")));
+            let link = std::env::temp_dir().join(format!("cg-devnull-link-{}", std::process::id()));
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+            assert!(!is_char_device_no_follow(&link));
+            let _ = std::fs::remove_file(&link);
+        }
     }
 }

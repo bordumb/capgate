@@ -214,7 +214,10 @@ cargo build --offline --locked
 python3 measure_pilot.py
 ```
 
-On macOS arm64 the 40 integration tests passed. Six paired controls passed
+All 41 integration tests passed on macOS ARM64 and in the Alpine Linux ARM64
+guest. The [two-process decision race](tests/cli.rs) exercised concurrent
+cancellation and approval. Cancellation survived reopen and offline replay.
+Six paired controls passed
 on the intact source and failed as expected in isolated mutated copies.
 [The mutation runner](check_mutations.py) checks the named test result so a
 compile failure cannot pass as evidence.
@@ -228,7 +231,7 @@ compile failure cannot pass as evidence.
 | [Persistence](tests/storage.rs) | Pinned policy, competing writer, changed authorization before claim, failed outcome transaction and conflicting installation. |
 | [Terminals](tests/cli.rs) | Separate signed files, independently checked provider bytes, fresh read, lost reply and offline review with the live stores removed. |
 
-[Five automated trials](measure_pilot.py) on that host with a debug build
+[Five automated trials](measure_pilot.py) on macOS ARM64 with a debug build
 gave median wall times of 13.2 ms to request, 10.3 ms to inspect, 11.1 ms
 to sign and accept the vote, 13.2 ms to install, 22.7 ms to dispatch and
 lose the reply and 17.9 ms to reconcile. Each number includes process startup

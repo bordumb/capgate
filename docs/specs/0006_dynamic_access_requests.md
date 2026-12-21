@@ -142,7 +142,7 @@ operation that prompted a request. Approval authorizes a future attempt.
   time from approval to the first successful read separately.
 - [x] Show the exact resource and deadline to both parties. Confirm the
   sibling file, another session and the parent listing remain unavailable.
-- [ ] Exercise a denied request, duplicate click, simultaneous cancel and
+- [x] Exercise a denied request, duplicate click, simultaneous cancel and
   approve, changed snapshot, changed approver role and delayed delivery.
   Require one durable result and no stale installation.
 - [ ] Revoke the original branch while the added leaf is active. Check fresh

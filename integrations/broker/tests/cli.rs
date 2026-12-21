@@ -255,3 +255,82 @@ fn lost_response_reconciles_in_an_independent_process() {
     );
     assert_eq!(r["unresolved"], serde_json::json!([]));
 }
+
+#[test]
+fn simultaneous_cancellation_and_approval_leave_no_installable_permission() {
+    use std::sync::Barrier;
+    let t = Temp::new();
+    invoke(&t, &["init", "lab"], true);
+    invoke(
+        &t,
+        &[
+            "request",
+            "lab",
+            "s17",
+            "r82",
+            "lab/payments.json",
+            "Review",
+        ],
+        true,
+    );
+    let view = invoke(&t, &["inspect", "lab", "r82"], true);
+    let digest = view["review_digest"].as_str().unwrap();
+    let barrier = Barrier::new(2);
+    // Separate CLI processes can race to be the sole writer. If one
+    // loses the lock, resubmit that same decision after both have exited.
+    let vote = |role, choice| {
+        Command::new(env!("CARGO_BIN_EXE_capgate-broker-lab"))
+            .args(["vote", "lab", "r82", role, choice, digest])
+            .current_dir(&t.0)
+            .env_clear()
+            .output()
+            .unwrap()
+    };
+    let contenders = [("alice", "cancel"), ("owner", "approve")];
+    let results = std::thread::scope(|scope| {
+        let jobs = contenders.map(|(role, choice)| {
+            scope.spawn({
+                let barrier = &barrier;
+                let vote = &vote;
+                move || {
+                    barrier.wait();
+                    vote(role, choice)
+                }
+            })
+        });
+        jobs.map(|job| job.join().unwrap())
+    });
+    assert!(results.iter().any(|r| r.status.success()));
+    for ((role, choice), mut r) in contenders.into_iter().zip(results) {
+        if r.stderr == b"Busy\n" {
+            r = vote(role, choice);
+        }
+        if choice == "cancel" {
+            assert!(r.status.success(), "{r:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&r.stdout).unwrap(),
+                "Cancelled"
+            );
+        } else if !r.status.success() {
+            assert_eq!(r.stderr, b"Conflict\n");
+        }
+    }
+    assert_eq!(
+        invoke(&t, &["inspect", "lab", "r82"], true)["status"],
+        "Cancelled"
+    );
+    invoke(&t, &["install", "lab", "r82"], false);
+    invoke(&t, &["export", "lab", "bundle"], true);
+    let replay = invoke(
+        &t,
+        &[
+            "audit",
+            "bundle/evidence.jsonl",
+            "lab/policy.json",
+            "bundle/anchor.json",
+            "--require-final-anchor",
+        ],
+        true,
+    );
+    assert_eq!(replay["reviews_at_log_end"]["r82"], "Cancelled");
+}

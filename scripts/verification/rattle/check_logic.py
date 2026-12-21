@@ -293,13 +293,25 @@ def inspect_report(antt, work, modules, extensions):
     )
 
 
+def recheck(antt, core, work, extensions, claims):
+    # Never let one project's dependency closure or native extensions leak
+    # into the other. Each cache is created under a fresh temporary project.
+    cache = work / "empty-cache"
+    env = {**os.environ, "ANTT_CACHE_DIR": str(cache)}
+    subprocess.run([antt, "check", "src"], cwd=work, env=env, check=True)
+    command = [core, "--kernel", "both", "--allow-native-ext", extensions, "--hashes"]
+    for claim in claims:
+        command.extend(["--show", f"CpgeChecks.{claim}"])
+    subprocess.run([*command, cache], cwd=work, env=env, check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--antt", default="antt")
     parser.add_argument(
         "--both",
         metavar="ANTT_CORE",
-        help="also recheck the fresh Linux cache with both kernels",
+        help="also recheck both fresh Linux caches with both kernels",
     )
     args = parser.parse_args()
     subprocess.run(
@@ -308,7 +320,6 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         assemble(work)
-        env = {**os.environ, "ANTT_CACHE_DIR": str(work / "empty-cache")}
         check_adapter(args.antt, work / "adapter")
         inspect_report(
             antt=args.antt,
@@ -317,28 +328,24 @@ def main():
             extensions=["nat"],
         )
         if args.both:
-            subprocess.run([args.antt, "check", "src"], cwd=work, env=env, check=True)
-            subprocess.run(
-                [
-                    args.both,
-                    "--kernel",
-                    "both",
-                    "--allow-native-ext",
-                    "nat",
-                    "--hashes",
-                    "--show",
-                    "CpgeChecks.Laws.allow_edge",
-                    "--show",
-                    "CpgeChecks.Codec.frame_round_trip",
-                    "--show",
-                    "CpgeChecks.Codec.fields_round_trip",
-                    "--show",
-                    "CpgeChecks.Laws.sequence_history",
-                    "empty-cache",
-                ],
-                cwd=work,
-                env=env,
-                check=True,
+            recheck(
+                args.antt,
+                args.both,
+                work,
+                "nat",
+                (
+                    "Laws.allow_edge",
+                    "Codec.frame_round_trip",
+                    "Codec.fields_round_trip",
+                    "Laws.sequence_history",
+                ),
+            )
+            recheck(
+                args.antt,
+                args.both,
+                work / "adapter",
+                "nat,char,string",
+                ("AdapterCases.short_write", "AdapterCases.extra_buffer"),
             )
         negatives(args.antt, work)
 

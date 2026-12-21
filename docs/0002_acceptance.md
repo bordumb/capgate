@@ -33,26 +33,43 @@ On macOS the uncached standalone report used the default limit of
 steps in `Laws`, and its largest kernel task was 601,315 in the generated
 fixture module. These measurements exclude Rattle code generation.
 
-An isolated, offline Alpine arm64 VM running Linux 6.18.60 accepted the `d86024d`
-standalone logic under both kernels. The VM used static musl binaries built
-from the locked AnTT archive using its pinned Rust nightly. The linker
-adapter passed the build-id option directly to rust-lld. The checker ran
-with an empty cache and no axiom override. The monitor includes pending
-requests, an exact EOF check before writing and exact remaining output
-after partial writes. The Linux result for the independent model was
+An isolated, offline Alpine arm64 VM running Linux 6.18.60 accepted the model
+and exchange adapter from `a8201ee` under both kernels. The VM used static
+musl binaries built from the locked AnTT archive using its pinned Rust
+nightly. The linker adapter passed the build-id option directly to rust-lld.
+The guest ran the checker commands from `check_logic.py --both` directly
+on both staged projects. Each started with an empty cache and no axiom
+override. The monitor checks pending requests, exact EOF before writing
+and the remaining output after partial writes. The Linux result for the
+independent model was
 
 ```text
 kernel: new
 kernel: proved
-checked: 5860 items
+checked: 5882 items
 -- content hash of the statement of "CpgeChecks.Laws.allow_edge": 224150372d615ed48ab9641b153c46ea00e00d245329646c458429a491bb8b7f; 0 level parameters
 -- it rests on 209 other items; items that took an answer from native code: 32; axioms: none
--- content hash of the statement of "CpgeChecks.Codec.frame_round_trip": 280c3d0c895e75e12bacc7075940ef2f7d61ca4f50fb920074cf35d4bc27fbaa; 0 level parameters
--- it rests on 1397 other items; items that took an answer from native code: 173; axioms: none
+-- content hash of the statement of "CpgeChecks.Codec.frame_round_trip": 323f794b2d8fd9c7a43f7121fae4e2a66864b87db6d74dbaa5eab4acabed3f47; 0 level parameters
+-- it rests on 1413 other items; items that took an answer from native code: 178; axioms: none
 -- content hash of the statement of "CpgeChecks.Codec.fields_round_trip": f3a3479f3beaa531b1ebca2406cecefd58bc4d24bf5d9abec52c728e224ca57d; 0 level parameters
--- it rests on 1364 other items; items that took an answer from native code: 157; axioms: none
+-- it rests on 1380 other items; items that took an answer from native code: 162; axioms: none
 -- content hash of the statement of "CpgeChecks.Laws.sequence_history": cb730be110dfd77ca4a30495903e50308a546b5b6c8224c9414574f30f88ea84; 0 level parameters
 -- it rests on 1409 other items; items that took an answer from native code: 177; axioms: none
+passed
+```
+
+The exchange adapter ran separately with its additional native character
+and string extensions. Two assertions exercise a partial write and rejection
+of a second outbound buffer.
+
+```text
+kernel: new
+kernel: proved
+checked: 6345 items
+-- content hash of the statement of "CpgeChecks.AdapterCases.short_write": 85b8d058c1ab5641ef5284d1b6552e4a5bc9b20b5c0ae603b26e7f0a249d652b; 0 level parameters
+-- it rests on 123 other items; items that took an answer from native code: 71; axioms: none
+-- content hash of the statement of "CpgeChecks.AdapterCases.extra_buffer": 5e67be1ab69121d90c3f66a5b1f9d94e575944958884c66b00fcb4e95dbbb495; 0 level parameters
+-- it rests on 34 other items; items that took an answer from native code: 16; axioms: none
 passed
 ```
 

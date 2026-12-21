@@ -249,12 +249,9 @@ impl GatewayServer {
     }
 
     /// Flush any newly committed SQLite log records (`action`, `revoke`, `dispatch`, `exec`,
-    /// `checkpoint`) to the attached live `--events-jsonl` cursor stream in `log_index` order.
-    pub fn flush_pending_events(&self, gateway: &Gateway) {
-        let _ = self.flush_pending_events_checked(gateway);
-    }
-
-    fn flush_pending_events_checked(&self, gateway: &Gateway) -> Result<(), RuntimeError> {
+    /// `checkpoint`) to the attached live `--events-jsonl` cursor stream in `log_index` order,
+    /// streaming rows in `O(1)` memory and propagating any write/flush error.
+    pub fn flush_pending_events_checked(&self, gateway: &Gateway) -> Result<(), RuntimeError> {
         let Some(stream_lock) = &self.events_stream else {
             return Ok(());
         };
@@ -262,22 +259,26 @@ impl GatewayServer {
             .lock()
             .map_err(|_| RuntimeError::State("events stream mutex poisoned".into()))?;
         let (ref mut file, ref mut cursor) = *guard;
-        let rows = gateway.store().log_records_after(*cursor)?;
-        for row in rows {
-            let line =
-                format_committed_log_event(row.log_index, &row.record_bytes, &row.record_hash)
+        gateway
+            .store()
+            .visit_log_records_after(*cursor, |log_index, record_bytes, record_hash| {
+                let line = format_committed_log_event(log_index, record_bytes, record_hash)
                     .ok_or_else(|| {
                         RuntimeError::State(format!(
-                            "failed to format committed log event at index {}",
-                            row.log_index
+                            "failed to format committed log event at index {log_index}"
                         ))
                     })?;
-            file.write_all(line.as_bytes())
-                .and_then(|()| file.flush())
-                .map_err(ipc_io)?;
-            *cursor = row.log_index;
-        }
-        Ok(())
+                file.write_all(line.as_bytes())
+                    .and_then(|()| file.flush())
+                    .map_err(ipc_io)?;
+                *cursor = log_index;
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
+    }
+
+    /// Best-effort convenience wrapper around [`Self::flush_pending_events_checked`].
+    pub fn flush_pending_events(&self, gateway: &Gateway) {
+        let _ = self.flush_pending_events_checked(gateway);
     }
 
     /// Serve incoming authenticated client connections sequentially.
@@ -491,15 +492,18 @@ impl GatewayServer {
                     method,
                     METHOD_SUBMIT_ACTION | METHOD_ACTION_REPORT | METHOD_ACTION_REPORT_V1
                 );
-                let report = submit_and_publish(gateway, paths, |gw| {
+                let mut report = submit_and_publish(gateway, paths, |gw| {
                     if is_action {
                         gw.submit_action_as(peer_kid, payload)
                     } else {
                         gw.submit_revoke_as(peer_kid, payload)
                     }
                 });
-                if report.is_ok() {
-                    self.flush_pending_events(gateway);
+                if let Ok(ref mut published) = report
+                    && let Err(ev_err) = self.flush_pending_events_checked(gateway)
+                    && published.export.is_ok()
+                {
+                    published.export = Err(ev_err);
                 }
                 if matches!(method, METHOD_SUBMIT_ACTION | METHOD_SUBMIT_REVOKE) {
                     encode_legacy_reply(method, report)
@@ -512,52 +516,83 @@ impl GatewayServer {
     }
 }
 
+const MAX_EVENT_LINE_BYTES: usize = 524_288;
+
 fn recover_verified_events_cursor(
     file: &mut std::fs::File,
     gateway: &Gateway,
 ) -> Result<u64, RuntimeError> {
-    use std::io::{Seek, SeekFrom};
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+    use std::ops::ControlFlow;
+
     file.seek(SeekFrom::Start(0)).map_err(ipc_io)?;
-    let mut existing = String::new();
-    file.read_to_string(&mut existing).map_err(|_| {
-        RuntimeError::State(
-            "existing events-jsonl stream is not valid UTF-8; reconcile before serving".into(),
-        )
-    })?;
-    if existing.contains('\r') || !existing.ends_with('\n') {
-        return Err(RuntimeError::State(
-            "existing events-jsonl stream has CRLF or torn trailing line; reconcile before serving"
-                .into(),
-        ));
-    }
-    let existing_lines: Vec<&str> = existing[..existing.len() - 1].split('\n').collect();
-    let rows = gateway.store().log_records_after(0)?;
-    if existing_lines.len() > rows.len() {
-        return Err(RuntimeError::State(
-            "existing events-jsonl stream exceeds SQLite log length (wrong deployment or truncated DB)"
-                .into(),
-        ));
-    }
-    for (idx, (&actual_line, row)) in existing_lines.iter().zip(rows.iter()).enumerate() {
-        let expected_full =
-            format_committed_log_event(row.log_index, &row.record_bytes, &row.record_hash)
+    let mut reader = BufReader::new(&mut *file);
+    let mut line_buf = Vec::with_capacity(1024);
+    let mut verified_cursor: u64 = 0;
+    let mut line_no: u64 = 0;
+    let mut reached_eof = false;
+
+    gateway
+        .store()
+        .visit_log_records_after(0, |log_index, record_bytes, record_hash| {
+            line_buf.clear();
+            let n = (&mut reader)
+                .take((MAX_EVENT_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut line_buf)
+                .map_err(ipc_io)?;
+            if n == 0 {
+                reached_eof = true;
+                return Ok(ControlFlow::Break(()));
+            }
+            line_no += 1;
+            if n > MAX_EVENT_LINE_BYTES {
+                return Err(RuntimeError::State(format!(
+                    "existing events-jsonl stream line {line_no} exceeds {MAX_EVENT_LINE_BYTES}-byte limit"
+                )));
+            }
+            if line_buf.last() != Some(&b'\n') || line_buf.contains(&b'\r') {
+                return Err(RuntimeError::State(
+                    "existing events-jsonl stream has CRLF or torn trailing line; reconcile before serving"
+                        .into(),
+                ));
+            }
+            let actual = std::str::from_utf8(&line_buf).map_err(|_| {
+                RuntimeError::State(
+                    "existing events-jsonl stream is not valid UTF-8; reconcile before serving"
+                        .into(),
+                )
+            })?;
+            let expected = format_committed_log_event(log_index, record_bytes, record_hash)
                 .ok_or_else(|| {
                     RuntimeError::State(format!(
-                        "failed to reconstruct committed log event at index {}",
-                        row.log_index
+                        "failed to reconstruct committed log event at index {log_index}"
                     ))
                 })?;
-        let expected_trimmed = expected_full.trim_end_matches('\n');
-        if actual_line != expected_trimmed {
-            return Err(RuntimeError::State(format!(
-                "existing events-jsonl stream line {} diverges from SQLite log record {}",
-                idx + 1,
-                row.log_index
-            )));
+            if actual != expected {
+                return Err(RuntimeError::State(format!(
+                    "existing events-jsonl stream line {line_no} diverges from SQLite log record {log_index}"
+                )));
+            }
+            verified_cursor = log_index;
+            Ok(ControlFlow::Continue(()))
+        })?;
+
+    if !reached_eof {
+        line_buf.clear();
+        let extra = (&mut reader)
+            .take(1)
+            .read_to_end(&mut line_buf)
+            .map_err(ipc_io)?;
+        if extra > 0 {
+            return Err(RuntimeError::State(
+                "existing events-jsonl stream exceeds SQLite log length (wrong deployment or truncated DB)"
+                    .into(),
+            ));
         }
     }
+    drop(reader);
     file.seek(SeekFrom::End(0)).map_err(ipc_io)?;
-    Ok(existing_lines.len() as u64)
+    Ok(verified_cursor)
 }
 
 fn format_committed_log_event(
@@ -1487,5 +1522,112 @@ mod tests {
             decode_method_body(METHOD_SUBMIT_ACTION, &bad_magic_err),
             Err(RuntimeError::State(_))
         ));
+    }
+
+    #[test]
+    fn events_stream_propagates_flush_errors_and_rejects_oversized_lines() {
+        use crate::{AnchoredClock, EvaluatorBackend, StateStore, WorkspaceExecutor};
+        use capgate_crypto::{ValidatedEpoch, trust_digest};
+        use capgate_protocol::{
+            CanonicalName, Deployment, EnforcementMode, ObjectId, ProfileId, SCHEMA_VERSION,
+            SuiteId, TrustBundle, TrustEntry, TrustRole,
+        };
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut rnd = [0u8; 6];
+        getrandom::fill(&mut rnd).unwrap();
+        let dir = std::path::PathBuf::from(format!("/tmp/cg-ev-{}", to_hex(&rnd)));
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        }
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = dir.join("cp.db");
+        let sock = dir.join("s.sock");
+        let events = dir.join("events.jsonl");
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let root_key = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+        let gw_key = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+        let deployment = Deployment {
+            audience: CanonicalName::parse("svc.example").unwrap(),
+            workspace: ObjectId::from_bytes([0x51; 16]).unwrap(),
+        };
+        let mut entries = vec![
+            TrustEntry {
+                role: TrustRole::Root,
+                key: root_key.public_key(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+            TrustEntry {
+                role: TrustRole::ReceiptSigner,
+                key: gw_key.public_key(),
+                valid_from: now - 3600,
+                valid_until: now + 86_400,
+                revoked_at: 0,
+            },
+        ];
+        entries.sort_by_key(|e| (e.role, capgate_crypto::key_id(&e.key)));
+        let trust = TrustBundle { epoch: 1, entries };
+        let policy = PolicyRecord {
+            deployment,
+            profile: ProfileId::Ed25519Compat,
+            mode: EnforcementMode::Cooperative,
+            epoch: 1,
+            ttl_limit: 86_400,
+            skew: 30,
+            schema: SCHEMA_VERSION,
+            trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust),
+        };
+        let epoch1 = ValidatedEpoch::validate(policy, trust).unwrap();
+        let store = StateStore::provision_with_root(&db, &epoch1, &ws).unwrap();
+        let exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        let mut gw = Gateway::new(
+            store,
+            EvaluatorBackend::ReferenceRust,
+            gw_key,
+            exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap();
+        gw.append_checkpoint().unwrap();
+
+        // 1. Oversized single-line events.jsonl (> MAX_EVENT_LINE_BYTES) is rejected in bounded memory.
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&events)
+                .unwrap();
+            f.write_all(&vec![b'x'; MAX_EVENT_LINE_BYTES + 1]).unwrap();
+        }
+        let server = GatewayServer::bind(&gw, &sock, 0o600, None).unwrap();
+        let err = match server.with_event_stream(&gw, &events) {
+            Ok(_) => panic!("expected oversized line rejection"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("exceeds"), "{err}");
+
+        // 2. Valid events stream propagates flush I/O failure on subsequent checkpoint flush.
+        std::fs::remove_file(&events).unwrap();
+        let server = GatewayServer::bind(&gw, &sock, 0o600, None)
+            .unwrap()
+            .with_event_stream(&gw, &events)
+            .unwrap();
+        {
+            let mut guard = server.events_stream.as_ref().unwrap().lock().unwrap();
+            guard.0 = std::fs::File::open("/dev/null").unwrap();
+        }
+        gw.append_checkpoint().unwrap();
+        assert!(server.flush_pending_events_checked(&gw).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -113,8 +113,13 @@ impl StateStore {
         Ok(max_idx.unwrap_or(0) as u64)
     }
 
-    /// Return committed log rows strictly after `cursor` in ascending `log_index` order.
-    pub fn log_records_after(&self, cursor: u64) -> Result<Vec<CommittedLogRow>, RuntimeError> {
+    /// Stream committed log rows strictly after `cursor` in ascending `log_index` order
+    /// without materializing the full log in memory.
+    pub fn visit_log_records_after(
+        &self,
+        cursor: u64,
+        mut visit: impl FnMut(u64, &[u8], &[u8; 64]) -> Result<std::ops::ControlFlow<()>, RuntimeError>,
+    ) -> Result<(), RuntimeError> {
         let mut stmt = self
             .conn
             .prepare(
@@ -124,7 +129,6 @@ impl StateStore {
         let mut rows = stmt
             .query(params![cursor as i64])
             .map_err(|e| RuntimeError::State(e.to_string()))?;
-        let mut out = Vec::new();
         while let Some(row) = rows
             .next()
             .map_err(|e| RuntimeError::State(e.to_string()))?
@@ -132,18 +136,37 @@ impl StateStore {
             let log_index =
                 row.get::<_, i64>(0)
                     .map_err(|e| RuntimeError::State(e.to_string()))? as u64;
-            let record_bytes: Vec<u8> =
-                row.get(1).map_err(|e| RuntimeError::State(e.to_string()))?;
-            let hash_vec: Vec<u8> = row.get(2).map_err(|e| RuntimeError::State(e.to_string()))?;
-            let record_hash: [u8; 64] = hash_vec
+            let record_bytes = row
+                .get_ref(1)
+                .map_err(|e| RuntimeError::State(e.to_string()))?
+                .as_bytes()
+                .map_err(|e| RuntimeError::State(e.to_string()))?;
+            let hash_bytes = row
+                .get_ref(2)
+                .map_err(|e| RuntimeError::State(e.to_string()))?
+                .as_bytes()
+                .map_err(|e| RuntimeError::State(e.to_string()))?;
+            let record_hash: [u8; 64] = hash_bytes
                 .try_into()
                 .map_err(|_| RuntimeError::State("corrupt log record_hash length".into()))?;
+            if visit(log_index, record_bytes, &record_hash)?.is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Return committed log rows strictly after `cursor` in ascending `log_index` order.
+    pub fn log_records_after(&self, cursor: u64) -> Result<Vec<CommittedLogRow>, RuntimeError> {
+        let mut out = Vec::new();
+        self.visit_log_records_after(cursor, |log_index, record_bytes, record_hash| {
             out.push(CommittedLogRow {
                 log_index,
-                record_bytes,
-                record_hash,
+                record_bytes: record_bytes.to_vec(),
+                record_hash: *record_hash,
             });
-        }
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
         Ok(out)
     }
 

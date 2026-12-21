@@ -12,12 +12,21 @@ import time
 FILES = ("deployment", "history.bin", "intervals.txt", "anchor")
 
 
+def open_input(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("expected independently retained regular custody input")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def fingerprint(path, destination=None):
     sha = hashlib.sha512()
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as source:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError("expected regular custody input")
+    with open_input(path) as source:
         while block := source.read(65536):
             sha.update(block)
             if destination is not None:
@@ -35,10 +44,14 @@ def sync_dir(directory):
 
 def collect(source, destination, evidence, label, period, binary):
     """Use a fresh destination under a directory owned by the independent collector."""
-    if period <= 0 or not label.strip():
+    if period <= 0 or not label.strip() or len(label) > 1024:
         raise ValueError("expected positive collection period and source label")
-    if source.samefile(evidence) or (source / "history.bin").samefile(evidence / "sidecar.bin"):
-        raise ValueError("supply separately retained trust")
+    evidence = evidence.resolve(strict=True)
+    source = source.resolve(strict=True)
+    destination = destination.resolve()
+    for root in (source, destination):
+        if root.is_relative_to(evidence) or evidence.is_relative_to(root):
+            raise ValueError("supply disjoint custody and evidence directories")
     destination.mkdir(mode=0o700)
     digests = {}
     for name in FILES:
@@ -64,7 +77,11 @@ def collect(source, destination, evidence, label, period, binary):
 
 
 def check(directory, now):
-    receipt = json.loads((directory / "collection.json").read_bytes())
+    with open_input(directory / "collection.json") as source:
+        raw = source.read(65537)
+    if len(raw) > 65536:
+        raise ValueError("oversized collection receipt")
+    receipt = json.loads(raw)
     if receipt["format"] != 1 or receipt["collected"] > now or receipt["due"] <= now:
         raise ValueError("missed custody deadline, invalid format or clock rollback")
     if receipt["sha512"] != {k: fingerprint(directory / k) for k in FILES}:

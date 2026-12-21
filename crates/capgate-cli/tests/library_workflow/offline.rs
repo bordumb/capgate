@@ -93,6 +93,27 @@ impl Fixture {
 }
 
 #[test]
+#[cfg(unix)]
+fn custody_requires_disjoint_directories_and_independent_anchor() {
+    let f = Fixture::new();
+    let mut g = f.prepare();
+    g.submit_action(&f.action(1, "src/data")).unwrap();
+    f.capture(&mut g, true);
+    fs::hard_link(f.anchor(), f.incident().join("anchor")).unwrap();
+    f.reject("audit", &[]);
+    fs::remove_file(f.incident().join("anchor")).unwrap();
+    f.report("audit", &[]);
+    for (parent, child) in [(f.custody(), f.incident()), (f.incident(), f.custody())] {
+        let nested = parent.join("nested");
+        fs::rename(&child, &nested).unwrap();
+        std::os::unix::fs::symlink(&nested, &child).unwrap();
+        f.reject("audit", &[]);
+        fs::remove_file(&child).unwrap();
+        fs::rename(&nested, &child).unwrap();
+    }
+}
+
+#[test]
 fn absence_truncation_and_conflict_are_different() {
     let f = Fixture::new();
     let mut g = f.prepare();

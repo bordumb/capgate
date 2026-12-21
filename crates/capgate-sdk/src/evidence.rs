@@ -273,7 +273,17 @@ impl ReceiptBundle<'_> {
         };
         let mut anchor = None;
         if let Some(path) = self.anchor {
-            let bytes = read_bounded(open_regular(path)?, 256)?;
+            let file = open_regular(path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if file.metadata()?.nlink() != 1 {
+                    return Err(SdkError::InvalidInput(
+                        "anchor must be independently retained",
+                    ));
+                }
+            }
+            let bytes = read_bounded(file, 256)?;
             anchor = Some(Sha512::digest(&bytes).into());
             let (idx, hash) = parse_anchor(&bytes).map_err(SdkError::Evidence)?;
             opts.expected_checkpoint_index = Some(idx);

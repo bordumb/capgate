@@ -26,20 +26,23 @@ pub(super) fn load(
     strict: bool,
     outputs: BTreeMap<ObjectId, Vec<u8>>,
 ) -> CliResult<Investigation> {
-    if dir.canonicalize()? == trust.canonicalize()? {
-        return Err("supply separate independent custody inputs".into());
+    let evidence_root = dir.canonicalize()?;
+    let custody_root = trust.canonicalize()?;
+    if evidence_root.starts_with(&custody_root) || custody_root.starts_with(&evidence_root) {
+        return Err("supply disjoint independent custody inputs".into());
     }
+    let dir = evidence_root.as_path();
+    let trust = custody_root.as_path();
     let history = trust.join("history.bin");
     let sidecar = dir.join("sidecar.bin");
+    if std::fs::symlink_metadata(&history)?.is_symlink() {
+        return Err("history.bin must be an independently retained regular file".into());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let h = history
-            .metadata()
-            .map_err(|e| format!("history.bin: {e}"))?;
-        let s = sidecar
-            .metadata()
-            .map_err(|e| format!("sidecar.bin: {e}"))?;
+        let h = history.symlink_metadata()?;
+        let s = sidecar.symlink_metadata()?;
         if (h.dev(), h.ino()) == (s.dev(), s.ino()) {
             return Err("history.bin must be retained independently of sidecar.bin".into());
         }

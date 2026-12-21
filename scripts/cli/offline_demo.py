@@ -49,6 +49,18 @@ def generate(directory, binary):
         (operator / "deployment").write_text(f"demo {options[3]}\n")
         receipt = collect(operator, custody, incident, "synthetic-operator", 86400, binary)
         check(custody, int(time.time()))
+        collection = custody / "collection.json"
+        retained = custody / "retained.json"
+        collection.rename(retained)
+        collection.symlink_to(retained)
+        try:
+            check(custody, int(time.time()))
+        except OSError:
+            pass
+        else:
+            raise RuntimeError("followed a symlinked collection receipt")
+        collection.unlink()
+        retained.rename(collection)
         try:
             check(custody, receipt["due"])
         except ValueError as exc:

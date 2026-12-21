@@ -29,7 +29,10 @@ must decide whether to arrange separate authority for that recovery step.
 
 The drill runs on one host. Independently authenticate and retain the
 following inputs outside gateway administration in real deployments.
-Use owner-only directories. Protect backups and terminal output.
+Use disjoint owner-only directories. The command rejects a custody tree
+nested in the incident or the reverse, including aliases after path
+resolution. Keep a single independent link to the anchor. Protect backups
+and terminal output.
 
 | Location | Contents |
 | --- | --- |
@@ -37,7 +40,7 @@ Use owner-only directories. Protect backups and terminal output.
 | `custody/deployment` | One LF-terminated line containing the audience, one space and 32 lowercase workspace ID hex digits |
 | `custody/history.bin` | Ordered length-prefixed policy and trust pairs retained from provisioning and rotations, including later compromise updates |
 | `custody/intervals.txt` | Independent activation schedule in the `verify-receipt` format |
-| `custody/anchor` | Separately retained checkpoint index, space and 128 lowercase hex digits of its hash |
+| `custody/anchor` | One LF-terminated line containing the positive decimal index without leading zeros, one space and 128 lowercase hex digits of the checkpoint hash |
 | `custody/tasks.txt` | Independent role and task result mapping for policy review only |
 
 A separate filename cannot establish independence. Never bootstrap trust
@@ -75,8 +78,9 @@ per-record coverage, full identifiers and the signed record's SHA-512 digest.
 Inspect the corresponding one-based JSONL line in the original read-only
 journal. Add `--show-paths` only for authorized readers. Supply
 `--output-for RECEIPT --output FILE` to check one independently held result.
-Use canonical binary directory encoding for listings. A successful write
-has empty output and supplies no proof of storage.
+Use canonical binary directory encoding for listings. The command rejects
+supplied output for a write, including a zero-byte file. A successful write
+commits to empty output and supplies no proof of storage.
 
 Absent anchors leave the whole log without truncation coverage.
 `--require-final-anchor` rejects absent or nonfinal coverage. A conflicting
@@ -113,16 +117,22 @@ can reveal names. The operation selects training demand. The explicit
 `leaf_mask` retains existing read and list permissions by default and excludes
 writes. Review the whole mask when widening a scope. Set it to `"1"` for
 read only, `"2"` for listing only, or `"3"` for both. The mask must include
-the selected operation and fit every issuer. An optional inventory is an authorized sorted distinct list of
-canonical paths, one per line, sorted by path. Bare paths denote files.
+the selected operation and fit every issuer.
+
+An optional inventory is an authorized list of distinct canonical paths
+sorted by path, one per line. Bare paths denote files.
 Parent directories are inferred. Include empty directories explicitly with
-a `dir ` prefix. Exposure counts are specific to the selected operation. Missing inventory means unknown exposure.
+a `dir ` prefix. Exposure counts are specific to the selected operation.
+Missing inventory means unknown exposure.
 Its fingerprint labels the snapshot. Observed objects must be present.
 Keep the proposal and captured JSON private. Existing proposals are never
 overwritten.
 
 Simulation accepts only the generated format 2 TOML subset in canonical
-order. The resource kind is explicit. Only kind 1 (filesystem path) is supported. Edit the scope and match mode deliberately. The baseline binds the
+order. Regenerate older pilot proposals from the original evidence before
+reviewing them. The resource kind is explicit. Only kind 1 (filesystem
+path) is supported. Edit the scope and match mode deliberately. The
+baseline binds the
 policy digest and every hop's mask and scope. The evaluator holds times,
 sequence, revocations and recorded actions fixed and rejects proposals
 exceeding authenticated ancestors. Writes are incomparable. The report
@@ -138,11 +148,13 @@ cargo test --release --locked -p capgate-cli --test library_workflow offline:: -
 python3 scripts/verification/offline_mutations.py
 ~~~
 
-All ten [offline tests](../crates/capgate-cli/tests/library_workflow/offline.rs)
+All 17 [offline tests](../crates/capgate-cli/tests/library_workflow/offline.rs)
 passed on macOS ARM64 and Alpine Linux ARM64 kernel 6.18.60 in a local VM.
 They cover signed uncertainty, truncated prefixes, revocation outside
 the visible window, redaction, signatures, outputs, role retirement, new
-allows, a thousand denials, a listing and an exact retry. A separately
+allows, a thousand denials, a listing and an exact retry. They also exercise
+multi-role journals, renewed keys, explicit leaf permissions, independent
+anchors and inventories that include directories. A separately
 issued grant reproduces the first changed decision under equivalent
 sequence and scope conditions. The trial uses separate keys and clocks.
 A second case replays an already minimal live candidate with identical

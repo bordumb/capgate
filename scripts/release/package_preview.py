@@ -241,13 +241,17 @@ def smoke(work, release, packed, adapter, platform_pkg):
         )
         if output(bundled_bin, "--version", cwd=clean) != "capgate " + VERSION:
             raise ValueError("unexpected bundled npm CLI version")
-        # Prove @capgate/mcp resolves the bundled @capgate/cli-* binary with CAPGATE_BIN
-        # unset and no `capgate` binary on PATH.
+        # Prove @capgate/mcp resolves the bundled @capgate/cli-* binary even when an
+        # ambient CAPGATE_BIN points elsewhere and no `capgate` binary is on PATH.
         node_dir = str(Path(shutil.which("node")).resolve().parent)
         probe = subprocess.run(
             ["node", adapter_cli, "--unknown-flag"],
             cwd=clean,
-            env={"PATH": node_dir, "HOME": str(clean)},
+            env={
+                "PATH": node_dir,
+                "HOME": str(clean),
+                "CAPGATE_BIN": "/nonexistent/ambient-capgate-should-be-ignored",
+            },
             capture_output=True,
             text=True,
             timeout=15,
@@ -265,6 +269,7 @@ def smoke(work, release, packed, adapter, platform_pkg):
             PATH=os.environ["PATH"],
             HOME=str(clean),
             CAPGATE_BIN=str(binary),
+            CAPGATE_MCP_BIN=str(binary),
             CAPGATE_ADAPTER=adapter_cli,
         )
         if output(binary, "--version", cwd=clean) != "capgate " + VERSION:

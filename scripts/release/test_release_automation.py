@@ -3,6 +3,10 @@
 
 import hashlib
 import io
+import os
+import platform
+import shutil
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -64,6 +68,87 @@ class ReleaseAutomationTests(unittest.TestCase):
             f.write_bytes(b"tampered")
             with self.assertRaises(ValueError):
                 vrb.verify_checksum_manifest(d)
+
+    def test_mcp_wrapper_prioritizes_bundled_binary_over_ambient_capgate_bin(self):
+        os_map = {"Darwin": "darwin", "Linux": "linux"}
+        cpu_map = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64", "amd64": "x64"}
+        npm_os = os_map.get(platform.system())
+        npm_cpu = cpu_map.get(platform.machine().lower())
+        if not npm_os or not npm_cpu:
+            self.skipTest("unsupported host platform for npm binary layout test")
+
+        repo_root = Path(__file__).resolve().parents[2]
+        cli_src = repo_root / "packages/mcp-proxy/src/cli.mjs"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mcp_dir = root / "node_modules/@capgate/mcp/src"
+            pkg_dir = root / f"node_modules/@capgate/cli-{npm_os}-{npm_cpu}/bin"
+            mcp_dir.mkdir(parents=True)
+            pkg_dir.mkdir(parents=True)
+            shutil.copyfile(cli_src, mcp_dir / "cli.mjs")
+            (root / "node_modules/@capgate/mcp/package.json").write_text(
+                '{"name":"@capgate/mcp","type":"module"}\n'
+            )
+            (pkg_dir.parent / "package.json").write_text(
+                f'{{"name":"@capgate/cli-{npm_os}-{npm_cpu}"}}\n'
+            )
+
+            bundled = pkg_dir / "capgate"
+            bundled.write_text("#!/bin/sh\necho BUNDLED:$*\n")
+            bundled.chmod(0o755)
+
+            explicit = root / "explicit-capgate"
+            explicit.write_text("#!/bin/sh\necho EXPLICIT:$*\n")
+            explicit.chmod(0o755)
+
+            fallback = root / "fallback-capgate"
+            fallback.write_text("#!/bin/sh\necho FALLBACK:$*\n")
+            fallback.chmod(0o755)
+
+            # 1. Bundled npm binary wins even when ambient CAPGATE_BIN is set.
+            r1 = subprocess.run(
+                ["node", str(mcp_dir / "cli.mjs"), "--socket", "s.sock"],
+                env={**os.environ, "CAPGATE_BIN": str(fallback)},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(r1.stdout.strip(), "BUNDLED:mcp-proxy --socket s.sock")
+
+            # 2. Explicit CAPGATE_MCP_BIN overrides bundled binary when intentionally set.
+            r2 = subprocess.run(
+                ["node", str(mcp_dir / "cli.mjs"), "--socket", "s.sock"],
+                env={
+                    **os.environ,
+                    "CAPGATE_BIN": str(fallback),
+                    "CAPGATE_MCP_BIN": str(explicit),
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(r2.stdout.strip(), "EXPLICIT:mcp-proxy --socket s.sock")
+
+            # 3. Empty CAPGATE_MCP_BIN fails closed with exit 2.
+            r_empty = subprocess.run(
+                ["node", str(mcp_dir / "cli.mjs")],
+                env={**os.environ, "CAPGATE_MCP_BIN": "   "},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_empty.returncode, 2)
+
+            # 4. Source checkout without bundled @capgate/cli-* still falls back to CAPGATE_BIN.
+            shutil.rmtree(pkg_dir.parent)
+            r3 = subprocess.run(
+                ["node", str(mcp_dir / "cli.mjs"), "--socket", "s.sock"],
+                env={**os.environ, "CAPGATE_BIN": str(fallback)},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(r3.stdout.strip(), "FALLBACK:mcp-proxy --socket s.sock")
 
 
 if __name__ == "__main__":

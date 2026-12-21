@@ -10,8 +10,13 @@ const PLATFORM_PACKAGES = {
 };
 
 function resolveBinary() {
-  if (process.env.CAPGATE_BIN) {
-    return process.env.CAPGATE_BIN;
+  if ('CAPGATE_MCP_BIN' in process.env) {
+    const explicit = (process.env.CAPGATE_MCP_BIN ?? '').trim();
+    if (!explicit) {
+      process.stderr.write('error: CAPGATE_MCP_BIN is set to an empty path\n');
+      process.exit(2);
+    }
+    return explicit;
   }
   const pkgPath = PLATFORM_PACKAGES[`${process.platform}:${process.arch}`];
   if (pkgPath) {
@@ -19,8 +24,12 @@ function resolveBinary() {
       const require = createRequire(import.meta.url);
       return require.resolve(pkgPath);
     } catch {
-      // Fall back to `capgate` on PATH when installed with --omit=optional or in a source checkout.
+      // Fall back to CAPGATE_BIN or `capgate` on PATH when running from a source checkout
+      // or installed with --omit=optional.
     }
+  }
+  if (process.env.CAPGATE_BIN) {
+    return process.env.CAPGATE_BIN;
   }
   return 'capgate';
 }

@@ -45,6 +45,8 @@ pub enum Outcome {
     Succeeded,
     ConfirmedNoEffect,
     Uncertain,
+    /// Provider returned a different request for this dispatch key.
+    ProviderConflict,
 }
 
 impl Outcome {
@@ -53,6 +55,7 @@ impl Outcome {
             Self::Succeeded => Status::Succeeded,
             Self::ConfirmedNoEffect => Status::ConfirmedNoEffect,
             Self::Uncertain => Status::Unknown,
+            Self::ProviderConflict => Status::ProviderConflict,
         }
     }
 }
@@ -482,11 +485,11 @@ impl<C: Call> Broker<C> {
         let qualified = self.state.operation_names.resolve(id)?.to_owned();
         let id = qualified.as_str();
         let a = self.state.operation(id)?;
-        if a.status == Status::Unknown {
+        if matches!(a.status, Status::Unknown | Status::ProviderConflict) {
             let call = a.sub.check::<C>(&self.policy)?;
             let key = a.idempotency.as_ref().ok_or(Error::Evidence)?;
             let outcome = adapter.reconcile(&call, key).status();
-            if outcome != Status::Unknown {
+            if outcome != Status::Unknown && outcome != a.status {
                 self.append(Event::Reconcile {
                     operation: id.to_owned(),
                     outcome,

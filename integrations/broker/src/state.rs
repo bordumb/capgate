@@ -30,11 +30,12 @@ pub enum Status {
     Succeeded,
     ConfirmedNoEffect,
     Unknown,
+    ProviderConflict,
 }
 impl Status {
     pub fn rpc_code(self) -> Option<i32> {
         match self {
-            Self::Unknown | Self::Claimed => Some(-32006),
+            Self::Unknown | Self::Claimed | Self::ProviderConflict => Some(-32006),
             _ => None,
         }
     }
@@ -522,16 +523,20 @@ impl State {
                 | (
                     Status::Claimed,
                     false,
-                    Status::Unknown | Status::Succeeded | Status::ConfirmedNoEffect
+                    Status::Unknown
+                        | Status::Succeeded
+                        | Status::ConfirmedNoEffect
+                        | Status::ProviderConflict
                 )
+                | (Status::Unknown, true, Status::ProviderConflict)
                 | (
-                    Status::Unknown,
+                    Status::Unknown | Status::ProviderConflict,
                     true,
                     Status::ConfirmedNoEffect | Status::Succeeded
                 )
         );
         require(legal, Error::Evidence)?;
-        if outcome != Status::Unknown {
+        if !matches!(outcome, Status::Unknown | Status::ProviderConflict) {
             let key = Self::effect(&a.sub.intent)?;
             let branch = a.branch.clone().ok_or(Error::Evidence)?;
             let cost = a.sub.intent.terms.cost;

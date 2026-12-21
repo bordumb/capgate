@@ -226,6 +226,7 @@ fn deliver(b: &mut Pilot, signed: Submission, service: &mut Fixture) -> Result<(
     match reply.status {
         Status::Succeeded => Ok(()),
         Status::Denied(e) => Err(e),
+        Status::ProviderConflict => Err(Error::Conflict),
         Status::Unknown | Status::Claimed | Status::Pending => Err(Error::Unresolved),
         _ => Err(Error::Unavailable),
     }
@@ -321,7 +322,15 @@ fn operator(cmd: &str, dir: &Path, args: &[String]) -> Result<()> {
         }
         ("revoke", [id]) => print_json(&revoke_session(dir, &mut b, id)?),
 
-        ("reconcile", [id]) => print_json(&b.reconcile(id, &provider(dir)?)?),
+        ("reconcile", [id]) => {
+            let reply = b.reconcile(id, &provider(dir)?)?;
+            print_json(&reply)?;
+            match reply.status {
+                Status::ProviderConflict => Err(Error::Conflict),
+                Status::Unknown | Status::Claimed | Status::Pending => Err(Error::Unresolved),
+                _ => Ok(()),
+            }
+        }
         ("export", [destination]) => {
             let path = Path::new(destination);
             new_directory(path)?;

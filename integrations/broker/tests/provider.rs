@@ -175,7 +175,15 @@ fn provider_deduplicates_the_same_idempotency_key() {
         assert_eq!(service.execute(&op, "same-key"), Outcome::Succeeded);
     }
     assert_eq!(service.confirmed_count().unwrap(), 1);
-    assert_eq!(service.reconcile(&query(1), "same-key"), Outcome::Uncertain);
+    assert_eq!(
+        service.execute(&query(1), "same-key"),
+        Outcome::ProviderConflict
+    );
+    assert_eq!(
+        service.reconcile(&query(1), "same-key"),
+        Outcome::ProviderConflict
+    );
+    assert_eq!(service.confirmed_count().unwrap(), 1);
     assert_eq!(service.reconcile(&op, "absent"), Outcome::Uncertain);
 }
 
@@ -320,4 +328,45 @@ fn verified_zero_effect_unlocks_after_reply_loss() {
         b.submit(second, &mut service).unwrap().status,
         Status::Succeeded
     );
+}
+
+#[test]
+fn provider_payload_conflict_locks_the_original_reservation_until_exact_reconciliation() {
+    let lab = Lab::new();
+    let mut b = lab.open(true);
+    let mut service = lab.service();
+    service.transport = Transport::DropReply;
+    let signed = lab.direct(&b, "analytics", "op", 1, query(150));
+    assert_eq!(
+        b.submit(signed.clone(), &mut service).unwrap().status,
+        Status::Unknown
+    );
+    let db = rusqlite::Connection::open(lab.root.0.join("provider.db")).unwrap();
+    let original: Vec<u8> = db
+        .query_row("SELECT request FROM effects", [], |r| r.get(0))
+        .unwrap();
+    db.execute(
+        "UPDATE effects SET request=?1",
+        [serde_json::to_vec(&query(1)).unwrap()],
+    )
+    .unwrap();
+    let conflict = b.reconcile("op", &service).unwrap();
+    assert_eq!(conflict.status, Status::ProviderConflict);
+    let head = b.anchor().unwrap();
+    drop(b);
+    let mut b = lab.open(false);
+    assert_eq!(b.submit(signed, &mut service).unwrap(), conflict);
+    assert_eq!(b.reconcile("op", &service).unwrap(), conflict);
+    assert_eq!(b.anchor().unwrap(), head);
+    let held = replay(&b);
+    assert_eq!(held.unresolved, ["analytics:op"]);
+    assert_eq!(held.totals.unwrap()["rows"].unresolved(), 150);
+    db.execute("UPDATE effects SET request=?1", [original])
+        .unwrap();
+    assert_eq!(
+        b.reconcile("op", &service).unwrap().status,
+        Status::Succeeded
+    );
+    assert_eq!(replay(&b).totals.unwrap()["rows"].settled(), 150);
+    assert_eq!(service.confirmed_count().unwrap(), 1);
 }

@@ -135,16 +135,15 @@ impl Fixture {
                 |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?)),
             )
             .optional()?;
-        result
-            .map(|(old, ok)| {
-                require(old == request, Error::Conflict)?;
-                Ok(if ok {
-                    Outcome::Succeeded
-                } else {
-                    Outcome::ConfirmedNoEffect
-                })
-            })
-            .transpose()
+        Ok(result.map(|(old, ok)| {
+            if old != request {
+                Outcome::ProviderConflict
+            } else if ok {
+                Outcome::Succeeded
+            } else {
+                Outcome::ConfirmedNoEffect
+            }
+        }))
     }
     fn run(&mut self, call: &TypedCall, key: &str) -> Result<Outcome> {
         let TypedCall::OpenDraft(d) = call else {

@@ -163,7 +163,7 @@ impl Accounting {
                 (leaf.clone(), cost, None)
             }
             Event::Exec { operation, outcome } | Event::Reconcile { operation, outcome }
-                if *outcome != Status::Unknown =>
+                if !matches!(outcome, Status::Unknown | Status::ProviderConflict) =>
             {
                 let (leaf, cost) = self.pending.remove(operation).ok_or(Error::Evidence)?;
                 (leaf, cost, Some(*outcome))

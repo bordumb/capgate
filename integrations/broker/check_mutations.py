@@ -22,7 +22,7 @@ CASES = [
         "meter",
         "unknown_holds_all_hops_until_reconciliation",
         "state.rs",
-        [("if outcome != Status::Unknown {", "if true {", 1)],
+        [("if !matches!(outcome, Status::Unknown | Status::ProviderConflict) {", "if true {", 1)],
     ),
     (
         "approval",

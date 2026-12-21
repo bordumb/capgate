@@ -184,7 +184,10 @@ keeps any target credentials inside the
 3. **`reconcile(typed_call, idempotency_key) -> ReconcileOutcome`** — Query
    authoritative target state by `idempotency_key` alone—never by fuzzy
    timestamp or description matching—to resolve `Unknown` into `Succeeded` or
-   `ConfirmedNoEffect` without repeating the mutation.
+   `ConfirmedNoEffect` without repeating the mutation. Both calls report
+   `ProviderConflict` if that key identifies different request bytes. This
+   is an unresolved outcome. Keep every reservation locked until the
+   provider can establish the exact request's result.
 
 | Domain adapter | Example `TypedCall` | Derived `(unit, cost)` | Domain logic kept out of core |
 |---|---|---|---|
@@ -204,7 +207,7 @@ metered hop:
 
 - `settled_units` (confirmed `Succeeded`),
 - `released_units` (`NotExecuted` and `ConfirmedNoEffect`),
-- `unresolved_units` (`Pending`, `Claimed` and unreconciled `Unknown`),
+- `unresolved_units` (`Pending`, `Claimed` and unreconciled `Unknown` or `ProviderConflict`),
 - `ceiling_units` (`max_total`), failing verification if
   `settled_units + unresolved_units > ceiling_units` at any log index or if
   any recorded cost disagrees with `adapter.meter(typed_call)`.

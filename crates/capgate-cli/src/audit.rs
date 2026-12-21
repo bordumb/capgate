@@ -26,6 +26,16 @@ pub(super) fn load(
     strict: bool,
     outputs: BTreeMap<ObjectId, Vec<u8>>,
 ) -> CliResult<Investigation> {
+    load_with_inputs(dir, trust, strict, outputs, BTreeMap::new())
+}
+
+pub(super) fn load_with_inputs(
+    dir: &Path,
+    trust: &Path,
+    strict: bool,
+    outputs: BTreeMap<ObjectId, Vec<u8>>,
+    inputs: BTreeMap<ObjectId, Vec<u8>>,
+) -> CliResult<Investigation> {
     let evidence_root = dir.canonicalize()?;
     let custody_root = trust.canonicalize()?;
     if evidence_root.starts_with(&custody_root) || custody_root.starts_with(&evidence_root) {
@@ -74,7 +84,7 @@ pub(super) fn load(
         effective_intervals: &trust.join("intervals.txt"),
         anchor: has_anchor.then_some(anchor.as_path()),
     }
-    .investigate(&deployment, required, outputs)?)
+    .investigate_with_inputs(&deployment, required, outputs, inputs)?)
 }
 
 fn id(x: ObjectId) -> String {
@@ -83,9 +93,18 @@ fn id(x: ObjectId) -> String {
 
 pub(super) fn fingerprints(a: &Investigation) -> Value {
     let f = a.inputs();
-    json!({"deployment_canonical":to_hex(&f.deployment),"audit.jsonl":to_hex(&f.journal),
+    let mut val = json!({"deployment_canonical":to_hex(&f.deployment),"audit.jsonl":to_hex(&f.journal),
     "sidecar.bin":to_hex(&f.sidecar),"history.bin":to_hex(&f.history),"intervals.txt":to_hex(&f.windows),
-    "anchor":f.anchor.map(|v|to_hex(&v)), "supplied_outputs":f.outputs.iter().map(|(k,v)| (id(*k),to_hex(v))).collect::<BTreeMap<_,_>>()})
+    "anchor":f.anchor.map(|v|to_hex(&v)), "supplied_outputs":f.outputs.iter().map(|(k,v)| (id(*k),to_hex(v))).collect::<BTreeMap<_,_>>()});
+    if !f.inputs.is_empty() {
+        val["supplied_inputs"] = json!(
+            f.inputs
+                .iter()
+                .map(|(k, v)| (id(*k), to_hex(v)))
+                .collect::<BTreeMap<_, _>>()
+        );
+    }
+    val
 }
 
 fn event_row(a: &Investigation, e: &Event, paths: bool) -> Value {
@@ -114,7 +133,8 @@ fn event_row(a: &Investigation, e: &Event, paths: bool) -> Value {
             json!({"kind":"authorization","summary":summary,"receipt":id(receipt),"operation_id":id(x.operation_id),
                 "operation":op,"decision":format!("{:?}",x.decision),"reason":format!("{:?}",x.reason),
                 "status":status,"path":paths.then(|| x.resource().path_str()),"grants":x.grants.iter().map(|g|to_hex(g)).collect::<Vec<_>>(),
-                "policy":to_hex(&x.policy),"prior_sequence":x.prior_sequence(),"previously_revoked":x.previously_revoked()})
+                "policy":to_hex(&x.policy),"prior_sequence":x.prior_sequence(),"previously_revoked":x.previously_revoked(),
+                "verified_supplied_input":x.input_verified})
         }
         EventKind::Dispatch { receipt, attempt } => {
             json!({"kind":"dispatch","receipt":id(receipt),"attempt":id(attempt),
@@ -211,7 +231,7 @@ fn explain(a: &Investigation, q: &Query, paths: bool, strict: bool) -> CliResult
         "unanchored_suffix":r.unanchored_suffix_records,"signed_backend_ids":r.backends_seen,"host_verified":false,"executable_verified":false,
         "pending":a.actions().filter(|x|x.progress==Progress::Pending).count(),
         "claimed_without_outcome":a.actions().filter(|x|matches!(x.progress,Progress::Claimed{..})).count(),
-        "unknown":r.unknown_count,"timed_out":a.actions().filter(|x|matches!(x.progress,Progress::Reported{outcome:ExecOutcome::TimedOut,..})).count(),"outputs_verified":r.verified_output_ids.len(),
+        "unknown":r.unknown_count,"timed_out":a.actions().filter(|x|matches!(x.progress,Progress::Reported{outcome:ExecOutcome::TimedOut,..})).count(),"outputs_verified":r.verified_output_ids.len(),"inputs_verified":a.verified_input_ids().len(),
         "successful_reads_or_lists_without_output":a.actions().filter(|x|x.operation!=CallOperation::WriteFile && matches!(x.progress,Progress::Reported{outcome:ExecOutcome::Succeeded,output_verified:false,..})).count()},
         "limits":"An earlier dispatch may complete after revocation. Storage, delivery, identity and effects outside this log remain unverified. Empty results are inconclusive.",
         "timeline":timeline}),
@@ -291,6 +311,8 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
             "--until",
             "--output-for",
             "--output",
+            "--input-for",
+            "--input",
         ],
         &["--json", "--show-paths", "--require-final-anchor"],
     )?;
@@ -321,8 +343,13 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
         (Some(r), Some(path)) => BTreeMap::from([(parse_id(r)?, read_input(path)?)]),
         _ => return Err("supply --output-for RECEIPT and --output FILE together".into()),
     };
+    let inputs = match (p.opt("--input-for"), p.opt_path("--input")) {
+        (None, None) => BTreeMap::new(),
+        (Some(r), Some(path)) => BTreeMap::from([(parse_id(r)?, read_input(path)?)]),
+        _ => return Err("supply --input-for RECEIPT and --input FILE together".into()),
+    };
     let strict = p.has("--require-final-anchor");
-    let a = load(Path::new(dir), p.path("--trust")?, strict, outputs)?;
+    let a = load_with_inputs(Path::new(dir), p.path("--trust")?, strict, outputs, inputs)?;
     print_report(
         explain(&a, &query, p.has("--show-paths"), strict)?,
         p.has("--json"),

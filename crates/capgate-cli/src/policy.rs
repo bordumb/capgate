@@ -26,7 +26,8 @@ fn save(path: &Path, bytes: &[u8]) -> CliResult<()> {
 fn suggest(set: &Dataset<'_>, p: &ParsedArgs, report: &mut Value) -> CliResult<()> {
     let operation = CallOperation::from_tool_name(p.opt("--operation").unwrap_or("read_file"))
         .ok_or("unsupported operation")?;
-    let suggestion = set.suggest(operation)?;
+    let include_writes = p.has("--include-writes");
+    let suggestion = set.suggest_with_options(operation, include_writes)?;
     let proposal = suggestion.proposal;
     let paths = p.has("--show-paths");
     let inventory = p.opt_path("--inventory").map(read_input).transpose()?;
@@ -49,7 +50,7 @@ fn suggest(set: &Dataset<'_>, p: &ParsedArgs, report: &mut Value) -> CliResult<(
         "no_exact_single_scope":suggestion.distinct.len()>1,"future_descendants":proposal.scope().match_mode()==MatchMode::PrefixSubtree,
         "additional_objects":extra.as_ref().map(Vec::len),"additional_paths":extra.filter(|_|paths),
         "inventory_sha512":inventory.map(|v|digest(&v)),"baseline":proposal.baseline(),"candidate_sha512":digest(bytes.as_bytes()),
-        "excluded_by_log_index":suggestion.excluded,"requires_separate_review_and_grant":true
+        "excluded_by_log_index":suggestion.excluded,"write_effects_included":include_writes,"requires_separate_review_and_grant":true
     });
     save(p.path("--out")?, bytes.as_bytes())
 }
@@ -60,7 +61,8 @@ fn simulate(
     proposal: &Proposal,
     report: &mut Value,
 ) -> CliResult<()> {
-    let sim = set.simulate(proposal)?;
+    let include_writes = p.has("--include-writes");
+    let sim = set.simulate_with_options(proposal, include_writes)?;
     let c = sim.comparison;
     let rows=sim.rows.iter().map(|row|{
         let a=row.action;
@@ -72,7 +74,7 @@ fn simulate(
     report["simulation"] = json!({
         "hypothetical":true,"candidate_leaf_mask":proposal.leaf_mask(),"first_divergence":c.first_divergence,"task_completion":"unknown",
         "same_allow":c.same_allow,"same_deny":c.same_deny,"new_allow":c.new_allow,"new_deny":c.new_deny,
-        "incomparable":c.incomparable,"expands_leaf_authority":sim.wider,
+        "incomparable":c.incomparable,"expands_leaf_authority":sim.wider,"write_effects_included":include_writes,
         "baseline":proposal.baseline(),"candidate_sha512":digest(proposal.encode().as_bytes()),"decisions":rows
     });
     Ok(())
@@ -85,10 +87,10 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
     if super::help::is_help(flags) {
         return match cmd.as_str() {
             "suggest" => super::help::print_help(
-                "Usage: capgate policy suggest --evidence DIR --trust DIR --subject ROLE --out FILE [--inventory FILE] [--operation TOOL] [--show-paths]",
+                "Usage: capgate policy suggest --evidence DIR --trust DIR --subject ROLE --out FILE [--inventory FILE] [--operation TOOL] [--include-writes] [--show-paths]",
             ),
             "simulate" => super::help::print_help(
-                "Usage: capgate policy simulate --evidence DIR --trust DIR --candidate FILE [--show-paths]",
+                "Usage: capgate policy simulate --evidence DIR --trust DIR --candidate FILE [--include-writes] [--show-paths]",
             ),
             _ => Err("expected policy suggest or simulate".into()),
         };
@@ -99,10 +101,16 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
         "simulate" => values.push("--candidate"),
         _ => return Err("expected policy suggest or simulate".into()),
     }
-    let p = ParsedArgs::parse(flags, &values, &["--show-paths"])?;
+    let p = ParsedArgs::parse(flags, &values, &["--show-paths", "--include-writes"])?;
+    let include_writes = p.has("--include-writes");
     let candidate = p
         .opt_path("--candidate")
-        .map(|f| -> CliResult<_> { Ok(Proposal::parse(std::str::from_utf8(&read_input(f)?)?)?) })
+        .map(|f| -> CliResult<_> {
+            Ok(Proposal::parse_with_options(
+                std::str::from_utf8(&read_input(f)?)?,
+                include_writes,
+            )?)
+        })
         .transpose()?;
     let role = match &candidate {
         Some(prop) => prop.subject().clone(),

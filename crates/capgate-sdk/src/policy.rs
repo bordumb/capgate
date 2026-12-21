@@ -35,6 +35,7 @@ pub struct Dataset<'a> {
 
 const READ_LIST: u64 =
     CallOperation::ReadFile.required_mask() | CallOperation::ListDirectory.required_mask();
+const ALL_V1_OPS: u64 = READ_LIST | CallOperation::WriteFile.required_mask();
 
 pub struct Proposal {
     subject: CanonicalName,
@@ -79,6 +80,10 @@ impl Proposal {
         )
     }
     pub fn parse(text: &str) -> Result<Self, SdkError> {
+        Self::parse_with_options(text, false)
+    }
+
+    pub fn parse_with_options(text: &str, include_writes: bool) -> Result<Self, SdkError> {
         let bad = || SdkError::InvalidInput("expected canonical format 2 proposal");
         let mut lines = text.split_terminator('\n');
         if lines.next() != Some("format = 2") {
@@ -100,11 +105,16 @@ impl Proposal {
             return Err(bad());
         }
         let operation = CallOperation::from_tool_name(field("operation")?).ok_or_else(bad)?;
-        if operation == CallOperation::WriteFile {
+        if !include_writes && operation == CallOperation::WriteFile {
             return Err(bad());
         }
+        let allowed_mask = if include_writes {
+            ALL_V1_OPS
+        } else {
+            READ_LIST
+        };
         let mask = field("leaf_mask")?.parse::<u64>().map_err(|_| bad())?;
-        if mask & operation.required_mask() == 0 || mask & !READ_LIST != 0 {
+        if mask & operation.required_mask() == 0 || mask & !allowed_mask != 0 {
             return Err(bad());
         }
         let kind = field("kind")?
@@ -217,9 +227,17 @@ impl Dataset<'_> {
         &self.mapping
     }
     pub fn suggest(&self, operation: CallOperation) -> Result<Suggestion, SdkError> {
-        if operation == CallOperation::WriteFile {
+        self.suggest_with_options(operation, false)
+    }
+
+    pub fn suggest_with_options(
+        &self,
+        operation: CallOperation,
+        include_writes: bool,
+    ) -> Result<Suggestion, SdkError> {
+        if !include_writes && operation == CallOperation::WriteFile {
             return Err(SdkError::InvalidInput(
-                "writes are outside suggestion scope",
+                "writes are outside suggestion scope (pass --include-writes to size write roles)",
             ));
         }
         let first = self.examples[0].action;
@@ -258,10 +276,15 @@ impl Dataset<'_> {
         if !first.leaf_scope().contains(&scope) {
             return Err(SdkError::InvalidInput("no common authorized scope"));
         }
+        let allowed_mask = if include_writes {
+            ALL_V1_OPS
+        } else {
+            READ_LIST
+        };
         let proposal = Proposal {
             subject: self.subject.clone(),
             baseline: expected,
-            mask: first.request.hop_caps()[leaf(first)] & READ_LIST,
+            mask: first.request.hop_caps()[leaf(first)] & allowed_mask,
             operation,
             scope,
         };
@@ -274,7 +297,16 @@ impl Dataset<'_> {
             excluded,
         })
     }
+
     pub fn simulate(&self, p: &Proposal) -> Result<Simulation<'_>, SdkError> {
+        self.simulate_with_options(p, false)
+    }
+
+    pub fn simulate_with_options(
+        &self,
+        p: &Proposal,
+        include_writes: bool,
+    ) -> Result<Simulation<'_>, SdkError> {
         if self.subject != p.subject {
             return Err(SdkError::InvalidInput("proposal subject differs"));
         }
@@ -288,7 +320,7 @@ impl Dataset<'_> {
             }
             wider |=
                 !a.leaf_scope().contains(&p.scope) || p.mask & !a.request.hop_caps()[leaf(a)] != 0;
-            let result = if a.operation == CallOperation::WriteFile {
+            let result = if !include_writes && a.operation == CallOperation::WriteFile {
                 None
             } else {
                 Some(hypothetical(a, p)?)

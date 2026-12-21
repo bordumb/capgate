@@ -85,12 +85,13 @@ Local store:  capgate submit-revoke --audience NAME --workspace ID --state PATH 
         "audit" => Some(
             "Usage: capgate audit explain INCIDENT --trust CUSTODY [--path PATH] [--operation TOOL] \
 [--receipt ID] [--operation-id ID] [--grant DIGEST] [--since SEC] [--until SEC] \
-[--output-for RECEIPT --output FILE] [--show-paths] [--require-final-anchor] [--json]",
+[--output-for RECEIPT --output FILE] [--input-for RECEIPT --input FILE] \
+[--show-paths] [--require-final-anchor] [--json]",
         ),
         "policy" => Some(
             "Usage:\n  \
-capgate policy suggest --evidence DIR --trust DIR --subject ROLE --out FILE [--inventory FILE] [--operation TOOL] [--show-paths]\n  \
-capgate policy simulate --evidence DIR --trust DIR --candidate FILE [--show-paths]",
+capgate policy suggest --evidence DIR --trust DIR --subject ROLE --out FILE [--inventory FILE] [--operation TOOL] [--include-writes] [--show-paths]\n  \
+capgate policy simulate --evidence DIR --trust DIR --candidate FILE [--include-writes] [--show-paths]",
         ),
         _ => None,
     }

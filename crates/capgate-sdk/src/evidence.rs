@@ -354,8 +354,24 @@ impl ReceiptBundle<'_> {
         requirements: VerificationRequirements,
         outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
     ) -> Result<Investigation, SdkError> {
-        let verified = self.verify_inputs(deployment, requirements, outputs)?;
-        Investigation::from_verified(deployment, verified)
+        self.investigate_with_inputs(deployment, requirements, outputs, BTreeMap::new())
+    }
+
+    /// Replay the complete log and additionally verify caller-signed `write_file` input payloads
+    /// against independently supplied candidate files (without claiming post-write disk storage).
+    pub fn investigate_with_inputs(
+        &self,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+        supplied_inputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+    ) -> Result<Investigation, SdkError> {
+        let mut verified = self.verify_inputs(deployment, requirements, outputs)?;
+        verified.fingerprints.inputs = supplied_inputs
+            .iter()
+            .map(|(&k, v)| (k, Sha512::digest(v).into()))
+            .collect();
+        Investigation::from_verified_with_inputs(deployment, verified, &supplied_inputs)
     }
 
     fn verify_inputs(
@@ -455,6 +471,7 @@ impl ReceiptBundle<'_> {
                 history,
                 anchor,
                 outputs,
+                inputs: BTreeMap::new(),
                 deployment: Sha512::digest(deployment.to_bytes()).into(),
                 windows: Sha512::digest(&windows).into(),
             },

@@ -18,7 +18,7 @@ pub struct Adapter {
     endpoint: PathBuf,
     gateway: capgate_protocol::EncodedKey,
     policy: PolicyRecord,
-    stopped: bool,
+    sequence: Sequence,
 }
 
 impl Adapter {
@@ -41,7 +41,7 @@ impl Adapter {
         let gateway = load_public_key(&directory.join("gateway.pub"))?;
         let expected = PolicyRecord::decode_exact(&read_input(&directory.join("policy"))?)?;
         let mut client = GatewayClient::connect(&endpoint, &gateway, &leaf)?;
-        client.next_seq(grant.0.raw())?;
+        let next = client.next_seq(grant.0.raw())?;
         if expected.mode != EnforcementMode::Enforced
             || *client.policy() != expected
             || expected.deployment != last.deployment
@@ -59,10 +59,41 @@ impl Adapter {
                 endpoint,
                 gateway,
                 policy: expected,
-                stopped: false,
+                sequence: Sequence::Ready(next),
             },
             scope,
         ))
+    }
+}
+
+/// A sequence is only a proposal to the gateway. It never authorizes a read.
+/// The adapter serializes actions, but another writer may win a number. In
+/// that case DENY/Replay is final and the next call must resynchronize.
+#[derive(Debug, PartialEq)]
+enum Sequence {
+    Ready(u64),
+    Refresh,
+    Stopped,
+}
+
+impl Sequence {
+    fn begin(&mut self) -> Result<Option<u64>, Fault> {
+        match *self {
+            Self::Stopped => Err(Fault::Unavailable),
+            Self::Refresh => Ok(None),
+            Self::Ready(next) => {
+                // Any error before submission leaves us needing a new query.
+                *self = Self::Refresh;
+                Ok(Some(next))
+            }
+        }
+    }
+    fn after(sent: u64, result: &Result<Vec<u8>, Fault>) -> Self {
+        match result {
+            Ok(_) => sent.checked_add(1).map_or(Self::Stopped, Self::Ready),
+            Err(Fault::Uncertain) => Self::Stopped,
+            Err(_) => Self::Refresh,
+        }
     }
 }
 
@@ -72,16 +103,15 @@ impl Source for Adapter {
         operation: CallOperation,
         resource: ResourceScope,
     ) -> Result<Vec<u8>, Fault> {
-        if self.stopped {
-            return Err(Fault::Unavailable);
-        }
-        // Handshake, next_seq and signing failures send no action. Always
-        // query the authoritative sequence on the next independent read.
+        let next = self.sequence.begin()?;
         let mut client = GatewayClient::connect(&self.endpoint, &self.gateway, &self.leaf)
             .map_err(|_| Fault::Unavailable)?;
-        let seq = client
-            .next_seq(self.chain.raw())
-            .map_err(|_| Fault::Unavailable)?;
+        let seq = match next {
+            Some(next) => next,
+            None => client
+                .next_seq(self.chain.raw())
+                .map_err(|_| Fault::Unavailable)?,
+        };
         if client.policy() != &self.policy {
             return Err(Fault::Denied);
         }
@@ -103,12 +133,16 @@ impl Source for Adapter {
         let result = report.map_err(submission_error).and_then(|report| {
             let result = report.receipt;
             eprintln!(
-                "gateway receipt={} decision={:?} outcome={:?} operation={operation:?} bytes={}",
+                "gateway receipt={} decision={:?} reason={:?} outcome={:?} operation={operation:?} bytes={}",
                 to_hex(result.auth_receipt_id.as_bytes()),
                 result.decision.decision,
+                result.decision.reason,
                 result.outcome,
                 result.output.as_ref().map_or(0, Vec::len)
             );
+            if result.decision.decision == DecisionKind::Allow && result.decision.next_seq != seq {
+                return Err(Fault::Uncertain);
+            }
             // Even on publication failure, an uncertain outcome requires
             // reconciliation. Never deliver bytes from a failed publication.
             let output = delivery(
@@ -120,7 +154,7 @@ impl Source for Adapter {
             report.export.map_err(|_| Fault::Unavailable)?;
             Ok(output)
         });
-        self.stopped = matches!(result, Err(Fault::Uncertain));
+        self.sequence = Sequence::after(seq, &result);
         result
     }
 }
@@ -157,6 +191,23 @@ fn delivery(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sequence_hints_are_single_use_and_cannot_roll_over() {
+        let mut hint = Sequence::after(7, &Ok(vec![]));
+        assert_eq!(hint.begin(), Ok(Some(8)));
+        assert_eq!(hint.begin(), Ok(None));
+        for fault in [Fault::Denied, Fault::Unavailable, Fault::ExecutionFailed] {
+            assert_eq!(Sequence::after(7, &Err(fault)).begin(), Ok(None));
+        }
+        for mut stopped in [
+            Sequence::after(u64::MAX, &Ok(vec![])),
+            Sequence::after(7, &Err(Fault::Uncertain)),
+        ] {
+            assert_eq!(stopped.begin(), Err(Fault::Unavailable));
+            assert_eq!(stopped.begin(), Err(Fault::Unavailable));
+        }
+    }
+
     #[test]
     fn only_uncertain_submissions_require_reconciliation() {
         let failure = || RuntimeError::State("connection failed".into());

@@ -292,7 +292,17 @@ retire prefix
 # Fail before sending an action, then after a confirmed execution. In both
 # cases the same mount must serve a new independent request at the right seq.
 session_start partial prefix 3
-# A mounted FUSE fd can exist before initial adapter authentication.
+# Wait for the adapter to authenticate, then let a second signer process
+# win its next sequence. The first request gets Replay without a retry.
+test "$(./session client -- /bin/busybox id -u)" = 24001
+su -s /bin/sh nobody -c './capgate sign-action --chain caller/chain --leaf-key caller/leaf --policy caller/policy --seq 1 --tool read_file --path partial/readable --out caller/racing'
+su -s /bin/sh nobody -c './capgate submit --socket ipc/sock --gateway-pub caller/gateway.pub --leaf-key caller/leaf --submission caller/racing' >witness/racing
+grep 'outcome=Some(Succeeded)' witness/racing
+rm caller/racing
+if ./session client -- /bin/cat partial/readable >witness/leak 2>witness/error; then exit 1; fi
+test ! -s witness/leak
+grep -i 'permission denied' witness/error
+grep 'decision=Deny reason=Replay' witness/trace
 test "$(./session client -- /bin/cat partial/readable)" = readable
 mv ipc/sock ipc/parked
 if ./session client -- /bin/cat partial/readable >witness/leak 2>witness/error; then exit 1; fi

@@ -78,6 +78,9 @@ read. Only a new authenticated successful terminal output is eligible
 for delivery. The direct I/O [mount](src/mount.rs) uses zero TTLs and
 disables asynchronous reads, writeback, readahead and readdirplus.
 Synthetic ancestors expose only the literal next grant component.
+The [adapter](src/gateway.rs) queries the next sequence at startup.
+A fresh successful receipt supplies a single-use proposal for the next
+request. Denials and definitive errors force another sequence query.
 A transport ambiguity stops the leaf stream. This experiment retires the
 leaf instead of automatically retrying uncertain work.
 
@@ -219,17 +222,14 @@ before mounting. Killing the daemon and stopping the gateway each produced
 ENOTCONN with no output. The [view tests](tests/view.rs) cover additional
 listing, handle and size limits.
 
-A baseline run without positive parent rechecks verified 2,251 records
-and 33,410,220 JSONL bytes. With fresh listings for hits and misses, the
-same workload verified 2,500 records including 830 successful allows,
-four denials, three revocations and three checkpoints. Pending and
-unknown were zero. The final anchor covered the entire prefix. JSONL size
-was 37,097,910 bytes. The verifier had no independently supplied outputs.
-Gateway evidence describes whole-file actions. A one-byte response at the
-size limit alone required a 16 MiB gateway result, in addition to metadata
-and open checks. The prefix adapter's sampled peak RSS was 2,328 KiB.
-Mount start to first useful cat took 128,348 microseconds. The three
-revocation acknowledgments took 9,751, 10,267 and 11,980 microseconds.
+With fresh listings for hits and misses, the measured run verified 2,580
+records including 855 successful executions, one execution failure, five
+denials, four revocations and three checkpoints. Pending and unknown were
+zero. The final anchor covered the entire prefix. JSONL size was 38,309,518
+bytes. The verifier had no independently supplied outputs. The prefix
+adapter's sampled peak RSS was 2,380 KiB. Mount start to first useful cat
+took 156,106 microseconds. The four revocation acknowledgments took 8,984,
+8,358, 11,106 and 10,823 microseconds.
 
 The [measurements](src/linux/measure.rs) below are local microseconds,
 ten samples each over the same four-entry directory. Each cell shows
@@ -237,13 +237,19 @@ p50 / p95 / p99. With ten samples the last two are both the maximum.
 
 | Task | Native tmpfs | Direct signed gateway | Mounted |
 | --- | ---: | ---: | ---: |
-| Read stub | 1 / 9 / 9 | 17934 / 30373 / 30373 | 155459 / 165711 / 165711 |
-| List names | 4 / 22 / 22 | 17891 / 21202 / 21202 | 93759 / 99585 / 99585 |
-| Search four files | 11 / 39 / 39 | 89863 / 128087 / 128087 | 758852 / 799232 / 799232 |
+| Read stub | 1 / 15 / 15 | 12952 / 14333 / 14333 | 115328 / 132677 / 132677 |
+| List names | 4 / 11 / 11 | 11594 / 13803 / 13803 | 77193 / 79663 / 79663 |
+| Search four files | 11 / 32 / 32 | 66543 / 72475 / 72475 | 597337 / 668682 / 668682 |
 
-Median mount search time was 0.69 seconds before and 0.76 seconds after.
-A representative repository, cold-cache controls and a performance budget
-remain essential.
+Before using the single-use sequence proposal, the corresponding mounted
+p50s were 155,385, 98,537 and 788,762 microseconds. These small local
+samples cannot establish production latency. Every protected read still
+fetches the whole file. The final-byte probe alone required a 16 MiB
+gateway result for one byte, on top of attribute and open checks. A
+multi-chunk reader repeats that cost for every FUSE request. Reusing
+prior bytes would break revocation. Efficient ranges would need a signed
+operation and independent replay semantics. A representative repository,
+cold-cache controls and a performance budget remain essential.
 
 A separate [large directory test](tests/directory_pages.rs) measures only
 the view on the macOS ARM64 host. It reads 10,000 entries in batches of
@@ -275,12 +281,14 @@ revision use and SQL aborts at seven publication transitions. SQL fault injectio
 does not establish power-loss behavior. No hosted clients or human review
 trials were run.
 
-A later run with the [broker fixture](../../docs/linux-broker-trial.md)
+A separate run with the [broker fixture](../../docs/linux-broker-trial.md)
 and the two simultaneous mounts passed together. The exact reader could
 still read after the prefix reader lost access on both a held descriptor
-and a fresh open. A separate grant exercised a missing socket before
-submission and a real executor failure reading a mode 000 file. The same
+and a fresh open. A second signer process won a sequence number on a
+separate grant. The stale read received REPLAY without an automatic retry.
+The fixture also exercised a missing socket before submission and an
+executor failure reading a mode 000 file. The same
 mount served a new signed read after each failure. Final replay verified
-744 records with 244 successes, one failure, four denials, four revocations
+748 records with 245 successes, one failure, five denials, four revocations
 and no pending or unknown outcomes. This run included the recovery checks
 and omitted the benchmark loop. Its counts differ from the timing run.

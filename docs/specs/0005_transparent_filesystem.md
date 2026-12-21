@@ -12,8 +12,10 @@ checks authorization through EOF at the 10,000-entry limit.
 [Mount admission tests](../../integrations/sessions/src/gateway/grant.rs)
 cover signed widening of paths, masks and time windows. The
 [adapter tests](../../integrations/sessions/src/gateway.rs) distinguish
-terminal execution failures from uncertain submissions. The
-`capgate run` interface below remains proposed. The [required broker gate](../linux-broker-trial.md#required-broker-gate)
+terminal execution failures from uncertain submissions and check sequence
+exhaustion. The shell fixture forces a competing submission and verifies
+recovery on a separate read. The `capgate run` interface below remains
+proposed. The [required broker gate](../linux-broker-trial.md#required-broker-gate)
 covers a static client with no signing keys and a controlled local service.
 
 ## 1. Start with the experience
@@ -332,9 +334,10 @@ Client-buffered data and model memory cannot be recalled.
   A confirmed execution failure returns `EIO`. Both permit a new request
   with a freshly queried sequence. Neither retries the original action.
 - If cancellation, disconnect or timeout leaves an action uncertain, stop
-  delivery and reconcile before issuing another on that stream. Never retry an uncertain execution with a new action ID. A dead
-  gateway or daemon must leave an unusable view. Remount with a fresh
-  generation and invalidate old handles.
+  delivery and reconcile before issuing another on that stream. Never
+  retry an uncertain execution with a new action ID. A dead gateway or
+  daemon must leave an unusable view. Remount with a fresh generation
+  and invalidate old handles.
 
 ## 7. Evidence and implementation boundaries
 
@@ -344,6 +347,14 @@ requests for each leaf. Use a fresh action ID and the gateway's authoritative
 sequence. An ALLOW advances the stream. A denial consumes the action ID
 without advancing the stream. Require a fresh, authenticated, successful
 terminal result before releasing data.
+
+Use the authenticated initial sequence lookup. After each successful,
+fresh ALLOW, the receipt's committed number must equal the submitted
+number. Its checked successor can be proposed for exactly one further
+action. The gateway still decides each request against current state.
+If a competing writer takes the number, surface REPLAY without a retry.
+Query again on the next independent request after a definitive failure
+or denial. Stop on exhaustion, replayed receipts or unresolved outcomes.
 
 **A receipt describes one gateway action.** It does not attest which program
 requested it, which slice reached the kernel or whether the model saw it.

@@ -1,4 +1,5 @@
 //! Operator-only runner for a disposable VM. No system installation or setuid bit.
+mod frozen_check;
 mod measure;
 mod operator;
 mod policy;
@@ -95,8 +96,7 @@ impl Purpose {
         }
     }
 }
-fn open_fuse(purpose: Purpose) -> Result<fs::File> {
-    let owner = purpose.owner();
+fn check_mountpoint() -> Result<()> {
     let target = Path::new("jail/workspace");
     let meta = target.symlink_metadata()?;
     if !meta.is_dir()
@@ -106,6 +106,11 @@ fn open_fuse(purpose: Purpose) -> Result<fs::File> {
     {
         return Err("insecure mountpoint".into());
     }
+    Ok(())
+}
+fn open_fuse(purpose: Purpose) -> Result<fs::File> {
+    let owner = purpose.owner();
+    check_mountpoint()?;
     let fd = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -152,7 +157,7 @@ fn supervise(args: &[OsString]) -> Result<ExitCode> {
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
-fn launch(purpose: Purpose, command: &OsString, args: &[OsString]) -> Result<()> {
+fn launch(mode: &str, source: &str, command: &OsString, args: &[OsString]) -> Result<()> {
     // SAFETY: getpid reads the calling process's namespace-local PID.
     if unsafe { libc::getpid() } != 1 {
         return Err("isolated client namespace required".into());
@@ -164,11 +169,11 @@ fn launch(purpose: Purpose, command: &OsString, args: &[OsString]) -> Result<()>
             let mut fields = line.split_whitespace();
             fields.nth(4) == mountpoint.to_str()
                 && fields.next().is_some_and(|opts| {
-                    [purpose.mode().0, "nodev", "nosuid", "noexec"]
+                    [mode, "nodev", "nosuid", "noexec"]
                         .iter()
                         .all(|flag| opts.split(',').any(|f| f == *flag))
                 })
-                && line.contains(" - fuse capgate ")
+                && line.contains(source)
         })
     {
         return Err("expected session mount".into());
@@ -261,14 +266,29 @@ pub fn run() -> Result<ExitCode> {
             if child == "child" && (name == "client" || name == "edit-client") && sep == "--" =>
         {
             require_private()?;
-            launch(
-                if name == "client" {
-                    Purpose::SignedRead
-                } else {
-                    Purpose::PrivateEdit
-                },
-                program,
-                rest,
+            let purpose = if name == "client" {
+                Purpose::SignedRead
+            } else {
+                Purpose::PrivateEdit
+            };
+            launch(purpose.mode().0, " - fuse capgate ", program, rest)?;
+        }
+        [child, name, sep, program, args @ ..]
+            if child == "child" && name == "test-client" && sep == "--" =>
+        {
+            require_private()?;
+            launch("ro", " - tmpfs capgate-test ", program, args)?;
+        }
+        [name, id, review, sep, command @ ..] if name == "test" && sep == "--" => {
+            require_private()?;
+            return frozen_check::run(id, review, command);
+        }
+        [name, id, review, command @ ..] if name == "test-worker" => {
+            require_private()?;
+            frozen_check::worker(
+                id.to_str().ok_or("invalid id")?,
+                review.to_str().ok_or("invalid review")?,
+                command,
             )?;
         }
         _ => return Err("usage: private -- command | mount | client -- command".into()),

@@ -1,10 +1,12 @@
 # Spec 0007 — Reviewable workspace changes
 
 **Status** In progress. A private Linux mount and a managed revision store
-support a local reviewer. Both installed clients, authenticated multi-user
-review, test-result binding, crash trials and human review remain open.
+support a local reviewer and scoped operator tests on frozen bytes. Both
+installed clients, authenticated multi-user review, crash trials and human
+review remain open.
 
 **Evidence** The [isolated editor fixture](../../scripts/sessions/test_linux_review.sh),
+[frozen test runner](../../integrations/sessions/README.md#operator-tests-on-a-frozen-review),
 [transactional tests](../../integrations/sessions/tests/review.rs) and
 [local report](../../integrations/sessions/README.md#local-evidence) cover
 the operator-only preview. The existing v1 `write_file` tool still changes
@@ -127,7 +129,7 @@ publication as distinct events for [incident review](0010_incident_reconstructio
 - [ ] Give the opening task to both supported clients. Compare the reviewed
   files, test inputs and final published bytes without trusting the agent's
   summary. Confirm another session sees no partial changes.
-- [ ] Exercise editor saves, delete and recreate, empty files, concurrent
+- [x] Exercise editor saves, delete and recreate, empty files, concurrent
   writers, ignored files, an unsupported change and exhausted storage.
   Show each resulting path exactly once in the final review.
 - [x] Freeze with an open writer. Attempt another save, modify the base and

@@ -32,11 +32,11 @@ chown 24001:24001 jail/tmp jail/home
 cp busybox jail/bin/busybox
 cp session jail/bin/check
 chmod 755 jail/bin/busybox jail/bin/check
-for app in sh ls cat sed mv mkdir rm ln grep chmod; do ln -s busybox "jail/bin/$app"; done
+for app in sh ls cat sed mv mkdir rm ln grep chmod dd; do ln -s busybox "jail/bin/$app"; done
 echo 'outside the protected workspace' >jail/run/capgate/control.txt
 umask 077
 mkdir operator
-chown 24002:24002 operator
+mount -t tmpfs -o size=384k,uid=24002,gid=24002,mode=0700 tmpfs operator
 review() { ./session review "$@"; }
 mount_editor() {
     rm -rf jail/home jail/tmp
@@ -98,6 +98,22 @@ token=$(sed -n 's/^review=\([^ ]*\) .*/\1/p' frozen)
 test -n "$token"
 if ./session edit-client -- /bin/sh -c 'echo tamper >login.rs'; then exit 1; fi
 unmount_editor
+./session test "$id" "$token" -- /bin/busybox sh -ec '
+    test "$(cat login.rs)" = "pub fn login_fixed() {}"
+    test ! -e obsolete.rs
+    test ! -e ../private.rs
+    test ! -e /operator
+    test -e .ignored
+    if echo injected >login.rs; then exit 1; fi
+    echo ok >/tmp/local-test
+'
+rc=0
+./session test "$id" "$token" -- /bin/busybox sh -ec 'test ! -e /tmp/local-test; exit 17' || rc=$?
+test "$rc" = 17
+review diff "$id" >tested
+grep '^operator_test=.* passed exit=0' tested
+grep '^operator_test=.* failed exit=17' tested
+grep "^review=$token .*agent_reports=unverified" tested
 started=$(./session clock)
 review apply "$id" "$token" one |grep 'head=2'
 test "$(review head)" = 2
@@ -121,5 +137,17 @@ review revoke "$next"
 if ./session edit-client -- /bin/sh -c 'echo tamper >login.rs'; then exit 1; fi
 unmount_editor
 review abandon "$next"
+# Exercise actual SQLite storage exhaustion below the one-file limit.
+full=$(review start src/auth 600)
+mount_editor "$full"
+./session edit-client -- /bin/sh -ec '
+    if dd if=/bin/busybox of=fill bs=4096 count=192 2>/tmp/full; then exit 1; fi
+    grep "No space left on device" /tmp/full
+'
+mount -o remount,size=2m operator
+./session edit-client -- /bin/sh -ec 'test "$(cat login.rs)" = "pub fn login_fixed() {}"'
+unmount_editor
+review abandon "$full"
+test "$(review head)" = 2
 review status "$id" |grep approved
 echo 'Isolated private editing, freeze, apply, replay and discard verified.'

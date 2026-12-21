@@ -1,9 +1,14 @@
 //! Private, bounded editing for one managed workspace. This operator-local contract
 //! is independent of the v1 filesystem permissions and signed action ledger.
+mod accepted;
+mod check;
 mod edit;
 mod publish;
+mod snapshot;
 mod store;
 
+pub use accepted::AcceptedHead;
+pub use check::{CheckInput, TestRun};
 pub use edit::{Edit, Editor, Entry};
 pub use publish::{Decision, Review};
 pub use store::{History, Store};
@@ -107,6 +112,9 @@ impl Object {
             data,
         })
     }
+    pub fn is_directory(&self) -> bool {
+        self.directory
+    }
     pub fn bytes(&self) -> &[u8] {
         &self.data
     }
@@ -133,7 +141,7 @@ struct Session {
     terminal: Option<String>,
 }
 impl Session {
-    fn load(tx: &Connection, id: &str) -> Result<Self> {
+    fn read(tx: &Connection, id: &str) -> Result<Self> {
         let session = tx.query_row(
             "SELECT base,scope,rights,expires,revoked,review,terminal FROM session WHERE id=?",
             [id],
@@ -150,6 +158,10 @@ impl Session {
                 })
             },
         )?;
+        Ok(session)
+    }
+    fn load(tx: &Connection, id: &str) -> Result<Self> {
+        let session = Self::read(tx, id)?;
         if session.terminal.is_some() {
             return Err(Error::Conflict);
         }

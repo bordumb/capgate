@@ -1,10 +1,11 @@
 //! The reviewer sees escaped, complete before/after bytes from the same objects
 //! whose identities are bound into the review. No patch is applied to a checkout.
+use super::snapshot::Snapshot;
 use super::*;
 use capgate_protocol::to_hex;
 use rusqlite::{OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha512};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy)]
 pub enum Decision {
@@ -68,12 +69,20 @@ impl Change {
 }
 
 pub struct Review {
+    reports: Vec<TestRun>,
+    snapshot_digest: String,
     id: String,
     manifest: String,
     header: String,
     changes: Vec<Change>,
 }
 impl Review {
+    pub fn tests(&self) -> &[TestRun] {
+        &self.reports
+    }
+    pub fn snapshot_digest(&self) -> &str {
+        &self.snapshot_digest
+    }
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -85,8 +94,11 @@ impl Review {
         for change in &self.changes {
             report.push_str(&change.render());
         }
+        for run in &self.reports {
+            report.push_str(&run.line());
+        }
         report.push_str(&format!(
-            "review={} changed={} tests=unverified\n",
+            "review={} changed={} agent_reports=unverified\n",
             self.id,
             self.changes.len()
         ));
@@ -105,9 +117,12 @@ impl Review {
                 .strip_prefix(&self.changes[ix].render())
                 .ok_or(Error::Changed)?;
         }
+        for run in &self.reports {
+            rest = rest.strip_prefix(&run.line()).ok_or(Error::Changed)?;
+        }
         if rest
             != format!(
-                "review={} changed={} tests=unverified\n",
+                "review={} changed={} agent_reports=unverified\n",
                 self.id,
                 self.changes.len()
             )
@@ -128,17 +143,18 @@ impl Review {
 }
 
 fn compare(tx: &Connection, s: &Session) -> Result<Review> {
-    edit::check_bounds(tx, s)?;
-    let mut base=tx.prepare("SELECT path,directory,mode,data FROM published WHERE revision=?1 AND (path=?2 OR instr(path,?2||'/')=1)")?;
-    let mut live =
-        tx.prepare("SELECT path,directory,mode,data FROM private_entry WHERE session=?")?;
-    let read = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, Object::row(r)?));
-    let mut old = base
-        .query_map(params![s.base, s.scope], read)?
-        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-    let mut new = live
-        .query_map([&s.id], read)?
-        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    compare_snapshot(tx, s, &Snapshot::staged(tx, s)?)
+}
+pub(super) fn compare_snapshot(
+    tx: &Connection,
+    s: &Session,
+    snapshot: &Snapshot,
+) -> Result<Review> {
+    let base = Snapshot::published(tx, s.base)?;
+    let base_digest = base.digest();
+    let snapshot_digest = snapshot.digest();
+    let mut old = base.0;
+    let new = &snapshot.0;
     let names = old
         .keys()
         .chain(new.keys())
@@ -149,21 +165,21 @@ fn compare(tx: &Connection, s: &Session) -> Result<Review> {
             Ok((r.get(0)?, r.get(1)?))
         })?;
     let header = format!(
-        "private-edit/v1 workspace={workspace} operator={owner} session={} base={} scope={} rights={} deadline={}\n",
+        "private-edit/v1 workspace={workspace} operator={owner} session={} base={} scope={} rights={} deadline={} base_digest={base_digest} snapshot_digest={snapshot_digest}\n",
         s.id, s.base, s.scope, s.rights.0, s.expires
     );
     let mut manifest = header.clone();
     let mut changes = Vec::new();
     for name in names {
         let prior = old.remove(&name);
-        let candidate = new.remove(&name);
-        if prior == candidate {
+        let candidate = new.get(&name);
+        if prior.as_ref() == candidate {
             continue;
         }
         if name == s.scope || !path(&s.scope)?.contains(&path(&name)?) {
             return Err(Error::Changed);
         }
-        for obj in prior.iter().chain(candidate.iter()) {
+        for obj in prior.iter().chain(candidate) {
             if obj.data.contains(&0) || std::str::from_utf8(&obj.data).is_err() {
                 return Err(Error::Binary);
             }
@@ -171,7 +187,7 @@ fn compare(tx: &Connection, s: &Session) -> Result<Review> {
         let change = Change {
             name,
             old: prior,
-            new: candidate,
+            new: candidate.cloned(),
         };
         manifest.push_str(&format!(
             "{} {} {} | {}\n",
@@ -186,7 +202,18 @@ fn compare(tx: &Connection, s: &Session) -> Result<Review> {
         return Err(Error::Empty);
     }
     let id = to_hex(&Sha512::digest(manifest.as_bytes()));
+    if let Some(ref frozen) = s.review {
+        let committed: String =
+            tx.query_row("SELECT manifest FROM session WHERE id=?", [&s.id], |r| {
+                r.get(0)
+            })?;
+        if frozen != &id || committed != manifest {
+            return Err(Error::Changed);
+        }
+    }
     Ok(Review {
+        reports: Vec::new(),
+        snapshot_digest,
         id,
         manifest,
         header,
@@ -202,12 +229,9 @@ impl Store {
         let now = tick(&tx)?;
         let session = Session::load(&tx, id)?;
         session.live(now)?;
-        let review = compare(&tx, &session)?;
-        if let Some(existing) = session.review {
-            if existing != review.id {
-                return Err(Error::Changed);
-            }
-        } else {
+        let mut review = compare(&tx, &session)?;
+        review.reports = check::reports(&tx, &session, &review)?;
+        if session.review.is_none() {
             tx.execute(
                 "UPDATE session SET review=?,manifest=? WHERE id=?",
                 params![review.id, review.manifest, id],

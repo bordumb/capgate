@@ -126,28 +126,69 @@ id=$(./session review start src/auth 600)
 ./session edit "$id" &
 ./session edit-client -- /bin/sh
 ./session review diff "$id"
+umount jail/workspace
+./session test "$id" "$review_id" -- /bin/busybox grep login_fixed login.rs
+./session review diff "$id"
 ./session review apply "$id" "$review_id" "$operation_id"
 ./session review status "$id"
 ```
 
 The fixture waits for the mount before launch. Copy the digest from the last
-line of the complete review and choose a unique operation ID before applying.
+line of the complete review before testing and choose a unique operation ID before applying.
 Replace `apply` with `discard` to decline. Repeat an uncertain decision
 with the **same** identifiers. A new generation is required after a stale
 base. Use `review revoke` to block edits and publication or `review abandon`
 to dispose of an empty, binary or interrupted unfrozen generation.
 
 Freeze serializes against writers. The manifest binds the managed store,
-owner, session generation, scope, rights, deadline, base and every changed
+owner, session generation, scope, rights, deadline, full base and candidate
+snapshot digests, and every changed
 path in byte order with operation, kind, mode, size and content digest.
 The report escapes every changed byte. Applying recomputes the digest and
 checks current authority and base before atomically advancing the managed
 head together with the decision. The local history separates edit, freeze,
-approval and publication. It carries no gateway signature. Test claims
-remain unverified. Logical cleanup removes private rows at the terminal
+approval and publication. It carries no gateway signature. Logical cleanup removes private rows at the terminal
 decision. Revisions, manifest identities and history persist for the lifetime
 of this disposable store. There is no claim of secure erasure, crash-proof
 external storage, signed cross-machine approval or publication to Git.
+
+### Operator tests on a frozen review
+
+The [operator test runner](src/linux/frozen_check.rs) checks the review ID
+before making a private copy of just the granted subtree. The supervisor
+remounts that tmpfs read-only, starts a static BusyBox command as the client
+UID with fresh home and scratch mounts, blocks network sockets and discards
+test output. The worker never exposes its result pipe to the client. File
+bytes and names match the candidate. The test projection uses synthetic
+read-only permissions and noexec. It cannot test executable bits or a
+dynamically linked toolchain.
+
+[Stored results](src/review/check.rs) bind the session, frozen digest,
+operator, run ID and plan digest. In the VM, the plan covers the BusyBox
+binary digest and length-prefixed command arguments. The host checks that
+the frozen bytes, grant and base still match before recording a terminal
+result. If the client exceeds 30 seconds, the host loses the result, or a
+concurrent change invalidates the check, a started run has no confirmed
+exit. A review accepts up to 64 test attempts. Its content ID stays stable
+through testing. Reviewers can see failed jobs and deliberately accept a
+candidate despite them. No job can publish. Results are **operator host
+assertions**, and agent reports remain unverified.
+
+### Consumers of a published revision
+
+[Store::with_accepted_head](src/review/accepted.rs) accepts an apply request
+ID. It holds a SQLite write reservation across the callback, checks that
+the decision published the current head and rebuilds the review against
+the previous revision. Each [snapshot digest](src/review/snapshot.rs)
+covers all entries, including unchanged paths outside the edit scope. This
+lets an independent adapter check a revision without receiving file bytes.
+It conveys no additional permission to disclose data. Keep the callback
+bounded and avoid writes to the same store. Reconcile external effects
+separately if the callback or the enclosing transaction fails.
+
+The experimental store schema and review identities changed with this
+binding. Create a new disposable store for this version. No migration of
+existing pilot state or promise of compatibility is provided.
 
 ## Local evidence
 
@@ -190,11 +231,16 @@ repository, cold-cache controls and a performance budget remain essential.
 The private fixture ran `sed -i`, tested deletion, creation, empty and hidden
 entries, rejected links and mode changes, denied an open writer after freeze,
 then verified an exact retry, a stale peer, discard and revocation.
-The starting snapshot stayed unchanged. Freeze took 822 microseconds,
-the database occupied 53,248 bytes at freeze and approval to a separate
-head query took 1,523 microseconds in this single run.
+The starting snapshot stayed unchanged. Two scoped operator tests returned
+0 and 17 and appeared together on the same frozen review. Exhausting the
+384 KiB store mount returned ENOSPC. After extending the mount, the last
+saved file remained readable and the incomplete generation was abandoned.
+Freeze took 1,141 microseconds, the database occupied 65,536 bytes at
+freeze and approval to a separate head query took 2,005 microseconds in
+this single run.
 [Transactional tests](tests/review.rs) exercise racing decisions,
-independent concurrent writers, omitted display blocks, expiry, tampering
-and SQL aborts at seven publication transitions. SQL fault injection
+independent concurrent writers, omitted display blocks, expiry, tampering,
+revocation during tests, stale accepted heads, writer exclusion during
+revision use and SQL aborts at seven publication transitions. SQL fault injection
 does not establish power-loss behavior. No hosted clients or human review
 trials were run.

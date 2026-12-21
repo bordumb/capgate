@@ -6,7 +6,7 @@ CREATE TABLE published(
 CREATE TABLE session(
     id TEXT PRIMARY KEY, base INTEGER NOT NULL, scope TEXT NOT NULL,
     rights INTEGER NOT NULL, expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0,
-    review TEXT, manifest BLOB, terminal TEXT, result INTEGER
+    review TEXT, manifest TEXT, terminal TEXT, result INTEGER
 );
 CREATE TABLE private_entry(
     inode INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL REFERENCES session(id),
@@ -21,3 +21,9 @@ CREATE TABLE decision(
     request TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES session(id), actor INTEGER NOT NULL,
     review TEXT NOT NULL, operation TEXT NOT NULL, result INTEGER NOT NULL
 );
+CREATE TABLE test_run(
+    run TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES session(id),
+    review TEXT NOT NULL, digest TEXT NOT NULL, plan TEXT NOT NULL,
+    actor INTEGER NOT NULL, exit_code INTEGER CHECK(exit_code BETWEEN 0 AND 255)
+);
+CREATE INDEX test_by_session ON test_run(session);

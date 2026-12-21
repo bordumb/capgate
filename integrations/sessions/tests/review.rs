@@ -364,3 +364,190 @@ fn tampered_candidate_and_expired_session_cannot_publish() {
     ));
     assert_eq!(fixture.store().head().unwrap(), 1);
 }
+
+#[test]
+fn accepted_head_reserves_revision_through_callback_and_rejects_stale_publication() {
+    let fixture = Fixture::new();
+    let (id, review) = fixture.frozen();
+    let mut store = fixture.store();
+    assert!(matches!(
+        store.with_accepted_head("one", |_| panic!()),
+        Err(Error::Conflict)
+    ));
+    let digest = store.freeze(&id).unwrap().snapshot_digest().to_owned();
+    store.decide(&id, &review, "one", Decision::Apply).unwrap();
+    let returned = store
+        .with_accepted_head("one", |accepted| {
+            assert_eq!(accepted.review(), review);
+            assert_eq!(accepted.request(), "one");
+            assert_eq!(accepted.session(), id);
+            assert_eq!(accepted.digest(), digest);
+            assert_eq!(accepted.workspace().len(), 32);
+            let db = fixture.db();
+            db.busy_timeout(std::time::Duration::ZERO).unwrap();
+            assert_eq!(
+                db.execute_batch("BEGIN IMMEDIATE")
+                    .unwrap_err()
+                    .sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            accepted.revision()
+        })
+        .unwrap();
+    assert_eq!(returned, 2);
+    let (other, mut editor) = fixture.start();
+    editor.create(editor.root(), "new", false).unwrap();
+    let second = store.freeze(&other).unwrap();
+    store
+        .decide(&other, second.id(), "two", Decision::Apply)
+        .unwrap();
+    assert!(matches!(
+        store.with_accepted_head("one", |_| panic!()),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(
+        store
+            .with_accepted_head("two", |head| head.revision())
+            .unwrap(),
+        3
+    );
+}
+
+#[test]
+fn accepted_head_recomputes_base_and_complete_revision_including_unchanged_paths() {
+    for change in [
+        "UPDATE published SET mode=384 WHERE revision=1 AND path='src/login'",
+        "UPDATE published SET data=x'78' WHERE revision=2 AND path='src2'",
+        "UPDATE published SET data=x'78' WHERE path='src2'",
+        "UPDATE session SET manifest='missing'",
+        "DELETE FROM published WHERE revision=2 AND path='src/login'",
+    ] {
+        let fixture = Fixture::new();
+        let (id, review) = fixture.frozen();
+        let mut store = fixture.store();
+        store.decide(&id, &review, "one", Decision::Apply).unwrap();
+        fixture.db().execute_batch(change).unwrap();
+        assert!(store.with_accepted_head("one", |_| panic!()).is_err());
+    }
+}
+
+#[test]
+fn declined_decision_is_never_a_publication() {
+    let fixture = Fixture::new();
+    let (id, review) = fixture.frozen();
+    fixture
+        .store()
+        .decide(&id, &review, "one", Decision::Discard)
+        .unwrap();
+    assert!(matches!(
+        fixture.store().with_accepted_head("one", |_| panic!()),
+        Err(Error::Conflict)
+    ));
+}
+
+#[test]
+fn operator_results_preserve_failures_and_unknowns_and_never_auto_publish() {
+    let fixture = Fixture::new();
+    let (id, review) = fixture.frozen();
+    let mut store = fixture.store();
+    let pass = store
+        .check_frozen(&id, &review, b"inspect", |input| {
+            let observed: Vec<_> = input
+                .files()
+                .map(|(path, obj)| (path, obj.bytes()))
+                .collect();
+            assert_eq!(observed, vec![("login", &b"before"[..])]);
+            Ok(0)
+        })
+        .unwrap();
+    let fail = store
+        .check_frozen(&id, &review, b"exercise failure", |_| Ok(17))
+        .unwrap();
+    assert_ne!(pass.plan, fail.plan);
+    assert_eq!(pass.exit_code, Some(0));
+    assert_eq!(fail.exit_code, Some(17));
+    assert!(
+        store
+            .check_frozen(&id, &review, b"interrupted", |_| Err(Error::Denied))
+            .is_err()
+    );
+    let report = store.freeze(&id).unwrap();
+    assert_eq!(report.id(), review);
+    let rendered = report.render();
+    report.check_rendered(&rendered).unwrap();
+    assert!(rendered.contains("failed exit=17"));
+    assert!(rendered.contains("unconfirmed"));
+    assert!(rendered.contains("agent_reports=unverified"));
+    assert!(
+        report
+            .check_rendered(&rendered.replace("failed exit=17", "passed exit=0"))
+            .is_err()
+    );
+    assert_eq!(store.head().unwrap(), 1);
+}
+
+#[test]
+fn result_is_rejected_when_head_advances_or_authority_is_revoked_while_running() {
+    for revoke in [false, true] {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let (id, review) = fixture.frozen();
+        let (other, other_review) = fixture.frozen();
+        assert!(matches!(
+            store.check_frozen(&id, &other_review, b"cross-session", |_| panic!()),
+            Err(Error::Changed)
+        ));
+        let result = store.check_frozen(&id, &review, b"long", |_| {
+            let mut peer = fixture.store();
+            if revoke {
+                peer.revoke(&id)?;
+            } else {
+                peer.decide(&other, &other_review, "other", Decision::Apply)?;
+            }
+            Ok(0)
+        });
+        if revoke {
+            assert!(matches!(result, Err(Error::Revoked)));
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::StaleBase {
+                    expected: 1,
+                    current: 2
+                })
+            ));
+        }
+        let history = store.history(&id).unwrap();
+        assert!(history.iter().any(|e| e.event == "test-started"));
+        assert!(!history.iter().any(|e| e.event == "test-finished"));
+        assert!(
+            store
+                .check_frozen(&id, &review, b"late", |_| panic!())
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn mutation_during_test_invalidates_pass_and_publication() {
+    let fixture = Fixture::new();
+    let (id, review) = fixture.frozen();
+    let mut store = fixture.store();
+    let result = store.check_frozen(&id, &review, b"inspect", |input| {
+        fixture
+            .db()
+            .execute(
+                "UPDATE private_entry SET data=x'78' WHERE path='src/login'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(input.files().next().unwrap().1.bytes(), b"before");
+        Ok(0)
+    });
+    assert!(matches!(result, Err(Error::Changed)));
+    assert!(matches!(
+        store.decide(&id, &review, "op", Decision::Apply),
+        Err(Error::Changed)
+    ));
+    assert_eq!(store.head().unwrap(), 1);
+}

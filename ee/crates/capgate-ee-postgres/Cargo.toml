@@ -10,4 +10,5 @@ capgate-crypto.workspace = true
 capgate-files.workspace = true
 capgate-protocol.workspace = true
 capgate-runtime.workspace = true
+libc.workspace = true
 postgres.workspace = true

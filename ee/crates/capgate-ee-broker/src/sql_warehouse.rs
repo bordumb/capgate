@@ -2,7 +2,7 @@
 //! `Spec 0019`, `EE Spec 0001 §4.3`). Enforces bounded row budgets at the SQL query boundary and
 //! transactional idempotency-key reconciliation with zero raw SQL passthrough.
 
-use capgate_crypto::{AdapterCostVerifier, compute_effect_digest, compute_output_digest};
+use capgate_crypto::{AdapterCostVerifier, compute_effect_digest};
 use capgate_protocol::{
     CanonicalName, ProfileId, ProtocolError, Reader, ResourceScope, TypedToolCall, Writer,
 };
@@ -103,7 +103,7 @@ impl SqlWarehouseRequest {
                     return Err(ProtocolError::InvalidPolicy("sql.max_rows out of bounds"));
                 }
                 if let Some(p) = filter_key_prefix
-                    && (p.is_empty() || p.len() > 128)
+                    && (p.is_empty() || p.len() > 128 || has_ascii_control(p))
                 {
                     return Err(ProtocolError::InvalidName);
                 }
@@ -114,7 +114,7 @@ impl SqlWarehouseRequest {
                 fields,
                 metered_units,
             } => {
-                if row_key.is_empty() || row_key.len() > 128 {
+                if row_key.is_empty() || row_key.len() > 128 || has_ascii_control(row_key) {
                     return Err(ProtocolError::InvalidName);
                 }
                 if fields.is_empty() || fields.len() > MAX_COLUMNS {
@@ -380,11 +380,12 @@ impl ResourceAdapter for RowMeteredSqlAdapter {
         &self,
         idempotency_key: &[u8; 32],
         call: &TypedToolCall,
-        profile: ProfileId,
+        _profile: ProfileId,
     ) -> Result<AdapterReconcileOutcome, RuntimeError> {
         let req = parse_sql_call(call)?;
         if matches!(req, SqlWarehouseRequest::SelectBounded { .. }) {
-            return Ok(AdapterReconcileOutcome::ConfirmedNoEffect);
+            // Bounded reads leave no idempotency row; keep row quota locked when uncertain (`Spec 0000 §3`).
+            return Ok(AdapterReconcileOutcome::StillUncertain);
         }
         let Ok(mut client) = Client::connect(&self.conn_str, NoTls) else {
             return Ok(AdapterReconcileOutcome::StillUncertain);
@@ -410,9 +411,8 @@ impl ResourceAdapter for RowMeteredSqlAdapter {
         let eff_arr: [u8; 64] = eff_raw
             .try_into()
             .map_err(|_| RuntimeError::Executor("corrupt warehouse effect_digest".into()))?;
-        let out_dig = compute_output_digest(profile.commitment_suite(), out_bytes).into_bytes();
         Ok(AdapterReconcileOutcome::Succeeded {
-            output_digest: out_dig,
+            output: Some(out_bytes.to_vec()),
             effect_digest: Some(eff_arr),
         })
     }
@@ -443,6 +443,10 @@ fn parse_sql_call(call: &TypedToolCall) -> Result<SqlWarehouseRequest, RuntimeEr
     Ok(req)
 }
 
+fn has_ascii_control(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 fn execute_bounded_select(
     client: &mut Client,
     table: &ResourceScope,
@@ -452,12 +456,19 @@ fn execute_bounded_select(
 ) -> AdapterExecOutcome {
     let limit_i64 = max_rows as i64;
     let tpath = table.path_str();
-    let like_pat = format!("{}%", prefix.unwrap_or(""));
-    let rows = match client.query(
-        "SELECT row_key, payload_json FROM ee_warehouse_rows \
-         WHERE table_path = $1 AND row_key LIKE $2 ORDER BY row_key ASC LIMIT $3",
-        &[&tpath, &like_pat, &limit_i64],
-    ) {
+    let query_res = match prefix {
+        Some(lit_prefix) => client.query(
+            "SELECT row_key, payload_json FROM ee_warehouse_rows \
+             WHERE table_path = $1 AND starts_with(row_key, $2) ORDER BY row_key ASC LIMIT $3",
+            &[&tpath, &lit_prefix, &limit_i64],
+        ),
+        None => client.query(
+            "SELECT row_key, payload_json FROM ee_warehouse_rows \
+             WHERE table_path = $1 ORDER BY row_key ASC LIMIT $2",
+            &[&tpath, &limit_i64],
+        ),
+    };
+    let rows = match query_res {
         Ok(r) => r,
         Err(e) => {
             return AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::Executor(format!(
@@ -519,7 +530,10 @@ fn execute_idempotent_upsert(
     }
     let payload_json = encode_upsert_json(mutation.1);
     let eff = compute_effect_digest(profile, payload_json.as_bytes()).into_bytes();
-    let out_bytes = format!("{{\"upserted\":\"{}\"}}\n", mutation.0).into_bytes();
+    let mut out_bytes = serde_json::json!({ "upserted": mutation.0 })
+        .to_string()
+        .into_bytes();
+    out_bytes.push(b'\n');
     if let Err(e) = persist_warehouse_upsert(
         &mut tx,
         (table.path_str(), mutation.0, &payload_json),

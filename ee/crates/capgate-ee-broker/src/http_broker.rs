@@ -2,14 +2,14 @@
 //! `Spec 0016`, `Spec 0019`, `EE Spec 0001 §4.3`).
 
 use crate::vault::{ResolvedServiceCall, SecretlessVault};
-use capgate_crypto::{AdapterCostVerifier, compute_effect_digest, compute_output_digest};
+use capgate_crypto::{AdapterCostVerifier, compute_effect_digest};
 use capgate_protocol::{
     ProfileId, ProtocolError, Reader, TypedToolCall, Writer, parse_lower_hex, to_hex,
 };
 use capgate_runtime::{AdapterExecOutcome, AdapterReconcileOutcome, ResourceAdapter, RuntimeError};
 use sha2::{Digest, Sha512};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -171,12 +171,10 @@ impl ResourceAdapter for SecretlessHttpBrokerAdapter {
         match resp.status {
             200 => {
                 let scrubbed = self.vault.redact_output(&resp.body);
-                let out_dig =
-                    compute_output_digest(profile.commitment_suite(), &scrubbed).into_bytes();
                 let eff_dig = (method != "GET")
                     .then(|| compute_effect_digest(profile, &scrubbed).into_bytes());
                 Ok(AdapterReconcileOutcome::Succeeded {
-                    output_digest: out_dig,
+                    output: Some(scrubbed),
                     effect_digest: eff_dig,
                 })
             }
@@ -274,15 +272,16 @@ fn send_http_exchange(
     wire: &[u8],
     timeout: Duration,
 ) -> Result<ParsedHttpResponse, HttpTransportFault> {
-    let addr: SocketAddr = host_port
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut it| it.next())
-        .ok_or_else(|| {
-            HttpTransportFault::BeforeWrite(RuntimeError::Executor(
-                "failed to resolve pinned service host_port".into(),
-            ))
-        })?;
+    let addr: SocketAddr = host_port.parse().map_err(|_| {
+        HttpTransportFault::BeforeWrite(RuntimeError::Executor(
+            "pinned service host_port must be a literal loopback SocketAddr".into(),
+        ))
+    })?;
+    if addr.port() == 0 || !addr.ip().is_loopback() {
+        return Err(HttpTransportFault::BeforeWrite(RuntimeError::Executor(
+            "refusing cleartext HTTP egress to non-loopback address".into(),
+        )));
+    }
     let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
         HttpTransportFault::BeforeWrite(RuntimeError::Executor(format!("connect failed: {e}")))
     })?;
@@ -324,14 +323,24 @@ fn read_http_response(stream: TcpStream) -> Result<ParsedHttpResponse, String> {
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
-        if let Some((k, v)) = line.trim_end().split_once(':') {
-            let key_low = k.trim().to_ascii_lowercase();
-            let val_trim = v.trim().to_owned();
-            if key_low == "content-length" {
-                content_len = val_trim.parse().ok();
-            }
-            headers.push((key_low, val_trim));
+        let Some((k, v)) = line.trim_end().split_once(':') else {
+            return Err("malformed HTTP header line without colon".into());
+        };
+        let key_low = k.trim().to_ascii_lowercase();
+        let val_trim = v.trim().to_owned();
+        if key_low == "transfer-encoding" {
+            return Err("unsupported HTTP Transfer-Encoding header".into());
         }
+        if key_low == "content-length" {
+            if content_len.is_some() {
+                return Err("duplicate HTTP Content-Length header".into());
+            }
+            let parsed = val_trim
+                .parse::<usize>()
+                .map_err(|_| "invalid HTTP Content-Length header".to_owned())?;
+            content_len = Some(parsed);
+        }
+        headers.push((key_low, val_trim));
     }
     let body = read_bounded_http_body(&mut reader, content_len)?;
     Ok(ParsedHttpResponse {

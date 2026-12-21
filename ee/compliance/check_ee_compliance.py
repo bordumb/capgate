@@ -50,7 +50,7 @@ APPROVED_CHOICES = {
     "(MIT OR Apache-2.0) AND Unicode-DFS-2016": "MIT AND Unicode-DFS-2016",
 }
 
-FORBIDDEN_COPYLEFT_TOKENS = ("AGPL", "GPL", "SSPL", "EUPL", "CC-BY-SA")
+FORBIDDEN_COPYLEFT_TOKENS = ("AGPL", "GPL", "LGPL", "MPL", "SSPL", "EUPL", "CC-BY-SA")
 
 
 def load_crate_archive(name: str, version: str, offline: bool, cache_dir: Path = CACHE) -> bytes:

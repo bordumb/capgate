@@ -419,15 +419,17 @@ fn multi_replica_two_connectors_threshold_approval_reconcile_and_pure_oss_offlin
     let now = now_unix();
     let (http_addr, _upstream_handle) = spawn_mock_upstream_http_service();
 
-    let root_a = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
-    let root_b = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let root_a = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let root_b = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
     let root_q =
         build_threshold_public_key(2, vec![root_a.public_key(), root_b.public_key()]).unwrap();
-    let gw_kp = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    // Use `SuiteId::Cnsa2MlDsa87` (SHA-384) as `ReceiptSigner` under `ProfileId::Default` (SHA-512
+    // commitment_suite) to prove `reconcile_attempt` hashes `output_digest` with `gateway_key.suite()`!
+    let gw_kp = KeyPair::generate(SuiteId::Cnsa2MlDsa87).unwrap();
 
-    let owner_1 = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
-    let owner_2 = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
-    let owner_3 = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let owner_1 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let owner_2 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let owner_3 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
     let owners_q = build_threshold_public_key(
         2,
         vec![
@@ -438,8 +440,8 @@ fn multi_replica_two_connectors_threshold_approval_reconcile_and_pure_oss_offlin
     )
     .unwrap();
 
-    let http_worker = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
-    let sql_worker = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let http_worker = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let sql_worker = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
 
     let dep = Deployment {
         audience: CanonicalName::parse("ee.prod.fleet").unwrap(),
@@ -447,7 +449,7 @@ fn multi_replica_two_connectors_threshold_approval_reconcile_and_pure_oss_offlin
     };
     let epoch = Provisioning {
         deployment: dep.clone(),
-        profile: ProfileId::Ed25519Compat,
+        profile: ProfileId::Default,
         mode: EnforcementMode::Cooperative,
         epoch: 1,
         ttl_limit: 86_400,
@@ -519,19 +521,15 @@ fn multi_replica_two_connectors_threshold_approval_reconcile_and_pure_oss_offlin
                 exp: now + 300,
             },
             [0xaa; 64],
-            now + 120,
+            (now, now + 120),
         )
         .unwrap();
     assert!(matches!(
-        coord
-            .record_rejection(rejected_req, &owner_1.kid(), now)
-            .unwrap(),
+        coord.record_rejection(rejected_req, &owner_1, now).unwrap(),
         ApprovalState::Pending { rejections: 1, .. }
     ));
     assert_eq!(
-        coord
-            .record_rejection(rejected_req, &owner_2.kid(), now)
-            .unwrap(),
+        coord.record_rejection(rejected_req, &owner_2, now).unwrap(),
         ApprovalState::FinalDenied { rejections: 2 }
     );
 
@@ -783,33 +781,50 @@ fn multi_replica_two_connectors_threshold_approval_reconcile_and_pure_oss_offlin
     )
     .unwrap();
 
-    // SDK deterministic cost-verifier check (zero `ee/` database or vault access):
-    let rep = ReceiptBundle {
+    // SDK deterministic cost-verifier + mixed-suite reconciled `investigate` check (zero `ee/` DB access):
+    let reconciled_out_path = dir.join("reconciled_ord_02.out");
+    let reconciled_out_bytes = b"{\"upserted\":\"ord_02\"}\n".to_vec();
+    fs::write(&reconciled_out_path, &reconciled_out_bytes).unwrap();
+    let bundle = ReceiptBundle {
         jsonl: &jsonl,
         sidecar: &sidecar,
         trusted_history: &custody.join("history.bin"),
         effective_intervals: &custody.join("intervals.txt"),
         anchor: Some(&custody.join("anchor")),
-    }
-    .verify_with_cost_verifiers(
-        &dep,
-        VerificationRequirements {
-            require_anchor: true,
-            require_final_anchor: true,
-            ..Default::default()
-        },
-        BTreeMap::from([
-            (
-                NAMESPACE_HTTP_BROKER,
-                SecretlessHttpBrokerAdapter::cost_verifier(),
-            ),
-            (
-                NAMESPACE_SQL_WAREHOUSE,
-                RowMeteredSqlAdapter::cost_verifier(),
-            ),
-        ]),
-    )
-    .unwrap();
+    };
+    let reqs = VerificationRequirements {
+        require_anchor: true,
+        require_final_anchor: true,
+        ..Default::default()
+    };
+    let inv = bundle
+        .investigate(
+            &dep,
+            reqs,
+            BTreeMap::from([(r_sql2.auth_receipt_id, reconciled_out_bytes)]),
+        )
+        .unwrap();
+    assert!(
+        inv.report()
+            .verified_output_ids
+            .contains(&r_sql2.auth_receipt_id)
+    );
+    let rep = bundle
+        .verify_with_cost_verifiers(
+            &dep,
+            reqs,
+            BTreeMap::from([
+                (
+                    NAMESPACE_HTTP_BROKER,
+                    SecretlessHttpBrokerAdapter::cost_verifier(),
+                ),
+                (
+                    NAMESPACE_SQL_WAREHOUSE,
+                    RowMeteredSqlAdapter::cost_verifier(),
+                ),
+            ]),
+        )
+        .unwrap();
     assert_eq!(rep.allowed_count, 4);
     assert_eq!(rep.denied_count, 1);
     assert_eq!(rep.revoked_count, 1);
@@ -823,7 +838,28 @@ fn multi_replica_two_connectors_threshold_approval_reconcile_and_pure_oss_offlin
     );
 
     // Pure Apache-2.0 `capgate` binary invocation (built from root workspace, zero `ee/` code!):
-    verify_bundle_with_pure_oss_capgate_cli(&dep, &incident, &custody);
+    verify_bundle_with_pure_oss_capgate_cli(
+        &dep,
+        &incident,
+        &custody,
+        (r_sql2.auth_receipt_id, &reconciled_out_path),
+    );
+
+    // Tamper with `meter_pools` directly in PostgreSQL -> `connect_replica` & `export_bundle` MUST fail closed!
+    let mut pg_tamper = cluster.connect_client().unwrap();
+    let dep_b = dep.to_bytes();
+    pg_tamper
+        .execute(
+            "DELETE FROM meter_pools WHERE deployment_bytes = $1",
+            &[&dep_b.as_slice()],
+        )
+        .unwrap();
+    assert!(PostgresStateBackend::connect_replica(pg_url, dep.clone()).is_err());
+    assert!(
+        gw2.store()
+            .export_bundle(&dir.join("tampered.jsonl"), &dir.join("tampered.sidecar"))
+            .is_err()
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -944,13 +980,25 @@ fn multi_replica_unix_socket_event_stream_and_crash_recovery() {
         epoch.policy(),
         now,
     );
-    let sib_b = PostgresStateBackend::connect_replica_with_options(
+    let mut live_sib_gw = open_pg_gateway(
         cluster.connection_string(),
         dep.clone(),
         PostgresBackendOptions::for_replica(ObjectId::from_bytes([0x88; 16]).unwrap()),
-    )
-    .unwrap();
-    assert!(!sib_b.admission_state().unwrap().has_incomplete_attempts);
+        &gw_kp,
+        &dir.join("ws"),
+    );
+    live_sib_gw
+        .register_adapter(Arc::new(RowMeteredSqlAdapter::connect(
+            cluster.connection_string(),
+        )))
+        .unwrap();
+    assert!(
+        !live_sib_gw
+            .store()
+            .admission_state()
+            .unwrap()
+            .has_incomplete_attempts
+    );
 
     let mut crashed_gw = open_pg_gateway(
         cluster.connection_string(),
@@ -975,6 +1023,27 @@ fn multi_replica_unix_socket_event_stream_and_crash_recovery() {
             .unwrap()
             .has_incomplete_attempts
     );
+    // Cross-replica checkpoint debt enforcement: already-connected `live_sib_gw` MUST observe the
+    // durable `checkpoint_required` halt persisted by `crashed_gw.recover_incomplete()` until a
+    // checkpoint commits!
+    let post_rec_sub = build_150_unit_sql_sub(&chain, &leaf, epoch.policy(), 2, now, "post_rec");
+    assert!(matches!(
+        live_sib_gw.submit_action(&post_rec_sub),
+        Err(capgate_runtime::RuntimeError::CheckpointRequired)
+    ));
+    crashed_gw.append_checkpoint().unwrap();
+    let unblocked = live_sib_gw
+        .submit_action(&build_150_unit_sql_sub(
+            &chain,
+            &leaf,
+            epoch.policy(),
+            2,
+            now,
+            "ok_after_cp",
+        ))
+        .unwrap();
+    // Quota had 150 settled from `sub1`, so second 150-unit call denies with `QuotaExceeded` (proving admission succeeded!).
+    assert_eq!(unblocked.decision.reason, ReasonCode::QuotaExceeded);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1037,11 +1106,17 @@ impl JoinHelper for EphemeralPostgresCluster {
     }
 }
 
-fn verify_bundle_with_pure_oss_capgate_cli(dep: &Deployment, incident: &Path, custody: &Path) {
+fn verify_bundle_with_pure_oss_capgate_cli(
+    dep: &Deployment,
+    incident: &Path,
+    custody: &Path,
+    reconciled_output: (ObjectId, &Path),
+) {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(3)
         .unwrap();
+    let rec_id_hex = to_hex(reconciled_output.0.as_bytes());
     let vr = Command::new("cargo")
         .args([
             "run",
@@ -1101,6 +1176,10 @@ fn verify_bundle_with_pure_oss_capgate_cli(dep: &Deployment, incident: &Path, cu
             incident.to_str().unwrap(),
             "--trust",
             custody.to_str().unwrap(),
+            "--output-for",
+            &rec_id_hex,
+            "--output",
+            reconciled_output.1.to_str().unwrap(),
             "--require-final-anchor",
             "--json",
         ])
@@ -1190,7 +1269,7 @@ fn approve_worker_escalation(
                 exp: now + 300,
             },
             [0xbb; 64],
-            now + 300,
+            (now, now + 300),
         )
         .unwrap();
     assert!(matches!(
@@ -1293,4 +1372,358 @@ fn spawn_mock_upstream_http_service() -> (String, std::thread::JoinHandle<()>) {
         }
     });
     (addr, handle)
+}
+
+#[test]
+fn security_and_projection_negative_controls() {
+    use capgate_runtime::{AdapterExecOutcome, ResourceAdapter};
+    use std::os::unix::fs::PermissionsExt;
+
+    let cluster = EphemeralPostgresCluster::start().unwrap();
+    let dir = temp_test_dir("cg-ee-neg");
+    let now = now_unix();
+    let pg_url = cluster.connection_string();
+
+    // 1. SSRF / non-loopback route rejection & HTTP smuggling response framing checks:
+    let route_scope =
+        ResourceScope::parse_resource(MatchMode::PrefixSubtree, "services/ext").unwrap();
+    for bad_host in [
+        "169.254.169.254:80",
+        "10.0.0.1:8080",
+        "api.example.com:443",
+        "127.0.0.1:0",
+    ] {
+        assert!(
+            PinnedServiceRoute::new(
+                NAMESPACE_HTTP_BROKER,
+                route_scope,
+                bad_host,
+                "/v1",
+                AuthInjectionScheme::BearerToken,
+                CanonicalName::parse("tok").unwrap(),
+            )
+            .is_err(),
+            "non-loopback or zero-port host {bad_host} MUST fail closed"
+        );
+    }
+    exercise_http_smuggling_rejection();
+
+    // 2. SQL warehouse literal prefix (`starts_with`), JSON escaping, and `SelectBounded` reconcile lock:
+    let sql_ad = RowMeteredSqlAdapter::initialize(pg_url).unwrap();
+    let tbl = ResourceScope::parse_resource(MatchMode::Exact, "warehouses/sec/items").unwrap();
+    for (idx, key) in ["ord_alpha", "ord%wild", "ord_\"quote\"\\slash"]
+        .into_iter()
+        .enumerate()
+    {
+        let up = SqlWarehouseRequest::UpsertRow {
+            row_key: key.to_owned(),
+            fields: vec![(SqlColumn::parse("v").unwrap(), "1".to_owned())],
+            metered_units: 5,
+        };
+        let call = build_adapter_call_v2(
+            SuiteId::Ed25519Compat,
+            NAMESPACE_SQL_WAREHOUSE,
+            1,
+            tbl,
+            None,
+            up.encode().unwrap(),
+        )
+        .unwrap();
+        let AdapterExecOutcome::Succeeded { output, .. } =
+            sql_ad.execute(&[(idx as u8) + 1; 32], &call, ProfileId::Ed25519Compat)
+        else {
+            panic!("expected warehouse upsert success");
+        };
+        let parsed_out: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(parsed_out["upserted"], serde_json::json!(key));
+    }
+    // Querying prefix `"%"` must return 0 rows (not match all rows like `LIKE '%'`!).
+    let sel_pct = SqlWarehouseRequest::SelectBounded {
+        columns: vec![SqlColumn::parse("v").unwrap()],
+        filter_key_prefix: Some("%".to_owned()),
+        max_rows: 10,
+    };
+    let sel_call = build_adapter_call_v2(
+        SuiteId::Ed25519Compat,
+        NAMESPACE_SQL_WAREHOUSE,
+        0,
+        tbl,
+        None,
+        sel_pct.encode().unwrap(),
+    )
+    .unwrap();
+    let AdapterExecOutcome::Succeeded {
+        output: pct_out, ..
+    } = sql_ad.execute(&[0xee; 32], &sel_call, ProfileId::Ed25519Compat)
+    else {
+        panic!("expected bounded select success");
+    };
+    assert!(
+        pct_out.is_empty(),
+        "prefix '%' must NOT expand as a SQL LIKE wildcard"
+    );
+    assert_eq!(
+        sql_ad
+            .reconcile(&[0xee; 32], &sel_call, ProfileId::Ed25519Compat)
+            .unwrap(),
+        AdapterReconcileOutcome::StillUncertain
+    );
+
+    // 3. Approval coordinator: forged parent, revoked parent, non-member reject, and self-approval!
+    let root = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let forged_root = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let gw_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let o1 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let o2 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let o3 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let outsider = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let oq = build_threshold_public_key(2, vec![o1.public_key(), o2.public_key(), o3.public_key()])
+        .unwrap();
+    let dep = Deployment {
+        audience: CanonicalName::parse("ee.sec.neg").unwrap(),
+        workspace: ObjectId::from_bytes([0x66; 16]).unwrap(),
+    };
+    let epoch = Provisioning {
+        deployment: dep.clone(),
+        profile: ProfileId::Default,
+        mode: EnforcementMode::Cooperative,
+        epoch: 1,
+        ttl_limit: 86_400,
+        skew: 30,
+        root: root.public_key(),
+        gateway: gw_kp.public_key(),
+        valid_from: now - 300,
+        valid_until: now + 3600,
+    }
+    .build_with_schema(SCHEMA_VERSION_V2)
+    .unwrap();
+    let _ = PostgresStateBackend::provision(pg_url, &epoch, now - 300, now + 3600).unwrap();
+    let coord = ThresholdApprovalCoordinator::initialize(pg_url).unwrap();
+
+    let mk_parent = |signer: &KeyPair| {
+        mint_root_grant_v2(
+            signer,
+            &oq,
+            dep.clone(),
+            GrantV2Params {
+                namespace_id: NAMESPACE_SQL_WAREHOUSE,
+                scope: ResourceScope::parse_resource(MatchMode::PrefixSubtree, "warehouses/sec")
+                    .unwrap(),
+                excludes: vec![],
+                quotas: vec![
+                    QuotaLimit::new(0, 1, 10).unwrap(),
+                    QuotaLimit::new(1, 50, 100).unwrap(),
+                ],
+                mask: 3,
+                can_delegate: true,
+                not_before: now - 60,
+                exp: now + 600,
+            },
+        )
+        .unwrap()
+    };
+    let child_params = || GrantV2Params {
+        namespace_id: NAMESPACE_SQL_WAREHOUSE,
+        scope: ResourceScope::parse_resource(MatchMode::PrefixSubtree, "warehouses/sec").unwrap(),
+        excludes: vec![],
+        quotas: vec![
+            QuotaLimit::new(0, 1, 5).unwrap(),
+            QuotaLimit::new(1, 25, 50).unwrap(),
+        ],
+        mask: 3,
+        can_delegate: false,
+        not_before: now - 30,
+        exp: now + 300,
+    };
+    // Forged parent chain signed by untrusted root -> REJECTED!
+    let forged_parent = mk_parent(&forged_root);
+    assert!(
+        coord
+            .submit_escalation(
+                &dep,
+                &forged_parent,
+                &outsider.public_key(),
+                child_params(),
+                [0x11; 64],
+                (now, now + 120),
+            )
+            .is_err()
+    );
+
+    // Self-approval: `o1` requests escalation for `o1`'s own key -> `o1` CANNOT approve!
+    let valid_parent = mk_parent(&root);
+    let self_req = coord
+        .submit_escalation(
+            &dep,
+            &valid_parent,
+            &o1.public_key(),
+            child_params(),
+            [0x22; 64],
+            (now, now + 120),
+        )
+        .unwrap();
+    assert!(matches!(
+        coord.record_approval(self_req, &o1, now),
+        Err(capgate_runtime::RuntimeError::WrongPrincipal)
+    ));
+    // Non-member outsider rejection -> REJECTED!
+    assert!(matches!(
+        coord.record_rejection(self_req, &outsider, now),
+        Err(capgate_runtime::RuntimeError::WrongPrincipal)
+    ));
+
+    // Revoke `valid_parent` on gateway, then verify `submit_escalation` rejects the revoked parent!
+    let mut gw = open_pg_gateway(
+        pg_url,
+        dep.clone(),
+        PostgresBackendOptions::production().unwrap(),
+        &gw_kp,
+        &dir.join("ws"),
+    );
+    let rev = sign_revoke_submission(&valid_parent, 0, &root, epoch.policy(), now).unwrap();
+    assert_eq!(
+        gw.submit_revoke(&rev).unwrap().decision.decision,
+        DecisionKind::RevokedAck
+    );
+    assert!(
+        coord
+            .submit_escalation(
+                &dep,
+                &valid_parent,
+                &outsider.public_key(),
+                child_params(),
+                [0x33; 64],
+                (now, now + 120),
+            )
+            .is_err()
+    );
+
+    // 4. `capgate-ee` CLI `--vault-config` (`0644` rejected, `0600` accepted) & DB projection tamper test!
+    let vault_json = dir.join("vault.json");
+    fs::write(
+        &vault_json,
+        r#"{"secrets":[{"id":"s1","value":"secret1234"}],"routes":[{"namespace_id":2,"prefix":"services/ext","host_port":"127.0.0.1:9999","base_path":"/api","scheme":"bearer","secret_id":"s1"}]}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&vault_json, fs::Permissions::from_mode(0o644)).unwrap();
+    let gw_key_path = dir.join("gw.key");
+    capgate_sdk::save_secret_key(&gw_key_path, &gw_kp).unwrap();
+    assert!(!run_capgate_ee_checkpoint(
+        pg_url,
+        &dep,
+        &gw_key_path,
+        &dir.join("ws"),
+        &vault_json
+    ));
+    fs::set_permissions(&vault_json, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(run_capgate_ee_checkpoint(
+        pg_url,
+        &dep,
+        &gw_key_path,
+        &dir.join("ws"),
+        &vault_json
+    ));
+
+    // Tamper with `tombstones` in PostgreSQL directly -> `connect_replica` and `export_bundle` MUST fail closed!
+    let mut pg_raw = cluster.connect_client().unwrap();
+    let dep_b = dep.to_bytes();
+    pg_raw
+        .execute(
+            "DELETE FROM tombstones WHERE deployment_bytes = $1",
+            &[&dep_b.as_slice()],
+        )
+        .unwrap();
+    assert!(PostgresStateBackend::connect_replica(pg_url, dep.clone()).is_err());
+    assert!(
+        gw.store()
+            .export_bundle(&dir.join("bad.jsonl"), &dir.join("bad.sidecar"))
+            .is_err()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn exercise_http_smuggling_rejection() {
+    use capgate_runtime::{AdapterExecOutcome, ResourceAdapter};
+
+    for raw_resp in [
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}"[..],
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let payload = raw_resp.to_vec();
+        let h = std::thread::spawn(move || {
+            if let Some(Ok(mut s)) = listener.incoming().next() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(&payload);
+            }
+        });
+        let mut vault = SecretlessVault::new();
+        let sid = CanonicalName::parse("smug-sec").unwrap();
+        vault
+            .insert_secret(
+                sid.clone(),
+                SecretValue::new(b"topsecret".to_vec()).unwrap(),
+            )
+            .unwrap();
+        vault
+            .register_route(
+                PinnedServiceRoute::new(
+                    NAMESPACE_HTTP_BROKER,
+                    ResourceScope::parse_resource(MatchMode::PrefixSubtree, "services/smug")
+                        .unwrap(),
+                    &addr,
+                    "/api",
+                    AuthInjectionScheme::BearerToken,
+                    sid,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let ad = SecretlessHttpBrokerAdapter::new(Arc::new(vault), Duration::from_secs(2));
+        let call = build_adapter_call_v2(
+            SuiteId::Ed25519Compat,
+            NAMESPACE_HTTP_BROKER,
+            0,
+            ResourceScope::parse_resource(MatchMode::Exact, "services/smug/ping").unwrap(),
+            None,
+            HttpBrokerRequest::new(1, vec![]).unwrap().encode(),
+        )
+        .unwrap();
+        assert!(matches!(
+            ad.execute(&[0x44; 32], &call, ProfileId::Ed25519Compat),
+            AdapterExecOutcome::Uncertain(_)
+        ));
+        let _ = h.join();
+    }
+}
+
+fn run_capgate_ee_checkpoint(
+    pg_url: &str,
+    dep: &Deployment,
+    gw_key: &Path,
+    ws_dir: &Path,
+    vault_cfg: &Path,
+) -> bool {
+    Command::new(env!("CARGO_BIN_EXE_capgate-ee"))
+        .args([
+            "checkpoint",
+            "--pg-url",
+            pg_url,
+            "--audience",
+            dep.audience.as_str(),
+            "--workspace",
+            &to_hex(dep.workspace.as_bytes()),
+            "--gateway-key",
+            gw_key.to_str().unwrap(),
+            "--workspace-dir",
+            ws_dir.to_str().unwrap(),
+            "--vault-config",
+            vault_cfg.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success()
 }

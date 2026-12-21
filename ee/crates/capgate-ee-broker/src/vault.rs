@@ -1,9 +1,11 @@
 //! Secretless credential custody, destination route pinning, and outbound response redaction
 //! (`Spec 0009`, `EE Spec 0001 §4.1`). Callers never see or hold upstream credentials.
 
-use capgate_protocol::{CanonicalName, ResourceScope, ScopeKind};
+use capgate_protocol::{CanonicalName, MatchMode, ResourceScope, ScopeKind};
 use capgate_runtime::RuntimeError;
+use serde_json::Value;
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use zeroize::Zeroizing;
 
 const REDACTED_MARKER: &[u8] = b"[REDACTED-BY-CAPGATE-VAULT]";
@@ -48,8 +50,12 @@ pub enum AuthInjectionScheme {
     CustomHeader(CanonicalName),
 }
 
-/// Operator-pinned destination mapping a `ResourcePath` prefix to a single upstream authority and
-/// vault secret identifier (`Spec 0009`).
+/// Operator-pinned destination mapping a `ResourcePath` prefix to a single local TLS-terminating
+/// egress sidecar (`127.0.0.1:<port>` or `[::1]:<port>`) and vault secret identifier (`Spec 0009`).
+///
+/// Because `capgate-ee-broker` operates without an in-process TLS stack, non-loopback `host_port`
+/// destinations are rejected fail-closed so credentials can never traverse an unencrypted remote
+/// network or target cloud link-local metadata endpoints (`169.254.169.254`).
 #[derive(Debug, Clone)]
 pub struct PinnedServiceRoute {
     namespace_id: u16,
@@ -213,6 +219,29 @@ impl SecretlessVault {
         Ok(resolved)
     }
 
+    /// Parse an operator vault JSON configuration (`secrets` + `routes`) from private file bytes.
+    pub fn from_json_bytes(raw: &[u8]) -> Result<Self, RuntimeError> {
+        let doc: Value = serde_json::from_slice(raw)
+            .map_err(|_| RuntimeError::Conflict("invalid JSON in vault config"))?;
+        let mut vault = Self::new();
+        let secrets = doc
+            .get("secrets")
+            .and_then(Value::as_array)
+            .ok_or(RuntimeError::Conflict("vault config missing secrets array"))?;
+        for item in secrets {
+            let (id, secret) = parse_json_secret(item)?;
+            vault.insert_secret(id, secret)?;
+        }
+        let routes = doc
+            .get("routes")
+            .and_then(Value::as_array)
+            .ok_or(RuntimeError::Conflict("vault config missing routes array"))?;
+        for item in routes {
+            vault.register_route(parse_json_route(item)?)?;
+        }
+        Ok(vault)
+    }
+
     /// Scrub any registered raw secret sequence from upstream response bytes so credentials can
     /// never leak back into caller tool outputs or receipts.
     pub fn redact_output(&self, raw: &[u8]) -> Vec<u8> {
@@ -243,25 +272,85 @@ fn replace_subslice(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u
 }
 
 fn validate_host_port(host_port: &str) -> Result<(), RuntimeError> {
-    let Some((host, port_str)) = host_port.rsplit_once(':') else {
+    let addr: SocketAddr = host_port.parse().map_err(|_| {
+        RuntimeError::Conflict(
+            "pinned service route host_port must be a literal loopback SocketAddr (127.0.0.1:<port> or [::1]:<port>)",
+        )
+    })?;
+    if addr.port() == 0 || !addr.ip().is_loopback() {
         return Err(RuntimeError::Conflict(
-            "host_port must include explicit :port",
-        ));
-    };
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| RuntimeError::Conflict("invalid port in host_port"))?;
-    if host.is_empty()
-        || port == 0
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-    {
-        return Err(RuntimeError::Conflict(
-            "invalid host in pinned service route",
+            "pinned service route requires a local loopback TLS-terminating egress sidecar (non-loopback IPs are forbidden)",
         ));
     }
     Ok(())
+}
+
+fn parse_json_secret(item: &Value) -> Result<(CanonicalName, SecretValue), RuntimeError> {
+    let id_raw = item
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or(RuntimeError::Conflict("vault secret entry missing id"))?;
+    let val_raw = item
+        .get("value")
+        .and_then(Value::as_str)
+        .ok_or(RuntimeError::Conflict("vault secret entry missing value"))?;
+    Ok((
+        CanonicalName::parse(id_raw)?,
+        SecretValue::new(val_raw.as_bytes().to_vec())?,
+    ))
+}
+
+fn parse_json_route(item: &Value) -> Result<PinnedServiceRoute, RuntimeError> {
+    let ns_u64 = item
+        .get("namespace_id")
+        .and_then(Value::as_u64)
+        .ok_or(RuntimeError::Conflict("vault route missing namespace_id"))?;
+    let ns = u16::try_from(ns_u64)
+        .map_err(|_| RuntimeError::Conflict("vault route namespace_id exceeds u16"))?;
+    let prefix = item
+        .get("prefix")
+        .and_then(Value::as_str)
+        .ok_or(RuntimeError::Conflict("vault route missing prefix"))?;
+    let mode = match item.get("match_mode").and_then(Value::as_str) {
+        Some("exact") => MatchMode::Exact,
+        Some("prefix") | None => MatchMode::PrefixSubtree,
+        _ => return Err(RuntimeError::Conflict("vault route invalid match_mode")),
+    };
+    let host_port = item
+        .get("host_port")
+        .and_then(Value::as_str)
+        .ok_or(RuntimeError::Conflict("vault route missing host_port"))?;
+    let base_path = item
+        .get("base_path")
+        .and_then(Value::as_str)
+        .ok_or(RuntimeError::Conflict("vault route missing base_path"))?;
+    let scheme = parse_json_scheme(item)?;
+    let sec_id = item
+        .get("secret_id")
+        .and_then(Value::as_str)
+        .ok_or(RuntimeError::Conflict("vault route missing secret_id"))?;
+    PinnedServiceRoute::new(
+        ns,
+        ResourceScope::parse_resource(mode, prefix)?,
+        host_port,
+        base_path,
+        scheme,
+        CanonicalName::parse(sec_id)?,
+    )
+}
+
+fn parse_json_scheme(item: &Value) -> Result<AuthInjectionScheme, RuntimeError> {
+    if let Some("bearer") = item.get("scheme").and_then(Value::as_str) {
+        return Ok(AuthInjectionScheme::BearerToken);
+    }
+    if let Some(hdr) = item.get("header").and_then(Value::as_str) {
+        return Ok(AuthInjectionScheme::CustomHeader(CanonicalName::parse(
+            hdr,
+        )?));
+    }
+    Err(RuntimeError::Conflict(
+        "vault route requires scheme=\"bearer\" or header=\"<CanonicalName>\"",
+    ))
 }
 
 fn validate_base_path(base_path: &str) -> Result<(), RuntimeError> {

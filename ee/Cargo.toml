@@ -17,6 +17,7 @@ capgate-crypto = { path = "../crates/capgate-crypto" }
 capgate-files = { path = "../crates/capgate-files" }
 capgate-runtime = { path = "../crates/capgate-runtime" }
 capgate-sdk = { path = "../crates/capgate-sdk" }
+libc = "0.2"
 postgres = { version = "0.19.14", default-features = false }
 serde_json = "1.0"
 sha2 = "0.11"

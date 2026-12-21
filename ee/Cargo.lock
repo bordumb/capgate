@@ -117,6 +117,7 @@ dependencies = [
  "capgate-files",
  "capgate-protocol",
  "capgate-runtime",
+ "libc",
  "postgres",
 ]
 

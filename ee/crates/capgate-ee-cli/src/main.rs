@@ -2,7 +2,8 @@
 
 use capgate_crypto::ValidatedEpoch;
 use capgate_ee_broker::{RowMeteredSqlAdapter, SecretlessHttpBrokerAdapter, SecretlessVault};
-use capgate_ee_postgres::PostgresStateBackend;
+use capgate_ee_postgres::{PostgresBackendOptions, PostgresStateBackend};
+use capgate_files::{check_single_link, open_regular, read_bounded};
 use capgate_protocol::{
     CanonicalName, Deployment, ObjectId, PolicyRecord, TrustBundle, parse_lower_hex, to_hex,
 };
@@ -14,6 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+const MAX_VAULT_CONFIG_BYTES: u64 = 1024 * 1024;
 type EeCliResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn main() {
@@ -36,6 +38,7 @@ fn dispatch(args: &[String]) -> EeCliResult<()> {
         "provision-postgres" => cmd_provision_postgres(rest),
         "checkpoint" => cmd_checkpoint(rest),
         "reconcile" => cmd_reconcile(rest),
+        "recover-replica" => cmd_recover_replica(rest),
         "export-bundle" => cmd_export_bundle(rest),
         #[cfg(unix)]
         "serve-replica" => cmd_serve_replica(rest),
@@ -44,7 +47,7 @@ fn dispatch(args: &[String]) -> EeCliResult<()> {
 }
 
 fn usage() -> &'static str {
-    "usage: capgate-ee <provision-postgres|serve-replica|checkpoint|reconcile|export-bundle> [flags]"
+    "usage: capgate-ee <provision-postgres|serve-replica|recover-replica|checkpoint|reconcile|export-bundle> [flags]"
 }
 
 struct Flags<'a> {
@@ -83,8 +86,7 @@ impl<'a> Flags<'a> {
     }
 
     fn u64(&self, name: &str) -> EeCliResult<u64> {
-        let raw = self.req(name)?;
-        Ok(raw.parse::<u64>()?)
+        Ok(self.req(name)?.parse::<u64>()?)
     }
 
     fn deployment(&self) -> EeCliResult<Deployment> {
@@ -95,6 +97,15 @@ impl<'a> Flags<'a> {
             workspace,
         })
     }
+
+    fn replica_options(&self) -> EeCliResult<PostgresBackendOptions> {
+        match self.opt("--replica-id") {
+            Some(hex_id) => Ok(PostgresBackendOptions::for_replica(parse_object_id(
+                hex_id,
+            )?)),
+            None => Ok(PostgresBackendOptions::production()?),
+        }
+    }
 }
 
 fn parse_object_id(hex_str: &str) -> EeCliResult<ObjectId> {
@@ -103,6 +114,13 @@ fn parse_object_id(hex_str: &str) -> EeCliResult<ObjectId> {
         .try_into()
         .map_err(|_| "object id must be 32 lowercase hex chars")?;
     Ok(ObjectId::from_bytes(arr)?)
+}
+
+fn load_private_vault_config(path: &Path) -> EeCliResult<SecretlessVault> {
+    let file = open_regular(path)?;
+    check_single_link(&file.metadata()?, true)?;
+    let raw = read_bounded(file, MAX_VAULT_CONFIG_BYTES)?;
+    Ok(SecretlessVault::from_json_bytes(&raw)?)
 }
 
 fn cmd_provision_postgres(rest: &[String]) -> EeCliResult<()> {
@@ -133,17 +151,18 @@ fn cmd_provision_postgres(rest: &[String]) -> EeCliResult<()> {
     Ok(())
 }
 
-fn open_replica_gateway(
-    pg_url: &str,
-    deployment: Deployment,
-    gw_key_path: &Path,
-    ws_dir: &Path,
-) -> EeCliResult<Gateway<PostgresStateBackend>> {
-    let backend = PostgresStateBackend::connect_replica(pg_url, deployment)?;
+fn open_replica_gateway(f: &Flags<'_>) -> EeCliResult<Gateway<PostgresStateBackend>> {
+    let pg_url = f.req("--pg-url")?;
+    let backend = PostgresStateBackend::connect_replica_with_options(
+        pg_url,
+        f.deployment()?,
+        f.replica_options()?,
+    )?;
     let epoch = backend.current_epoch()?;
     let hwm = backend.clock_high_water()?;
     let clock = AnchoredClock::from_system_checked(hwm)?;
-    let gw_key = load_secret_key(gw_key_path)?;
+    let gw_key = load_secret_key(Path::new(f.req("--gateway-key")?))?;
+    let ws_dir = Path::new(f.req("--workspace-dir")?);
     let executor = WorkspaceExecutor::open(ws_dir, epoch.policy().mode, "ee-workspace-fs")?;
     let mut gw = Gateway::with_backend(
         backend,
@@ -152,8 +171,12 @@ fn open_replica_gateway(
         executor,
         clock,
     )?;
+    let vault = match f.opt("--vault-config") {
+        Some(path) => load_private_vault_config(Path::new(path))?,
+        None => SecretlessVault::new(),
+    };
     gw.register_adapter(Arc::new(SecretlessHttpBrokerAdapter::new(
-        Arc::new(SecretlessVault::new()),
+        Arc::new(vault),
         Duration::from_secs(5),
     )))?;
     gw.register_adapter(Arc::new(RowMeteredSqlAdapter::initialize(pg_url)?))?;
@@ -169,15 +192,12 @@ fn cmd_checkpoint(rest: &[String]) -> EeCliResult<()> {
             "--workspace",
             "--gateway-key",
             "--workspace-dir",
+            "--replica-id",
+            "--vault-config",
             "--out-anchor",
         ],
     )?;
-    let mut gw = open_replica_gateway(
-        f.req("--pg-url")?,
-        f.deployment()?,
-        Path::new(f.req("--gateway-key")?),
-        Path::new(f.req("--workspace-dir")?),
-    )?;
+    let mut gw = open_replica_gateway(&f)?;
     let (idx, hash) = gw.append_checkpoint()?;
     let line = format!("{idx} {}\n", to_hex(&hash));
     if let Some(out_path) = f.opt("--out-anchor") {
@@ -196,15 +216,12 @@ fn cmd_reconcile(rest: &[String]) -> EeCliResult<()> {
             "--workspace",
             "--gateway-key",
             "--workspace-dir",
+            "--replica-id",
+            "--vault-config",
             "--receipt",
         ],
     )?;
-    let mut gw = open_replica_gateway(
-        f.req("--pg-url")?,
-        f.deployment()?,
-        Path::new(f.req("--gateway-key")?),
-        Path::new(f.req("--workspace-dir")?),
-    )?;
+    let mut gw = open_replica_gateway(&f)?;
     let receipt_id = parse_object_id(f.req("--receipt")?)?;
     let outcome = gw.reconcile_attempt(receipt_id)?;
     println!(
@@ -212,6 +229,33 @@ fn cmd_reconcile(rest: &[String]) -> EeCliResult<()> {
         serde_json::json!({
             "receipt_id": to_hex(receipt_id.as_bytes()),
             "reconcile_outcome": format!("{outcome:?}"),
+        })
+    );
+    Ok(())
+}
+
+fn cmd_recover_replica(rest: &[String]) -> EeCliResult<()> {
+    let f = Flags::parse(
+        rest,
+        &[
+            "--pg-url",
+            "--audience",
+            "--workspace",
+            "--gateway-key",
+            "--workspace-dir",
+            "--replica-id",
+            "--vault-config",
+        ],
+    )?;
+    let _ = f.req("--replica-id")?;
+    let mut gw = open_replica_gateway(&f)?;
+    let (canceled, unknown) = gw.recover_incomplete()?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "canceled_not_executed": canceled,
+            "marked_unknown": unknown,
+            "checkpoint_required": canceled + unknown > 0,
         })
     );
     Ok(())
@@ -250,16 +294,13 @@ fn cmd_serve_replica(rest: &[String]) -> EeCliResult<()> {
             "--workspace",
             "--gateway-key",
             "--workspace-dir",
+            "--replica-id",
+            "--vault-config",
             "--socket",
             "--events-jsonl",
         ],
     )?;
-    let mut gw = open_replica_gateway(
-        f.req("--pg-url")?,
-        f.deployment()?,
-        Path::new(f.req("--gateway-key")?),
-        Path::new(f.req("--workspace-dir")?),
-    )?;
+    let mut gw = open_replica_gateway(&f)?;
     let mut server =
         capgate_runtime::GatewayServer::bind_backend(&gw, Path::new(f.req("--socket")?), 0o600)?;
     if let Some(ev_path) = f.opt("--events-jsonl") {

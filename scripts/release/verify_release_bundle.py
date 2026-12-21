@@ -192,6 +192,12 @@ def verify_cli_tarball(
             != LICENSE_SHA256
         ):
             raise ValueError(f"{tarball.name}: root Apache-2.0 LICENSE mismatch")
+        if (ROOT / "NOTICE").is_file():
+            notice_path = bundle / "NOTICE"
+            if not notice_path.is_file() or notice_path.read_bytes() != (
+                ROOT / "NOTICE"
+            ).read_bytes():
+                raise ValueError(f"{tarball.name}: root Apache-2.0 NOTICE mismatch")
 
         build_info = json.loads((bundle / "build.json").read_text())
         if require_clean and build_info.get("modified"):

@@ -79,6 +79,9 @@ impl<S: StateBackend> Gateway<S> {
         if self.export_failed || admission.export_halted {
             return Err(RuntimeError::AuditHalted);
         }
+        if self.checkpoint_required_for_admission || admission.explicit_checkpoint_halt {
+            return Err(RuntimeError::CheckpointRequired);
+        }
         let target = self.load_reconcile_target(auth_receipt_id)?;
         let idk = derive_idempotency_key(&target.deployment, auth_receipt_id, target.attempt_id);
         let ns = target.call.namespace_id();
@@ -93,9 +96,17 @@ impl<S: StateBackend> Gateway<S> {
         };
         let (resolved_outcome, output_digest, effect_digest) = match &outcome {
             AdapterReconcileOutcome::Succeeded {
-                output_digest,
+                output,
                 effect_digest,
-            } => (ExecOutcome::Succeeded, *output_digest, *effect_digest),
+            } => {
+                let out_dig = match output.as_deref() {
+                    Some(bytes) => {
+                        compute_output_digest(self.gateway_key.suite(), bytes).into_bytes()
+                    }
+                    None => [0u8; 64],
+                };
+                (ExecOutcome::Succeeded, out_dig, *effect_digest)
+            }
             AdapterReconcileOutcome::ConfirmedNoEffect => (ExecOutcome::Failed, [0u8; 64], None),
             AdapterReconcileOutcome::StillUncertain | AdapterReconcileOutcome::ProviderConflict => {
                 return Ok(outcome);

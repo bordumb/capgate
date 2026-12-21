@@ -81,22 +81,23 @@ class EeComplianceNegativeTests(unittest.TestCase):
                 cec.check_boundary_and_manifests(root)
 
     def test_rejects_gpl_copyleft_dependency_in_ee_lockfile(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            repo = self._stage_minimal_repo(base / "repo")
-            cache = base / "cache"
-            cache.mkdir()
-            raw = make_synthetic_crate_bytes("tainted-copyleft", "0.1.0", "GPL-3.0-only")
-            sha = hashlib.sha256(raw).hexdigest()
-            (cache / "tainted-copyleft-0.1.0.crate").write_bytes(raw)
-            pkg = {
-                "name": "tainted-copyleft",
-                "version": "0.1.0",
-                "source": cec.REGISTRY,
-                "checksum": sha,
-            }
-            with self.assertRaisesRegex(ValueError, "forbidden copyleft license"):
-                cec.inspect_registry_package(pkg, offline=True, cache_dir=cache)
+        for expr in ("GPL-3.0-only", "LGPL-3.0-only", "MPL-2.0"):
+            with self.subTest(license=expr), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                self._stage_minimal_repo(base / "repo")
+                cache = base / "cache"
+                cache.mkdir()
+                raw = make_synthetic_crate_bytes("tainted-copyleft", "0.1.0", expr)
+                sha = hashlib.sha256(raw).hexdigest()
+                (cache / "tainted-copyleft-0.1.0.crate").write_bytes(raw)
+                pkg = {
+                    "name": "tainted-copyleft",
+                    "version": "0.1.0",
+                    "source": cec.REGISTRY,
+                    "checksum": sha,
+                }
+                with self.assertRaisesRegex(ValueError, "forbidden copyleft license"):
+                    cec.inspect_registry_package(pkg, offline=True, cache_dir=cache)
 
     def test_rejects_root_cargo_referencing_ee_or_missing_notice(self):
         with tempfile.TemporaryDirectory() as tmp:

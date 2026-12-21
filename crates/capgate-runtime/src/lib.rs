@@ -152,7 +152,8 @@ impl<S: StateBackend> Gateway<S> {
         if let Some(db_path) = store.local_db_path() {
             ensure_outside_workspace_dir(db_path, executor.root_path())?;
         }
-        let checkpoint_required_for_admission = admission.checkpoint_required;
+        let checkpoint_required_for_admission =
+            admission.reopen_checkpoint_required || admission.explicit_checkpoint_halt;
         Ok(Self {
             store,
             backend,
@@ -267,7 +268,7 @@ impl<S: StateBackend> Gateway<S> {
         if self.export_failed || admission.export_halted {
             return Err(RuntimeError::AuditHalted);
         }
-        if self.checkpoint_required_for_admission {
+        if self.checkpoint_required_for_admission || admission.explicit_checkpoint_halt {
             return Err(RuntimeError::CheckpointRequired);
         }
         if admission.has_incomplete_attempts {

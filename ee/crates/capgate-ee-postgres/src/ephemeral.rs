@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 pub struct EphemeralPostgresCluster {
     base_dir: PathBuf,
     conn_str: String,
+    pg_ctl_bin: Option<PathBuf>,
     child: Option<Child>,
 }
 
@@ -30,10 +31,11 @@ impl EphemeralPostgresCluster {
             return Ok(Self {
                 base_dir,
                 conn_str: url,
+                pg_ctl_bin: None,
                 child: None,
             });
         }
-        let (initdb_bin, postgres_bin) = locate_postgres_binaries()?;
+        let (initdb_bin, postgres_bin, pg_ctl_bin) = locate_postgres_binaries()?;
         let data_dir = base_dir.join("data");
         let sock_dir = base_dir.join("sock");
         create_private_dir(&sock_dir)?;
@@ -43,6 +45,7 @@ impl EphemeralPostgresCluster {
         let mut cluster = Self {
             base_dir,
             conn_str,
+            pg_ctl_bin,
             child: Some(child),
         };
         cluster.wait_until_ready(Duration::from_secs(10))?;
@@ -85,8 +88,20 @@ impl EphemeralPostgresCluster {
 
 impl Drop for EphemeralPostgresCluster {
     fn drop(&mut self) {
+        if let Some(pg_ctl) = &self.pg_ctl_bin {
+            // Use `pg_ctl stop -m fast` so PostgreSQL unlinks its System V shared memory interlock
+            // (`shmctl(IPC_RMID)`) cleanly instead of leaking macOS `SHMMNI` slots on `SIGKILL`.
+            let _ = Command::new(pg_ctl)
+                .args(["stop", "-m", "fast", "-s", "-w", "-t", "5", "-D"])
+                .arg(self.base_dir.join("data"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
+            if let Ok(None) = child.try_wait() {
+                let _ = child.kill();
+            }
             let _ = child.wait();
         }
         let _ = std::fs::remove_dir_all(&self.base_dir);
@@ -110,7 +125,9 @@ fn create_private_dir(path: &Path) -> Result<(), RuntimeError> {
     }
 }
 
-fn locate_postgres_binaries() -> Result<(PathBuf, PathBuf), RuntimeError> {
+type PgBinaries = (PathBuf, PathBuf, Option<PathBuf>);
+
+fn locate_postgres_binaries() -> Result<PgBinaries, RuntimeError> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
@@ -127,8 +144,9 @@ fn locate_postgres_binaries() -> Result<(PathBuf, PathBuf), RuntimeError> {
     for dir in dirs {
         let initdb = dir.join("initdb");
         let pg = dir.join("postgres");
+        let pg_ctl = dir.join("pg_ctl");
         if initdb.is_file() && pg.is_file() {
-            return Ok((initdb, pg));
+            return Ok((initdb, pg, pg_ctl.is_file().then_some(pg_ctl)));
         }
     }
     Err(RuntimeError::State(

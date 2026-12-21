@@ -2438,11 +2438,10 @@ fn schema_v2_reconcile_attempt_panic_lock_and_cost_verifier_audit() {
     let r3 = gw.submit_action(&mk_sub(3, 70)).unwrap();
     assert_eq!(r3.outcome, Some(ExecOutcome::Unknown));
     let rec_out = b"settled-transfer-70".to_vec();
-    let rec_out_dig = capgate_crypto::compute_output_digest(gw_kp.suite(), &rec_out).into_bytes();
     let rec_eff_bytes = b"ledger-post-state-70".to_vec();
     let rec_eff_dig = compute_effect_digest(ProfileId::Ed25519Compat, &rec_eff_bytes).into_bytes();
     *adapter.reconcile_reply.lock().unwrap() = AdapterReconcileOutcome::Succeeded {
-        output_digest: rec_out_dig,
+        output: Some(rec_out.clone()),
         effect_digest: Some(rec_eff_dig),
     };
     let rec_res = gw.reconcile_attempt(r3.auth_receipt_id).unwrap();

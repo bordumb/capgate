@@ -15,7 +15,7 @@ pub use ephemeral::EphemeralPostgresCluster;
 
 use capgate_crypto::{
     CryptoError, EpochInterval, StreamKey, TombstoneKey, ValidatedEpoch, expand_key_kids, key_id,
-    owned_base_components, terminal_hop_digest,
+    owned_base_components, terminal_hop_digest, verify_chain,
 };
 use capgate_protocol::{
     CanonicalName, DelegationChain, Deployment, ExecOutcome, ObjectId, TrustRole,
@@ -28,8 +28,8 @@ use capgate_runtime::{
 use export::{export_verified_bundle, load_and_verify_from_genesis, load_epochs_and_intervals};
 use postgres::{Client, NoTls};
 use queries::{
-    load_epoch_and_window, load_pool_counts, load_stream_seq, load_trust_snapshot,
-    record_single_component,
+    any_tombstone_set, load_component_owners, load_epoch_and_window, load_pool_counts,
+    load_stream_seq, load_trust_snapshot, record_single_component,
 };
 use schema::{
     SCHEMA_SQL, decode_fixed, decode_u64_le, encode_u64_le, from_pg_i64, pg_err, stream_db_key,
@@ -182,7 +182,7 @@ impl PostgresStateBackend {
     /// Return all stored `[valid_from, valid_until)` epoch activation intervals for custody packing.
     pub fn epoch_intervals(&self) -> Result<Vec<EpochInterval>, RuntimeError> {
         let mut client = self.client.borrow_mut();
-        let (_, intervals) = load_epochs_and_intervals(&mut client, &self.dep_bytes)?;
+        let (_, intervals) = load_epochs_and_intervals(&mut *client, &self.dep_bytes)?;
         Ok(intervals)
     }
 
@@ -195,6 +195,26 @@ impl PostgresStateBackend {
     ) -> Result<u64, RuntimeError> {
         let mut client = self.client.borrow_mut();
         export_verified_bundle(&mut client, &self.deployment, jsonl_path, sidecar_path)
+    }
+
+    /// Cryptographically verify a parent `DelegationChain` against the deployment's active
+    /// PostgreSQL epoch, retroactive `historical_trust` cutoffs, RFC 10073 `component_owners`,
+    /// live `tombstones`, and `policy.ttl_limit` inside a `REPEATABLE READ` snapshot.
+    pub fn verify_parent_chain_for_escalation(
+        conn_str: &str,
+        deployment: &Deployment,
+        parent_chain: &DelegationChain,
+        requested_window: (u64, u64),
+        now: u64,
+    ) -> Result<(), RuntimeError> {
+        let mut client = Client::connect(conn_str, NoTls).map_err(pg_err)?;
+        verify_escalation_parent_in_snapshot(
+            &mut client,
+            deployment,
+            parent_chain,
+            requested_window,
+            now,
+        )
     }
 }
 
@@ -283,10 +303,12 @@ impl StateBackend for PostgresStateBackend {
                 &[&dep, &rep],
             )
             .map_err(pg_err)?;
+        let cp_req: bool = row.get(1);
         Ok(BackendAdmissionState {
             workspace_binding: None,
             export_halted: row.get(2),
-            checkpoint_required: row.get(1),
+            reopen_checkpoint_required: cp_req,
+            explicit_checkpoint_halt: cp_req,
             non_checkpoint_since_last: from_pg_i64(row.get(0), "non_checkpoint_since_last")?,
             has_incomplete_attempts: inc_row.get(0),
         })
@@ -548,6 +570,89 @@ fn insert_epoch_and_trust(
         for (component, owner_kid) in owned_base_components(&entry.key) {
             record_single_component(tx, dep_bytes, &component, &owner_kid)?;
         }
+    }
+    Ok(())
+}
+
+fn verify_escalation_parent_in_snapshot(
+    client: &mut Client,
+    deployment: &Deployment,
+    parent_chain: &DelegationChain,
+    requested_window: (u64, u64),
+    now: u64,
+) -> Result<(), RuntimeError> {
+    let dep_bytes = deployment.to_bytes();
+    let dep_slice = dep_bytes.as_slice();
+    let mut tx = client
+        .build_transaction()
+        .isolation_level(postgres::IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .map_err(pg_err)?;
+    let head = tx
+        .query_opt(
+            "SELECT current_epoch FROM deployment_heads WHERE deployment_bytes = $1",
+            &[&dep_slice],
+        )
+        .map_err(pg_err)?
+        .ok_or_else(|| RuntimeError::State("unprovisioned deployment in postgres".into()))?;
+    let ep_num = from_pg_i64(head.get(0), "current_epoch")?;
+    let (epoch, window) = load_epoch_and_window(&mut tx, dep_slice, ep_num)?;
+    if now < window.0 || now >= window.1 {
+        return Err(RuntimeError::Epoch(EpochError::InactiveCurrent));
+    }
+    if requested_window.1 <= requested_window.0
+        || requested_window.1 - requested_window.0 > epoch.policy().ttl_limit
+    {
+        return Err(RuntimeError::Conflict(
+            "requested escalation window exceeds policy ttl_limit",
+        ));
+    }
+    let verified = verify_chain(parent_chain, &epoch, now)?;
+    verify_parent_trust_and_tombstones(&mut tx, dep_slice, &epoch, parent_chain, &verified, now)?;
+    tx.commit().map_err(pg_err)
+}
+
+fn verify_parent_trust_and_tombstones(
+    tx: &mut postgres::Transaction<'_>,
+    dep_slice: &[u8],
+    epoch: &ValidatedEpoch,
+    parent_chain: &DelegationChain,
+    verified: &capgate_crypto::VerifiedChain,
+    now: u64,
+) -> Result<(), RuntimeError> {
+    let snap = load_trust_snapshot(tx, dep_slice, verified.root_kid, epoch, Some(parent_chain))?;
+    if let Some(&cut) = snap.revoked.get(&verified.root_kid)
+        && now >= cut
+    {
+        return Err(RuntimeError::Crypto(CryptoError::KeyRevoked { at: cut }));
+    }
+    for h in parent_chain.hops() {
+        for kid in expand_key_kids(&h.body().child) {
+            if snap.trusted.contains(&kid) {
+                return Err(RuntimeError::Conflict(
+                    "delegated key overlaps historical trusted key",
+                ));
+            }
+            if let Some(&cut) = snap.revoked.get(&kid)
+                && now >= cut
+            {
+                return Err(RuntimeError::Crypto(CryptoError::KeyRevoked { at: cut }));
+            }
+        }
+    }
+    let owners = load_component_owners(tx, dep_slice, parent_chain.hops())?;
+    for h in parent_chain.hops() {
+        for (comp, owner_kid) in owned_base_components(&h.body().child) {
+            if let Some(existing) = owners.get(&comp)
+                && existing != &owner_kid
+            {
+                return Err(RuntimeError::Epoch(EpochError::ConflictingOwner));
+            }
+        }
+    }
+    if any_tombstone_set(tx, dep_slice, &verified.tombstones)? {
+        return Err(RuntimeError::Crypto(CryptoError::KeyRevoked { at: now }));
     }
     Ok(())
 }

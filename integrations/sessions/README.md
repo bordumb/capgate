@@ -14,8 +14,8 @@ supervisor or enables `capgate run`.
 Use a **disposable Linux VM** with no host shares or network. The fixtures
 run as root inside that VM and use dedicated identities, mounts and
 namespaces. Never install `capgate-session` as setuid. Reserve UID/GID
-24001 for the client and 24002 for the review operator. The read fixture
-also needs a separate `daemon` account, `nobody` at 65534:65534, `su`,
+24001 and 24003 for the two clients and 24002 for the review operator.
+The read fixture also needs a separate `daemon` account, `nobody` at 65534:65534, `su`,
 `/dev/fuse`, tmpfs, procfs and permission to create PID, mount and network
 namespaces. Use a static BusyBox with the shell, grep, find and sed applets.
 Use a static musl build of the session binary because the client jail has
@@ -81,21 +81,28 @@ Synthetic ancestors expose only the literal next grant component.
 A transport ambiguity stops the leaf stream. This experiment retires the
 leaf instead of automatically retrying uncertain work.
 
-The client starts unprivileged in a chroot with a fresh PID namespace
-and an empty environment except for its configured search, home and
+The client starts unprivileged in a chroot with fresh PID and mount
+namespaces and an empty environment except for its search, home and
 scratch paths. The launcher's standard descriptors must be terminals,
 pipes, the null device or write-only regular files for output. Directory
 descriptors on stdin, stdout and stderr and a readable regular file on
 stdin are rejected before exec in the Linux trial. No procfs, gateway
-socket or backing path is mounted
-there. A seccomp filter refuses file-backed mappings for the whole
-client process tree. This limitation excludes dynamic clients. The
+socket or backing path is mounted there. A seccomp filter refuses file-backed
+mappings for the whole client process tree. This limitation excludes dynamic clients. The
 fixture allows only static executables placed by the operator. Exit
-of the namespace init ends its descendants. Two independent mounts can share a frozen
-snapshot and gateway. The fixture checks an exact grant before and after
-the prefix grant is revoked, while both mounts are still present. The
-unprivileged processes use separate jails, PID namespaces, homes and
-scratch paths. The trusted launchers reuse VM identities. A persistent
+of the namespace init ends its descendants.
+
+Two independent mounts can share a frozen snapshot and gateway. The
+[launcher](src/linux/mod.rs) checks the session's home and scratch owners
+under the supervisor-controlled jail root. Each FUSE adapter requires its
+assigned UID on protected requests. The fixture tries to access the peer
+mount as the primary UID, then restores the peer identity and repeats
+the read before and after revoking the primary grant.
+
+The supervisor owns both mounts. Each client gets a private copy of the
+mount namespace with propagation disabled. Its chroot restricts the visible
+tree to one jail. Both trusted adapters still use the VM signer account.
+These preview identities are reserved by the fixture. A persistent
 multi-user service, authenticated login, cancellation recovery and reliable
 interactive signal forwarding remain open.
 

@@ -375,10 +375,15 @@ kernel, mount options, policy, timings and verifier report with the test run.
   revocation and teardown from a clean account. Record each privileged step,
   unexplained prompt, misleading error and manual edit. No global client
   configuration changes. Test cancellation before the mount becomes ready.
-- [x] **Kernel feasibility.** Before integrating an agent, demonstrate the
+- [ ] **Kernel feasibility.** Before integrating an agent, demonstrate the
   required I/O modes, handle revocation, mapping restrictions and namespace
   isolation on the target kernel. If a requirement needs additional OS
-  controls, document and test them before the shell milestone.
+  controls, document and test them before the shell milestone. The
+  [Linux launcher](../../integrations/sessions/src/linux/mod.rs) and
+  [mapping filter](../../integrations/sessions/src/linux/policy.rs)
+  support static clients in the disposable VM. The filter blocks all
+  file-backed mappings, including those required by dynamic loaders.
+  Qualify a compatible isolation strategy before passing this gate.
 - [ ] **Ordinary shell.** Pass §1 with a real mount, both backing paths
   inaccessible, and no MCP process. Repeat with a small program using the
   filesystem API directly. Verify operation independence from command names.

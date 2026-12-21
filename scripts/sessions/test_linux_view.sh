@@ -119,6 +119,7 @@ done
 umask 022
 mkdir -p jail/workspace jail/home jail/tmp jail/bin jail/run/capgate
 chmod 000 jail/workspace
+chmod 700 jail/home jail/tmp
 chown 24001:24001 jail/home jail/tmp
 cp busybox jail/bin/busybox
 cp session jail/bin/check
@@ -130,7 +131,8 @@ su -s /bin/sh nobody -c 'test ! -r gw/ws/src/auth/login.rs && test ! -r gw/ws/sr
 session_start() {
     rm -rf jail/home jail/tmp
     mkdir -m700 jail/home jail/tmp
-    chown 24001:24001 jail/home jail/tmp
+    uid=${4:-24001}
+    chown "$uid:$uid" jail/home jail/tmp
     su -s /bin/sh nobody -c 'umask 077; ./capgate keygen --suite hybrid --out-key caller/leaf --out-pub caller/leaf.pub'
     # shellcheck disable=SC2086
     ./capgate grant $deployment --root-key "$root_key" --child-pub caller/leaf.pub --scope "$1" \
@@ -228,11 +230,19 @@ if [ "$#" -gt 0 ]; then
 fi
 primary=$adapter
 cd sibling
-session_start src/auth/login.rs exact 1
+session_start src/auth/login.rs exact 1 24003
 sibling=$adapter
+test "$(./session client -- /bin/busybox id -u)" = 24003
+# A valid but mismatched scratch identity cannot use this adapter.
+chown 24001:24001 jail/home jail/tmp
+if ./session client -- /bin/cat src/auth/login.rs >witness/leak 2>witness/error; then exit 1; fi
+test ! -s witness/leak
+grep -i 'permission denied' witness/error
+chown 24003:24003 jail/home jail/tmp
 test "$(./session client -- /bin/cat src/auth/login.rs)" = "pub fn login() {}"
 cd ..
 adapter=$primary
+test "$(./session client -- /bin/busybox id -u)" = 24001
 mkfifo witness/ack
 ./session client -- /bin/sh -ec '
     /bin/check probe

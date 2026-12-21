@@ -16,7 +16,19 @@ use std::time::{Duration, UNIX_EPOCH};
 
 pub use crate::review::EDITOR as CLIENT;
 
-struct Bridge(Mutex<View<Adapter>>);
+/// The disposable VM reserves two distinct reader identities. A reader
+/// cannot select another UID through a request to the mounted filesystem.
+#[derive(Copy, Clone)]
+#[repr(u32)]
+pub enum Reader {
+    Primary = CLIENT,
+    Peer = 24003,
+}
+
+struct Bridge {
+    view: Mutex<View<Adapter>>,
+    reader: Reader,
+}
 
 fn errno(error: Fault) -> Errno {
     match error {
@@ -36,9 +48,13 @@ fn file_type(kind: Kind) -> FileType {
     }
 }
 
-fn attributes(view: &mut View<Adapter>, ino: INodeNo) -> Result<FileAttr, Fault> {
+fn attributes(view: &mut View<Adapter>, ino: INodeNo, reader: Reader) -> Result<FileAttr, Fault> {
     let (kind, size) = view.attributes(ino.0)?;
-    Ok(attr(ino, kind, size))
+    Ok(FileAttr {
+        uid: reader as u32,
+        gid: reader as u32,
+        ..attr(ino, kind, size)
+    })
 }
 fn attr(ino: INodeNo, kind: Kind, size: u64) -> FileAttr {
     FileAttr {
@@ -70,10 +86,10 @@ impl Bridge {
         req: &Request,
         f: impl FnOnce(&mut View<Adapter>) -> Result<T, Fault>,
     ) -> Result<T, Errno> {
-        if req.uid() != Some(CLIENT) {
+        if req.uid() != Some(self.reader as u32) {
             return Err(Errno::EACCES);
         }
-        let mut view = self.0.lock().map_err(|_| Errno::EIO)?;
+        let mut view = self.view.lock().map_err(|_| Errno::EIO)?;
         let start = std::time::Instant::now();
         let res = f(&mut view);
         eprintln!(
@@ -103,7 +119,7 @@ impl Bridge {
     fn finish(&self, ino: INodeNo, fh: FileHandle, reply: ReplyEmpty) {
         // Kernel releases may arrive with no submitting process identity.
         match self
-            .0
+            .view
             .lock()
             .map_err(|_| Fault::Unavailable)
             .and_then(|mut v| v.release(ino.0, fh.0))
@@ -121,7 +137,7 @@ impl Filesystem for Bridge {
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         match self.with(req, |v| {
             let ino = v.lookup(parent.0, name.to_str().ok_or(Fault::Denied)?)?;
-            attributes(v, INodeNo(ino))
+            attributes(v, INodeNo(ino), self.reader)
         }) {
             Ok(attr) => reply.entry(&Duration::ZERO, &attr, Generation(1)),
             Err(e) => reply.error(e),
@@ -132,7 +148,7 @@ impl Filesystem for Bridge {
             if let Some(h) = fh {
                 v.check_handle(ino.0, h.0)?;
             }
-            attributes(v, ino)
+            attributes(v, ino, self.reader)
         }) {
             Ok(attr) => reply.attr(&Duration::ZERO, &attr),
             Err(e) => reply.error(e),
@@ -212,9 +228,12 @@ impl Filesystem for Bridge {
     }
 }
 
-pub fn serve(view: View<Adapter>, fd: File) -> io::Result<()> {
+pub fn serve(view: View<Adapter>, fd: File, reader: Reader) -> io::Result<()> {
     Session::from_fd(
-        Bridge(Mutex::new(view)),
+        Bridge {
+            view: Mutex::new(view),
+            reader,
+        },
         fd.into(),
         SessionACL::All,
         Config::default(),

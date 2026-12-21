@@ -9,7 +9,7 @@ mod snapshot;
 
 use capgate_session::{
     gateway::{Adapter, SessionGrant},
-    mount::{self, CLIENT},
+    mount::{self, CLIENT, Reader},
     view::View,
 };
 use std::ffi::{CString, OsString};
@@ -42,12 +42,11 @@ fn restrict(id: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn private(command: &OsString, args: &[OsString]) -> Result<ExitCode> {
-    // SAFETY: private mounts apply only to this supervisor and its descendants.
+fn private_mounts() -> Result<()> {
+    let initial = fs::read_link("/proc/self/ns/mnt")?;
+    // SAFETY: private mounts apply only to this launcher and its descendants.
     unsafe {
-        check(libc::unshare(
-            libc::CLONE_NEWNS | libc::CLONE_NEWNET | libc::CLONE_NEWPID,
-        ))?;
+        check(libc::unshare(libc::CLONE_NEWNS))?;
         check(libc::mount(
             ptr::null(),
             c"/".as_ptr(),
@@ -55,6 +54,18 @@ fn private(command: &OsString, args: &[OsString]) -> Result<ExitCode> {
             libc::MS_REC | libc::MS_PRIVATE,
             ptr::null(),
         ))?;
+    }
+    if fs::read_link("/proc/self/ns/mnt")? == initial {
+        return Err("mount namespace isolation failed".into());
+    }
+    Ok(())
+}
+
+fn private(command: &OsString, args: &[OsString]) -> Result<ExitCode> {
+    private_mounts()?;
+    // SAFETY: the root fixture and its children run in fresh PID and network namespaces.
+    unsafe {
+        check(libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWPID))?;
     }
     let status = Command::new(command).args(args).status()?;
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
@@ -133,18 +144,44 @@ fn open_fuse(purpose: Purpose) -> Result<fs::File> {
     restrict(owner)?;
     Ok(fd)
 }
+// Only the VM supervisor can replace entries in the jail root or
+// assign these owners. Both mount creation and launch read this binding.
+fn client_identity() -> Result<Reader> {
+    let root = fs::symlink_metadata("jail")?;
+    if !root.is_dir() || root.uid() != 0 || root.mode() & 0o022 != 0 {
+        return Err("insecure session jail".into());
+    }
+    let home = fs::symlink_metadata("jail/home")?;
+    let scratch = fs::symlink_metadata("jail/tmp")?;
+    let reader = [Reader::Primary, Reader::Peer]
+        .into_iter()
+        .find(|id| *id as u32 == home.uid())
+        .ok_or("unknown client identity")?;
+    for entry in [home, scratch] {
+        if !entry.is_dir()
+            || entry.uid() != reader as u32
+            || entry.gid() != reader as u32
+            || entry.mode() & 0o777 != 0o700
+        {
+            return Err("insecure client scratch".into());
+        }
+    }
+    Ok(reader)
+}
+
 fn attach() -> Result<()> {
     // Read and check the exact same grant used by the unprivileged signer.
     // Never use the backing index to distinguish an invalid grant's target.
     let grant = SessionGrant::read(Path::new("caller"))?;
     let entries = snapshot::index(Path::new("gw/ws"))?;
+    let reader = client_identity()?;
     let fd = open_fuse(Purpose::SignedRead)?;
     if fs::read_dir("gw/ws").is_ok() {
         return Err("adapter can reach backing root".into());
     }
     let (adapter, scope) = Adapter::connect(Path::new("caller"), "ipc/sock".into(), grant)?;
     let view = View::new(adapter, &scope, entries).map_err(|e| format!("snapshot: {e:?}"))?;
-    mount::serve(view, fd)?;
+    mount::serve(view, fd, reader)?;
     Ok(())
 }
 
@@ -194,6 +231,7 @@ fn launch(mode: &str, source: &str, command: &OsString, args: &[OsString]) -> Re
     if unsafe { libc::getpid() } != 1 {
         return Err("isolated client namespace required".into());
     }
+    private_mounts()?;
     let mountpoint = env::current_dir()?.join("jail/workspace");
     if !fs::read_to_string("/proc/self/mountinfo")?
         .lines()
@@ -210,6 +248,7 @@ fn launch(mode: &str, source: &str, command: &OsString, args: &[OsString]) -> Re
     {
         return Err("expected session mount".into());
     }
+    let reader = client_identity()?;
     check_stdio()?;
     // SAFETY: single-threaded launcher. Do not pass descriptors beyond stdio.
     unsafe {
@@ -217,7 +256,7 @@ fn launch(mode: &str, source: &str, command: &OsString, args: &[OsString]) -> Re
         check(libc::chroot(c"jail".as_ptr()))?;
     }
     env::set_current_dir("/")?;
-    restrict(CLIENT)?;
+    restrict(reader as u32)?;
     policy::static_programs_only()?;
     env::set_current_dir("/workspace")?;
     if fs::read("/run/capgate/control.txt")? != b"outside the protected workspace\n"

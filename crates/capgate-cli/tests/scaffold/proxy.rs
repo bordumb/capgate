@@ -257,3 +257,178 @@ fn proxy_returns_protocol_error_codes() {
     assert!(pl2[1].contains("\"id\":10") && pl2[1].contains("-32602"));
     assert!(pl2[2].contains("\"id\":11") && pl2[2].contains("-32602"));
 }
+
+#[test]
+fn multiplexed_proxy_isolates_multiple_principals_on_one_stdio_pipe() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        pol,
+        session,
+        ..
+    } = granted();
+    std::fs::write(ws.join("src/payments/k.rs"), "pay-ok").unwrap();
+
+    // Principal alpha: src/auth (read_file)
+    let (alpha_chain, alpha_key) = live_grant(&dir, &session, now);
+    // Principal beta: src/payments (read_file) under the same issuer session (`src`)
+    keypair(&dir, "beta_leaf");
+    let beta_chain = dir.join("beta.cap");
+    assert!(
+        capgate()
+            .args([
+                "attenuate",
+                "--parent-key",
+                dir.join("issuer.key").to_str().unwrap(),
+                "--parent-chain",
+                session.to_str().unwrap(),
+                "--child-pub",
+                dir.join("beta_leaf.pub").to_str().unwrap(),
+                "--match",
+                "prefix",
+                "--scope",
+                "src/payments",
+                "--ops",
+                "read_file",
+                "--not-before",
+                &(now - 30).to_string(),
+                "--exp",
+                &(now + 120).to_string(),
+                "--out",
+                beta_chain.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let alpha_spec = format!("alpha={}:{}", alpha_chain.display(), alpha_key.display());
+    let beta_spec = format!(
+        "beta={}:{}",
+        beta_chain.display(),
+        dir.join("beta_leaf.key").display()
+    );
+
+    let run_batch = |calls: &[&str]| -> Vec<String> {
+        let mut child = capgate()
+            .args([
+                "mcp-proxy",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--principal",
+                &alpha_spec,
+                "--principal",
+                &beta_spec,
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let s = child.stdin.as_mut().unwrap();
+            writeln!(s, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-03-26","capabilities":{{}},"clientInfo":{{"name":"mux","version":"1"}}}}}}"#).unwrap();
+            writeln!(
+                s,
+                r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+            )
+            .unwrap();
+            for line in calls {
+                writeln!(s, "{line}").unwrap();
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "mux stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let lines = run_batch(&[
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"principal":"alpha","path":"src/auth/login.rs"}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_file","arguments":{"principal":"alpha","path":"src/payments/k.rs"}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_file","arguments":{"principal":"beta","path":"src/payments/k.rs"}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"read_file","arguments":{"principal":"ghost","path":"src/auth/login.rs"}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"src/auth/login.rs"}}}"#,
+    ]);
+    assert_eq!(lines.len(), 7, "got: {lines:?}");
+    assert!(lines[1].contains("\"principal\""));
+    assert!(lines[2].contains("\"text\":\"ok\""));
+    assert!(lines[3].contains("ResourceDenied"));
+    assert!(lines[4].contains("\"text\":\"pay-ok\""));
+    assert!(lines[5].contains("-32602") && lines[5].contains("unknown principal"));
+    assert!(lines[6].contains("-32602"));
+
+    // Revoke alpha only; verify beta continues succeeding on the multiplexed proxy!
+    let rev_alpha = dir.join("rev_alpha.bin");
+    assert!(
+        capgate()
+            .args([
+                "revoke",
+                "--issuer-key",
+                dir.join("issuer.key").to_str().unwrap(),
+                "--target-chain",
+                alpha_chain.to_str().unwrap(),
+                "--index",
+                "1",
+                "--policy",
+                pol.to_str().unwrap(),
+                "--out",
+                rev_alpha.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "submit-revoke",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--revocation",
+                rev_alpha.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let after_rev = run_batch(&[
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"principal":"alpha","path":"src/auth/login.rs"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"principal":"beta","path":"src/payments/k.rs"}}}"#,
+    ]);
+    assert!(after_rev[1].contains("Revoked"), "got: {:?}", after_rev);
+    assert!(
+        after_rev[2].contains("\"text\":\"pay-ok\""),
+        "got: {:?}",
+        after_rev
+    );
+}

@@ -1,10 +1,13 @@
 use super::CliResult;
 use super::args::ParsedArgs;
 use capgate_protocol::{
-    CallOperation, DecisionKind, ExecOutcome, MatchMode, PolicyRecord, ReadSlice, ReasonCode,
-    RequestKind, ResourceScope, TypedToolCall, to_hex,
+    CallOperation, CanonicalName, DecisionKind, ExecOutcome, MatchMode, PolicyRecord, ReadSlice,
+    ReasonCode, RequestKind, ResourceScope, TypedToolCall, to_hex,
 };
-use capgate_runtime::{ActionResult, Artifact, McpSession, PublishedSubmission, RuntimeError};
+use capgate_runtime::{
+    ActionResult, Artifact, McpSession, MultiplexedMcpSession, MultiplexedPrincipal,
+    PublishedSubmission, RuntimeError,
+};
 use capgate_sdk::{load_public_key, load_secret_key, read_input, sign_typed_action};
 use std::io::Write;
 
@@ -229,12 +232,35 @@ pub(super) fn sign_action(rest: &[String]) -> CliResult<()> {
     )
 }
 
+fn parse_principal_binding(
+    spec: &str,
+) -> Result<(CanonicalName, &std::path::Path, &std::path::Path), String> {
+    let (name_raw, rest) = spec.split_once('=').ok_or_else(|| {
+        format!("invalid --principal '{spec}': expected NAME=CHAIN_PATH:LEAF_KEY_PATH")
+    })?;
+    let (chain_raw, key_raw) = rest.split_once(':').ok_or_else(|| {
+        format!("invalid --principal '{spec}': expected NAME=CHAIN_PATH:LEAF_KEY_PATH")
+    })?;
+    if chain_raw.is_empty() || key_raw.is_empty() {
+        return Err(format!(
+            "invalid --principal '{spec}': chain and leaf-key paths must be non-empty"
+        ));
+    }
+    let name = CanonicalName::parse(name_raw)
+        .map_err(|e| format!("invalid principal name '{name_raw}': {e}"))?;
+    Ok((
+        name,
+        std::path::Path::new(chain_raw),
+        std::path::Path::new(key_raw),
+    ))
+}
+
 pub(super) fn mcp_proxy(rest: &[String]) -> CliResult<()> {
     // Supports BOTH:
-    // 1. Leaf-only remote mode (`--socket` + `--gateway-pub` + `--chain` + `--leaf-key`),
+    // 1. Leaf-only remote mode (`--socket` + `--gateway-pub` + (`--chain` + `--leaf-key` | `--principal ...`)),
     //    holding zero gateway secrets and compatible with enforced & cooperative modes.
     // 2. Combined single-process local mode (explicitly cooperative-only per §1).
-    let p = ParsedArgs::parse(
+    let p = ParsedArgs::parse_with_multi(
         rest,
         &[
             "--audience",
@@ -250,8 +276,67 @@ pub(super) fn mcp_proxy(rest: &[String]) -> CliResult<()> {
             "--socket",
             "--gateway-pub",
         ],
+        &["--principal"],
         &[],
     )?;
+
+    if p.opt("--socket").is_some() {
+        #[cfg(not(unix))]
+        return Err("remote --socket mcp-proxy requires Unix".into());
+        #[cfg(unix)]
+        p.remote()?;
+    } else if p.opt("--gateway-pub").is_some() {
+        return Err("--gateway-pub requires --socket".into());
+    }
+
+    let principals = p.multi("--principal");
+    if !principals.is_empty() {
+        if p.opt("--chain").is_some()
+            || p.opt("--leaf-key").is_some()
+            || p.opt("--start-seq").is_some()
+        {
+            return Err(
+                "--principal cannot be combined with --chain, --leaf-key, or --start-seq".into(),
+            );
+        }
+        let parsed: Vec<(CanonicalName, &std::path::Path, &std::path::Path)> = principals
+            .iter()
+            .map(|s| parse_principal_binding(s))
+            .collect::<Result<_, _>>()?;
+        if p.opt("--socket").is_some() {
+            #[cfg(unix)]
+            {
+                let gw_pub = load_public_key(p.path("--gateway-pub")?)?;
+                let mut loaded = Vec::with_capacity(parsed.len());
+                for (name, chain_path, key_path) in &parsed {
+                    let chain =
+                        capgate_protocol::DelegationChain::decode_exact(&read_input(chain_path)?)?;
+                    let leaf = load_secret_key(key_path)?;
+                    loaded.push((name.clone(), chain, leaf));
+                }
+                let refs: Vec<MultiplexedPrincipal<'_>> = loaded
+                    .iter()
+                    .map(|(name, chain, leaf)| MultiplexedPrincipal {
+                        name: name.clone(),
+                        chain: chain.clone(),
+                        leaf,
+                    })
+                    .collect();
+                let session = MultiplexedMcpSession::remote(p.path("--socket")?, &gw_pub, refs)?;
+                return Ok(session.run(
+                    std::io::stdin().lock(),
+                    std::io::stdout().lock(),
+                    sign_typed_action,
+                )?);
+            }
+        }
+        let session = MultiplexedMcpSession::local(&p.gateway()?, &parsed, load_secret_key)?;
+        return Ok(session.run(
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+            sign_typed_action,
+        )?);
+    }
 
     let start = p.opt_number("--start-seq")?;
     let chain = p.path("--chain")?;
@@ -263,16 +348,12 @@ pub(super) fn mcp_proxy(rest: &[String]) -> CliResult<()> {
         return Err("remote --socket mcp-proxy requires Unix".into());
         #[cfg(unix)]
         {
-            p.remote()?;
             let chain = capgate_protocol::DelegationChain::decode_exact(&read_input(chain)?)?;
             leaf = load_secret_key(leaf_path)?;
             let gw_pub = load_public_key(p.path("--gateway-pub")?)?;
             McpSession::remote(p.path("--socket")?, &gw_pub, &leaf, chain, start)?
         }
     } else {
-        if p.opt("--gateway-pub").is_some() {
-            return Err("--gateway-pub requires --socket".into());
-        }
         McpSession::local(&p.gateway()?, chain, leaf_path, start, load_secret_key)?
     };
     Ok(session.run(

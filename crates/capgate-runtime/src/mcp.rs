@@ -3,16 +3,18 @@ use crate::classifier::{json_str, rpc_id_json};
 use crate::files::{MAX_INPUT_BYTES, ensure_outside_workspace, read_bounded_regular_file};
 use crate::operations::{Startup, finish_session, preflight, submit_and_publish};
 use crate::{
-    ExportPaths, Gateway, GatewayConfig, JsonError, MAX_MCP_MESSAGE_BYTES, McpMessage, RpcId,
-    RuntimeError, classify_mcp_message_with_id,
+    ExportPaths, Gateway, GatewayConfig, JsonError, MAX_MCP_MESSAGE_BYTES, McpMessage,
+    MultiplexedMcpMessage, RpcId, RuntimeError, classify_mcp_message_with_id,
+    classify_multiplexed_mcp_message_with_id,
 };
 use RuntimeError::{Filesystem, Mcp};
 use capgate_crypto::{KeyPair, key_id};
 use capgate_protocol::{
-    CallOperation, DecisionKind, DelegationChain, EnforcementMode, ExecOutcome, PolicyRecord,
-    Reader, TypedToolCall, to_hex,
+    CallOperation, CanonicalName, DecisionKind, DelegationChain, EnforcementMode, ExecOutcome,
+    PolicyRecord, Reader, TypedToolCall, to_hex,
 };
 use std::{
+    collections::BTreeMap,
     fmt::Display,
     io::{BufRead, Write},
     path::Path,
@@ -483,4 +485,367 @@ fn write_error_data(
     )
     .and_then(|_| out.flush())
     .map_err(|e| Mcp(e.to_string()))
+}
+
+pub const MAX_MULTIPLEXED_PRINCIPALS: usize = 64;
+
+/// Named principal binding for `MultiplexedMcpSession::remote`.
+pub struct MultiplexedPrincipal<'a> {
+    pub name: CanonicalName,
+    pub chain: DelegationChain,
+    pub leaf: &'a KeyPair,
+}
+
+struct LocalPrincipalSlot {
+    chain: DelegationChain,
+    leaf: KeyPair,
+    seq: Option<u64>,
+}
+
+#[cfg(unix)]
+struct RemotePrincipalSlot<'a> {
+    chain: DelegationChain,
+    leaf: &'a KeyPair,
+    client: crate::GatewayClient<'a>,
+    seq: Option<u64>,
+}
+
+enum MultiplexedEndpoint<'a> {
+    Local {
+        gw: Box<Gateway>,
+        exports: Option<ExportPaths<'a>>,
+        principals: BTreeMap<CanonicalName, LocalPrincipalSlot>,
+    },
+    #[cfg(unix)]
+    Remote {
+        principals: BTreeMap<CanonicalName, RemotePrincipalSlot<'a>>,
+    },
+}
+
+/// Multi-principal MCP multiplexer hosting 1..=64 isolated caller streams on one stdio pipe.
+/// Every `tools/call` routes by explicit `principal` name, signing with that principal's leaf
+/// key and tracking its sequence counter independently.
+pub struct MultiplexedMcpSession<'a> {
+    endpoint: MultiplexedEndpoint<'a>,
+    phase: Phase,
+}
+
+impl<'a> MultiplexedMcpSession<'a> {
+    pub fn local<E: Display>(
+        config: &GatewayConfig<'a>,
+        bindings: &[(CanonicalName, &Path, &Path)],
+        load_key: impl Fn(&Path) -> Result<KeyPair, E>,
+    ) -> Result<Self, RuntimeError> {
+        if bindings.is_empty() || bindings.len() > MAX_MULTIPLEXED_PRINCIPALS {
+            return Err(RuntimeError::Conflict(
+                "multiplexed mcp-proxy requires 1..=64 principals",
+            ));
+        }
+        let mut path_checks = Vec::with_capacity(bindings.len() * 2);
+        for (_, chain_path, leaf_path) in bindings {
+            path_checks.push(("leaf key", *leaf_path));
+            path_checks.push(("chain", *chain_path));
+            ensure_outside_workspace("leaf key", leaf_path, config.workspace)
+                .map_err(Filesystem)?;
+        }
+        config.check_paths(&path_checks)?;
+        let gw = config.open_for_requests(&load_key, Startup::Caller)?;
+        let epoch = gw.store().current_epoch()?;
+        if epoch.policy().mode != EnforcementMode::Cooperative {
+            return Err(RuntimeError::Conflict(
+                "combined mcp-proxy holds leaf and gateway keys; enforced mode requires separate principals",
+            ));
+        }
+        let mut principals = BTreeMap::new();
+        for (name, chain_path, leaf_path) in bindings {
+            if principals.contains_key(name) {
+                return Err(RuntimeError::Conflict(
+                    "duplicate principal name in multiplexed mcp-proxy",
+                ));
+            }
+            let chain = DelegationChain::decode_exact(
+                &read_bounded_regular_file(chain_path, MAX_INPUT_BYTES, "chain")
+                    .map_err(Filesystem)?,
+            )?;
+            let leaf = load_key(leaf_path).map_err(|e| Filesystem(e.to_string()))?;
+            check_leaf(&chain, &leaf)?;
+            check_deployment(&chain, epoch.policy())?;
+            let seq = gw.store().next_seq_for_chain(&chain, &leaf.kid())?;
+            principals.insert(
+                name.clone(),
+                LocalPrincipalSlot {
+                    chain,
+                    leaf,
+                    seq: Some(seq),
+                },
+            );
+        }
+        Ok(Self {
+            endpoint: MultiplexedEndpoint::Local {
+                gw: Box::new(gw),
+                exports: config.exports,
+                principals,
+            },
+            phase: Phase::Uninitialized,
+        })
+    }
+
+    #[cfg(unix)]
+    pub fn remote(
+        socket: &Path,
+        gateway: &capgate_protocol::EncodedKey,
+        bindings: Vec<MultiplexedPrincipal<'a>>,
+    ) -> Result<Self, RuntimeError> {
+        if bindings.is_empty() || bindings.len() > MAX_MULTIPLEXED_PRINCIPALS {
+            return Err(RuntimeError::Conflict(
+                "multiplexed mcp-proxy requires 1..=64 principals",
+            ));
+        }
+        let mut principals = BTreeMap::new();
+        for item in bindings {
+            if principals.contains_key(&item.name) {
+                return Err(RuntimeError::Conflict(
+                    "duplicate principal name in multiplexed mcp-proxy",
+                ));
+            }
+            check_leaf(&item.chain, item.leaf)?;
+            let mut client = crate::GatewayClient::connect(socket, gateway, item.leaf)?;
+            check_deployment(&item.chain, client.policy())?;
+            let seq = client.next_seq(item.chain.raw())?;
+            principals.insert(
+                item.name,
+                RemotePrincipalSlot {
+                    chain: item.chain,
+                    leaf: item.leaf,
+                    client,
+                    seq: Some(seq),
+                },
+            );
+        }
+        Ok(Self {
+            endpoint: MultiplexedEndpoint::Remote { principals },
+            phase: Phase::Uninitialized,
+        })
+    }
+
+    pub fn run<E: Display>(
+        mut self,
+        mut input: impl BufRead,
+        mut output: impl Write,
+        sign: SignAction<E>,
+    ) -> Result<(), RuntimeError> {
+        let result = self.process_messages(&mut input, &mut output, sign);
+        match self.endpoint {
+            MultiplexedEndpoint::Local {
+                mut gw, exports, ..
+            } => finish_session(&mut gw, exports, result),
+            #[cfg(unix)]
+            MultiplexedEndpoint::Remote { .. } => result,
+        }
+    }
+
+    fn process_messages<E: Display>(
+        &mut self,
+        input: &mut impl BufRead,
+        output: &mut impl Write,
+        sign: SignAction<E>,
+    ) -> Result<(), RuntimeError> {
+        while let Some(line) = read_bounded_line(input, MAX_MCP_MESSAGE_BYTES).map_err(Mcp)? {
+            if !line.iter().all(u8::is_ascii_whitespace) {
+                self.handle(&line, output, sign)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle<E: Display>(
+        &mut self,
+        raw_line: &[u8],
+        out: &mut impl Write,
+        sign: SignAction<E>,
+    ) -> Result<(), RuntimeError> {
+        let msg = match classify_multiplexed_mcp_message_with_id(raw_line) {
+            Ok(m) => m,
+            Err((maybe_id, e)) => {
+                let code = match e {
+                    JsonError::InvalidSyntax(_)
+                    | JsonError::InvalidUtf8
+                    | JsonError::InvalidEscape
+                    | JsonError::InvalidNumber(_)
+                    | JsonError::TrailingData
+                    | JsonError::NestingTooDeep
+                    | JsonError::DuplicateKey(_) => -32700,
+                    JsonError::UnsupportedMethod(_) => -32601,
+                    JsonError::InvalidParams(_) => -32602,
+                    _ => -32600,
+                };
+                return write_rpc_error(out, maybe_id.as_ref(), code, &e.to_string());
+            }
+        };
+        match msg {
+            MultiplexedMcpMessage::InitializedNotification => {
+                if self.phase == Phase::Initializing {
+                    self.phase = Phase::Ready;
+                }
+            }
+            MultiplexedMcpMessage::IgnoredNotification => {}
+            MultiplexedMcpMessage::Initialize { id } => {
+                if self.phase != Phase::Uninitialized {
+                    write_rpc_error(out, &id, -32600, "server already initialized")?;
+                    return Ok(());
+                }
+                self.phase = Phase::Initializing;
+                write_rpc_result(
+                    out,
+                    &id,
+                    "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"capgate\",\"version\":\"0.1.0\"}}",
+                )?;
+            }
+            MultiplexedMcpMessage::Ping { id } => {
+                write_rpc_result(out, &id, "{}")?;
+            }
+            MultiplexedMcpMessage::ToolsList { id } => {
+                if self.phase != Phase::Ready {
+                    write_rpc_error(out, &id, -32002, "server not initialized")?;
+                    return Ok(());
+                }
+                if let MultiplexedEndpoint::Local { gw, exports, .. } = &mut self.endpoint
+                    && let Err(e) = preflight(gw, *exports)
+                {
+                    return submission_error(out, &id, e);
+                }
+                write_rpc_result(
+                    out,
+                    &id,
+                    "{\"tools\":[\
+                        {\"name\":\"read_file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"principal\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"principal\",\"path\"],\"additionalProperties\":false}},\
+                        {\"name\":\"list_directory\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"principal\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"principal\",\"path\"],\"additionalProperties\":false}},\
+                        {\"name\":\"write_file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"principal\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"principal\",\"path\",\"content\"],\"additionalProperties\":false}}\
+                    ]}",
+                )?;
+            }
+            MultiplexedMcpMessage::ToolsCall {
+                id,
+                principal,
+                call,
+            } => {
+                if self.phase != Phase::Ready {
+                    return write_rpc_error(out, &id, -32002, "server not initialized");
+                }
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
+                    .as_secs();
+                let op = call.operation();
+                let (submit, seq_slot) = match &mut self.endpoint {
+                    MultiplexedEndpoint::Local {
+                        gw,
+                        exports,
+                        principals,
+                    } => {
+                        let Some(slot) = principals.get_mut(&principal) else {
+                            return write_rpc_error(
+                                out,
+                                &id,
+                                -32602,
+                                &format!("unknown principal: {}", principal.as_str()),
+                            );
+                        };
+                        let seq = slot.seq.ok_or(RuntimeError::Conflict(
+                            "stream sequence exhausted; use a fresh leaf key",
+                        ))?;
+                        let res = submit_and_publish(gw, *exports, |gw| {
+                            let epoch = gw.store().current_epoch()?;
+                            let call = call.with_schema(epoch.policy().schema)?;
+                            let sub = sign(&slot.chain, &slot.leaf, epoch.policy(), seq, now, call)
+                                .map_err(|e| Mcp(e.to_string()))?;
+                            gw.submit_action(&sub)
+                        });
+                        (res, &mut slot.seq)
+                    }
+                    #[cfg(unix)]
+                    MultiplexedEndpoint::Remote { principals } => {
+                        let Some(slot) = principals.get_mut(&principal) else {
+                            return write_rpc_error(
+                                out,
+                                &id,
+                                -32602,
+                                &format!("unknown principal: {}", principal.as_str()),
+                            );
+                        };
+                        let seq = slot.seq.ok_or(RuntimeError::Conflict(
+                            "stream sequence exhausted; use a fresh leaf key",
+                        ))?;
+                        let res = call
+                            .with_schema(slot.client.policy().schema)
+                            .map_err(RuntimeError::from)
+                            .and_then(|call| {
+                                sign(&slot.chain, slot.leaf, slot.client.policy(), seq, now, call)
+                                    .map_err(|e| Mcp(e.to_string()))
+                            })
+                            .and_then(|sub| slot.client.submit_action_report(&sub));
+                        (res, &mut slot.seq)
+                    }
+                };
+                let report = match submit {
+                    Ok(result) => result,
+                    Err(e) => return submission_error(out, &id, e),
+                };
+                let publication = if matches!(&report.export, Ok(Some(_))) {
+                    "published"
+                } else {
+                    "disabled"
+                };
+                let res = match report.into_receipt() {
+                    Ok(receipt) => receipt,
+                    Err(err) => return submission_error(out, &id, err),
+                };
+                let allowed = res.decision.decision == DecisionKind::Allow;
+                if allowed && res.replayed {
+                    return write_error_data(
+                        out,
+                        Some(&id),
+                        -32003,
+                        "replayed receipt without new execution or output",
+                        Some(&receipt_fields(&res, publication)),
+                    );
+                }
+                if allowed {
+                    *seq_slot = res.decision.next_seq.checked_add(1);
+                }
+                if !allowed || res.outcome != Some(ExecOutcome::Succeeded) {
+                    let (code, msg) = if allowed {
+                        (-32003, format!("execution failed: {:?}", res.outcome))
+                    } else {
+                        (-32001, format!("denied: {:?}", res.decision.reason))
+                    };
+                    let fields = receipt_fields(&res, publication);
+                    return write_error_data(out, Some(&id), code, &msg, Some(&fields));
+                }
+                let out_bytes = res.output.as_deref().unwrap_or(&[]);
+                match format_tool_output(op, out_bytes) {
+                    Ok(text) => {
+                        write_rpc_result(
+                            out,
+                            &id,
+                            &format!(
+                                "{{\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}",
+                                json_str(&text)
+                            ),
+                        )?;
+                    }
+                    Err(err_msg) => {
+                        write_error_data(
+                            out,
+                            Some(&id),
+                            -32004,
+                            &err_msg,
+                            Some(&receipt_fields(&res, publication)),
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

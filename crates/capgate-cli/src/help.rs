@@ -55,9 +55,9 @@ pub(super) fn command_usage(cmd: &str) -> Option<&'static str> {
         ),
         "mcp-proxy" => Some(
             "Usage:\n  \
-Split caller: capgate mcp-proxy --socket PATH --gateway-pub PATH --chain PATH --leaf-key PATH [--start-seq N]\n  \
+Split caller: capgate mcp-proxy --socket PATH --gateway-pub PATH (--chain PATH --leaf-key PATH [--start-seq N] | --principal NAME=CHAIN:KEY ...)\n  \
 Cooperative:  capgate mcp-proxy --audience NAME --workspace ID --state PATH --gateway-key PATH \
---workspace-dir DIR --chain PATH --leaf-key PATH [--start-seq N] [--export-jsonl PATH --export-sidecar PATH]",
+--workspace-dir DIR (--chain PATH --leaf-key PATH [--start-seq N] | --principal NAME=CHAIN:KEY ...) [--export-jsonl PATH --export-sidecar PATH]",
         ),
         "sign-action" => Some(
             "Usage: capgate sign-action --chain PATH --leaf-key PATH --policy PATH --seq N \

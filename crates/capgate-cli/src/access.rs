@@ -258,6 +258,7 @@ fn run_deny(tail: &[String]) -> CliResult<()> {
             "--policy",
             "--trust",
             "--decider-key",
+            "--issuer-chain",
             "--issued-at",
         ],
         &["--json"],
@@ -265,10 +266,12 @@ fn run_deny(tail: &[String]) -> CliResult<()> {
     let epoch = load_epoch(&p)?;
     let store = AccessStore::open_or_init(p.path("--store")?)?;
     let decider_key = load_secret_key(p.path("--decider-key")?)?;
+    let issuer_chain = p.opt_path("--issuer-chain").map(read_input).transpose()?;
     let view = store.deny_request(
         &epoch,
         parse_id(p.req("--request")?)?,
         &decider_key,
+        issuer_chain.as_deref(),
         p.issued_at()?,
     )?;
     print_view(&view, None, p.has("--json"))
@@ -289,12 +292,13 @@ fn run_cancel(tail: &[String]) -> CliResult<()> {
 fn run_install(tail: &[String]) -> CliResult<()> {
     let p = ParsedArgs::parse(
         tail,
-        &["--store", "--request", "--out", "--issued-at"],
+        &["--store", "--request", "--leaf-key", "--out", "--issued-at"],
         &["--json"],
     )?;
     let store = AccessStore::open_or_init(p.path("--store")?)?;
+    let leaf_key = load_secret_key(p.path("--leaf-key")?)?;
     let (view, chain_bytes) =
-        store.record_installed(parse_id(p.req("--request")?)?, p.issued_at()?)?;
+        store.record_installed(parse_id(p.req("--request")?)?, &leaf_key, p.issued_at()?)?;
     if let Some(out_path) = p.opt_path("--out") {
         write_artifact(out_path, Artifact::Grant(&chain_bytes), &[])?;
     }

@@ -236,6 +236,14 @@ impl ValidatedEpoch {
         matches!(self.trusted_role_by_kid.get(kid), Some(TrustRole::Root))
     }
 
+    pub fn require_root_entry(&self, kid: &[u8; 32]) -> Result<&TrustEntry, CryptoError> {
+        let entry = self.keys_by_kid.get(kid).ok_or(CryptoError::UntrustedKey)?;
+        if entry.role != TrustRole::Root {
+            return Err(CryptoError::KeyRoleMismatch);
+        }
+        Ok(entry)
+    }
+
     pub fn entries(&self) -> &[TrustEntry] {
         &self.trust.entries
     }
@@ -340,116 +348,55 @@ pub fn verify_chain(
     epoch: &ValidatedEpoch,
     at: u64,
 ) -> Result<VerifiedChain, CryptoError> {
+    verify_chain_with_dep_cutoff(chain, epoch, at, chain.hops().len())
+}
+
+fn verify_chain_with_dep_cutoff(
+    chain: &DelegationChain,
+    epoch: &ValidatedEpoch,
+    at: u64,
+    live_dep_cutoff_idx: usize,
+) -> Result<VerifiedChain, CryptoError> {
     let hops = chain.hops();
     if hops.is_empty() || hops.len() > MAX_HOPS {
         return Err(CryptoError::InvalidDelegation("hop count must be 1..=8"));
     }
     let root_hop = hops[0].body();
     let root_entry = epoch.lookup_key(&root_hop.parent_kid, TrustRole::Root, at)?;
-    let root_kid = root_hop.parent_kid;
-    let root_suite = root_entry.key.suite;
-
-    if root_hop.parent_suite != root_suite {
-        return Err(CryptoError::InvalidDelegation("root parent_suite mismatch"));
-    }
-    if root_hop.previous != [0u8; 64] {
+    let (root_kid, root_suite) = (root_hop.parent_kid, root_entry.key.suite);
+    if root_hop.parent_suite != root_suite || root_hop.previous != [0u8; 64] {
         return Err(CryptoError::InvalidDelegation(
-            "hop 0 previous must be zero",
+            "root parent_suite mismatch or hop 0 previous non-zero",
         ));
     }
 
-    let mut seen_kids: BTreeSet<[u8; 32]> = expand_key_kids(&root_entry.key).into_iter().collect();
-    seen_kids.insert(root_kid);
-    // Seed component separation set from EVERY trusted entry (root + receipt signers).
-    let mut seen_components: BTreeSet<Vec<u8>> = epoch
-        .entries()
-        .iter()
-        .flat_map(|e| component_keys(&e.key))
-        .collect();
+    let (mut seen_kids, mut seen_components) = init_chain_seen_sets(epoch, root_entry, root_kid);
     let mut seen_rev_ids = BTreeSet::new();
-    let mut prev_issuer = root_entry.key.clone();
-    let mut prev_kid = root_kid;
-    let mut prev_digest = [0u8; 64];
-    let mut hop_kids = Vec::with_capacity(hops.len());
-    let mut tombstones = Vec::with_capacity(hops.len());
+    let (mut prev_issuer, mut prev_kid, mut prev_digest) =
+        (root_entry.key.clone(), root_kid, [0u8; 64]);
+    let (mut hop_kids, mut tombstones) = (
+        Vec::with_capacity(hops.len()),
+        Vec::with_capacity(hops.len()),
+    );
     let mut dep_set: BTreeSet<TombstoneKey> = BTreeSet::new();
 
     for (i, hop_rec) in hops.iter().enumerate() {
+        verify_hop_invariants_and_keys(
+            epoch,
+            root_entry,
+            hops,
+            i,
+            hop_rec,
+            &mut HopVerifyState {
+                prev_issuer: &prev_issuer,
+                prev_kid: &prev_kid,
+                prev_digest: &prev_digest,
+                seen_rev_ids: &mut seen_rev_ids,
+                seen_kids: &mut seen_kids,
+                seen_components: &mut seen_components,
+            },
+        )?;
         let h = hop_rec.body();
-        if hop_rec.is_v2() && epoch.policy.schema < SCHEMA_VERSION_V2 {
-            return Err(CryptoError::PolicyMismatch(
-                "v2/v3 delegation hop requires policy schema >= 2",
-            ));
-        }
-        if i > 0 && !dependencies_are_subset(hops[i - 1].dependencies(), hop_rec.dependencies()) {
-            return Err(CryptoError::InvalidDelegation(
-                "child hop cannot drop parent cross-branch revocation dependency",
-            ));
-        }
-        if h.index as usize != i {
-            return Err(CryptoError::InvalidDelegation("hop index mismatch"));
-        }
-        if h.chain_id != root_hop.chain_id {
-            return Err(CryptoError::InvalidDelegation(
-                "chain_id mismatch across hops",
-            ));
-        }
-        if h.deployment != epoch.policy.deployment {
-            return Err(CryptoError::InvalidDelegation("deployment mismatch"));
-        }
-        if !seen_rev_ids.insert(h.revocation_id) {
-            return Err(CryptoError::InvalidDelegation(
-                "duplicate revocation_id in chain",
-            ));
-        }
-        if h.parent_kid != prev_kid || h.parent_suite != prev_issuer.suite {
-            return Err(CryptoError::InvalidDelegation("parent key/suite mismatch"));
-        }
-        validate_key_for_profile(&h.child, epoch.policy.profile)?;
-        validate_edge_for_profile(epoch.policy.profile, &prev_issuer, &h.child)?;
-        if h.child.suite == SuiteId::ThresholdV1 && !h.can_delegate {
-            return Err(CryptoError::InvalidDelegation(
-                "ThresholdV1 child hop must carry can_delegate (leaf ActionPoP requires a base suite)",
-            ));
-        }
-        if i > 0 && !hops[i - 1].body().can_delegate {
-            return Err(CryptoError::InvalidDelegation("parent lacks can_delegate"));
-        }
-        if h.previous != prev_digest {
-            return Err(CryptoError::InvalidDelegation(
-                "previous hop digest mismatch",
-            ));
-        }
-        if h.not_before < root_entry.valid_from || h.exp > root_entry.valid_until {
-            return Err(CryptoError::InvalidDelegation(
-                "grant exceeds root validity interval",
-            ));
-        }
-        if h.exp.saturating_sub(h.not_before) > epoch.policy.ttl_limit {
-            return Err(CryptoError::InvalidDelegation(
-                "grant exceeds policy ttl_limit",
-            ));
-        }
-        for ekid in expand_key_kids(&h.child) {
-            if epoch.is_trusted_kid(&ekid) {
-                return Err(CryptoError::InvalidDelegation(
-                    "cannot delegate to a root or receipt key",
-                ));
-            }
-            if !seen_kids.insert(ekid) {
-                return Err(CryptoError::InvalidDelegation(
-                    "repeated key in delegation chain",
-                ));
-            }
-        }
-        for comp in component_keys(&h.child) {
-            if !seen_components.insert(comp) {
-                return Err(CryptoError::InvalidDelegation(
-                    "component public key reused in delegation chain (RFC 10073 §9.3)",
-                ));
-            }
-        }
-
         let domain = if i == 0 {
             DomainId::RootGrant
         } else {
@@ -461,43 +408,165 @@ pub fn verify_chain(
             hop_rec.body_bytes(),
             hop_rec.signature(),
         )?;
-
-        let child_kid = key_id(&h.child);
         prev_digest =
             digest_slot(prev_issuer.suite, DomainId::HopDigest, hop_rec.raw_signed()).into_bytes();
         prev_issuer = h.child.clone();
-        prev_kid = child_kid;
-        hop_kids.push(child_kid);
+        prev_kid = key_id(&h.child);
+        hop_kids.push(prev_kid);
         tombstones.push(TombstoneKey::from_hop(&h.deployment, root_kid, h));
         collect_hop_dependencies(
             epoch,
             &h.deployment,
             hop_rec.dependencies(),
-            at,
+            (i < live_dep_cutoff_idx).then_some(at),
             &mut dep_set,
         )?;
     }
 
-    let leaf_suite = prev_issuer.suite;
-    let chain_digest = digest_slot(leaf_suite, DomainId::ChainDigest, chain.raw());
+    Ok(assemble_verified_chain(
+        chain.raw(),
+        (root_kid, root_suite, root_hop.chain_id),
+        (prev_issuer, prev_kid, prev_digest),
+        hop_kids,
+        tombstones,
+        dep_set,
+    ))
+}
+
+fn assemble_verified_chain(
+    raw_chain: &[u8],
+    root_meta: ([u8; 32], SuiteId, ObjectId),
+    leaf_meta: (EncodedKey, [u8; 32], [u8; 64]),
+    hop_kids: Vec<[u8; 32]>,
+    tombstones: Vec<TombstoneKey>,
+    dep_set: BTreeSet<TombstoneKey>,
+) -> VerifiedChain {
+    let (root_kid, root_suite, chain_id) = root_meta;
+    let (leaf_key, leaf_kid, terminal_hop_digest) = leaf_meta;
+    let chain_digest = digest_slot(leaf_key.suite, DomainId::ChainDigest, raw_chain);
     let dependency_tombstones: Vec<TombstoneKey> = dep_set.into_iter().collect();
-    let mut revocation_tombstones =
-        Vec::with_capacity(tombstones.len() + dependency_tombstones.len());
-    revocation_tombstones.extend(tombstones.iter().cloned());
-    revocation_tombstones.extend(dependency_tombstones.iter().cloned());
-    Ok(VerifiedChain {
+    let revocation_tombstones = tombstones
+        .iter()
+        .chain(dependency_tombstones.iter())
+        .cloned()
+        .collect();
+    VerifiedChain {
         root_kid,
         root_suite,
-        chain_id: root_hop.chain_id,
-        terminal_hop_digest: prev_digest,
-        leaf_key: prev_issuer,
-        leaf_kid: prev_kid,
+        chain_id,
+        terminal_hop_digest,
+        leaf_key,
+        leaf_kid,
         chain_digest,
         hop_kids,
         tombstones,
         dependency_tombstones,
         revocation_tombstones,
-    })
+    }
+}
+
+fn init_chain_seen_sets(
+    epoch: &ValidatedEpoch,
+    root_entry: &TrustEntry,
+    root_kid: [u8; 32],
+) -> (BTreeSet<[u8; 32]>, BTreeSet<Vec<u8>>) {
+    let mut seen_kids: BTreeSet<[u8; 32]> = expand_key_kids(&root_entry.key).into_iter().collect();
+    seen_kids.insert(root_kid);
+    let seen_components: BTreeSet<Vec<u8>> = epoch
+        .entries()
+        .iter()
+        .flat_map(|e| component_keys(&e.key))
+        .collect();
+    (seen_kids, seen_components)
+}
+
+struct HopVerifyState<'a> {
+    prev_issuer: &'a EncodedKey,
+    prev_kid: &'a [u8; 32],
+    prev_digest: &'a [u8; 64],
+    seen_rev_ids: &'a mut BTreeSet<ObjectId>,
+    seen_kids: &'a mut BTreeSet<[u8; 32]>,
+    seen_components: &'a mut BTreeSet<Vec<u8>>,
+}
+
+fn verify_hop_invariants_and_keys(
+    epoch: &ValidatedEpoch,
+    root_entry: &TrustEntry,
+    hops: &[ParsedSignedHop],
+    i: usize,
+    hop_rec: &ParsedSignedHop,
+    st: &mut HopVerifyState<'_>,
+) -> Result<(), CryptoError> {
+    let h = hop_rec.body();
+    if hop_rec.is_v2() && epoch.policy.schema < SCHEMA_VERSION_V2 {
+        return Err(CryptoError::PolicyMismatch(
+            "v2/v3 delegation hop requires policy schema >= 2",
+        ));
+    }
+    if i > 0 && !dependencies_are_subset(hops[i - 1].dependencies(), hop_rec.dependencies()) {
+        return Err(CryptoError::InvalidDelegation(
+            "child hop cannot drop parent cross-branch revocation dependency",
+        ));
+    }
+    if h.index as usize != i || h.chain_id != hops[0].body().chain_id {
+        return Err(CryptoError::InvalidDelegation(
+            "hop index or chain_id mismatch across hops",
+        ));
+    }
+    if h.deployment != epoch.policy.deployment || !st.seen_rev_ids.insert(h.revocation_id) {
+        return Err(CryptoError::InvalidDelegation(
+            "deployment mismatch or duplicate revocation_id in chain",
+        ));
+    }
+    if &h.parent_kid != st.prev_kid || h.parent_suite != st.prev_issuer.suite {
+        return Err(CryptoError::InvalidDelegation("parent key/suite mismatch"));
+    }
+    validate_key_for_profile(&h.child, epoch.policy.profile)?;
+    validate_edge_for_profile(epoch.policy.profile, st.prev_issuer, &h.child)?;
+    if (h.child.suite == SuiteId::ThresholdV1 && !h.can_delegate)
+        || (i > 0 && !hops[i - 1].body().can_delegate)
+        || &h.previous != st.prev_digest
+    {
+        return Err(CryptoError::InvalidDelegation(
+            "delegation authority or previous hop digest mismatch",
+        ));
+    }
+    if h.not_before < root_entry.valid_from
+        || h.exp > root_entry.valid_until
+        || h.exp.saturating_sub(h.not_before) > epoch.policy.ttl_limit
+    {
+        return Err(CryptoError::InvalidDelegation(
+            "grant exceeds root validity interval or policy ttl_limit",
+        ));
+    }
+    verify_delegated_hop_keys_and_components(epoch, &h.child, st)
+}
+
+fn verify_delegated_hop_keys_and_components(
+    epoch: &ValidatedEpoch,
+    child: &EncodedKey,
+    st: &mut HopVerifyState<'_>,
+) -> Result<(), CryptoError> {
+    for ekid in expand_key_kids(child) {
+        if epoch.is_trusted_kid(&ekid) {
+            return Err(CryptoError::InvalidDelegation(
+                "cannot delegate to a root or receipt key",
+            ));
+        }
+        if !st.seen_kids.insert(ekid) {
+            return Err(CryptoError::InvalidDelegation(
+                "repeated key in delegation chain",
+            ));
+        }
+    }
+    for comp in component_keys(child) {
+        if !st.seen_components.insert(comp) {
+            return Err(CryptoError::InvalidDelegation(
+                "component public key reused in delegation chain (RFC 10073 §9.3)",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn dependencies_are_subset(
@@ -511,11 +580,18 @@ fn collect_hop_dependencies(
     epoch: &ValidatedEpoch,
     deployment: &Deployment,
     deps: &[TombstoneDependency],
-    at: u64,
+    live_at: Option<u64>,
     dep_set: &mut BTreeSet<TombstoneKey>,
 ) -> Result<(), CryptoError> {
     for dep in deps {
-        epoch.lookup_key(dep.root_kid(), TrustRole::Root, at)?;
+        match live_at {
+            Some(at) => {
+                let _ = epoch.lookup_key(dep.root_kid(), TrustRole::Root, at)?;
+            }
+            None => {
+                let _ = epoch.require_root_entry(dep.root_kid())?;
+            }
+        }
         dep_set.insert(TombstoneKey::from_dependency(deployment, dep));
     }
     Ok(())
@@ -824,8 +900,19 @@ pub fn verify_revoke_submission(
 ) -> Result<VerifiedRevocation, CryptoError> {
     let target_chain = sub.target_chain();
     let hops = target_chain.hops();
-    let prefix = verify_chain(target_chain, epoch, now)?;
+    if hops.is_empty() || hops.len() > MAX_HOPS {
+        return Err(CryptoError::InvalidDelegation("hop count must be 1..=8"));
+    }
     let o = sub.order();
+    let idx = o.index as usize;
+    if idx + 1 != hops.len() {
+        return Err(CryptoError::InvalidDelegation(
+            "revoke target_chain length mismatch",
+        ));
+    }
+    let signed_by_root = o.issuer_kid == hops[0].body().parent_kid;
+    let live_dep_cutoff = if signed_by_root { 0 } else { idx };
+    let prefix = verify_chain_with_dep_cutoff(target_chain, epoch, now, live_dep_cutoff)?;
     if o.deployment != epoch.policy.deployment {
         return Err(CryptoError::BindingMismatch("order deployment mismatch"));
     }
@@ -835,21 +922,15 @@ pub fn verify_revoke_submission(
     if o.chain_id != prefix.chain_id {
         return Err(CryptoError::BindingMismatch("order chain_id mismatch"));
     }
-    let idx = o.index as usize;
-    if idx + 1 != hops.len() {
-        return Err(CryptoError::InvalidDelegation(
-            "revoke target_chain length mismatch",
-        ));
-    }
     let target_hop = hops[idx].body();
     if o.revocation_id != target_hop.revocation_id {
         return Err(CryptoError::BindingMismatch("order revocation_id mismatch"));
     }
     check_freshness(now, o.issued_at, epoch.policy.skew)?;
 
-    let (issuer_key, signed_by_root) = if o.issuer_kid == prefix.root_kid {
+    let issuer_key = if signed_by_root {
         let entry = epoch.lookup_key(&prefix.root_kid, TrustRole::Root, now)?;
-        (entry.key.clone(), true)
+        entry.key.clone()
     } else if idx > 0 && o.issuer_kid == target_hop.parent_kid {
         let (max_nb, min_exp) = check_revoke_issuer_prefix(&hops[..idx])?;
         if !hops[idx - 1].body().can_delegate {
@@ -858,7 +939,7 @@ pub fn verify_revoke_submission(
         if now < max_nb || now >= min_exp {
             return Err(CryptoError::KeyNotValidAt { at: now });
         }
-        (hops[idx - 1].body().child.clone(), false)
+        hops[idx - 1].body().child.clone()
     } else {
         return Err(CryptoError::InvalidDelegation(
             "order issuer is neither root nor immediate parent",
@@ -878,7 +959,8 @@ pub fn verify_revoke_submission(
     )?;
     let target_digest = digest_slot(issuer_suite, DomainId::OrderDigest, sub.raw_signed_order());
     let target_tombstone = prefix.tombstones[idx].clone();
-    let issuer_prefix_tombstones = prefix.tombstones[..idx].to_vec();
+    let issuer_prefix_tombstones =
+        build_issuer_prefix_tombstones(&prefix.tombstones[..idx], &hops[..idx]);
 
     Ok(VerifiedRevocation {
         submission: sub.clone(),
@@ -892,6 +974,22 @@ pub fn verify_revoke_submission(
         target_chain_digest: expected_tcd,
         signed_by_root,
     })
+}
+
+fn build_issuer_prefix_tombstones(
+    own_prefix: &[TombstoneKey],
+    prefix_hops: &[ParsedSignedHop],
+) -> Vec<TombstoneKey> {
+    let mut out = own_prefix.to_vec();
+    let mut dep_set: BTreeSet<TombstoneKey> = BTreeSet::new();
+    for hop in prefix_hops {
+        let dep_domain = &hop.body().deployment;
+        for dep in hop.dependencies() {
+            dep_set.insert(TombstoneKey::from_dependency(dep_domain, dep));
+        }
+    }
+    out.extend(dep_set);
+    out
 }
 
 fn check_revoke_issuer_prefix(hops: &[ParsedSignedHop]) -> Result<(u64, u64), CryptoError> {

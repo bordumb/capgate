@@ -933,7 +933,7 @@ fn assert_dropped_dependency_and_untrusted_root_rejected(
     let bad_resp = derive_stage2_obligations(&bad_req).unwrap();
     assert!(matches!(
         verify_stage2_obligations(&bad_req, &bad_resp, &env.epoch),
-        Err(CryptoError::UntrustedKey)
+        Err(CryptoError::KeyRoleMismatch)
     ));
 }
 
@@ -1306,6 +1306,8 @@ fn exercise_cli_fs_access_elevation(
         store_dir.to_str().unwrap(),
         "--request",
         &req_id,
+        "--leaf-key",
+        env.dir.join("leaf.key").to_str().unwrap(),
         "--out",
         fs_cap_out.to_str().unwrap(),
         "--issued-at",
@@ -1878,4 +1880,531 @@ fn cli_depends_on_grant_attenuate_and_cosign_clamp_and_verify() {
     assert_eq!(decoded.hops()[1].body().exp, env.now + 600);
     assert_eq!(decoded.hops()[1].dependencies().len(), 2);
     verify_chain(&decoded, &env.epoch, env.now).unwrap();
+
+    // Item 1 check: attenuating a `Hop.version = 3` parent WITHOUT `--depends-on`, `--namespace`,
+    // `--quota`, or `--exclude-*` lifts pure v1 CLI flags cleanly into `Hop.version = 3`!
+    let lifted_cap = env.dir.join("cli_v3_lifted.cap");
+    run_cli_ok(&[
+        "attenuate",
+        "--parent-key",
+        env.dir.join("mid.key").to_str().unwrap(),
+        "--parent-chain",
+        p_cap.to_str().unwrap(),
+        "--child-pub",
+        env.dir.join("leaf.pub").to_str().unwrap(),
+        "--match",
+        "exact",
+        "--scope",
+        "src/payments/stripe.rs",
+        "--ops",
+        "read_file",
+        "--not-before",
+        &nb_s,
+        "--exp",
+        &(env.now + 300).to_string(),
+        "--out",
+        lifted_cap.to_str().unwrap(),
+    ]);
+    let lifted = DelegationChain::decode_exact(&read_input(&lifted_cap).unwrap()).unwrap();
+    assert!(lifted.hops()[1].is_v3());
+    assert_eq!(lifted.hops()[1].dependencies().len(), 1);
+    verify_chain(&lifted, &env.epoch, env.now).unwrap();
+}
+
+#[test]
+fn round_one_audit_revoker_and_stage2_root_validity_negative_controls() {
+    let env = V3Env::new(ProfileId::Ed25519Compat, SuiteId::Ed25519Compat);
+    let (lead, mid, leaf) = (
+        KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+        KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+        KeyPair::generate(SuiteId::Ed25519Compat).unwrap(),
+    );
+    let sess_a = mint_two_hop_session(
+        &env.auth_root,
+        &lead,
+        &leaf,
+        &env.deployment,
+        env.now,
+        vec![],
+    );
+    let (deps_a, _) = extract_chain_dependencies(&[(sess_a.raw(), None)], &env.deployment).unwrap();
+
+    // 2-hop v3 chain: pay_root -> mid (v3, depends on sess_a) -> leaf (v3, depends on sess_a).
+    let b_hop0 = mint_root_grant_v3(
+        &env.pay_root,
+        &mid.public_key(),
+        env.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/payments").unwrap(),
+            excludes: vec![],
+            quotas: vec![],
+            mask: CallOperation::ReadFile.required_mask(),
+            can_delegate: true,
+            not_before: env.now - 30,
+            exp: env.now + 600,
+        },
+        deps_a,
+    )
+    .unwrap();
+    let b_full_raw = attenuate_grant_v3(
+        &mid,
+        &b_hop0,
+        &leaf.public_key(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::Exact, "src/payments/stripe.rs").unwrap(),
+            excludes: vec![],
+            quotas: vec![],
+            mask: CallOperation::ReadFile.required_mask(),
+            can_delegate: false,
+            not_before: env.now - 30,
+            exp: env.now + 300,
+        },
+        vec![],
+    )
+    .unwrap();
+    let b_full = DelegationChain::decode_exact(&b_full_raw).unwrap();
+
+    // Item 2a: Revoke `sess_a`, then intermediate v3 delegator `mid` MUST be rejected (`KeyRevoked`)
+    // when attempting to revoke child hop 1 (`index = 1`)!
+    let mut gw = env.open_gateway();
+    let rev_a =
+        sign_revoke_submission(sess_a.raw(), 0, &env.auth_root, env.epoch.policy(), env.now)
+            .unwrap();
+    assert_eq!(
+        gw.submit_revoke(&rev_a).unwrap().decision.decision,
+        DecisionKind::RevokedAck
+    );
+    let mid_rev_child =
+        sign_revoke_submission(&b_full_raw, 1, &mid, env.epoch.policy(), env.now).unwrap();
+    assert!(matches!(
+        gw.submit_revoke(&mid_rev_child),
+        Err(RuntimeError::Crypto(CryptoError::KeyRevoked { .. }))
+    ));
+    drop(gw);
+
+    // Items 2b & 3: Build epochs where `auth_root` is (i) cut off via `revoked_at <= now` and
+    // (ii) expired via `valid_until <= now`. Prove BOTH `verify_chain` AND `verify_stage2_obligations`
+    // reject actions on `b_full` fail-closed, while `pay_root` CAN STILL revoke `b_full` (`index = 0`)!
+    assert_cut_off_and_expired_dep_root_parity_and_root_revoke(&env, &b_full, &leaf);
+}
+
+fn assert_cut_off_and_expired_dep_root_parity_and_root_revoke(
+    env: &V3Env,
+    b_full: &DelegationChain,
+    leaf: &KeyPair,
+) {
+    for (revoked_at, valid_until) in [(env.now - 1, env.now + 3600), (0, env.now)] {
+        let mut entries = env.epoch.trust().entries.clone();
+        for e in &mut entries {
+            if e.role == TrustRole::Root && public_key_id(&e.key) == env.auth_root.kid() {
+                e.revoked_at = revoked_at;
+                e.valid_until = valid_until;
+            }
+        }
+        let trust = TrustBundle { epoch: 1, entries };
+        let mut pol = env.epoch.policy().clone();
+        pol.trust_digest = capgate_crypto::trust_digest(pol.profile.commitment_suite(), &trust);
+        let cut_epoch = ValidatedEpoch::validate(pol, trust).unwrap();
+
+        // Item 3: BOTH Stage 1 (`verify_chain`) and Stage 2 (`verify_stage2_obligations`) reject!
+        let err1 = verify_chain(b_full, &cut_epoch, env.now).unwrap_err();
+        assert!(matches!(
+            err1,
+            CryptoError::KeyRevoked { .. } | CryptoError::KeyNotValidAt { .. }
+        ));
+        let sub_bytes = {
+            let call = TypedToolCall::new_with_schema(
+                SCHEMA_VERSION_V2,
+                CallOperation::ReadFile,
+                ResourceScope::parse_fs(MatchMode::Exact, "src/payments/stripe.rs").unwrap(),
+                None,
+            )
+            .unwrap();
+            sign_typed_action(b_full, leaf, cut_epoch.policy(), 1, env.now, call).unwrap()
+        };
+        let req_env = stage2_req_env(
+            cut_epoch.policy_bytes(),
+            env.pay_root.public_key(),
+            env.now,
+            &sub_bytes,
+        );
+        let resp_env = derive_stage2_obligations(&req_env).unwrap();
+        let err2 = verify_stage2_obligations(&req_env, &resp_env, &cut_epoch).unwrap_err();
+        assert!(matches!(
+            err2,
+            CryptoError::KeyRevoked { .. } | CryptoError::KeyNotValidAt { .. }
+        ));
+
+        // Item 2b: Still-authorized `pay_root` CAN revoke `b_full` (`index = 0`) even after
+        // `auth_root` expired or was cut off, and offline replay accepts the log!
+        assert_root_can_revoke_inactive_dep_target_and_replay(env, &cut_epoch, b_full);
+    }
+}
+
+fn assert_root_can_revoke_inactive_dep_target_and_replay(
+    env: &V3Env,
+    cut_epoch: &ValidatedEpoch,
+    b_full: &DelegationChain,
+) {
+    let sub_dir = env.dir.join(format!(
+        "sub-{}",
+        &to_hex(random_object_id().unwrap().as_bytes())[..8]
+    ));
+    let ws = sub_dir.join("ws");
+    let inc = sub_dir.join("inc");
+    let cust = sub_dir.join("cust");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&inc).unwrap();
+    let state = sub_dir.join("state.db");
+    let jsonl = inc.join("audit.jsonl");
+    let sidecar = inc.join("sidecar.bin");
+    let anchor = sub_dir.join("anchor");
+    {
+        let _g = FORK_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        ProvisionFiles::default()
+            .provision(&state, &ws, cut_epoch, env.now - 300, env.now + 3600)
+            .unwrap();
+    }
+    let cfg = GatewayConfig {
+        deployment: env.deployment.clone(),
+        state: &state,
+        gateway_key: &env.gw_key_path,
+        workspace: &ws,
+        exports: Some(ExportPaths {
+            jsonl: &jsonl,
+            sidecar: &sidecar,
+        }),
+    };
+    let mut gw = cfg.open(load_secret_key).unwrap();
+    let rev_b0 =
+        sign_revoke_submission(b_full.raw(), 0, &env.pay_root, cut_epoch.policy(), env.now)
+            .unwrap();
+    assert_eq!(
+        gw.submit_revoke(&rev_b0).unwrap().decision.decision,
+        DecisionKind::RevokedAck
+    );
+    drop(gw);
+    {
+        let _g = FORK_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        cfg.checkpoint(Some(&anchor), load_secret_key).unwrap();
+    }
+    init_custody_dir(
+        &env.deployment,
+        &[CustodyEpochInput {
+            policy_bytes: cut_epoch.policy_bytes(),
+            trust_bytes: cut_epoch.trust_bytes(),
+            valid_from: env.now - 300,
+            valid_until: env.now + 3600,
+        }],
+        Some(&anchor),
+        &cust,
+    )
+    .unwrap();
+    let rep = ReceiptBundle {
+        jsonl: &jsonl,
+        sidecar: &sidecar,
+        trusted_history: &cust.join("history.bin"),
+        effective_intervals: &cust.join("intervals.txt"),
+        anchor: Some(&cust.join("anchor")),
+    }
+    .verify(
+        &env.deployment,
+        VerificationRequirements {
+            require_anchor: true,
+            require_final_anchor: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep.revoked_count, 1);
+}
+
+#[test]
+fn round_one_audit_access_store_authorization_and_poisoning_defenses() {
+    let (m1, m2, m3) = (
+        KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap(),
+        KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap(),
+        KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap(),
+    );
+    let th_pub =
+        build_threshold_public_key(2, vec![m1.public_key(), m2.public_key(), m3.public_key()])
+            .unwrap();
+    let env = V3Env::new(ProfileId::Default, SuiteId::HybridEd25519MlDsa65);
+    let (lead, leaf, intruder) = (
+        KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap(),
+        KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap(),
+        KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap(),
+    );
+    let sess_a = mint_two_hop_session(
+        &env.auth_root,
+        &lead,
+        &leaf,
+        &env.deployment,
+        env.now,
+        vec![],
+    );
+    let store = AccessStore::open_or_init(&env.dir.join("r1_access_store")).unwrap();
+
+    // Item 5a & 5b: Submit pending request, prove `inspect_request(..., u64::MAX)` reports
+    // `Expired` in memory WITHOUT poisoning disk, and prove random untrusted `intruder` CANNOT
+    // `deny_request`!
+    let (pending, _) = store
+        .submit_request(
+            &env.epoch,
+            AccessRequestSubmission {
+                session_chain_bytes: sess_a.raw(),
+                leaf_key: &leaf,
+                namespace_id: 1,
+                op_mask: 1,
+                target_scope: ResourceScope::parse_fs(MatchMode::Exact, "src/payments/stripe.rs")
+                    .unwrap(),
+                requested_duration_s: 300,
+                reason: "audit",
+                now: env.now,
+            },
+        )
+        .unwrap();
+    let future_view = store
+        .inspect_request(pending.request_id(), u64::MAX)
+        .unwrap();
+    assert_eq!(future_view.stage(), AccessRequestStage::Expired);
+    assert!(
+        store
+            .deny_request(&env.epoch, pending.request_id(), &intruder, None, env.now)
+            .is_err()
+    );
+    // Real `approve_request` at `env.now` STILL SUCCEEDS because `inspect_request` did not mutate disk!
+    let (approved, _) = store
+        .approve_request(
+            &env.epoch,
+            pending.request_id(),
+            ApprovalAuthority::SingleKey {
+                issuer_key: &env.pay_root,
+                issuer_chain_bytes: None,
+            },
+            ApprovalTerms {
+                approved_duration_s: Some(180),
+                quotas: vec![],
+                now: env.now + 5,
+            },
+        )
+        .unwrap();
+    assert_eq!(approved.stage(), AccessRequestStage::ApprovedIssued);
+
+    // Item 5c: `intruder` cannot install OR expire-poison (`u64::MAX`) `approved`, clock rollback
+    // (`env.now + 4 < decided_at`) is rejected, and real `leaf` installs cleanly!
+    assert!(
+        store
+            .record_installed(pending.request_id(), &intruder, env.now + 6)
+            .is_err()
+    );
+    assert!(
+        store
+            .record_installed(pending.request_id(), &intruder, u64::MAX)
+            .is_err()
+    );
+    assert!(
+        store
+            .record_installed(pending.request_id(), &leaf, env.now + 4)
+            .is_err()
+    );
+    let (installed, _) = store
+        .record_installed(pending.request_id(), &leaf, env.now + 6)
+        .unwrap();
+    assert_eq!(installed.stage(), AccessRequestStage::Installed);
+
+    // Authorized `deny_request` via a delegated `--issuer-chain` succeeds!
+    assert_delegated_denial_extra_dep_smuggling_and_five_hop_reject(
+        &env, &store, &sess_a, &leaf, &th_pub, &m1, &m2,
+    );
+}
+
+fn assert_delegated_denial_extra_dep_smuggling_and_five_hop_reject(
+    env: &V3Env,
+    store: &AccessStore,
+    sess_a: &DelegationChain,
+    leaf: &KeyPair,
+    th_pub: &capgate_protocol::EncodedKey,
+    m1: &KeyPair,
+    m2: &KeyPair,
+) {
+    let pay_delegate = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let pay_deleg_chain = mint_root_grant_v2(
+        &env.pay_root,
+        &pay_delegate.public_key(),
+        env.deployment.clone(),
+        GrantV2Params {
+            namespace_id: 1,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/payments").unwrap(),
+            excludes: vec![],
+            quotas: vec![],
+            mask: 1,
+            can_delegate: true,
+            not_before: env.now - 30,
+            exp: env.now + 600,
+        },
+    )
+    .unwrap();
+    let (p2, _) = store
+        .submit_request(
+            &env.epoch,
+            AccessRequestSubmission {
+                session_chain_bytes: sess_a.raw(),
+                leaf_key: leaf,
+                namespace_id: 1,
+                op_mask: 1,
+                target_scope: ResourceScope::parse_fs(MatchMode::Exact, "src/payments/ledger.rs")
+                    .unwrap(),
+                requested_duration_s: 120,
+                reason: "ledger",
+                now: env.now,
+            },
+        )
+        .unwrap();
+    let denied = store
+        .deny_request(
+            &env.epoch,
+            p2.request_id(),
+            &pay_delegate,
+            Some(&pay_deleg_chain),
+            env.now + 1,
+        )
+        .unwrap();
+    assert_eq!(denied.stage(), AccessRequestStage::Denied);
+
+    // Item 5d (part 1): Smuggling an EXTRA unapproved TombstoneDependency into a ThresholdIntent!
+    let th_deleg = mint_root_grant_v2(
+        &env.pay_root,
+        th_pub,
+        env.deployment.clone(),
+        GrantV2Params {
+            namespace_id: 2,
+            scope: ResourceScope::parse_resource(MatchMode::PrefixSubtree, "warehouse/analytics")
+                .unwrap(),
+            excludes: vec![],
+            quotas: vec![],
+            mask: 1,
+            can_delegate: true,
+            not_before: env.now - 30,
+            exp: env.now + 600,
+        },
+    )
+    .unwrap();
+    let (p_th, _) = store
+        .submit_request(
+            &env.epoch,
+            AccessRequestSubmission {
+                session_chain_bytes: sess_a.raw(),
+                leaf_key: leaf,
+                namespace_id: 2,
+                op_mask: 1,
+                target_scope: ResourceScope::parse_resource(
+                    MatchMode::Exact,
+                    "warehouse/analytics/refunds",
+                )
+                .unwrap(),
+                requested_duration_s: 120,
+                reason: "th",
+                now: env.now,
+            },
+        )
+        .unwrap();
+    let (mut smuggled_deps, _) =
+        extract_chain_dependencies(&[(sess_a.raw(), None)], &env.deployment).unwrap();
+    let extra_chain = DelegationChain::decode_exact(&pay_deleg_chain).unwrap();
+    smuggled_deps.push(TombstoneDependency::from_chain_hop(&extra_chain, 0).unwrap());
+    let smuggled_intent = capgate_sdk::prepare_threshold_attenuation_v3(
+        th_pub,
+        &th_deleg,
+        &leaf.public_key(),
+        GrantV2Params {
+            namespace_id: 2,
+            scope: ResourceScope::parse_resource(MatchMode::Exact, "warehouse/analytics/refunds")
+                .unwrap(),
+            excludes: vec![],
+            quotas: vec![],
+            mask: 1,
+            can_delegate: false,
+            not_before: env.now,
+            exp: env.now + 120,
+        },
+        smuggled_deps,
+    )
+    .unwrap();
+    let sh1 = capgate_sdk::sign_threshold_intent_share(&smuggled_intent, m1).unwrap();
+    let sh2 = capgate_sdk::sign_threshold_intent_share(&smuggled_intent, m2).unwrap();
+    assert!(
+        store
+            .approve_request(
+                &env.epoch,
+                p_th.request_id(),
+                ApprovalAuthority::ThresholdQuorum {
+                    threshold_pub: th_pub,
+                    issuer_chain_bytes: Some(&th_deleg),
+                    intent_bytes: &smuggled_intent,
+                    share_blobs: &[sh1, sh2],
+                },
+                ApprovalTerms {
+                    approved_duration_s: Some(120),
+                    quotas: vec![],
+                    now: env.now,
+                },
+            )
+            .is_err()
+    );
+
+    // Item 5d (part 2): 5-hop session chain exceeds `MAX_HOP_DEPENDENCIES = 4` and is rejected upfront!
+    let five_hop_leaf = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let five_hop_raw = mint_five_hop_session(env, &five_hop_leaf);
+    assert!(
+        store
+            .submit_request(
+                &env.epoch,
+                AccessRequestSubmission {
+                    session_chain_bytes: &five_hop_raw,
+                    leaf_key: &five_hop_leaf,
+                    namespace_id: 1,
+                    op_mask: 1,
+                    target_scope: ResourceScope::parse_fs(
+                        MatchMode::Exact,
+                        "src/payments/stripe.rs",
+                    )
+                    .unwrap(),
+                    requested_duration_s: 60,
+                    reason: "5hop",
+                    now: env.now,
+                },
+            )
+            .is_err()
+    );
+}
+
+fn mint_five_hop_session(env: &V3Env, final_leaf: &KeyPair) -> Vec<u8> {
+    let k1 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let k2 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let k3 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let k4 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let mk_p = |can_delegate: bool, exp_off: u64| GrantV2Params {
+        namespace_id: 1,
+        scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap(),
+        excludes: vec![],
+        quotas: vec![],
+        mask: 1,
+        can_delegate,
+        not_before: env.now - 30,
+        exp: env.now + exp_off,
+    };
+    let h0 = mint_root_grant_v2(
+        &env.auth_root,
+        &k1.public_key(),
+        env.deployment.clone(),
+        mk_p(true, 900),
+    )
+    .unwrap();
+    let h1 = attenuate_grant_v2(&k1, &h0, &k2.public_key(), mk_p(true, 850)).unwrap();
+    let h2 = attenuate_grant_v2(&k2, &h1, &k3.public_key(), mk_p(true, 800)).unwrap();
+    let h3 = attenuate_grant_v2(&k3, &h2, &k4.public_key(), mk_p(true, 750)).unwrap();
+    attenuate_grant_v2(&k4, &h3, &final_leaf.public_key(), mk_p(false, 700)).unwrap()
 }

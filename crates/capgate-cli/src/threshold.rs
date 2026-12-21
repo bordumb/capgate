@@ -94,8 +94,8 @@ fn cosign_prepare_grant(tail: &[String]) -> CliResult<()> {
         GRANT_MULTI_FLAGS,
         &["--can-delegate"],
     )?;
-    let threshold_pub = load_public_key(p.path("--threshold-pub")?)?;
     let (deployment, child_pub, resolved) = parse_resolved_root_grant(&p)?;
+    let threshold_pub = load_public_key(p.path("--threshold-pub")?)?;
     let bytes = match resolved {
         ResolvedCliGrant::V1(params) => {
             prepare_threshold_root_grant(&threshold_pub, &child_pub, deployment, params)?
@@ -132,8 +132,8 @@ fn cosign_prepare_attenuate(tail: &[String]) -> CliResult<()> {
         GRANT_MULTI_FLAGS,
         &["--can-delegate"],
     )?;
-    let threshold_pub = load_public_key(p.path("--threshold-pub")?)?;
     let (parent_chain, child_pub, resolved) = parse_resolved_attenuation(&p)?;
+    let threshold_pub = load_public_key(p.path("--threshold-pub")?)?;
     let bytes = match resolved {
         ResolvedCliGrant::V1(params) => {
             prepare_threshold_attenuation(&threshold_pub, &parent_chain, &child_pub, params)?

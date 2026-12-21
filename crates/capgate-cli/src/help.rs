@@ -62,9 +62,9 @@ capgate access inspect --store DIR --request ID [--issued-at SEC] [--json]\n  \
 capgate access status --store DIR --request ID [--issued-at SEC] [--json]\n  \
 capgate access prepare-approve --store DIR --request ID --policy PATH --trust PATH --threshold-pub PATH --out PATH [--issuer-chain PATH] [--duration <SEC|Nm>] [--quota SLOT:PER_CALL:TOTAL ...] [--issued-at SEC]\n  \
 capgate access approve --store DIR --request ID --policy PATH --trust PATH (--issuer-key PATH | --threshold-pub PATH --intent PATH --share PATH ...) [--issuer-chain PATH] [--duration <SEC|Nm>] [--quota SLOT:PER_CALL:TOTAL ...] [--out PATH] [--issued-at SEC] [--json]\n  \
-capgate access deny --store DIR --request ID --policy PATH --trust PATH --decider-key PATH [--issued-at SEC] [--json]\n  \
+capgate access deny --store DIR --request ID --policy PATH --trust PATH --decider-key PATH [--issuer-chain PATH] [--issued-at SEC] [--json]\n  \
 capgate access cancel --store DIR --request ID --leaf-key PATH [--issued-at SEC] [--json]\n  \
-capgate access install --store DIR --request ID [--out PATH] [--issued-at SEC] [--json]",
+capgate access install --store DIR --request ID --leaf-key PATH [--out PATH] [--issued-at SEC] [--json]",
         ),
         "revoke" => Some(
             "Usage: capgate revoke --issuer-key PATH --target-chain PATH --index <0..7> --policy PATH \

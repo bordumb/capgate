@@ -230,6 +230,7 @@ struct HopExtractCtx<'a> {
     policy: &'a PolicyRecord,
     sub_bytes: &'a [u8],
     hops: &'a [ParsedSignedHop],
+    now: u64,
     epoch_opt: Option<&'a ValidatedEpoch>,
     root_entry: Option<&'a TrustEntry>,
 }
@@ -247,6 +248,7 @@ fn extract_hop_obligations(
         policy: req.policy(),
         sub_bytes: req.submission_bytes(),
         hops,
+        now: req.now(),
         epoch_opt,
         root_entry,
     };
@@ -297,15 +299,7 @@ fn extract_single_hop_obligation(
     let sig_bytes = r.read_signature_for_suite(st.prev_issuer.suite)?;
     let hop_end = r.position();
 
-    validate_stage2_hop(
-        ctx.policy,
-        ctx.hops,
-        i,
-        hop_rec,
-        st,
-        ctx.epoch_opt,
-        ctx.root_entry,
-    )?;
+    validate_stage2_hop(ctx, i, hop_rec, st)?;
     if hop_rec.body_bytes() != body_slice || hop_rec.signature() != sig_bytes.as_slice() {
         return Err(CryptoError::BindingMismatch("Stage 2 hop slice mismatch"));
     }
@@ -344,14 +338,13 @@ fn extract_single_hop_obligation(
 }
 
 fn validate_stage2_hop(
-    policy: &PolicyRecord,
-    hops: &[ParsedSignedHop],
+    ctx: &HopExtractCtx<'_>,
     i: usize,
     hop_rec: &ParsedSignedHop,
     st: &mut HopLineageState,
-    epoch_opt: Option<&ValidatedEpoch>,
-    root_entry: Option<&TrustEntry>,
 ) -> Result<(), CryptoError> {
+    let (policy, hops, epoch_opt, root_entry) =
+        (ctx.policy, ctx.hops, ctx.epoch_opt, ctx.root_entry);
     let h = hop_rec.body();
     if hop_rec.is_v2() && policy.schema < SCHEMA_VERSION_V2 {
         return Err(CryptoError::PolicyMismatch(
@@ -363,13 +356,10 @@ fn validate_stage2_hop(
             "child hop cannot drop parent cross-branch revocation dependency",
         ));
     }
-    if let Some(ep) = epoch_opt
-        && hop_rec
-            .dependencies()
-            .iter()
-            .any(|d| !ep.is_root_kid(d.root_kid()))
-    {
-        return Err(CryptoError::UntrustedKey);
+    if let Some(ep) = epoch_opt {
+        for d in hop_rec.dependencies() {
+            let _ = ep.lookup_key(d.root_kid(), TrustRole::Root, ctx.now)?;
+        }
     }
     if h.index as usize != i || h.chain_id != hops[0].body().chain_id {
         return Err(CryptoError::InvalidDelegation(

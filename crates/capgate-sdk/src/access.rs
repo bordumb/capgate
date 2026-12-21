@@ -260,9 +260,12 @@ impl AccessStore {
                 "requester leaf key does not match session chain leaf",
             ));
         }
+        let dep_spec = [(req.session_chain_bytes, None)];
+        let _ = extract_chain_dependencies(&dep_spec, &epoch.policy().deployment)?;
         let deadline_ceiling = compute_request_ceiling(epoch, &session_chain, &req)?;
         let escaped_reason = escape_untrusted_reason(req.reason)?;
-        let mut records = self.load_all_records(req.now)?;
+        let mut records = self.read_raw_records()?;
+        expire_authenticated_leaf_pending(&mut records, &verified_session.leaf_kid, req.now);
         if let Some(existing) = find_coalesced_pending(&records, &verified_session, &req) {
             existing.verify_pop()?;
             return Ok((existing.to_view(), true));
@@ -281,23 +284,24 @@ impl AccessStore {
         Ok((view, false))
     }
 
-    /// Inspect a request by ID, updating `Pending -> Expired` if `now >= deadline_ceiling`.
+    /// Read-only inspection of a request by ID, computing effective `Expired` status at `now` in
+    /// memory without mutating `requests.bin` on disk.
     pub fn inspect_request(
         &self,
         request_id: ObjectId,
         now: u64,
     ) -> Result<AccessRequestView, SdkError> {
-        let records = self.load_all_records(now)?;
+        let records = self.read_raw_records()?;
         let rec = records
             .iter()
             .find(|r| r.request_id == request_id)
             .ok_or(SdkError::InvalidInput("unknown access request_id"))?;
         rec.verify_pop()?;
-        Ok(rec.to_view())
+        Ok(rec.to_view_at(now))
     }
 
     /// Prepare a `ThresholdV1` unsigned intent for a pending access request so quorum custodians
-    /// can co-sign detached shares (`Spec 0018`, `Spec 0021 §3.2.2`).
+    /// can co-sign detached shares (`Spec 0018`, `Spec 0021 §3.2.2`). Strictly read-only on disk.
     pub fn prepare_threshold_approval_intent(
         &self,
         epoch: &ValidatedEpoch,
@@ -306,7 +310,7 @@ impl AccessStore {
         issuer_chain_bytes: Option<&[u8]>,
         terms: ApprovalTerms,
     ) -> Result<Vec<u8>, SdkError> {
-        let records = self.load_all_records(terms.now)?;
+        let records = self.read_raw_records()?;
         let rec = find_mutable_pending_ref(&records, epoch, request_id, terms.now)?;
         verify_threshold_approver_separation(threshold_pub, &rec.requester_leaf_pub)?;
         let issuer_exp =
@@ -344,7 +348,7 @@ impl AccessStore {
         terms: ApprovalTerms,
     ) -> Result<(AccessRequestView, Vec<u8>), SdkError> {
         let now = terms.now;
-        let mut records = self.load_all_records(now)?;
+        let mut records = self.read_raw_records()?;
         let idx = find_pending_index(&records, epoch, request_id, now)?;
         let (chain_bytes, approver_kid, final_exp) = issue_tethered_chain(
             epoch,
@@ -367,20 +371,21 @@ impl AccessStore {
         Ok((view, chain_bytes))
     }
 
-    /// Record explicit denial of a pending request by an independent authority (`Pending -> Denied`).
+    /// Record explicit denial of a pending request by an independent authority holding an
+    /// authorized issuing branch (`Pending -> Denied`, `Spec 0021 §3.2.2`).
     pub fn deny_request(
         &self,
         epoch: &ValidatedEpoch,
         request_id: ObjectId,
         decider_key: &KeyPair,
+        issuer_chain_bytes: Option<&[u8]>,
         now: u64,
     ) -> Result<AccessRequestView, SdkError> {
-        let mut records = self.load_all_records(now)?;
+        let mut records = self.read_raw_records()?;
         let idx = find_pending_index(&records, epoch, request_id, now)?;
-        verify_single_approver_separation(
-            &decider_key.public_key(),
-            &records[idx].requester_leaf_pub,
-        )?;
+        let decider_pub = decider_key.public_key();
+        verify_single_approver_separation(&decider_pub, &records[idx].requester_leaf_pub)?;
+        let _ = verify_issuing_branch(epoch, &decider_pub, issuer_chain_bytes, &records[idx], now)?;
         let rec = &mut records[idx];
         rec.stage = AccessRequestStage::Denied;
         rec.decided_by_kid = Some(decider_key.kid());
@@ -397,7 +402,7 @@ impl AccessStore {
         requester_leaf_key: &KeyPair,
         now: u64,
     ) -> Result<AccessRequestView, SdkError> {
-        let mut records = self.load_all_records(now)?;
+        let mut records = self.read_raw_records()?;
         let rec = records
             .iter_mut()
             .find(|r| r.request_id == request_id)
@@ -406,6 +411,18 @@ impl AccessStore {
         if rec.requester_leaf_pub != requester_leaf_key.public_key() {
             return Err(SdkError::InvalidInput(
                 "only the originating session leaf key can cancel its access request",
+            ));
+        }
+        if now < rec.requested_at {
+            return Err(SdkError::InvalidInput(
+                "cancellation timestamp precedes request timestamp",
+            ));
+        }
+        if rec.stage == AccessRequestStage::Pending && now >= rec.deadline_ceiling {
+            rec.stage = AccessRequestStage::Expired;
+            self.save_all_records(&records)?;
+            return Err(SdkError::InvalidInput(
+                "cannot cancel an access request that has already expired",
             ));
         }
         if rec.stage != AccessRequestStage::Pending {
@@ -420,23 +437,35 @@ impl AccessStore {
         Ok(view)
     }
 
-    /// Mark an `ApprovedIssued` grant as `Installed` once loaded into the session keyring (`Spec 0021 §3.2.2`).
+    /// Mark an `ApprovedIssued` grant as `Installed` once loaded into the session keyring,
+    /// authenticated by the originating session `requester_leaf_key` (`Spec 0021 §3.2.2`).
     pub fn record_installed(
         &self,
         request_id: ObjectId,
+        requester_leaf_key: &KeyPair,
         now: u64,
     ) -> Result<(AccessRequestView, Vec<u8>), SdkError> {
-        let mut records = self.load_all_records(now)?;
+        let mut records = self.read_raw_records()?;
         let rec = records
             .iter_mut()
             .find(|r| r.request_id == request_id)
             .ok_or(SdkError::InvalidInput("unknown access request_id"))?;
         rec.verify_pop()?;
+        if rec.requester_leaf_pub != requester_leaf_key.public_key() {
+            return Err(SdkError::InvalidInput(
+                "only the originating session leaf key can install its approved grant",
+            ));
+        }
         if rec.stage != AccessRequestStage::ApprovedIssued
             && rec.stage != AccessRequestStage::Installed
         {
             return Err(SdkError::InvalidInput(
                 "access request must be ApprovedIssued before installation",
+            ));
+        }
+        if rec.decided_at.is_some_and(|decided| now < decided) {
+            return Err(SdkError::InvalidInput(
+                "installation timestamp precedes approval timestamp",
             ));
         }
         if rec.approved_exp.is_some_and(|exp| now >= exp) {
@@ -453,13 +482,14 @@ impl AccessStore {
         if rec.stage == AccessRequestStage::ApprovedIssued {
             rec.stage = AccessRequestStage::Installed;
             rec.installed_at = Some(now);
+            let view = rec.to_view();
             self.save_all_records(&records)?;
+            return Ok((view, chain_bytes));
         }
-        let view = self.inspect_request(request_id, now)?;
-        Ok((view, chain_bytes))
+        Ok((rec.to_view(), chain_bytes))
     }
 
-    fn load_all_records(&self, now: u64) -> Result<Vec<StoredAccessRecord>, SdkError> {
+    fn read_raw_records(&self) -> Result<Vec<StoredAccessRecord>, SdkError> {
         let path = self.db_path();
         let file = match open_regular(&path) {
             Ok(f) => f,
@@ -469,18 +499,7 @@ impl AccessStore {
             Err(e) => return Err(e.into()),
         };
         let raw = read_bounded(file, MAX_INPUT_BYTES)?;
-        let mut records = decode_store_records(&raw)?;
-        let mut expired_any = false;
-        for rec in &mut records {
-            if rec.stage == AccessRequestStage::Pending && now >= rec.deadline_ceiling {
-                rec.stage = AccessRequestStage::Expired;
-                expired_any = true;
-            }
-        }
-        if expired_any {
-            self.save_all_records(&records)?;
-        }
-        Ok(records)
+        decode_store_records(&raw)
     }
 
     fn save_all_records(&self, records: &[StoredAccessRecord]) -> Result<(), SdkError> {
@@ -560,6 +579,22 @@ fn escape_untrusted_reason(reason: &str) -> Result<String, SdkError> {
         }
     }
     Ok(escaped.trim().to_owned())
+}
+
+fn expire_authenticated_leaf_pending(
+    records: &mut [StoredAccessRecord],
+    leaf_kid: &[u8; 32],
+    now: u64,
+) {
+    for rec in records {
+        if rec.stage == AccessRequestStage::Pending
+            && &key_id(&rec.requester_leaf_pub) == leaf_kid
+            && now >= rec.requested_at
+            && now >= rec.deadline_ceiling
+        {
+            rec.stage = AccessRequestStage::Expired;
+        }
+    }
 }
 
 fn find_coalesced_pending<'a>(
@@ -687,6 +722,11 @@ fn validate_pending_record<'a>(
     if rec.policy_digest != *policy_digest(epoch.policy()).as_bytes() {
         return Err(SdkError::InvalidInput(
             "access request policy_digest disagrees with active policy",
+        ));
+    }
+    if now < rec.requested_at {
+        return Err(SdkError::InvalidInput(
+            "decision timestamp precedes request timestamp",
         ));
     }
     if rec.stage != AccessRequestStage::Pending || now >= rec.deadline_ceiling {
@@ -836,10 +876,9 @@ fn verify_assembled_threshold_chain(
         .ok_or(SdkError::InvalidInput("empty assembled threshold chain"))?;
     let hb = leaf.body();
     let th_kid = key_id(threshold_pub);
+    let expected_deps = expected_threshold_dependencies(issuer_chain_bytes, required_deps)?;
     let quotas_match = leaf.v2_ext().is_some_and(|ext| ext.quotas() == quotas);
-    let deps_present = required_deps
-        .iter()
-        .all(|d| leaf.dependencies().contains(d));
+    let deps_exact = leaf.dependencies() == expected_deps.as_slice();
     if !leaf.is_v3()
         || hb.parent_kid != th_kid
         || hb.parent_suite != capgate_protocol::SuiteId::ThresholdV1
@@ -854,13 +893,39 @@ fn verify_assembled_threshold_chain(
         || hb.not_before > now
         || hb.exp <= now
         || hb.exp > final_exp
-        || !deps_present
+        || !deps_exact
     {
         return Err(SdkError::InvalidInput(
             "assembled threshold intent does not match authorized access request bounds",
         ));
     }
     Ok(hb.exp)
+}
+
+fn expected_threshold_dependencies(
+    issuer_chain_bytes: Option<&[u8]>,
+    required_deps: &[capgate_protocol::TombstoneDependency],
+) -> Result<Vec<capgate_protocol::TombstoneDependency>, SdkError> {
+    let mut deps = match issuer_chain_bytes {
+        Some(parent_bytes) => {
+            let parent = DelegationChain::decode_exact(parent_bytes)?;
+            parent
+                .hops()
+                .last()
+                .map(|h| h.dependencies().to_vec())
+                .unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
+    deps.extend_from_slice(required_deps);
+    deps.sort_by_key(capgate_protocol::TombstoneDependency::to_bytes);
+    deps.dedup();
+    if deps.len() > capgate_protocol::MAX_HOP_DEPENDENCIES {
+        return Err(SdkError::InvalidInput(
+            "combined cross-branch dependencies exceed MAX_HOP_DEPENDENCIES (4)",
+        ));
+    }
+    Ok(deps)
 }
 
 fn verify_assembled_parent_prefix(
@@ -1049,6 +1114,25 @@ impl StoredAccessRecord {
     }
 
     fn to_view(&self) -> AccessRequestView {
+        self.to_view_with_stage(self.stage)
+    }
+
+    fn to_view_at(&self, now: u64) -> AccessRequestView {
+        let effective_stage = match self.stage {
+            AccessRequestStage::Pending if now >= self.deadline_ceiling => {
+                AccessRequestStage::Expired
+            }
+            AccessRequestStage::ApprovedIssued
+                if self.approved_exp.is_some_and(|exp| now >= exp) =>
+            {
+                AccessRequestStage::Expired
+            }
+            other => other,
+        };
+        self.to_view_with_stage(effective_stage)
+    }
+
+    fn to_view_with_stage(&self, stage: AccessRequestStage) -> AccessRequestView {
         let session_chain_id = DelegationChain::decode_exact(&self.session_chain_bytes)
             .map(|c| c.hops()[0].body().chain_id)
             .unwrap_or(self.request_id);
@@ -1065,7 +1149,7 @@ impl StoredAccessRecord {
             requested_at: self.requested_at,
             deadline_ceiling: self.deadline_ceiling,
             escaped_reason: self.escaped_reason.clone(),
-            stage: self.stage,
+            stage,
             decided_by_kid: self.decided_by_kid,
             decided_at: self.decided_at,
             approved_exp: self.approved_exp,

@@ -175,9 +175,26 @@ fn verify_pg_historical_trust(
     for ep in epochs.values() {
         for entry in ep.entries() {
             verify_single_trust_entry(entry, &present, &cutoffs)?;
+            fold_entry_member_cutoffs(entry, &mut cutoffs);
         }
     }
     Ok(cutoffs)
+}
+
+fn fold_entry_member_cutoffs(
+    entry: &capgate_protocol::TrustEntry,
+    cutoffs: &mut BTreeMap<[u8; 32], u64>,
+) {
+    let entry_kid = capgate_crypto::key_id(&entry.key);
+    let mut earliest = cutoffs.get(&entry_kid).copied();
+    for mkid in expand_key_kids(&entry.key) {
+        if let Some(&mc) = cutoffs.get(&mkid) {
+            earliest = Some(earliest.map_or(mc, |e| e.min(mc)));
+        }
+    }
+    if let Some(cut) = earliest {
+        cutoffs.insert(entry_kid, cut);
+    }
 }
 
 fn verify_single_trust_entry(
@@ -352,7 +369,7 @@ fn project_auth_record(
         }
         RequestKind::Revoke => {
             let sub = RevokeSubmission::decode_exact(&auth.evidence)?;
-            check_cutoff(cutoffs, &sub.order().issuer_kid, at)?;
+            check_revoke_cutoffs(cutoffs, &sub, at)?;
             if dec.decision == DecisionKind::RevokedAck {
                 let root = &sub.target_chain().hops()[0];
                 let target = sub
@@ -383,6 +400,32 @@ fn check_chain_cutoffs(
     for h in chain.hops() {
         for kid in expand_key_kids(&h.body().child) {
             check_cutoff(cutoffs, &kid, at)?;
+        }
+        for dep in h.dependencies() {
+            check_cutoff(cutoffs, dep.root_kid(), at)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_revoke_cutoffs(
+    cutoffs: &BTreeMap<[u8; 32], u64>,
+    sub: &RevokeSubmission,
+    at: u64,
+) -> Result<(), RuntimeError> {
+    let hops = sub.target_chain().hops();
+    let root_kid = hops[0].body().parent_kid;
+    check_cutoff(cutoffs, &root_kid, at)?;
+    check_cutoff(cutoffs, &sub.order().issuer_kid, at)?;
+    if sub.order().issuer_kid != root_kid {
+        let idx = sub.order().index as usize;
+        for h in hops.iter().take(idx) {
+            for kid in expand_key_kids(&h.body().child) {
+                check_cutoff(cutoffs, &kid, at)?;
+            }
+            for dep in h.dependencies() {
+                check_cutoff(cutoffs, dep.root_kid(), at)?;
+            }
         }
     }
     Ok(())

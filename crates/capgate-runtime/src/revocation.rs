@@ -219,16 +219,32 @@ fn verify_revoke_against_snapshot(
             now,
         )?;
         let target_idx = sub.order().index as usize;
-        let prefix_kids: Vec<[u8; 32]> = sub
-            .target_chain()
-            .hops()
+        let prefix_hops = &sub.target_chain().hops()[..target_idx];
+        let prefix_kids: Vec<[u8; 32]> = prefix_hops
             .iter()
-            .take(target_idx)
             .flat_map(|h| capgate_crypto::expand_key_kids(&h.body().child))
             .collect();
         ensure_delegated_kids_valid(&ctx.trust.revoked, &ctx.trust.trusted, &prefix_kids, now)?;
+        check_revoke_prefix_dep_cutoffs(prefix_hops, &ctx.epoch, &ctx.trust.revoked, now)?;
     }
     Ok(verified)
+}
+
+fn check_revoke_prefix_dep_cutoffs(
+    prefix_hops: &[capgate_protocol::ParsedSignedHop],
+    epoch: &capgate_crypto::ValidatedEpoch,
+    revoked_cutoffs: &std::collections::BTreeMap<[u8; 32], u64>,
+    now: u64,
+) -> Result<(), RuntimeError> {
+    for hop in prefix_hops {
+        for dep in hop.dependencies() {
+            let dep_root = epoch.lookup_key(dep.root_kid(), TrustRole::Root, now)?;
+            for rkid in capgate_crypto::expand_key_kids(&dep_root.key) {
+                ensure_not_retroactively_revoked(revoked_cutoffs, &rkid, now)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 struct ParsedRevoke<'a> {

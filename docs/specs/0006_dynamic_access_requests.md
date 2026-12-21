@@ -1,7 +1,15 @@
 # Spec 0006 — Dynamic access requests
 
-**Draft.** The commands, approval interface and session coordinator below
-are proposed. Existing grants and denials keep their v1 meaning.
+**Status** In progress. The isolated local pilot supports exact temporary
+reads with a separately signed supplemental authority. The v1 coordinator,
+mounted and held-descriptor behavior, competing human decisions and timed
+two-person acceptance remain open.
+
+**Evidence** [Local walkthrough and mutation results](../../integrations/broker/README.md#local-acceptance),
+[approval and revocation tests](../../integrations/broker/tests/approval.rs)
+and [separate terminal tests](../../integrations/broker/tests/cli.rs)
+cover the controlled fixture. The commands below remain the proposed
+product interface. Existing grants and denials keep their v1 meaning.
 
 ## 1. Keep the review moving
 
@@ -132,7 +140,7 @@ operation that prompted a request. Approval authorizes a future attempt.
 - [ ] Have an unfamiliar developer complete the opening task with a second
   person as owner. Measure time to request, time waiting for a human and
   time from approval to the first successful read separately.
-- [ ] Show the exact resource and deadline to both parties. Confirm the
+- [x] Show the exact resource and deadline to both parties. Confirm the
   sibling file, another session and the parent listing remain unavailable.
 - [ ] Exercise a denied request, duplicate click, simultaneous cancel and
   approve, changed snapshot, changed approver role and delayed delivery.
@@ -140,7 +148,7 @@ operation that prompted a request. Approval authorizes a future attempt.
 - [ ] Revoke the original branch while the added leaf is active. Check fresh
   reads, a held descriptor, a queued dispatch and restart. Also revoke only
   the added leaf and confirm the original grant still works.
-- [ ] Interrupt each transition. Independently reconstruct the authority for
+- [x] Interrupt each transition. Independently reconstruct the authority for
   a successful read and distinguish an approved request that was never used.
-- [ ] Disable the dependency check in a test build. Require the original
+- [x] Disable the dependency check in a test build. Require the original
   branch revocation test to fail before treating the design as qualified.

@@ -1,0 +1,200 @@
+# Local approval and budget pilot
+
+Alice can request one file beyond her standing scope. An owner reviews the
+exact request and signs a decision. A separate issuer installs the permission.
+Alice must perform a fresh read. The same broker handles an approved disclosure
+and a two-person exception to a quantitative limit.
+
+This is a local, cooperative experiment for [0006](../../docs/specs/0006_dynamic_access_requests.md),
+[0009](../../docs/specs/0009_credential_and_network_mediation.md) and
+[0016](../../docs/specs/0016_bounded_service_budgets.md). Its own Cargo workspace,
+pinned grant tree, signature roles and journal are separate from v1. It uses
+synthetic identities and a controlled SQLite provider. Keep real secrets,
+private content and live repositories out of the pilot.
+
+## See the entire workflow
+
+Use a Unix host with Rust and the workspace dependencies in the local Cargo
+cache. Start in `integrations/broker`. All example directories must be new.
+The examples create private files in a temporary directory.
+
+```sh
+cargo build --offline --locked
+pilot="$PWD/target/debug/capgate-broker-lab"
+work="$(mktemp -d)"
+d="$work/demo"
+"$pilot" demo "$d"
+"$pilot" audit "$d/evidence.jsonl" "$d/policy.json" "$d/anchor.json" --require-final-anchor
+```
+
+The demo replays 32 signed events. The first read remains denied. A fresh
+read succeeds, the session closes and the added authority becomes unusable.
+The fixture accepts one draft before its reply is lost. A reopened broker
+recovers the result by idempotency key. Two leads approve a six-target restart
+against a separate pool. A second lost reply deliberately leaves 150 rows
+reserved against both the child and its shared 200-row parent.
+
+Resolve that last operation from another process and export a new prefix.
+
+```sh
+"$pilot" status "$d" unresolved
+"$pilot" reconcile "$d" unresolved
+"$pilot" export "$d" "$work/after"
+"$pilot" audit "$work/after/evidence.jsonl" "$d/policy.json" "$work/after/anchor.json" --require-final-anchor
+```
+
+The same 150 rows move from unresolved to settled. Remaining capacity stays
+at 50. An earlier anchor cannot certify the later export. Treat the generated
+policy and anchor as local examples. An investigator needs a trusted policy
+and the latest independently retained anchor from outside the export.
+
+## Try a temporary read
+
+The following convenience commands run as the trusted lab operator and can
+access **all** synthetic roles. Never give this directory to an agent.
+
+```sh
+s="$work/session"
+"$pilot" init "$s"
+"$pilot" submit "$s" s17 first 1 "$s/payments.json"  # expected failure, Scope
+"$pilot" request "$s" s17 r82 "$s/payments.json" "Compare the login callback"
+"$pilot" inspect "$s" r82
+```
+
+Check the session, requester, snapshot, exact path, deadline in Unix seconds
+and untrusted note. Paste the displayed review digest after checking them.
+
+```sh
+read -r reviewed_digest
+"$pilot" vote "$s" r82 owner approve "$reviewed_digest"
+"$pilot" install "$s" r82
+"$pilot" use "$s" r82 fresh 1
+"$pilot" revoke "$s" s17
+"$pilot" use "$s" r82 again 2  # expected failure, Revoked
+```
+
+The first access has no side effect on the approval queue. A request has a
+ten-minute deadline in this CLI. Delivery consumes that time. A reviewer
+can deny instead, and the requester can cancel. Issuance and installation
+are independently durable. Retry installation after interruption. Status
+`Used` for a one-shot approval means consumed at authorization. Inspect
+the separate operation result before concluding that an effect happened.
+
+## Use separate signing terminals
+
+This walkthrough exercises the portable file protocol. In a deployment,
+each role needs exclusive custody of its own key and an independently pinned
+copy of the policy. The pilot's operator generates all synthetic keys. The
+separate CLI processes below demonstrate which files each command needs.
+They do not demonstrate OS isolation. Keep the review and decision files
+private, including in transit.
+
+```sh
+lab="$work/publication"
+"$pilot" init "$lab"
+policy="$lab/policy.json"
+mv "$lab/roles/alice" "$work/caller"
+mv "$lab/roles/owner" "$work/reviewer"
+"$pilot" client propose "$policy" draft "$work/caller" q91 "$lab/draft.json" "Review" "$work/request"
+"$pilot" receive "$lab" request "$work/request"
+"$pilot" client review "$policy" "$work/request"
+```
+
+The reviewer checks the full outgoing body, principal, tenant, repository,
+visibility, base, revision and exact commit. A live publication could trigger
+notifications or automation. The controlled fixture has neither.
+
+```sh
+read -r reviewed_digest
+"$pilot" client decide "$policy" "$work/request" owner "$work/reviewer" approve "$reviewed_digest" "$work/vote"
+"$pilot" receive "$lab" decision "$work/vote"
+"$pilot" install "$lab" q91
+"$pilot" client sign-use "$policy" "$work/request" "$work/caller" publish 1 "$work/action"
+"$pilot" receive "$lab" action "$work/action"
+"$pilot" status "$lab" publish
+```
+
+The provider commits its precondition check, exact outgoing bytes and
+idempotency result together. Repeating the same signed action returns
+only its existing receipt. `--drop-reply` on the operator's `use` or
+`submit` command simulates a lost provider reply. Expect a nonzero exit
+with code `-32006`. Use `reconcile` with the operation ID. Absence alone
+leaves the result unknown. Revocation cannot recall an accepted disclosure.
+
+To try the same flow with a metered operation, use session `cluster` and
+`restart.json` in a new lab, then obtain decisions from both `owner` and
+`lead`. Session `analytics` uses `query.json`. The unit and quantity come
+from the typed call. There is no cost flag.
+
+## Evidence and trust
+
+- [Authority](src/authority.rs) pins the deployment, policy revision,
+  named grant nodes, resources, role keys, deadlines and route. All keys
+  use the same suite as the pinned host, with disjoint component keys.
+  The demo uses Ed25519 compatibility keys. The grant tree is configured
+  out of band. Each supplementary issuance independently signs the complete
+  request, origin, issuing pool and threshold decisions. This pilot issues
+  no v1 delegation or CPGE frame.
+- [State](src/state.rs) orders revocation, approval, authorization and
+  dispatch in one [journal](src/journal.rs). The store needs a private,
+  stable operator directory, a trusted host clock and a single writer.
+  A changed policy requires separate migration. There is no live policy
+  rotation or protection against rollback of the entire store by its owner.
+  One-shot approvals debit their own issuing branch, including every
+  metered ancestor named in the immutable policy.
+- [Adapters](src/adapters.rs) own operation syntax, pricing and exact
+  destinations. The [provider fixture](src/adapters/fixture.rs) executes
+  SQL reads, updates simulated restart counters and stores controlled
+  drafts. Its service key lives outside signed requests, decisions and
+  evidence. The operator controls the provider and its database. No HTTP,
+  native client, network isolation or private account integration is claimed.
+- [Offline replay](src/journal/audit.rs) checks canonical bytes, signatures,
+  prior hashes, derived charges, authority, decisions and allowed transitions
+  from genesis. An additional independent accounting fold walks parent links
+  to verify every debit. Host times, availability, execution and provider
+  observations remain signed host assertions. The offline command accepts
+  an optional anchor and withholds totals unless `--require-final-anchor`
+  matches the exact head. It accepts inputs up to 64 MiB each.
+- Raw evidence contains exact arguments and notes. Restrict it to the
+  operator and designated reviewers for the test, then retire the entire
+  temporary directory under the operator's retention policy. The derived
+  report omits payloads and notes but retains IDs, commitments, units and
+  timing. Treat it as sensitive metadata.
+
+## Local acceptance
+
+Run from this directory.
+
+```sh
+cargo fmt --all --check
+cargo test --offline --locked
+cargo clippy --offline --locked --all-targets -- -D warnings
+python3 check_mutations.py
+cargo build --offline --locked
+python3 measure_pilot.py
+```
+
+On macOS arm64 the 32 integration tests passed. Five paired controls passed
+on the intact source and failed as expected in isolated mutated copies.
+[The mutation runner](check_mutations.py) checks the named test result so a
+compile failure cannot pass as evidence.
+
+| Test area | Observed coverage |
+|---|---|
+| [Requests and installation](tests/approval.rs) | Exact scoped reads, fresh use after denial, deadline, cancelled or rejected decisions, changed reviewer, restarts between phases, original and supplementary revocation. Removing the origin dependency breaks the queued-read test. |
+| [Budgets](tests/meter.rs) | Both domains use the same two-of-three engine. Removing ancestor debits breaks the 120 + 100 sibling test. Releasing unknown outcomes breaks the 150 + 100 recovery test. |
+| [Remote fixture](tests/provider.rs) | Changed publication bytes, head or visibility, wrong key, endpoint rejection, separate provider counts and response loss. Replacing stable keys with per-invocation keys breaks both provider deduplication and recovery. |
+| [Persistence](tests/storage.rs) | Pinned policy, competing writer, changed authorization before claim, failed outcome transaction and conflicting installation. |
+| [Terminals](tests/cli.rs) | Separate signed files, independently checked provider bytes, fresh read, lost reply and offline review with the live stores removed. |
+
+[Five automated trials](measure_pilot.py) on that host with a debug build
+gave median wall times of 9.8 ms to request, 8.9 ms to inspect, 10.1 ms
+to sign and accept the vote, 12.4 ms to install, 18.3 ms to dispatch and
+lose the reply and 15.5 ms to reconcile. Each number includes process startup
+and journal replay. These timings exclude human waiting and live network
+latency. The pilot has no native client measurements.
+
+Open gates include review by unfamiliar people, mounted filesystem and
+held-descriptor behavior, independently enforced service isolation, binding
+to accepted workspace revisions and production v1 and Rattle qualification.
+The v1 gateway continues to refuse these new operations.

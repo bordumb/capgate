@@ -1,0 +1,486 @@
+//! Single-writer signed journal. All authority changes share one ordered log.
+//! Balances exist only in the journal projection rebuilt on open.
+use super::*;
+mod audit;
+pub use audit::*;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use state::{Event, State, ids};
+use std::os::unix::fs::OpenOptionsExt;
+use std::{
+    fs::{File, OpenOptions},
+    marker::PhantomData,
+    path::Path,
+};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    number: u64,
+    at: u64,
+    previous: String,
+    event: Event,
+    signature: Vec<u8>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Anchor {
+    policy: String,
+    count: u64,
+    head: String,
+}
+impl Anchor {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        encode(self)
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        decode(bytes)
+    }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum Outcome {
+    Succeeded,
+    ConfirmedNoEffect,
+    Uncertain,
+}
+
+impl Outcome {
+    fn status(self) -> Status {
+        match self {
+            Self::Succeeded => Status::Succeeded,
+            Self::ConfirmedNoEffect => Status::ConfirmedNoEffect,
+            Self::Uncertain => Status::Unknown,
+        }
+    }
+}
+
+pub trait Adapter<C: Call> {
+    /// Check target health. Mutable preconditions must also be checked atomically by execute.
+    fn ready(&self, call: &C) -> bool;
+    fn execute(&mut self, call: &C, key: &str) -> Outcome;
+    /// Absence alone is never authoritative for releasing a reservation.
+    fn reconcile(&self, call: &C, key: &str) -> Outcome;
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Reply {
+    pub receipt: String,
+    pub attempt: String,
+    pub status: Status,
+}
+
+pub struct Broker<C> {
+    db: Connection,
+    policy: Policy,
+    signer: KeyPair,
+    state: State,
+    _lock: File,
+    poisoned: bool,
+    clock: Box<dyn Fn() -> u64>,
+    _call: PhantomData<C>,
+}
+
+const MAX_RECORD: usize = 1024 * 1024;
+
+fn head(db: &Connection) -> Result<String> {
+    db.query_row(
+        "SELECT digest FROM journal ORDER BY i DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(Into::into)
+}
+
+fn visit(db: &Connection, mut process: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    let mut stmt = db.prepare("SELECT i,bytes,digest FROM journal ORDER BY i")?;
+    let mut rows = stmt.query([])?;
+    let mut count = 0u64;
+    while let Some(row) = rows.next()? {
+        count += 1;
+        let bytes = row.get_ref(1)?.as_blob().map_err(|_| Error::Evidence)?;
+        require(
+            row.get::<_, i64>(0)? == count as i64
+                && bytes.len() <= MAX_RECORD
+                && row.get::<_, String>(2)? == to_hex(&raw_sha512(bytes)),
+            Error::Evidence,
+        )?;
+        process(bytes)?;
+    }
+    require(count > 0, Error::Evidence)
+}
+
+fn replay<C: Call>(
+    p: &Policy,
+    state: &mut State,
+    bytes: &[u8],
+    inspect: impl FnOnce(&Event) -> Result<()>,
+) -> Result<()> {
+    require(bytes.len() <= MAX_RECORD, Error::Evidence)?;
+    let r: Record = decode(bytes)?;
+    require(
+        r.number == state.index + 1
+            && r.previous == state.head
+            && (r.number != 1 || matches!(r.event, Event::Initial)),
+        Error::Evidence,
+    )?;
+    check(
+        &p.signer,
+        RECEIPT,
+        &(r.number, r.at, &r.previous, &r.event),
+        &r.signature,
+    )?;
+    inspect(&r.event)?;
+    state.apply::<C>(p, r.at, r.event)?;
+    state.index = r.number;
+    state.head = to_hex(&raw_sha512(bytes));
+    Ok(())
+}
+
+impl<C: Call> Broker<C> {
+    /// The caller supplies a trusted, private, stable operator directory and clock.
+    /// Provision is exclusive. Reopen will never create a new store.
+    pub fn open(
+        path: &Path,
+        policy: Policy,
+        signer: KeyPair,
+        clock: impl Fn() -> u64 + 'static,
+        provision: bool,
+    ) -> Result<Self> {
+        require(signer.public_key() == policy.signer, Error::Identity)?;
+        use std::os::unix::fs::MetadataExt;
+        let path = private_db(path)?;
+        let database = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .create_new(provision)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|_| Error::Storage)?;
+        let meta = database.metadata().map_err(|_| Error::Storage)?;
+        capgate_files::check_single_link(&meta, true).map_err(|_| Error::Storage)?;
+        drop(database);
+        // BSD locks on the SQLite descriptor conflict with SQLite itself
+        // on macOS. Keep the lease on an inode-specific sibling.
+        let lock_path = path.with_file_name(format!(".pilot-{}-{}", meta.dev(), meta.ino()));
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(lock_path)
+            .map_err(|_| Error::Storage)?;
+        capgate_files::check_single_link(&lock.metadata().map_err(|_| Error::Storage)?, true)
+            .map_err(|_| Error::Storage)?;
+        lock.try_lock().map_err(|_| Error::Busy)?;
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let mut state = State::new(&policy);
+        if !provision {
+            visit(&db, |bytes| {
+                replay::<C>(&policy, &mut state, bytes, |_| Ok(()))
+            })?;
+        }
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;",
+        )?;
+        require(
+            db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))? == "wal"
+                && db.query_row("PRAGMA synchronous", [], |r| r.get::<_, u32>(0))? == 2,
+            Error::Storage,
+        )?;
+        if provision {
+            db.execute_batch("CREATE TABLE journal(i INTEGER PRIMARY KEY, bytes BLOB NOT NULL, digest TEXT NOT NULL) STRICT;")?;
+        }
+        let mut broker = Self {
+            db,
+            policy,
+            signer,
+            state,
+            _lock: lock,
+            clock: Box::new(clock),
+            poisoned: false,
+            _call: PhantomData,
+        };
+        if provision {
+            broker.append(Event::Initial)?;
+        } else {
+            broker.recover()?;
+        }
+        Ok(broker)
+    }
+
+    fn recover(&mut self) -> Result<()> {
+        let incomplete: Vec<_> = self
+            .state
+            .operations
+            .iter()
+            .filter_map(|(op, a)| match a.status {
+                Status::Claimed => Some((op.clone(), Status::Unknown)),
+                Status::Pending => Some((op.clone(), Status::NotExecuted)),
+                _ => None,
+            })
+            .collect();
+        for (operation, outcome) in incomplete {
+            self.append(Event::Exec { operation, outcome })?;
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, event: Event) -> Result<()> {
+        self.transact(|_, _, _| Ok(event))
+    }
+
+    fn transact(
+        &mut self,
+        build: impl FnOnce(&State, &Policy, u64) -> Result<Event>,
+    ) -> Result<()> {
+        require(!self.poisoned, Error::Storage)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let at = (self.clock)();
+        let s = &mut self.state;
+        require(at >= s.last_time, Error::Clock)?;
+        if s.index > 0 {
+            require(head(&tx)? == s.head, Error::Conflict)?;
+        }
+        let number = s.index.checked_add(1).ok_or(Error::Storage)?;
+        let event = build(s, &self.policy, at)?;
+        if let Event::Dispatch { operation, .. } = &event {
+            let a = s.operation(operation)?;
+            let bytes: Vec<u8> = tx.query_row(
+                "SELECT bytes FROM journal WHERE i=?1",
+                [i64::try_from(a.auth_index).map_err(|_| Error::Storage)?],
+                |r| r.get(0),
+            )?;
+            require(bytes.len() <= MAX_RECORD, Error::Evidence)?;
+            let prior: Record = decode(&bytes)?;
+            check(
+                &self.policy.signer,
+                RECEIPT,
+                &(prior.number, prior.at, &prior.previous, &prior.event),
+                &prior.signature,
+            )?;
+            require(
+                prior.number == a.auth_index
+                    && matches!(prior.event,Event::Authorize{submission,receipt,attempt,decision:Status::Pending} if submission==a.sub && receipt==a.receipt && attempt==a.attempt),
+                Error::Evidence,
+            )?;
+        }
+        let signature = sign(&self.signer, RECEIPT, &(number, at, &s.head, &event))?;
+        let record = Record {
+            number,
+            at,
+            previous: s.head.clone(),
+            event,
+            signature,
+        };
+        let bytes = encode(&record)?;
+        require(bytes.len() <= MAX_RECORD, Error::Invalid)?;
+        let digest = to_hex(&raw_sha512(&bytes));
+        tx.execute(
+            "INSERT INTO journal(i,bytes,digest) VALUES (?1,?2,?3)",
+            rusqlite::params![
+                i64::try_from(number).map_err(|_| Error::Storage)?,
+                bytes,
+                digest
+            ],
+        )?;
+        // Semantic rejection rolls back the insert. The reducer validates
+        // before changing a projection. A failed commit requires a fresh open.
+        s.apply::<C>(&self.policy, at, record.event)?;
+        self.poisoned = true;
+        tx.commit()?;
+        s.index = number;
+        s.head = digest;
+        self.poisoned = false;
+        Ok(())
+    }
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+    pub fn request(&mut self, r: Request) -> Result<String> {
+        r.check::<C>(&self.policy)?;
+        if let Some(id) = self.state.duplicate(&self.policy, &r, (self.clock)())? {
+            return Ok(id);
+        }
+        let id = r.id.clone();
+        self.append(Event::Request(r))?;
+        Ok(id)
+    }
+    pub fn inspect(&self, id: &str) -> Result<&Request> {
+        Ok(&self.state.approvals.get(id).ok_or(Error::NotFound)?.request)
+    }
+    pub fn status(&self, id: &str) -> Result<ReviewStatus> {
+        require(!self.poisoned, Error::Storage)?;
+        self.state.review_status(&self.policy, id, (self.clock)())
+    }
+    pub fn decide(&mut self, vote: Vote) -> Result<ReviewStatus> {
+        let id = vote.request.clone();
+        if !self.state.repeated_vote(&vote) {
+            self.append(Event::Vote(vote))?;
+        }
+        self.status(&id)
+    }
+    /// Persist one issuance/install transition, allowing an operator to resume
+    /// an interrupted activation without creating another supplemental route.
+    pub fn advance(&mut self, id: &str) -> Result<ReviewStatus> {
+        let phase = match self.status(id)? {
+            ReviewStatus::Approved => ReviewStatus::Issuing,
+
+            ReviewStatus::Issued => ReviewStatus::Active,
+            other => return Ok(other),
+        };
+        self.append(Event::Advance {
+            request: id.to_owned(),
+            phase,
+        })?;
+        Ok(phase)
+    }
+    pub fn issue(&mut self, id: &str, issuer: &KeyPair) -> Result<ReviewStatus> {
+        let phase = self.status(id)?;
+        if phase != ReviewStatus::Issuing {
+            return Ok(phase);
+        }
+        let body = self.state.issue_body(&self.policy, id)?;
+        let signature = issuer
+            .sign_channel_auth(ISSUE, &body)
+            .map_err(|_| Error::Identity)?;
+        self.append(Event::Issue {
+            request: id.to_owned(),
+            signature,
+        })?;
+        Ok(ReviewStatus::Issued)
+    }
+    pub fn revoke(&mut self, r: Revocation) -> Result<()> {
+        self.append(Event::Revoke(r))
+    }
+    pub fn next_sequence(&self, session: &str, approval: Option<&str>) -> Result<u64> {
+        self.state.next_sequence(session, approval)
+    }
+    pub fn reply(&self, id: &str) -> Result<Reply> {
+        require(!self.poisoned, Error::Storage)?;
+        let a = self.state.operation(id)?;
+        Ok(Reply {
+            receipt: a.receipt.clone(),
+            attempt: a.attempt.clone(),
+            status: a.status,
+        })
+    }
+
+    pub fn authorize(&mut self, s: Submission) -> Result<Reply> {
+        s.check::<C>(&self.policy)?;
+        let id = s.id.clone();
+        if let Some(previous) = self.state.operations.get(&id) {
+            require(previous.sub == s, Error::Conflict)?;
+            return self.reply(&id);
+        }
+        self.transact(|state, p, at| {
+            let decision = state
+                .authorize(p, &s, at)
+                .map_or_else(Status::Denied, |_| Status::Pending);
+            let (receipt, attempt) = ids(p, &s)?;
+            Ok(Event::Authorize {
+                submission: s,
+                decision,
+                receipt,
+                attempt,
+            })
+        })?;
+        self.reply(&id)
+    }
+    /// A direct submission never dispatches a retry, including an old pending
+    /// operation whose owner may be interrupted.
+    pub fn submit(&mut self, s: Submission, adapter: &mut impl Adapter<C>) -> Result<Reply> {
+        let id = s.id.clone();
+        let retry = self.state.operations.contains_key(&id);
+        let reply = self.authorize(s)?;
+        if retry || reply.status != Status::Pending {
+            return Ok(reply);
+        }
+        self.dispatch(&id, adapter)
+    }
+
+    pub fn dispatch(&mut self, id: &str, adapter: &mut impl Adapter<C>) -> Result<Reply> {
+        let mut claimed = None;
+        self.transact(|state, p, at| {
+            let a = state.operation(id)?;
+            require(a.status == Status::Pending, Error::Conflict)?;
+            let call = a.sub.check::<C>(p)?;
+            let operation = id.to_owned();
+            if state.can_claim(p, id, at).is_err() || !adapter.ready(&call) {
+                return Ok(Event::Exec {
+                    operation,
+                    outcome: Status::NotExecuted,
+                });
+            }
+            let key = state.dispatch_key(p, id)?;
+            claimed = Some((call, key.clone()));
+            Ok(Event::Dispatch { operation, key })
+        })?;
+        if let Some((call, key)) = claimed {
+            let outcome = adapter.execute(&call, &key).status();
+            if self
+                .append(Event::Exec {
+                    operation: id.to_owned(),
+                    outcome,
+                })
+                .is_err()
+            {
+                // A claimed operation might have completed. No automatic retry.
+                self.poisoned = true;
+                let a = self.state.operation(id)?;
+                return Ok(Reply {
+                    receipt: a.receipt.clone(),
+                    attempt: a.attempt.clone(),
+                    status: Status::Unknown,
+                });
+            }
+        }
+        self.reply(id)
+    }
+    pub fn reconcile(&mut self, id: &str, adapter: &impl Adapter<C>) -> Result<Reply> {
+        let a = self.state.operation(id)?;
+        if a.status == Status::Unknown {
+            let call = a.sub.check::<C>(&self.policy)?;
+            let key = a.idempotency.as_ref().ok_or(Error::Evidence)?;
+            let outcome = adapter.reconcile(&call, key).status();
+            if outcome != Status::Unknown {
+                self.append(Event::Reconcile {
+                    operation: id.to_owned(),
+                    outcome,
+                })?;
+            }
+        }
+        self.reply(id)
+    }
+    pub fn anchor(&self) -> Result<Anchor> {
+        require(
+            !self.poisoned && head(&self.db)? == self.state.head,
+            Error::Storage,
+        )?;
+        Ok(Anchor {
+            policy: self.policy.digest.clone(),
+            count: self.state.index,
+            head: self.state.head.clone(),
+        })
+    }
+    /// Original evidence contains sensitive arguments. Keep this separate
+    /// from the redacted, derived report and the independently held anchor.
+    pub fn evidence(&self) -> Result<Vec<u8>> {
+        self.anchor()?;
+        let mut out = Vec::new();
+        visit(&self.db, |r| {
+            out.extend_from_slice(r);
+            out.push(b'\n');
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}

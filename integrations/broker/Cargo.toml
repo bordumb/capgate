@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "capgate-broker-lab"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+capgate-crypto = { path = "../../crates/capgate-crypto" }
+capgate-protocol = { path = "../../crates/capgate-protocol" }
+capgate-sdk = { path = "../../crates/capgate-sdk" }
+capgate-files = { path = "../../crates/capgate-files" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+libc = "0.2"

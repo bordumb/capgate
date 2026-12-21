@@ -1,7 +1,14 @@
 # Spec 0009 — Credential and network mediation
 
-**Draft.** This proposal introduces one remote operation. Capgate v1
-supports filesystem tools. No existing grant authorizes network effects.
+**Status** In progress. A controlled local provider accepts one typed
+publication with signed disclosure approval. Human review, binding to the
+accepted workspace revision and independently enforced service isolation
+remain open. Existing v1 grants authorize no network effects.
+
+**Evidence** [Provider tests](../../integrations/broker/tests/provider.rs),
+[terminal and provider byte checks](../../integrations/broker/tests/cli.rs)
+and [local measurements and mutation results](../../integrations/broker/README.md#local-acceptance)
+exercise the explicit pilot. No live forge or native client was used.
 
 ## 1. Open the draft for me
 
@@ -137,14 +144,14 @@ Store sensitive content separately with explicit retention and access rules.
 - [ ] Let a developer approve the opening task. Inspect the destination
   independently. Require one draft, the reviewed head and matching text.
   Confirm the user can name the service identity and what was disclosed.
-- [ ] Change the body, destination visibility and head after review in
+- [x] Change the body, destination visibility and head after review in
   separate trials. Revoke before dispatch. Require zero provider mutations.
 - [ ] Confirm a normal allowed operation works while unauthorized merge,
   unrelated reads and direct service access remain unavailable. Repeat
   with a different client using the same typed operation.
-- [ ] Use synthetic credentials. Check session artifacts, responses,
+- [x] Use synthetic credentials. Check session artifacts, responses,
   diagnostics and exported evidence for accidental disclosure.
-- [ ] Interrupt immediately before and after provider acceptance. Reconcile
+- [x] Interrupt immediately before and after provider acceptance. Reconcile
   from another terminal and verify the provider's independent action count.
   Disable deduplication in a test build and require this test to detect it.
 - [ ] Measure approval time, provider latency and time spent resolving an

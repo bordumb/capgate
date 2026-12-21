@@ -1,0 +1,228 @@
+//! Independent local provider with durable idempotency and a synthetic
+//! service principal. No network, environment credential or ambient filesystem.
+use super::*;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Transport {
+    #[default]
+    Normal,
+    DropReply,
+    Disconnected,
+}
+
+/// The account is fixed at provisioning. Only its public key is retained in
+/// provider state. The session and approval interfaces receive neither key.
+pub struct Fixture {
+    db: Connection,
+    service: KeyPair,
+    pub transport: Transport,
+    last_output: Option<Vec<u8>>,
+}
+
+const SERVICE: &[u8] = b"capgate/lab/broker/1/fixture";
+impl Fixture {
+    pub fn provision(path: &Path, service: KeyPair, target: &Publication) -> Result<Self> {
+        target.destination()?;
+        let path = private_db(path)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .mode(0o600)
+            .create_new(true)
+            .open(&path)
+            .map_err(|_| Error::Storage)?;
+        let mut fixture = Self::open(&path, service)?;
+        let tx = fixture
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("CREATE TABLE publication(id INTEGER PRIMARY KEY CHECK(id=1), identity BLOB, mapping BLOB) STRICT;
+          CREATE TABLE effects(id TEXT PRIMARY KEY, request BLOB, accepted INTEGER, output BLOB) STRICT;
+          CREATE TABLE restarts(target TEXT PRIMARY KEY, count INTEGER) STRICT;
+          CREATE TABLE snapshot(path TEXT PRIMARY KEY, body TEXT) STRICT;
+          INSERT INTO snapshot VALUES ('src/auth/login.rs','pub fn login() {}'),('src/payments/stripe.rs','pub fn callback() {}'),('src/payments/private.rs','never shared');
+          CREATE TABLE diagnostic(row_id INTEGER PRIMARY KEY, value TEXT) STRICT;
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 250)
+          INSERT INTO diagnostic SELECT i, printf('diagnostic-%d',i) FROM n;")?;
+        tx.execute(
+            "INSERT INTO publication VALUES(1,?1,?2)",
+            params![fixture.service.public_key().to_bytes(), encode(target)?],
+        )?;
+        tx.commit()?;
+        Ok(fixture)
+    }
+    pub fn open(path: &Path, service: KeyPair) -> Result<Self> {
+        let path = private_db(path)?;
+        capgate_files::check_single_link(
+            &path.symlink_metadata().map_err(|_| Error::Storage)?,
+            true,
+        )
+        .map_err(|_| Error::Storage)?;
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let db = Connection::open_with_flags(path, flags)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")?;
+        Ok(Self {
+            db,
+            service,
+            transport: Transport::Normal,
+            last_output: None,
+        })
+    }
+    /// Operator-only update. A previously reviewed payload must now fail.
+    pub fn change_mapping(&self, target: &Publication) -> Result<()> {
+        target.destination()?;
+        self.db.execute(
+            "UPDATE publication SET mapping=?1 WHERE id=1",
+            [encode(target)?],
+        )?;
+        Ok(())
+    }
+    pub fn confirmed_count(&self) -> Result<i64> {
+        self.db
+            .query_row("SELECT count(*) FROM effects WHERE accepted=1", [], |r| {
+                r.get(0)
+            })
+            .map_err(Into::into)
+    }
+    /// Independent provider view, unavailable to session callers.
+    pub fn confirmed(&self) -> Result<Vec<TypedCall>> {
+        self.db
+            .prepare("SELECT request FROM effects WHERE accepted=1 ORDER BY rowid")?
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .map(|bytes| TypedCall::parse(&bytes?))
+            .collect()
+    }
+    pub fn take_output(&mut self) -> Option<Vec<u8>> {
+        self.last_output.take()
+    }
+    fn output(&self, key: &str) -> Result<Vec<u8>> {
+        self.db
+            .query_row(
+                "SELECT output FROM effects WHERE id=?1 AND accepted=1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)
+    }
+
+    fn lookup(db: &Connection, key: &str, request: &[u8]) -> Result<Option<Outcome>> {
+        let result = db
+            .query_row(
+                "SELECT request,accepted FROM effects WHERE id=?1",
+                [key],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        result
+            .map(|(old, ok)| {
+                require(old == request, Error::Conflict)?;
+                Ok(if ok {
+                    Outcome::Succeeded
+                } else {
+                    Outcome::ConfirmedNoEffect
+                })
+            })
+            .transpose()
+    }
+    fn run(&mut self, call: &TypedCall, key: &str) -> Result<Outcome> {
+        let terms = call.meter()?;
+        let request = encode(call)?;
+        let proof = sign(&self.service, SERVICE, &(key, &request))?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (identity, mapping) = tx.query_row(
+            "SELECT identity,mapping FROM publication WHERE id=1",
+            [],
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )?;
+        let pk = self.service.public_key();
+        require(pk.to_bytes() == identity, Error::Identity)?;
+        check(&pk, SERVICE, &(key, &request), &proof)?;
+        if let Some(prior) = Self::lookup(&tx, key, &request)? {
+            return Ok(prior);
+        }
+        let output = match call {
+            TypedCall::OpenDraft(d) if encode(&d.target)? == mapping => {
+                Some(encode(&("opened", &d.target.head))?)
+            }
+            TypedCall::Read { snapshot, path } if snapshot == "p42" => tx
+                .query_row("SELECT body FROM snapshot WHERE path=?1", [path], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+                .map(String::into_bytes),
+            TypedCall::Restart {
+                namespace,
+                workload,
+                targets,
+            } if namespace == "prod" && workload == "checkout" => {
+                for id in targets {
+                    tx.execute("INSERT INTO restarts VALUES (?1,1) ON CONFLICT(target) DO UPDATE SET count=count+1",[id])?;
+                }
+                Some(encode(&targets.len())?)
+            }
+            TypedCall::Query { dataset, .. } if dataset == "triage" => {
+                let mut query =
+                    tx.prepare("SELECT value FROM diagnostic ORDER BY row_id LIMIT ?1")?;
+                let rows = query
+                    .query_map([terms.cost as i64], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Some(encode(&rows)?)
+            }
+            _ => None,
+        };
+        // A rejected mapping gets an immutable provider tombstone. An
+        // absent row never proves zero effect after an ambiguous dispatch.
+        let ok = output.is_some();
+        tx.execute(
+            "INSERT INTO effects VALUES(?1,?2,?3,?4)",
+            params![key, request, ok, output],
+        )?;
+        tx.commit()?;
+        Ok(if ok {
+            Outcome::Succeeded
+        } else {
+            Outcome::ConfirmedNoEffect
+        })
+    }
+}
+
+impl Adapter<TypedCall> for Fixture {
+    fn ready(&self, _: &TypedCall) -> bool {
+        self.transport != Transport::Disconnected
+            && self
+                .db
+                .query_row("SELECT identity FROM publication WHERE id=1", [], |r| {
+                    r.get::<_, Vec<u8>>(0)
+                })
+                .is_ok_and(|pk| pk == self.service.public_key().to_bytes())
+    }
+    fn execute(&mut self, call: &TypedCall, key: &str) -> Outcome {
+        self.last_output = None;
+        if self.transport == Transport::Disconnected {
+            return Outcome::Uncertain;
+        }
+        let result = self.run(call, key).unwrap_or(Outcome::Uncertain);
+        if self.transport == Transport::DropReply {
+            return Outcome::Uncertain;
+        }
+        if result == Outcome::Succeeded {
+            self.last_output = self.output(key).ok();
+        }
+        result
+    }
+    fn reconcile(&self, call: &TypedCall, key: &str) -> Outcome {
+        if !self.ready(call) {
+            return Outcome::Uncertain;
+        }
+        encode(call)
+            .and_then(|v| Self::lookup(&self.db, key, &v))
+            .ok()
+            .flatten()
+            .unwrap_or(Outcome::Uncertain)
+    }
+}

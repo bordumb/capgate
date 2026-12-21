@@ -1,11 +1,21 @@
 # Spec 0016 — Metered capabilities and threshold approvals
 
-**Draft.** This proposal adds consumable quantitative limits and multi-party
+**Status** In progress. The isolated Rust pilot exercises the acceptance
+scenarios below against two controlled adapters. Production protocol,
+runtime and Rattle integration and qualification remain open. Capgate v1
+grants carry static operation masks only.
+
+**Evidence** [Meter and threshold tests](../../integrations/broker/tests/meter.rs),
+[storage recovery tests](../../integrations/broker/tests/storage.rs)
+and [local mutation results](../../integrations/broker/README.md#local-acceptance)
+verify the pilot's named, policy-pinned ancestor pools, signed journal
+and offline accounting. The pilot changes no v1 contract.
+
+This proposal adds consumable quantitative limits and multi-party
 approvals across resource adapters, building on
 [v1 state linearization](0001_initial_spec.md#d2-state-and-dispatch),
 [cross-branch requests](0006_dynamic_access_requests.md) and
-[brokered effects](0009_credential_and_network_mediation.md). Capgate v1
-grants carry static operation masks only.
+[brokered effects](0009_credential_and_network_mediation.md).
 
 ## 1. Bound how much, not just which operation
 
@@ -200,25 +210,25 @@ unresolved reservation.
 
 ## 5. Acceptance across two distinct adapters
 
-- [ ] Exercise the exact same reservation, threshold-approval and offline
+- [x] Exercise the exact same reservation, threshold-approval and offline
   verification engine against two unrelated adapters in tests (for example, a
   workload-restart fixture metered in `pod_restart` and a row-bounded query or
   credit fixture metered in `row` or `usd_cent`) with zero adapter-specific
   branches in the evaluator or state store.
-- [ ] Verify attenuation rejections when a child hop omits a parent's meter,
+- [x] Verify attenuation rejections when a child hop omits a parent's meter,
   changes `unit`, widens `max_per_call` or widens `max_total`, while allowing
   an unmetered parent hop to delegate to a metered child hop.
-- [ ] Issue two sibling child leaves of `max_total = 150` each under one
+- [x] Issue two sibling child leaves of `max_total = 150` each under one
   `max_total = 200` parent hop. Consume `120` on leaf A and require a `100`
   call on leaf B to deny with `QuotaExceeded`. Disable ancestor-hop debiting
   in a test build and require this test to fail.
-- [ ] Inject reply loss after `Tx2` on a `150`-unit call under a `200`-unit
+- [x] Inject reply loss after `Tx2` on a `150`-unit call under a `200`-unit
   grant. Confirm the caller receives `-32006`, a `100`-unit call on a sibling
   leaf denies while `150` remains unresolved, an identical retry never
   executes twice, and reconciliation resolves the locked units cleanly.
   Disable `Unknown` reservation locking in a test build and require this test
   to fail.
-- [ ] Complete a `2-of-3` threshold approval for an over-limit call. Confirm
+- [x] Complete a `2-of-3` threshold approval for an over-limit call. Confirm
   that duplicate signatures from one approver, a signature from the requester,
   a single-byte parameter edit after approval or revoking the originating
   session before `Tx2` each produce zero downstream effects.

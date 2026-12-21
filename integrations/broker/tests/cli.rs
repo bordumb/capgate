@@ -1,0 +1,257 @@
+mod common;
+use common::Temp;
+use serde_json::Value;
+use std::process::Command;
+
+fn invoke(t: &Temp, args: &[&str], success: bool) -> Value {
+    let result = Command::new(env!("CARGO_BIN_EXE_capgate-broker-lab"))
+        .args(args)
+        .current_dir(&t.0)
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(result.status.success(), success, "{args:?} {result:?}");
+    if result.stdout.is_empty() {
+        return Value::Null;
+    }
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+#[test]
+fn synthetic_demo_verifies_offline_without_operator_state() {
+    let t = Temp::new();
+    let demo = invoke(&t, &["demo", "lab"], true);
+    assert_eq!(demo["fresh_read"], "Succeeded");
+    assert_eq!(demo["query"], "Unknown");
+    for item in ["roles", "broker.db", "provider.db"] {
+        std::fs::rename(t.0.join("lab").join(item), t.0.join(item)).unwrap();
+    }
+    let report = invoke(
+        &t,
+        &[
+            "audit",
+            "lab/evidence.jsonl",
+            "lab/policy.json",
+            "lab/anchor.json",
+            "--require-final-anchor",
+        ],
+        true,
+    );
+    assert_eq!(report["totals"]["rows"]["unresolved"], 150);
+    assert_eq!(report["unresolved"][0], "unresolved");
+    let unanchored = invoke(
+        &t,
+        &["audit", "lab/evidence.jsonl", "lab/policy.json"],
+        true,
+    );
+    assert!(unanchored["totals"].is_null());
+    invoke(
+        &t,
+        &[
+            "audit",
+            "lab/evidence.jsonl",
+            "lab/policy.json",
+            "--require-final-anchor",
+        ],
+        false,
+    );
+}
+
+#[test]
+fn separate_keys_sign_the_exact_reviewed_draft_across_terminals() {
+    let t = Temp::new();
+    invoke(&t, &["init", "lab"], true);
+    for role in ["alice", "owner"] {
+        std::fs::rename(t.0.join("lab/roles").join(role), t.0.join(role)).unwrap();
+    }
+    invoke(
+        &t,
+        &[
+            "client",
+            "propose",
+            "lab/policy.json",
+            "draft",
+            "alice",
+            "q91",
+            "lab/draft.json",
+            "Compare callbacks",
+            "request",
+        ],
+        true,
+    );
+    invoke(&t, &["receive", "lab", "request", "request"], true);
+    let review = invoke(
+        &t,
+        &["client", "review", "lab/policy.json", "request"],
+        true,
+    );
+    assert_eq!(review["requester"], "alice");
+    assert_eq!(review["issuer"], "issuer");
+    assert_eq!(
+        review["operation"]["OpenDraft"]["target"]["principal"],
+        "payments-review"
+    );
+    assert_eq!(
+        review["operation"]["OpenDraft"]["body"],
+        "Compare the callback with the login flow."
+    );
+    let digest = review["review_digest"].as_str().unwrap();
+    invoke(
+        &t,
+        &[
+            "client",
+            "decide",
+            "lab/policy.json",
+            "request",
+            "owner",
+            "owner",
+            "approve",
+            "wrong",
+            "decision",
+        ],
+        false,
+    );
+    invoke(
+        &t,
+        &[
+            "client",
+            "decide",
+            "lab/policy.json",
+            "request",
+            "owner",
+            "owner",
+            "approve",
+            digest,
+            "decision",
+        ],
+        true,
+    );
+    assert_eq!(
+        invoke(&t, &["receive", "lab", "decision", "decision"], true),
+        "Approved"
+    );
+    assert_eq!(invoke(&t, &["install", "lab", "q91"], true), "Active");
+    invoke(
+        &t,
+        &[
+            "client",
+            "sign-use",
+            "lab/policy.json",
+            "request",
+            "alice",
+            "publish",
+            "1",
+            "action",
+        ],
+        true,
+    );
+    let response = invoke(&t, &["receive", "lab", "action", "action"], true);
+    assert_eq!(response["reply"]["status"], "Succeeded");
+    assert!(response["output"].as_str().unwrap().contains("opened"));
+    let retry = invoke(&t, &["receive", "lab", "action", "action"], true);
+    assert_eq!(retry["reply"], response["reply"]);
+    assert!(retry["output"].is_null());
+    let db = rusqlite::Connection::open(t.0.join("lab/provider.db")).unwrap();
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM effects WHERE accepted=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let posted: Vec<u8> = db
+        .query_row("SELECT request FROM effects WHERE accepted=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(posted, std::fs::read(t.0.join("lab/draft.json")).unwrap());
+}
+
+#[test]
+fn explicit_request_install_fresh_read_and_session_revocation() {
+    let t = Temp::new();
+    invoke(&t, &["init", "lab"], true);
+    let denied = invoke(
+        &t,
+        &["submit", "lab", "s17", "first", "1", "lab/payments.json"],
+        false,
+    );
+    assert_eq!(denied["reply"]["status"]["Denied"], "Scope");
+    invoke(
+        &t,
+        &[
+            "request",
+            "lab",
+            "s17",
+            "q",
+            "lab/payments.json",
+            "Please review",
+        ],
+        true,
+    );
+    let review = invoke(&t, &["inspect", "lab", "q"], true);
+    let digest = review["review_digest"].as_str().unwrap();
+    assert_eq!(
+        review["operation"]["Read"]["path"],
+        "src/payments/stripe.rs"
+    );
+    invoke(&t, &["vote", "lab", "q", "owner", "approve", digest], true);
+    invoke(&t, &["install", "lab", "q"], true);
+    let fresh = invoke(&t, &["use", "lab", "q", "fresh", "1"], true);
+    assert_eq!(fresh["output"], "pub fn callback() {}");
+    invoke(&t, &["revoke", "lab", "s17"], true);
+    let after = invoke(&t, &["use", "lab", "q", "later", "2"], false);
+    assert_eq!(after["reply"]["status"]["Denied"], "Revoked");
+}
+
+#[test]
+fn lost_response_reconciles_in_an_independent_process() {
+    let t = Temp::new();
+    invoke(&t, &["init", "lab"], true);
+    invoke(
+        &t,
+        &[
+            "request",
+            "lab",
+            "draft",
+            "q91",
+            "lab/draft.json",
+            "For review",
+        ],
+        true,
+    );
+    let review = invoke(&t, &["inspect", "lab", "q91"], true);
+    let digest = review["review_digest"].as_str().unwrap();
+    invoke(
+        &t,
+        &["vote", "lab", "q91", "owner", "approve", digest],
+        true,
+    );
+    invoke(&t, &["install", "lab", "q91"], true);
+    let unknown = invoke(
+        &t,
+        &["use", "lab", "q91", "post", "1", "--drop-reply"],
+        false,
+    );
+    assert_eq!(unknown["code"], -32006);
+    assert_eq!(
+        invoke(&t, &["status", "lab", "post"], true)["status"],
+        "Unknown"
+    );
+    assert_eq!(
+        invoke(&t, &["reconcile", "lab", "post"], true)["status"],
+        "Succeeded"
+    );
+    invoke(&t, &["export", "lab", "output"], true);
+    let r = invoke(
+        &t,
+        &[
+            "audit",
+            "output/evidence.jsonl",
+            "lab/policy.json",
+            "output/anchor.json",
+            "--require-final-anchor",
+        ],
+        true,
+    );
+    assert_eq!(r["unresolved"], serde_json::json!([]));
+}

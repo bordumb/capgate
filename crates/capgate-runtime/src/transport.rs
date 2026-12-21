@@ -17,48 +17,29 @@ use crate::{
     ActionResult, ExportPaths, Gateway, PublishedSubmission, RuntimeError,
     operations::submit_and_publish,
 };
-use capgate_crypto::{
-    KeyPair, key_id, policy_digest, raw_sha512, verify_chain, verify_channel_auth,
+use capgate_crypto::ipc_wire::{
+    IPC_HANDSHAKE_TIMEOUT as HANDSHAKE_TIMEOUT, IPC_MAGIC,
+    IPC_RESPONSE_TIMEOUT as RESPONSE_TIMEOUT, IPC_VERSION, IpcWireError, IpcWireReceipt,
+    KIND_AUTH_OK, KIND_CLIENT_AUTH, KIND_CLIENT_HELLO, KIND_ERROR, KIND_REQUEST, KIND_RESPONSE,
+    KIND_SERVER_HELLO, MAX_IPC_HANDSHAKE as MAX_HANDSHAKE, MAX_IPC_REQUEST as MAX_REQUEST,
+    MAX_IPC_RESPONSE as MAX_RESPONSE, METHOD_ACTION_REPORT, METHOD_ACTION_REPORT_V1,
+    METHOD_NEXT_SEQ, METHOD_REVOKE_REPORT, METHOD_REVOKE_REPORT_V1, METHOD_SUBMIT_ACTION,
+    METHOD_SUBMIT_REVOKE, REPORT_VERSION, bind_request, decode_ipc_method_body, decode_ipc_report,
+    expect_ipc_header, hello_transcript, ipc_client_exchange, ipc_header as header, read_ipc_frame,
+    write_ipc_frame,
 };
+use capgate_crypto::{KeyPair, key_id, raw_sha512, verify_chain, verify_channel_auth};
 use capgate_protocol::{
-    ActionSubmission, AuthRecordBody, CheckpointRecordBody, DecisionFrameV1, DecisionKind,
-    DelegationChain, DispatchRecordBody, EncodedKey, ExecOutcome, ExecRecordBody, ObjectId,
-    ParsedRecord, PolicyRecord, Reader, RecordDomain, RequestKind, RevokeSubmission, Writer,
-    decode_envelope, to_hex,
+    ActionSubmission, AuthRecordBody, CheckpointRecordBody, DecisionFrameV1, DelegationChain,
+    DispatchRecordBody, EncodedKey, ExecRecordBody, ParsedRecord, PolicyRecord, Reader,
+    RecordDomain, RequestKind, RevokeSubmission, Writer, decode_envelope, to_hex,
 };
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
-
-const IPC_MAGIC: &[u8; 4] = b"CGIP";
-// v2 uses one fresh exchange per call. No fallback to unsigned v1 responses.
-const IPC_VERSION: u16 = 2;
-const MAX_REQUEST: usize = 512 * 1024;
-const MAX_RESPONSE: usize = crate::MAX_EXEC_READ_BYTES as usize + 16 * 1024;
-const MAX_HANDSHAKE: usize = 16 * 1024;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
-
-const KIND_CLIENT_HELLO: u8 = 0;
-
-const KIND_SERVER_HELLO: u8 = 1;
-const KIND_CLIENT_AUTH: u8 = 2;
-const KIND_AUTH_OK: u8 = 3;
-const KIND_REQUEST: u8 = 4;
-const KIND_RESPONSE: u8 = 5;
-const KIND_ERROR: u8 = 0xff;
-
-const METHOD_NEXT_SEQ: u8 = 1;
-const METHOD_SUBMIT_ACTION: u8 = 2;
-const METHOD_SUBMIT_REVOKE: u8 = 3;
-const METHOD_ACTION_REPORT_V1: u8 = 4;
-const METHOD_REVOKE_REPORT_V1: u8 = 5;
-const METHOD_ACTION_REPORT: u8 = 6;
-const METHOD_REVOKE_REPORT: u8 = 7;
-const REPORT_VERSION: u8 = 2;
+use std::time::Instant;
 
 /// Optional paired JSONL + sidecar export targets synchronized by `GatewayServer` after commits.
 #[derive(Debug, Clone)]
@@ -707,38 +688,8 @@ fn format_committed_log_event(
 // Fixed-size, versioned context shared by the three domain-separated signatures.
 // Both peers contribute freshness. The response covers the exact authenticated
 // request, including method, as well as every returned byte (including errors).
-fn hello_transcript(
-    client: &[u8; 32],
-    server: &[u8; 32],
-    policy: &PolicyRecord,
-    gateway: &[u8; 32],
-) -> Vec<u8> {
-    let mut w = header(KIND_SERVER_HELLO);
-    w.write_bytes(client);
-    w.write_bytes(server);
-    w.write_bytes(policy_digest(policy).as_bytes());
-    w.write_bytes(gateway);
-    w.into_bytes()
-}
-
-fn bind_request(transcript: &mut Vec<u8>, principal: &[u8; 32], request: &[u8]) {
-    transcript.extend_from_slice(principal);
-    transcript.extend_from_slice(&raw_sha512(request));
-}
-
-fn header(kind: u8) -> Writer {
-    let mut w = Writer::new();
-    w.write_bytes(IPC_MAGIC);
-    w.write_u16(IPC_VERSION);
-    w.write_u8(kind);
-    w
-}
-
 fn expect_header(r: &mut Reader<'_>, kind: u8) -> Result<(), RuntimeError> {
-    if &r.read_array::<4>()? != IPC_MAGIC || r.read_u16()? != IPC_VERSION || r.read_u8()? != kind {
-        return Err(RuntimeError::State("invalid IPC envelope".into()));
-    }
-    Ok(())
+    expect_ipc_header(r, kind).map_err(from_ipc_wire)
 }
 
 /// Leaf/issuer client. Borrows the caller's principal credential for the
@@ -840,30 +791,46 @@ impl<'a> GatewayClient<'a> {
     }
 }
 
-fn decode_method_body(method: u8, body: &[u8]) -> Result<&[u8], RuntimeError> {
-    let mut r = Reader::new(body);
-    if body.get(6) == Some(&KIND_ERROR) {
-        expect_header(&mut r, KIND_ERROR).map_err(|e| unconfirmed(method, e))?;
-        let diagnostic = read_diagnostic(&mut r).map_err(|e| unconfirmed(method, e))?;
-        r.finish().map_err(|e| unconfirmed(method, e.into()))?;
-        return Err(RuntimeError::State(diagnostic));
+fn action_from_wire(r: IpcWireReceipt) -> ActionResult {
+    ActionResult {
+        auth_receipt_id: r.auth_receipt_id,
+        decision: r.decision,
+        replayed: r.replayed,
+        outcome: r.outcome,
+        output: r.output,
     }
-    expect_header(&mut r, KIND_RESPONSE).map_err(|e| unconfirmed(method, e))?;
-    if r.read_u8().map_err(|e| unconfirmed(method, e.into()))? != method {
-        return Err(unconfirmed(
-            method,
-            RuntimeError::State("IPC response method mismatch".into()),
-        ));
-    }
-    Ok(&body[r.position()..])
 }
 
-fn unconfirmed(method: u8, source: RuntimeError) -> RuntimeError {
-    if matches!(method, METHOD_ACTION_REPORT | METHOD_REVOKE_REPORT) {
-        RuntimeError::SubmissionUncertain(Box::new(source))
-    } else {
-        source
+fn from_ipc_wire(err: IpcWireError) -> RuntimeError {
+    match err {
+        IpcWireError::Protocol(p) => RuntimeError::Protocol(p),
+        IpcWireError::Crypto(c) => RuntimeError::Crypto(c),
+        IpcWireError::RandomFailure => RuntimeError::RandomFailure,
+        IpcWireError::DeadlineExceeded => RuntimeError::IpcDeadline,
+        IpcWireError::PolicyConflict(m) => RuntimeError::Conflict(m),
+        IpcWireError::Transport(m) => RuntimeError::State(m),
+        IpcWireError::Remote { code, diagnostic } => match crate::ErrorCode::from_u8(code) {
+            Some(c) => RuntimeError::Remote {
+                code: c,
+                diagnostic,
+            },
+            None => RuntimeError::State("invalid IPC failure code".into()),
+        },
+        IpcWireError::ExportPreflight(src) => {
+            RuntimeError::ExportPreflight(Box::new(from_ipc_wire(*src)))
+        }
+        IpcWireError::ExecutionUncertain { receipt, source } => RuntimeError::ExecutionUncertain {
+            receipt: Box::new(action_from_wire(*receipt)),
+            source: Box::new(from_ipc_wire(*source)),
+        },
+        IpcWireError::SubmissionUncertain(src) => {
+            RuntimeError::SubmissionUncertain(Box::new(from_ipc_wire(*src)))
+        }
     }
+}
+
+fn decode_method_body(method: u8, body: &[u8]) -> Result<&[u8], RuntimeError> {
+    decode_ipc_method_body(method, body).map_err(from_ipc_wire)
 }
 
 fn exchange(
@@ -873,91 +840,18 @@ fn exchange(
     previous: Option<&PolicyRecord>,
     call: Option<(u8, &[u8])>,
 ) -> Result<(PolicyRecord, Vec<u8>), RuntimeError> {
-    let request = if let Some((method, payload)) = call {
-        let mut w = header(KIND_REQUEST);
-        w.write_u8(method);
-        w.write_blob(payload);
-        w.into_bytes()
-    } else {
-        Vec::new()
-    };
-    let meta = std::fs::symlink_metadata(socket)
-        .map_err(|e| RuntimeError::State(format!("stat gateway socket: {e}")))?;
-    if !meta.file_type().is_socket() || !matches!(meta.mode() & 0o7777, 0o600 | 0o660) {
-        return Err(RuntimeError::State(
-            "expected a 0600 or 0660 Unix socket".into(),
-        ));
-    }
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|e| RuntimeError::State(format!("connect gateway socket: {e}")))?;
-    stream.set_nonblocking(true).map_err(ipc_io)?;
-    let mut client_nonce = [0u8; 32];
-    getrandom::fill(&mut client_nonce).map_err(|_| RuntimeError::RandomFailure)?;
-    let mut init = header(KIND_CLIENT_HELLO);
-    init.write_bytes(&client_nonce);
-    // An earlier serialized request may still be executing when we connect.
-    let deadline = Instant::now() + RESPONSE_TIMEOUT;
-    write_frame(&mut stream, &init.into_bytes(), MAX_HANDSHAKE, deadline)?;
-    let hello = read_frame(&mut stream, MAX_HANDSHAKE, deadline)?;
-    let mut r = Reader::new(&hello);
-    expect_header(&mut r, KIND_SERVER_HELLO)?;
-    let server_nonce = r.read_array::<32>()?;
-    let policy = PolicyRecord::decode_exact(r.read_blob(4096, "ipc.policy")?)?;
-    let sig = r.read_blob(8192, "ipc.server_sig")?;
-    r.finish()?;
-    let mut transcript = hello_transcript(&client_nonce, &server_nonce, &policy, &key_id(gateway));
-    verify_channel_auth(gateway, b"server-hello", &transcript, sig)?;
-    if let Some(old) = previous
-        && (old.deployment != policy.deployment
-            || policy.epoch < old.epoch
-            || (policy.epoch == old.epoch && old != &policy))
-    {
-        return Err(RuntimeError::Conflict(
-            "gateway deployment or policy history changed",
-        ));
-    }
-    bind_request(&mut transcript, &principal.kid(), &request);
-    let signature = principal.sign_channel_auth(b"client-auth", &transcript)?;
-    let mut auth = header(KIND_CLIENT_AUTH);
-    auth.write_blob(&principal.public_key().to_bytes());
-    auth.write_blob(&request);
-    auth.write_blob(&signature);
-    // Once transmission begins, a failed exchange cannot establish non-execution.
-    let uncertain = |e| match call {
-        Some((method, _)) => unconfirmed(method, e),
-        None => e,
-    };
-    write_frame(&mut stream, &auth.into_bytes(), MAX_REQUEST, deadline).map_err(uncertain)?;
-    let raw = read_frame(&mut stream, MAX_RESPONSE, Instant::now() + RESPONSE_TIMEOUT)
-        .map_err(uncertain)?;
-    let body = verify_reply(gateway, transcript, &raw, request.is_empty()).map_err(uncertain)?;
-    Ok((policy, body.to_vec()))
+    ipc_client_exchange(socket, gateway, principal, previous, call).map_err(from_ipc_wire)
 }
 
+#[cfg(test)]
 fn verify_reply<'a>(
     gateway: &EncodedKey,
-    mut transcript: Vec<u8>,
+    transcript: Vec<u8>,
     raw: &'a [u8],
     handshake: bool,
 ) -> Result<&'a [u8], RuntimeError> {
-    let mut r = Reader::new(raw);
-    let body = r.read_blob(MAX_RESPONSE, "ipc.response")?;
-    let sig = r.read_blob(8192, "ipc.response_sig")?;
-    r.finish()?;
-    transcript.extend_from_slice(&raw_sha512(body));
-    verify_channel_auth(gateway, b"server-response", &transcript, sig)?;
-    let mut r = Reader::new(body);
-    if handshake {
-        expect_header(&mut r, KIND_AUTH_OK)?;
-        r.finish()?;
-    }
-    Ok(body)
-}
-
-fn read_diagnostic(r: &mut Reader<'_>) -> Result<String, RuntimeError> {
-    let msg = std::str::from_utf8(r.read_blob(MAX_REQUEST, "ipc.error")?)
-        .map_err(|_| RuntimeError::State("invalid UTF-8 in IPC error".into()))?;
-    Ok(msg.into())
+    capgate_crypto::ipc_wire::verify_ipc_reply(gateway, transcript, raw, handshake)
+        .map_err(from_ipc_wire)
 }
 
 fn encode_legacy_reply(
@@ -1035,97 +929,12 @@ fn encode_report(
     Ok(w.into_bytes())
 }
 
-fn read_failure(r: &mut Reader<'_>) -> Result<RuntimeError, RuntimeError> {
-    let code = crate::ErrorCode::from_u8(r.read_u8()?)
-        .ok_or_else(|| RuntimeError::State("invalid IPC failure code".into()))?;
-    // A nested status would omit its mandatory receipt or source.
-    if matches!(
-        code,
-        crate::ErrorCode::CommittedExport
-            | crate::ErrorCode::ExportPreflight
-            | crate::ErrorCode::SubmissionUncertain
-            | crate::ErrorCode::ExecutionUncertain
-    ) {
-        return Err(RuntimeError::State("invalid nested failure".into()));
-    }
-    Ok(RuntimeError::Remote {
-        code,
-        diagnostic: read_diagnostic(r)?,
-    })
-}
-
 fn decode_report(method: u8, body: &[u8]) -> Result<PublishedSubmission, RuntimeError> {
-    parse_report(method, body).map_err(|e| match e {
-        RuntimeError::ExportPreflight(_)
-        | RuntimeError::Remote { .. }
-        | RuntimeError::ExecutionUncertain { .. } => e,
-        other => RuntimeError::SubmissionUncertain(Box::new(other)),
+    let rep = decode_ipc_report(method, body).map_err(from_ipc_wire)?;
+    Ok(PublishedSubmission {
+        receipt: action_from_wire(rep.receipt),
+        export: rep.export.map_err(from_ipc_wire),
     })
-}
-
-fn parse_report(method: u8, body: &[u8]) -> Result<PublishedSubmission, RuntimeError> {
-    let mut r = Reader::new(body);
-    if r.read_u8()? != REPORT_VERSION {
-        return Err(RuntimeError::State(
-            "unsupported publication report version".into(),
-        ));
-    }
-    let status = r.read_u8()?;
-    let export = match status {
-        0 => Ok(None),
-        1 => Ok(Some(r.read_u64()?)),
-        2 => Err(read_failure(&mut r)?),
-        3 | 4 => {
-            let source = read_failure(&mut r)?;
-            r.finish()?;
-            return Err(if status == 3 {
-                RuntimeError::ExportPreflight(Box::new(source))
-            } else {
-                source
-            });
-        }
-        5 => {
-            let source = read_failure(&mut r)?;
-            let receipt = decode_action_reply(&body[r.position()..])?;
-            if method != METHOD_ACTION_REPORT
-                || receipt.decision.decision != DecisionKind::Allow
-                || receipt.replayed
-                || receipt.outcome.is_some()
-                || receipt.output.is_some()
-            {
-                return Err(RuntimeError::State("invalid uncertain receipt".into()));
-            }
-            return Err(RuntimeError::ExecutionUncertain {
-                receipt: Box::new(receipt),
-                source: Box::new(source),
-            });
-        }
-        _ => return Err(RuntimeError::State("invalid publication status".into())),
-    };
-    let receipt = decode_action_reply(&body[r.position()..])?;
-    let valid = match (method, receipt.decision.decision) {
-        (METHOD_ACTION_REPORT, DecisionKind::Allow) if receipt.replayed => {
-            // Earlier v2 gateways omitted the terminal outcome on exact retries.
-            receipt.output.is_none()
-        }
-        (METHOD_ACTION_REPORT, DecisionKind::Allow) => match receipt.outcome {
-            Some(ExecOutcome::Succeeded) => receipt.output.is_some(),
-            Some(_) => receipt.output.is_none(),
-            None => false,
-        },
-        (METHOD_ACTION_REPORT, DecisionKind::Deny)
-        | (METHOD_REVOKE_REPORT, DecisionKind::RevokedAck) => {
-            receipt.outcome.is_none() && receipt.output.is_none()
-        }
-        _ => false,
-    };
-    if !valid {
-        return Err(capgate_protocol::ProtocolError::DecisionMismatch(
-            "inconsistent method, decision, replay flag, outcome or output",
-        )
-        .into());
-    }
-    Ok(PublishedSubmission { receipt, export })
 }
 
 fn write_receipt(w: &mut Writer, res: &ActionResult) {
@@ -1152,89 +961,15 @@ fn decode_key_exact(bytes: &[u8]) -> Result<EncodedKey, RuntimeError> {
     Ok(key)
 }
 
+#[cfg(test)]
 fn decode_action_reply(body: &[u8]) -> Result<ActionResult, RuntimeError> {
-    let mut r = Reader::new(body);
-    let receipt_arr = r.read_array::<16>()?;
-    let auth_receipt_id = ObjectId::from_bytes(receipt_arr)?;
-    let decision = DecisionFrameV1::decode_exact(r.read_blob(256, "ipc.decision")?)?;
-    let replayed = match r.read_u8()? {
-        0 => false,
-        1 => true,
-        _ => {
-            return Err(RuntimeError::State(
-                "invalid replayed flag in IPC reply".into(),
-            ));
-        }
-    };
-    let outcome = match r.read_u8()? {
-        0 => None,
-        v => Some(
-            ExecOutcome::from_u8(v)
-                .ok_or_else(|| RuntimeError::State("invalid ExecOutcome in IPC reply".into()))?,
-        ),
-    };
-    let has_output = match r.read_u8()? {
-        0 => false,
-        1 => true,
-        _ => {
-            return Err(RuntimeError::State(
-                "invalid output flag in IPC reply".into(),
-            ));
-        }
-    };
-    let out_bytes = r
-        .read_blob(crate::MAX_EXEC_READ_BYTES as usize, "ipc.output")?
-        .to_vec();
-    r.finish()?;
-    if !has_output && !out_bytes.is_empty() {
-        return Err(RuntimeError::State(
-            "non-empty output payload when output flag is 0".into(),
-        ));
-    }
-    Ok(ActionResult {
-        auth_receipt_id,
-        decision,
-        replayed,
-        outcome,
-        output: if has_output { Some(out_bytes) } else { None },
-    })
+    capgate_crypto::ipc_wire::decode_ipc_action_reply(body)
+        .map(action_from_wire)
+        .map_err(from_ipc_wire)
 }
 
 fn ipc_io(e: std::io::Error) -> RuntimeError {
     RuntimeError::State(format!("IPC I/O: {e}"))
-}
-
-// Nonblocking I/O with a single absolute deadline for all fragments. A peer
-// closing immediately after a write may still have queued bytes to read.
-fn wait_for(
-    stream: &UnixStream,
-    events: libc::c_short,
-    deadline: Instant,
-) -> Result<(), RuntimeError> {
-    use std::os::fd::AsRawFd;
-    let mut pfd = libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events,
-        revents: 0,
-    };
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(RuntimeError::IpcDeadline);
-        }
-        let millis = left.as_millis().clamp(1, i32::MAX as u128) as i32;
-        // SAFETY: pfd is a single live pollfd and stream owns its descriptor throughout.
-        match unsafe { libc::poll(&mut pfd, 1, millis) } {
-            n if n > 0 => return Ok(()),
-            0 => continue,
-            _ => {
-                let err = std::io::Error::last_os_error();
-                if err.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(ipc_io(err));
-                }
-            }
-        }
-    }
 }
 
 fn write_frame(
@@ -1243,28 +978,7 @@ fn write_frame(
     limit: usize,
     deadline: Instant,
 ) -> Result<(), RuntimeError> {
-    if payload.is_empty() || payload.len() > limit {
-        return Err(RuntimeError::State("IPC frame size out of bounds".into()));
-    }
-    for mut part in [&(payload.len() as u32).to_be_bytes()[..], payload] {
-        while !part.is_empty() {
-            wait_for(stream, libc::POLLOUT, deadline)?;
-            match stream.write(part) {
-                Ok(0) => return Err(RuntimeError::State("short IPC write".into())),
-                Ok(n) => part = &part[n..],
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    continue;
-                }
-                Err(e) => return Err(ipc_io(e)),
-            }
-        }
-    }
-    Ok(())
+    write_ipc_frame(stream, payload, limit, deadline).map_err(from_ipc_wire)
 }
 
 fn read_frame(
@@ -1272,39 +986,14 @@ fn read_frame(
     limit: usize,
     deadline: Instant,
 ) -> Result<Vec<u8>, RuntimeError> {
-    let mut fill = |mut buf: &mut [u8]| -> Result<(), RuntimeError> {
-        while !buf.is_empty() {
-            wait_for(stream, libc::POLLIN, deadline)?;
-            match stream.read(buf) {
-                Ok(0) => return Err(RuntimeError::State("incomplete IPC frame".into())),
-                Ok(n) => buf = &mut buf[n..],
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    continue;
-                }
-                Err(e) => return Err(ipc_io(e)),
-            }
-        }
-        Ok(())
-    };
-    let mut len_buf = [0; 4];
-    fill(&mut len_buf)?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > limit {
-        return Err(RuntimeError::State("IPC frame length out of bounds".into()));
-    }
-    let mut buf = vec![0; len];
-    fill(&mut buf)?;
-    Ok(buf)
+    read_ipc_frame(stream, limit, deadline).map_err(from_ipc_wire)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use capgate_protocol::{ExecOutcome, ObjectId};
+    use std::time::Duration;
 
     #[test]
     fn reply_is_bound_to_exchange_request_and_returned_bytes() {

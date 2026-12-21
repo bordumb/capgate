@@ -1,7 +1,7 @@
 //! File-based audit verification. The supplied sidecar is evidence, never a trust root.
 use crate::{
     SdkError,
-    audit::{Fingerprints, Investigation},
+    verified_inputs::{Fingerprints, VerifiedInputs},
 };
 use capgate_crypto::{
     AuditVerificationReport, ValidatedEpoch, VerifyOptions, replay_with_location,
@@ -346,35 +346,7 @@ impl ReceiptBundle<'_> {
             .report)
     }
 
-    /// Replay the complete log before building any index or applying a query.
-    /// Output bytes are supplied independently and verified against signed digests.
-    pub fn investigate(
-        &self,
-        deployment: &Deployment,
-        requirements: VerificationRequirements,
-        outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
-    ) -> Result<Investigation, SdkError> {
-        self.investigate_with_inputs(deployment, requirements, outputs, BTreeMap::new())
-    }
-
-    /// Replay the complete log and additionally verify caller-signed `write_file` input payloads
-    /// against independently supplied candidate files (without claiming post-write disk storage).
-    pub fn investigate_with_inputs(
-        &self,
-        deployment: &Deployment,
-        requirements: VerificationRequirements,
-        outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
-        supplied_inputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
-    ) -> Result<Investigation, SdkError> {
-        let mut verified = self.verify_inputs(deployment, requirements, outputs)?;
-        verified.fingerprints.inputs = supplied_inputs
-            .iter()
-            .map(|(&k, v)| (k, Sha512::digest(v).into()))
-            .collect();
-        Investigation::from_verified_with_inputs(deployment, verified, &supplied_inputs)
-    }
-
-    fn verify_inputs(
+    pub(crate) fn verify_inputs(
         &self,
         deployment: &Deployment,
         requirements: VerificationRequirements,
@@ -479,12 +451,6 @@ impl ReceiptBundle<'_> {
     }
 }
 
-pub(crate) struct VerifiedInputs {
-    pub(crate) report: AuditVerificationReport,
-    pub(crate) records: Vec<Vec<u8>>,
-    pub(crate) fingerprints: Fingerprints,
-}
-
 // Hash exactly the bytes consumed by the parser, including framing, on the
 // same open descriptor. Both parsers require EOF before returning success.
 fn read_source<T>(
@@ -528,9 +494,6 @@ pub fn verify_event_stream_continuity(
     expected_deployment: &Deployment,
     receipt_signer_key: &capgate_protocol::EncodedKey,
 ) -> Result<EventStreamVerificationReport, SdkError> {
-    use capgate_crypto::{digest_slot, key_id, verify_domain};
-    use capgate_protocol::{CheckpointRecordBody, DomainId, ParsedRecord, RecordDomain};
-
     if events_jsonl.contains('\r') {
         return Err(SdkError::Evidence(
             "CRLF forbidden in events-jsonl stream (LF only)".into(),
@@ -541,7 +504,7 @@ pub fn verify_event_stream_continuity(
             "events-jsonl stream must be non-empty and end with LF".into(),
         ));
     }
-    let expected_kid = key_id(receipt_signer_key);
+    let expected_kid = capgate_crypto::key_id(receipt_signer_key);
     let mut first_idx: Option<u64> = None;
     let mut prev_idx: Option<u64> = None;
     let mut prev_hash: Option<[u8; 64]> = None;
@@ -550,164 +513,73 @@ pub fn verify_event_stream_continuity(
     let mut checkpoints_verified: u64 = 0;
     let mut last_was_checkpoint = false;
 
-    for (line_no, line) in events_jsonl[..events_jsonl.len() - 1]
+    for (idx, line) in events_jsonl[..events_jsonl.len() - 1]
         .split('\n')
         .enumerate()
     {
+        let line_no = idx + 1;
         let fields = parse_flat_event_json(line)
-            .map_err(|msg| SdkError::Evidence(format!("events line {}: {msg}", line_no + 1)))?;
+            .map_err(|msg| SdkError::Evidence(format!("events line {line_no}: {msg}")))?;
         let kind = fields
             .get("kind")
             .and_then(FlatVal::as_str)
-            .ok_or_else(|| {
-                SdkError::Evidence(format!("events line {}: missing kind", line_no + 1))
-            })?;
+            .ok_or_else(|| SdkError::Evidence(format!("events line {line_no}: missing kind")))?;
         if !matches!(
             kind,
             "action" | "revoke" | "dispatch" | "exec" | "checkpoint"
         ) {
             return Err(SdkError::Evidence(format!(
-                "events line {}: unknown kind {kind:?}",
-                line_no + 1
+                "events line {line_no}: unknown kind {kind:?}"
             )));
         }
         let log_index = fields
             .get("log_index")
             .and_then(FlatVal::as_u64)
             .ok_or_else(|| {
-                SdkError::Evidence(format!("events line {}: missing log_index", line_no + 1))
+                SdkError::Evidence(format!("events line {line_no}: missing log_index"))
             })?;
         let recorded_at = fields
             .get("recorded_at")
             .and_then(FlatVal::as_u64)
             .ok_or_else(|| {
-                SdkError::Evidence(format!("events line {}: missing recorded_at", line_no + 1))
+                SdkError::Evidence(format!("events line {line_no}: missing recorded_at"))
             })?;
-        let rec_hash = parse_hex64_field(&fields, "record_hash", line_no + 1)?;
-        let prev_rec_hash = parse_hex64_field(&fields, "previous_record_hash", line_no + 1)?;
-
+        let rec_hash = parse_hex64_field(&fields, "record_hash", line_no)?;
+        let prev_rec_hash = parse_hex64_field(&fields, "previous_record_hash", line_no)?;
         if log_index == 0 {
             return Err(SdkError::Evidence(format!(
-                "events line {}: log_index must be >= 1",
-                line_no + 1
+                "events line {line_no}: log_index must be >= 1"
             )));
         }
         if recorded_at < prev_ts {
             return Err(SdkError::Evidence(format!(
-                "events line {}: non-monotone recorded_at",
-                line_no + 1
+                "events line {line_no}: non-monotone recorded_at"
             )));
         }
         prev_ts = recorded_at;
-
-        match (prev_idx, prev_hash) {
-            (None, None) => {
-                if log_index == 1 && prev_rec_hash != [0u8; 64] {
-                    return Err(SdkError::Evidence(
-                        "events line 1: log_index 1 must have zero previous_record_hash".into(),
-                    ));
-                }
-                first_idx = Some(log_index);
-            }
-            (Some(pi), Some(ph)) => {
-                let expected = pi
-                    .checked_add(1)
-                    .ok_or_else(|| SdkError::Evidence("events stream log_index overflow".into()))?;
-                if log_index != expected {
-                    return Err(SdkError::Evidence(format!(
-                        "events line {}: log_index gap (expected {expected}, got {log_index})",
-                        line_no + 1
-                    )));
-                }
-                if prev_rec_hash != ph {
-                    return Err(SdkError::Evidence(format!(
-                        "events line {}: previous_record_hash mismatch against prior record_hash",
-                        line_no + 1
-                    )));
-                }
-            }
-            _ => unreachable!(),
-        }
-
-        last_was_checkpoint = false;
-        if kind == "checkpoint" {
-            let record_count = fields
-                .get("record_count")
-                .and_then(FlatVal::as_u64)
-                .ok_or_else(|| {
-                    SdkError::Evidence(format!(
-                        "events line {}: checkpoint missing record_count",
-                        line_no + 1
-                    ))
-                })?;
-            let head_hash = parse_hex64_field(&fields, "head_record_hash", line_no + 1)?;
-            let signed_hex = fields
-                .get("signed_record_hex")
-                .and_then(FlatVal::as_str)
-                .ok_or_else(|| {
-                    SdkError::Evidence(format!(
-                        "events line {}: checkpoint missing signed_record_hex",
-                        line_no + 1
-                    ))
-                })?;
-            let raw = parse_lower_hex(signed_hex).map_err(|e| {
-                SdkError::Evidence(format!(
-                    "events line {}: invalid checkpoint signed_record_hex: {e}",
-                    line_no + 1
-                ))
-            })?;
-            let (domain, _, _) = ParsedRecord::peek_header(&raw)?;
-            if domain != RecordDomain::Checkpoint {
-                return Err(SdkError::Evidence(format!(
-                    "events line {}: checkpoint signed record has wrong domain {domain:?}",
-                    line_no + 1
-                )));
-            }
-            let parsed = ParsedRecord::finish_with_suite(&raw, receipt_signer_key.suite)?;
-            verify_domain(
+        check_event_chain_link(
+            line_no,
+            log_index,
+            &prev_rec_hash,
+            &mut first_idx,
+            prev_idx,
+            prev_hash,
+        )?;
+        last_was_checkpoint = kind == "checkpoint";
+        if last_was_checkpoint {
+            verify_checkpoint_event_frame(
+                &fields,
+                line_no,
+                log_index,
+                recorded_at,
+                &rec_hash,
+                &prev_rec_hash,
+                expected_deployment,
                 receipt_signer_key,
-                DomainId::AuditCheckpoint,
-                &parsed.body,
-                &parsed.signature,
+                &expected_kid,
             )?;
-            let computed_hash =
-                digest_slot(receipt_signer_key.suite, DomainId::RecordDigest, &raw).into_bytes();
-            if computed_hash != rec_hash {
-                return Err(SdkError::Evidence(format!(
-                    "events line {}: checkpoint record_hash disagrees with signed record",
-                    line_no + 1
-                )));
-            }
-            let cp = CheckpointRecordBody::decode_exact(&parsed.body)?;
-            if &cp.common.deployment != expected_deployment {
-                return Err(SdkError::Evidence(format!(
-                    "events line {}: checkpoint deployment mismatch",
-                    line_no + 1
-                )));
-            }
-            if cp.common.signer_kid != expected_kid {
-                return Err(SdkError::Evidence(format!(
-                    "events line {}: checkpoint signer_kid mismatch",
-                    line_no + 1
-                )));
-            }
-            if cp.common.log_index != log_index
-                || cp.common.recorded_at != recorded_at
-                || cp.common.previous_record_hash != prev_rec_hash
-                || cp.record_count != record_count
-                || cp.head_record_hash != head_hash
-                || cp.record_count + 1 != log_index
-                || cp.head_record_hash != prev_rec_hash
-            {
-                return Err(SdkError::Evidence(format!(
-                    "events line {}: checkpoint fields disagree with signed CheckpointRecordBody",
-                    line_no + 1
-                )));
-            }
             checkpoints_verified += 1;
-            last_was_checkpoint = true;
         }
-
         prev_idx = Some(log_index);
         prev_hash = Some(rec_hash);
         events_verified += 1;
@@ -721,6 +593,126 @@ pub fn verify_event_stream_continuity(
         head_record_hash: prev_hash.unwrap_or([0u8; 64]),
         anchored_by_final_checkpoint: last_was_checkpoint,
     })
+}
+
+fn check_event_chain_link(
+    line_no: usize,
+    log_index: u64,
+    prev_rec_hash: &[u8; 64],
+    first_idx: &mut Option<u64>,
+    prev_idx: Option<u64>,
+    prev_hash: Option<[u8; 64]>,
+) -> Result<(), SdkError> {
+    match (prev_idx, prev_hash) {
+        (None, None) => {
+            if log_index == 1 && prev_rec_hash != &[0u8; 64] {
+                return Err(SdkError::Evidence(
+                    "events line 1: log_index 1 must have zero previous_record_hash".into(),
+                ));
+            }
+            *first_idx = Some(log_index);
+        }
+        (Some(pi), Some(ph)) => {
+            let expected = pi
+                .checked_add(1)
+                .ok_or_else(|| SdkError::Evidence("events stream log_index overflow".into()))?;
+            if log_index != expected {
+                return Err(SdkError::Evidence(format!(
+                    "events line {line_no}: log_index gap (expected {expected}, got {log_index})"
+                )));
+            }
+            if prev_rec_hash != &ph {
+                return Err(SdkError::Evidence(format!(
+                    "events line {line_no}: previous_record_hash mismatch against prior record_hash"
+                )));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_checkpoint_event_frame(
+    fields: &BTreeMap<String, FlatVal>,
+    line_no: usize,
+    log_index: u64,
+    recorded_at: u64,
+    rec_hash: &[u8; 64],
+    prev_rec_hash: &[u8; 64],
+    expected_deployment: &Deployment,
+    receipt_signer_key: &capgate_protocol::EncodedKey,
+    expected_kid: &[u8; 32],
+) -> Result<(), SdkError> {
+    use capgate_crypto::{digest_slot, verify_domain};
+    use capgate_protocol::{CheckpointRecordBody, DomainId, ParsedRecord, RecordDomain};
+
+    let record_count = fields
+        .get("record_count")
+        .and_then(FlatVal::as_u64)
+        .ok_or_else(|| {
+            SdkError::Evidence(format!(
+                "events line {line_no}: checkpoint missing record_count"
+            ))
+        })?;
+    let head_hash = parse_hex64_field(fields, "head_record_hash", line_no)?;
+    let signed_hex = fields
+        .get("signed_record_hex")
+        .and_then(FlatVal::as_str)
+        .ok_or_else(|| {
+            SdkError::Evidence(format!(
+                "events line {line_no}: checkpoint missing signed_record_hex"
+            ))
+        })?;
+    let raw = parse_lower_hex(signed_hex).map_err(|e| {
+        SdkError::Evidence(format!(
+            "events line {line_no}: invalid checkpoint signed_record_hex: {e}"
+        ))
+    })?;
+    let (domain, _, _) = ParsedRecord::peek_header(&raw)?;
+    if domain != RecordDomain::Checkpoint {
+        return Err(SdkError::Evidence(format!(
+            "events line {line_no}: checkpoint signed record has wrong domain {domain:?}"
+        )));
+    }
+    let parsed = ParsedRecord::finish_with_suite(&raw, receipt_signer_key.suite)?;
+    verify_domain(
+        receipt_signer_key,
+        DomainId::AuditCheckpoint,
+        &parsed.body,
+        &parsed.signature,
+    )?;
+    let computed_hash =
+        digest_slot(receipt_signer_key.suite, DomainId::RecordDigest, &raw).into_bytes();
+    if &computed_hash != rec_hash {
+        return Err(SdkError::Evidence(format!(
+            "events line {line_no}: checkpoint record_hash disagrees with signed record"
+        )));
+    }
+    let cp = CheckpointRecordBody::decode_exact(&parsed.body)?;
+    if &cp.common.deployment != expected_deployment {
+        return Err(SdkError::Evidence(format!(
+            "events line {line_no}: checkpoint deployment mismatch"
+        )));
+    }
+    if &cp.common.signer_kid != expected_kid {
+        return Err(SdkError::Evidence(format!(
+            "events line {line_no}: checkpoint signer_kid mismatch"
+        )));
+    }
+    if cp.common.log_index != log_index
+        || cp.common.recorded_at != recorded_at
+        || &cp.common.previous_record_hash != prev_rec_hash
+        || cp.record_count != record_count
+        || cp.head_record_hash != head_hash
+        || cp.record_count + 1 != log_index
+        || &cp.head_record_hash != prev_rec_hash
+    {
+        return Err(SdkError::Evidence(format!(
+            "events line {line_no}: checkpoint fields disagree with signed CheckpointRecordBody"
+        )));
+    }
+    Ok(())
 }
 
 enum FlatVal {
@@ -829,60 +821,62 @@ fn parse_json_str_at(bytes: &[u8], pos: &mut usize, end: usize) -> Result<String
         }
         if b == b'\\' {
             *pos += 1;
-            if *pos >= end {
-                return Err("unterminated escape".into());
-            }
-            let esc = bytes[*pos];
-            *pos += 1;
-            match esc {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'b' => out.push('\u{0008}'),
-                b'f' => out.push('\u{000c}'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'u' => {
-                    let u1 = read_hex4_u16(bytes, pos, end)?;
-                    if (0xd800..=0xdbff).contains(&u1) {
-                        if *pos + 2 > end || bytes[*pos] != b'\\' || bytes[*pos + 1] != b'u' {
-                            return Err("unpaired high UTF-16 surrogate in event JSON".into());
-                        }
-                        *pos += 2;
-                        let u2 = read_hex4_u16(bytes, pos, end)?;
-                        if !(0xdc00..=0xdfff).contains(&u2) {
-                            return Err("invalid low UTF-16 surrogate in event JSON".into());
-                        }
-                        let cp = 0x1_0000 + (((u1 - 0xd800) as u32) << 10) + ((u2 - 0xdc00) as u32);
-                        let ch = char::from_u32(cp)
-                            .ok_or_else(|| "invalid decoded surrogate scalar".to_owned())?;
-                        out.push(ch);
-                    } else if (0xdc00..=0xdfff).contains(&u1) {
-                        return Err("unpaired low UTF-16 surrogate in event JSON".into());
-                    } else {
-                        let ch = char::from_u32(u1 as u32)
-                            .ok_or_else(|| "invalid \\uXXXX scalar".to_owned())?;
-                        out.push(ch);
-                    }
-                }
-                _ => return Err("unsupported escape in event JSON".into()),
-            }
-        } else {
-            if b < 0x20 {
-                return Err("unescaped control byte in event JSON".into());
-            }
-            let slice = core::str::from_utf8(&bytes[*pos..end])
-                .map_err(|_| "invalid UTF-8 in event JSON string".to_owned())?;
-            let ch = slice
-                .chars()
-                .next()
-                .ok_or_else(|| "unexpected empty UTF-8 slice".to_owned())?;
-            *pos += ch.len_utf8();
-            out.push(ch);
+            out.push(parse_json_escape(bytes, pos, end)?);
+            continue;
         }
+        if b < 0x20 {
+            return Err("unescaped control byte in event JSON".into());
+        }
+        let slice = core::str::from_utf8(&bytes[*pos..end])
+            .map_err(|_| "invalid UTF-8 in event JSON string".to_owned())?;
+        let ch = slice
+            .chars()
+            .next()
+            .ok_or_else(|| "unexpected empty UTF-8 slice".to_owned())?;
+        *pos += ch.len_utf8();
+        out.push(ch);
     }
     Err("unterminated JSON string".into())
+}
+
+fn parse_json_escape(bytes: &[u8], pos: &mut usize, end: usize) -> Result<char, String> {
+    if *pos >= end {
+        return Err("unterminated escape".into());
+    }
+    let esc = bytes[*pos];
+    *pos += 1;
+    match esc {
+        b'"' => Ok('"'),
+        b'\\' => Ok('\\'),
+        b'/' => Ok('/'),
+        b'b' => Ok('\u{0008}'),
+        b'f' => Ok('\u{000c}'),
+        b'n' => Ok('\n'),
+        b'r' => Ok('\r'),
+        b't' => Ok('\t'),
+        b'u' => parse_json_unicode_escape(bytes, pos, end),
+        _ => Err("unsupported escape in event JSON".into()),
+    }
+}
+
+fn parse_json_unicode_escape(bytes: &[u8], pos: &mut usize, end: usize) -> Result<char, String> {
+    let u1 = read_hex4_u16(bytes, pos, end)?;
+    if (0xd800..=0xdbff).contains(&u1) {
+        if *pos + 2 > end || bytes[*pos] != b'\\' || bytes[*pos + 1] != b'u' {
+            return Err("unpaired high UTF-16 surrogate in event JSON".into());
+        }
+        *pos += 2;
+        let u2 = read_hex4_u16(bytes, pos, end)?;
+        if !(0xdc00..=0xdfff).contains(&u2) {
+            return Err("invalid low UTF-16 surrogate in event JSON".into());
+        }
+        let cp = 0x1_0000 + (((u1 - 0xd800) as u32) << 10) + ((u2 - 0xdc00) as u32);
+        return char::from_u32(cp).ok_or_else(|| "invalid decoded surrogate scalar".to_owned());
+    }
+    if (0xdc00..=0xdfff).contains(&u1) {
+        return Err("unpaired low UTF-16 surrogate in event JSON".into());
+    }
+    char::from_u32(u1 as u32).ok_or_else(|| "invalid \\uXXXX scalar".to_owned())
 }
 
 fn read_hex4_u16(bytes: &[u8], pos: &mut usize, end: usize) -> Result<u16, String> {

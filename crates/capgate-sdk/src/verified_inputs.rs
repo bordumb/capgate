@@ -1,0 +1,23 @@
+//! Leaf carrier types shared between offline evidence verification (`evidence`) and
+//! query/explanation views (`audit`) so neither module depends on the other.
+
+use capgate_crypto::AuditVerificationReport;
+use capgate_protocol::ObjectId;
+use std::collections::BTreeMap;
+
+pub struct Fingerprints {
+    pub deployment: [u8; 64],
+    pub journal: [u8; 64],
+    pub sidecar: [u8; 64],
+    pub history: [u8; 64],
+    pub windows: [u8; 64],
+    pub anchor: Option<[u8; 64]>,
+    pub outputs: BTreeMap<ObjectId, [u8; 64]>,
+    pub inputs: BTreeMap<ObjectId, [u8; 64]>,
+}
+
+pub(crate) struct VerifiedInputs {
+    pub(crate) report: AuditVerificationReport,
+    pub(crate) records: Vec<Vec<u8>>,
+    pub(crate) fingerprints: Fingerprints,
+}

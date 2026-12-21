@@ -1,6 +1,7 @@
 //! Offline views over verified v1 history. Never include submitted contents
 //! or key material in an event. A caller can inspect originals by log index.
-use crate::{SdkError, evidence::VerifiedInputs};
+pub use crate::verified_inputs::Fingerprints;
+use crate::{ReceiptBundle, SdkError, VerificationRequirements, verified_inputs::VerifiedInputs};
 use capgate_crypto::{AuditVerificationReport, TombstoneKey};
 use capgate_protocol::{
     ActionSubmission, AuthRecordBody, CallOperation, DecisionFrameV1, DecisionKind, Deployment,
@@ -11,15 +12,34 @@ use capgate_protocol::{
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub struct Fingerprints {
-    pub deployment: [u8; 64],
-    pub journal: [u8; 64],
-    pub sidecar: [u8; 64],
-    pub history: [u8; 64],
-    pub windows: [u8; 64],
-    pub anchor: Option<[u8; 64]>,
-    pub outputs: BTreeMap<ObjectId, [u8; 64]>,
-    pub inputs: BTreeMap<ObjectId, [u8; 64]>,
+impl ReceiptBundle<'_> {
+    /// Replay the complete log before building any index or applying a query.
+    /// Output bytes are supplied independently and verified against signed digests.
+    pub fn investigate(
+        &self,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        outputs: BTreeMap<ObjectId, Vec<u8>>,
+    ) -> Result<Investigation, SdkError> {
+        self.investigate_with_inputs(deployment, requirements, outputs, BTreeMap::new())
+    }
+
+    /// Replay the complete log and additionally verify caller-signed `write_file` input payloads
+    /// against independently supplied candidate files (without claiming post-write disk storage).
+    pub fn investigate_with_inputs(
+        &self,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        outputs: BTreeMap<ObjectId, Vec<u8>>,
+        supplied_inputs: BTreeMap<ObjectId, Vec<u8>>,
+    ) -> Result<Investigation, SdkError> {
+        let mut verified = self.verify_inputs(deployment, requirements, outputs)?;
+        verified.fingerprints.inputs = supplied_inputs
+            .iter()
+            .map(|(&k, v)| (k, Sha512::digest(v).into()))
+            .collect();
+        Investigation::from_verified_with_inputs(deployment, verified, &supplied_inputs)
+    }
 }
 
 /// Local lookup identifier. Match the permanent tombstone identity, not a

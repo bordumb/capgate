@@ -115,3 +115,36 @@ fn duplicate_active_routes_refused_until_cancelled_or_revoked() {
         ReviewStatus::Active
     );
 }
+
+#[test]
+fn each_review_transition_uses_one_clock_sample_including_retries() {
+    let lab = Lab::new();
+    let tick = lab.at.clone();
+    let mut b = Pilot::open(
+        &lab.root.0.join("broker.db"),
+        Policy::new(lab.config()).unwrap(),
+        lab.keys.copy("host").unwrap(),
+        move || tick.replace(tick.get() + 1),
+        true,
+    )
+    .unwrap();
+    let req = b
+        .policy()
+        .intent("s17", 1008, &read("src/payments/stripe.rs"))
+        .unwrap()
+        .request("r", "Review", lab.keys.key("alice"))
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(b.request(req.clone()).unwrap(), "s17:r");
+    }
+    assert_eq!(lab.at.get(), 1003);
+    let vote = lab.vote(&b, "r", "owner", Decision::Approve);
+    for _ in 0..2 {
+        assert_eq!(b.decide(vote.clone()).unwrap(), ReviewStatus::Approved);
+    }
+    assert_eq!(lab.at.get(), 1005);
+    lab.install(&mut b, "r");
+    assert_eq!(lab.at.get(), 1008);
+    assert_eq!(replay(&b).reviews_at_log_end["s17:r"], ReviewStatus::Active);
+    assert_eq!(b.status("r").unwrap(), ReviewStatus::Expired);
+}

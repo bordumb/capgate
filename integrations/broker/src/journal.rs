@@ -242,6 +242,15 @@ impl<C: Call> Broker<C> {
         &mut self,
         build: impl FnOnce(&State, &Policy, u64) -> Result<Event>,
     ) -> Result<()> {
+        self.transition(|state, policy, at| Ok((Some(build(state, policy, at)?), ())))
+    }
+
+    // Even coalescing and phase selection use the transaction's one time
+    // sample. A no-op returns its result without writing a new record.
+    fn transition<T>(
+        &mut self,
+        build: impl FnOnce(&State, &Policy, u64) -> Result<(Option<Event>, T)>,
+    ) -> Result<T> {
         require(!self.poisoned, Error::Storage)?;
         let tx = self
             .db
@@ -252,8 +261,11 @@ impl<C: Call> Broker<C> {
         if s.index > 0 {
             require(head(&tx)? == s.head, Error::Conflict)?;
         }
+        let (event, result) = build(s, &self.policy, at)?;
+        let Some(event) = event else {
+            return Ok(result);
+        };
         let number = s.index.checked_add(1).ok_or(Error::Storage)?;
-        let event = build(s, &self.policy, at)?;
         if let Event::Dispatch { operation, .. } = &event {
             let a = s.operation(operation)?;
             let bytes: Vec<u8> = tx.query_row(
@@ -302,19 +314,20 @@ impl<C: Call> Broker<C> {
         s.index = number;
         s.head = digest;
         self.poisoned = false;
-        Ok(())
+        Ok(result)
     }
     pub fn policy(&self) -> &Policy {
         &self.policy
     }
     pub fn request(&mut self, r: Request) -> Result<String> {
         r.check::<C>(&self.policy)?;
-        if let Some(id) = self.state.duplicate(&self.policy, &r, (self.clock)())? {
-            return Ok(id);
-        }
-        let id = r.id.clone();
-        self.append(Event::Request(r))?;
-        Ok(id)
+        self.transition(|state, policy, at| {
+            if let Some(id) = state.duplicate(policy, &r, at)? {
+                return Ok((None, id));
+            }
+            let id = r.id.clone();
+            Ok((Some(Event::Request(r)), id))
+        })
     }
     pub fn inspect(&self, id: &str) -> Result<&Request> {
         let id = self.state.approval_names.resolve(id)?;
@@ -330,41 +343,50 @@ impl<C: Call> Broker<C> {
     }
     pub fn decide(&mut self, vote: Vote) -> Result<ReviewStatus> {
         let id = vote.request.clone();
-        if !self.state.repeated_vote(&vote) {
-            self.append(Event::Vote(vote))?;
-        }
-        self.status(&id)
+        let at = self.transition(|state, _, at| {
+            let event = (!state.repeated_vote(&vote)).then_some(Event::Vote(vote));
+            Ok((event, at))
+        })?;
+        self.state.review_status(&self.policy, &id, at)
     }
     /// Persist one issuance/install transition, allowing an operator to resume
     /// an interrupted activation without creating another supplemental route.
     pub fn advance(&mut self, id: &str) -> Result<ReviewStatus> {
-        let phase = match self.status(id)? {
-            ReviewStatus::Approved => ReviewStatus::Issuing,
-
-            ReviewStatus::Issued => ReviewStatus::Active,
-            other => return Ok(other),
-        };
-        self.append(Event::Advance {
-            request: self.state.approval_names.resolve(id)?.to_owned(),
-            phase,
-        })?;
-        Ok(phase)
+        self.transition(|state, policy, at| {
+            let request = state.approval_names.resolve(id)?;
+            let phase = match state.review_status(policy, request, at)? {
+                ReviewStatus::Approved => ReviewStatus::Issuing,
+                ReviewStatus::Issued => ReviewStatus::Active,
+                other => return Ok((None, other)),
+            };
+            Ok((
+                Some(Event::Advance {
+                    request: request.to_owned(),
+                    phase,
+                }),
+                phase,
+            ))
+        })
     }
     pub fn issue(&mut self, id: &str, issuer: &KeyPair) -> Result<ReviewStatus> {
-        let phase = self.status(id)?;
-        if phase != ReviewStatus::Issuing {
-            return Ok(phase);
-        }
-        let id = self.state.approval_names.resolve(id)?;
-        let body = self.state.issue_body(&self.policy, id)?;
-        let signature = issuer
-            .sign_broker_record(ISSUE, &body)
-            .map_err(|_| Error::Identity)?;
-        self.append(Event::Issue {
-            request: id.to_owned(),
-            signature,
-        })?;
-        Ok(ReviewStatus::Issued)
+        self.transition(|state, policy, at| {
+            let request = state.approval_names.resolve(id)?;
+            let phase = state.review_status(policy, request, at)?;
+            if phase != ReviewStatus::Issuing {
+                return Ok((None, phase));
+            }
+            let body = state.issue_body(policy, request)?;
+            let signature = issuer
+                .sign_broker_record(ISSUE, &body)
+                .map_err(|_| Error::Identity)?;
+            Ok((
+                Some(Event::Issue {
+                    request: request.to_owned(),
+                    signature,
+                }),
+                ReviewStatus::Issued,
+            ))
+        })
     }
     pub fn revoke(&mut self, order: RevokeOrder) -> Result<RevocationReceipt> {
         require(!self.poisoned, Error::Storage)?;

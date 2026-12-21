@@ -51,13 +51,14 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 
 fn activate(dir: &Path, b: &mut Pilot, id: &str) -> Result<()> {
     for _ in 0..3 {
-        if b.status(id)? == ReviewStatus::Issuing {
-            let role = b.policy().issuer(b.inspect(id)?.intent().session())?;
-            b.issue(id, &load_key(dir, role)?)?;
-        }
         match b.advance(id)? {
             ReviewStatus::Active => return Ok(()),
-            ReviewStatus::Issuing | ReviewStatus::Issued => {}
+            ReviewStatus::Issuing => {
+                let role = b.policy().issuer(b.inspect(id)?.intent().session())?;
+                if b.issue(id, &load_key(dir, role)?)? != ReviewStatus::Issued {
+                    return Err(Error::ApprovalRequired);
+                }
+            }
             _ => return Err(Error::ApprovalRequired),
         }
     }
@@ -305,7 +306,7 @@ fn operator(cmd: &str, dir: &Path, args: &[String]) -> Result<()> {
         }
         ("install", [id]) => {
             activate(dir, &mut b, id)?;
-            print_json(&b.status(id)?)
+            print_json(&ReviewStatus::Active)
         }
         ("use", [request, id, seq, flags @ ..]) => {
             let intent = b.inspect(request)?.intent().clone();

@@ -97,7 +97,7 @@ impl Call for TypedCall {
                     resource: format!("dataset/{dataset}"),
                     unit: Some("row".into()),
                     cost: *limit,
-                    inspection: false,
+                    inspection: true,
                     disclosure: false,
                 })
             }

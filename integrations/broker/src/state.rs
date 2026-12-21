@@ -406,7 +406,18 @@ impl State {
             .ok_or(Error::Sequence)
     }
     fn effect(intent: &Intent) -> Result<String> {
-        digest(&("effect/1", &intent.policy, &intent.terms, &intent.payload))
+        // Read-only results belong to the requesting session. A mutation
+        // or disclosure can still complete at the same destination even
+        // when a client restarts under a different session.
+        let owner =
+            (intent.terms.inspection && !intent.terms.disclosure).then_some(&intent.session);
+        digest(&(
+            "effect/2",
+            &intent.policy,
+            owner,
+            &intent.terms,
+            &intent.payload,
+        ))
     }
     pub fn authorize(&self, p: &Policy, s: &Submission, at: u64) -> Result<String> {
         let id = self.authority(p, s, at, false)?;

@@ -214,7 +214,9 @@ from the typed call. There is no cost flag.
   stable operator directory, a trusted host clock and a single writer.
   A changed policy requires separate migration. There is no live policy
   rotation or protection against rollback of the entire store by its owner.
-  One-shot approvals debit their own issuing branch, including every
+  [Uncertain reads](tests/isolation.rs) block matching retries in the
+  requesting session. A pending mutation or disclosure blocks matching
+  calls across sessions. One-shot approvals debit their own issuing branch, including every
   metered ancestor named in the immutable policy.
 - [Adapters](src/adapters.rs) own operation syntax, pricing and exact
   destinations. The [provider fixture](src/adapters/fixture.rs) executes

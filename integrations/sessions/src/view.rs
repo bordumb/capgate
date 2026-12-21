@@ -44,7 +44,18 @@ pub struct Entry {
 struct Node {
     resource: Option<ResourceScope>,
     kind: Kind,
-    children: BTreeMap<String, u64>,
+    // Direct children arrive in name order from the sorted snapshot.
+    children: Vec<Entry>,
+}
+
+impl Node {
+    fn child(&self, name: &str) -> Option<u64> {
+        let index = self
+            .children
+            .binary_search_by(|e| e.name.as_str().cmp(name))
+            .ok()?;
+        Some(self.children[index].inode)
+    }
 }
 
 pub struct View<S> {
@@ -74,7 +85,7 @@ impl<S: Source> View<S> {
         let mut nodes = vec![Node {
             resource: None,
             kind: Kind::Directory,
-            children: BTreeMap::new(),
+            children: Vec::new(),
         }];
         let mut paths = BTreeMap::from([(String::new(), 1)]);
         for (path, kind) in index {
@@ -96,11 +107,15 @@ impl<S: Source> View<S> {
             if directory.kind != Kind::Directory || directory.children.len() >= MAX_ENTRIES {
                 return Err(Fault::Invalid);
             }
-            directory.children.insert(name.into(), inode);
+            directory.children.push(Entry {
+                name: name.into(),
+                inode,
+                kind,
+            });
             nodes.push(Node {
                 resource,
                 kind,
-                children: BTreeMap::new(),
+                children: Vec::new(),
             });
             paths.insert(path, inode);
         }
@@ -120,7 +135,7 @@ impl<S: Source> View<S> {
         let dir = self.node(parent)?;
         let Some(directory) = dir.resource else {
             // Virtual ancestors disclose only the next component of the grant.
-            return dir.children.get(name).copied().ok_or(Fault::Denied);
+            return dir.child(name).ok_or(Fault::Denied);
         };
         if dir.kind != Kind::Directory
             || name.contains('/')
@@ -133,11 +148,7 @@ impl<S: Source> View<S> {
         // Consult the same fresh authorized listing for hits and misses. A
         // positive index entry alone must never reveal a child after revoke.
         self.check_listing(parent)?;
-        self.node(parent)?
-            .children
-            .get(name)
-            .copied()
-            .ok_or(Fault::Missing)
+        self.node(parent)?.child(name).ok_or(Fault::Missing)
     }
     fn check_listing(&mut self, inode: u64) -> Result<(), Fault> {
         let dir = self.node(inode)?;
@@ -156,8 +167,9 @@ impl<S: Source> View<S> {
         if reader.read_u32().map_err(|_| Fault::Invalid)? as usize != names.len() {
             return Err(Fault::Invalid);
         }
-        for name in names.keys() {
-            if reader.read_blob(255, "entry").map_err(|_| Fault::Invalid)? != name.as_bytes() {
+        for entry in names {
+            if reader.read_blob(255, "entry").map_err(|_| Fault::Invalid)? != entry.name.as_bytes()
+            {
                 return Err(Fault::Invalid);
             }
         }
@@ -224,23 +236,15 @@ impl<S: Source> View<S> {
         let clamp = |n: u64| n.min(bytes.len() as u64) as usize;
         Ok(bytes[clamp(offset)..clamp(end)].to_vec())
     }
-    pub fn list(&mut self, inode: u64, handle: u64, offset: u64) -> Result<Vec<Entry>, Fault> {
+    /// Borrow the snapshot for this single authorized page. The FUSE bridge
+    /// stops consuming at its reply buffer limit. No suffix is copied or cached.
+    pub fn list(&mut self, inode: u64, handle: u64, offset: u64) -> Result<&[Entry], Fault> {
         self.check_handle(inode, handle)?;
         self.check_listing(inode)?;
-        let children = &self.node(inode)?.children;
-        if offset > children.len() as u64 {
-            return Err(Fault::Invalid);
-        }
-        children
-            .iter()
-            .skip(offset as usize)
-            .map(|(name, &i)| {
-                Ok(Entry {
-                    name: name.clone(),
-                    inode: i,
-                    kind: self.node(i)?.kind,
-                })
-            })
-            .collect()
+        let offset = usize::try_from(offset).map_err(|_| Fault::Invalid)?;
+        self.node(inode)?
+            .children
+            .get(offset..)
+            .ok_or(Fault::Invalid)
     }
 }

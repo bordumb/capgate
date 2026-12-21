@@ -7,6 +7,8 @@ both real clients, interruption recovery and performance qualification remain op
 **Evidence** The [Linux experiment and timings](../../integrations/sessions/README.md#local-evidence)
 link the [shell and replay fixture](../../scripts/sessions/test_linux_view.sh)
 and [bounded view tests](../../integrations/sessions/tests/view.rs).
+[Directory pagination](../../integrations/sessions/tests/directory_pages.rs)
+checks authorization through EOF at the 10,000-entry limit.
 [Mount admission tests](../../integrations/sessions/src/gateway/grant.rs)
 cover signed widening of paths, masks and time windows. The
 [adapter tests](../../integrations/sessions/src/gateway.rs) distinguish

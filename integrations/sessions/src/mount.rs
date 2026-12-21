@@ -184,20 +184,21 @@ impl Filesystem for Bridge {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        match self.with(req, |v| v.list(ino.0, fh.0, offset)) {
-            Ok(entries) => {
-                for (index, entry) in entries.iter().enumerate() {
-                    if reply.add(
-                        INodeNo(entry.inode),
-                        offset + index as u64 + 1,
-                        file_type(entry.kind),
-                        &entry.name,
-                    ) {
-                        break;
-                    }
+        match self.with(req, |v| {
+            let entries = v.list(ino.0, fh.0, offset)?;
+            for (index, entry) in entries.iter().enumerate() {
+                if reply.add(
+                    INodeNo(entry.inode),
+                    offset + index as u64 + 1,
+                    file_type(entry.kind),
+                    &entry.name,
+                ) {
+                    break;
                 }
-                reply.ok()
             }
+            Ok(())
+        }) {
+            Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
         }
     }

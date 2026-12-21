@@ -51,7 +51,8 @@ fn exact_listing_is_synthetic_and_does_not_disclose_siblings() {
     let children = view.list(auth, handle, 0).unwrap();
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].name, "login.rs");
-    assert_eq!(view.lookup(auth, "login.rs"), Ok(children[0].inode));
+    let child = children[0].inode;
+    assert_eq!(view.lookup(auth, "login.rs"), Ok(child));
     assert_eq!(view.lookup(auth, ".hidden"), Err(Fault::Denied));
     assert_eq!(view.lookup(auth, "absent"), Err(Fault::Denied));
     assert_eq!(view.lookup(src, "author"), Err(Fault::Denied));

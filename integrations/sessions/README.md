@@ -245,6 +245,19 @@ Median mount search time was 0.69 seconds before and 0.76 seconds after.
 A representative repository, cold-cache controls and a performance budget
 remain essential.
 
+A separate [large directory test](tests/directory_pages.rs) measures only
+the view on the macOS ARM64 host. It reads 10,000 entries in batches of
+64, validating the complete listing from an in-memory source on every
+page. Over ten release runs, p50 fell from 40,616 to 7,229 microseconds
+when the FUSE bridge started borrowing entries from the sorted index
+instead of cloning every remaining name. This excludes IPC, FUSE and the
+executor. Run from the repository root.
+
+```sh
+cargo test --manifest-path integrations/sessions/Cargo.toml --locked --release \
+  --test directory_pages -- --include-ignored --nocapture
+```
+
 The private fixture ran `sed -i`, tested deletion, creation, empty and hidden
 entries, rejected links and mode changes, denied an open writer after freeze,
 then verified an exact retry, a stale peer, discard and revocation.

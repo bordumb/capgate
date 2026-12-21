@@ -461,6 +461,11 @@ impl Replay {
         let output = options.supplied_outputs.get(&e.auth_receipt_id);
         match operation {
             CallOperation::WriteFile => {
+                if output.is_some() {
+                    return Err(CryptoError::LogVerificationFailed(format!(
+                        "record {expected_index}: writes have no verifiable supplied output"
+                    )));
+                }
                 let empty_hash = compute_output_digest(signer_suite, &[]);
                 if e.output_digest != *empty_hash.as_bytes() {
                     return Err(CryptoError::LogVerificationFailed(format!(

@@ -163,6 +163,13 @@ fn allowed_write_is_neither_dispatch_nor_storage_proof() {
     g.submit_action(&submit).unwrap();
     f.capture(&mut g, false);
     let report = f.report("audit", &[]);
+    assert_eq!(report["coverage"]["outputs_verified"], 0);
+    assert_eq!(report["timeline"][2]["verified_supplied_output"], false);
+    let id = report["timeline"][0]["receipt"].as_str().unwrap();
+    for bytes in ["", "SENSITIVE_PAYLOAD"] {
+        fs::write(f.dir.join("out"), bytes).unwrap();
+        f.reject("audit", &["--output-for", id, "--output", "out"]);
+    }
     assert!(!report.to_string().contains("SENSITIVE_PAYLOAD"));
     assert!(!report.to_string().contains("src/data"));
     assert!(

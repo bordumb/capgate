@@ -25,6 +25,21 @@ MUTATIONS = (
     ("Model", "latch", "0, 0, 1 ] (zeros 8)", "0, 0, 0 ] (zeros 8)", "reply1"),
     ("Model", "binding", "slice xs 1456 64", "slice xs 1520 64", "reply0"),
     ("Trace", "trace", "eqb fd 1", "eqb fd 0", "pending_write"),
+    (
+        "Codec",
+        "response origin",
+        "equal xs (M.reply (drop 12 request))",
+        "equal xs xs",
+        "wrong_origin",
+    ),
+    ("Codec", "request octets", "framed request &&", "true &&", "no_wide_origin"),
+    (
+        "Laws",
+        "revocation flag offset",
+        "byte (acknowledged xs) 28",
+        "byte (acknowledged xs) 29",
+        "latched",
+    ),
 )
 
 TRACE_CHECKS = """
@@ -186,17 +201,20 @@ def negatives(antt, work):
         original = path.read_text()
         if original.count(old) != 1:
             raise RuntimeError(f"{label} mutation target changed")
+        # The policy law is a quantified assertion in its own module.
+        # The other mutations must fail one of the fixed exchange witnesses.
+        target = "src/Laws.antt" if module == "Laws" else "src/Cases.antt"
         path.write_text(original.replace(old, new))
         try:
             result = subprocess.run(
-                [antt, "check", "--no-cache", "--no-advice", "src/Cases.antt"],
+                [antt, "check", "--no-cache", "--no-advice", target],
                 cwd=work,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
             )
-            expected = rf"src/Cases\.antt:\d+:\d+: TypeMismatch: .*in `{theorem}`"
-            if result.returncode != 1 or not re.search(expected, result.stdout):
+            expected = rf"^{re.escape(target)}:\d+:\d+: TypeMismatch: .*in `{theorem}`"
+            if result.returncode != 1 or not re.search(expected, result.stdout, re.M):
                 raise RuntimeError(
                     f"no proof rejection for {label}, exit {result.returncode}\n{result.stdout[:800]}"
                 )

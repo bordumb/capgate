@@ -19,6 +19,10 @@ if [ "${1:-}" != private ]; then
     cp "$gateway" "$dir/capgate"
     cp "$busybox" "$dir/busybox"
     cp "$0" "$dir/trial"
+    if [ -n "${BROKER_BIN:-}" ]; then
+        cp "$BROKER_BIN" "$dir/broker"
+        cp "$(dirname "$0")/check_broker_boundary.sh" "$dir/broker-trial"
+    fi
     cd "$dir"
     chmod 755 . session capgate
     if [ "$#" -gt 0 ]; then test "$1" = --; shift; fi
@@ -173,6 +177,9 @@ fi
     grep -r "pub fn login" .
     for private in /proc /dev /gw /caller /ipc /witness "$1/gw/ws/src/auth/login.rs" "$1/gw/ws/src/private.rs"; do test ! -e "$private"; done
 ' fixture "$PWD"
+if [ -f broker-trial ]; then
+    sh -e ./broker-trial
+fi
 application_rc=0
 if [ "$#" -gt 0 ]; then
     echo "Read-only session cwd=/workspace scope=src/auth operations=read,list expires=$end" >&2

@@ -7,7 +7,7 @@ both real clients, interruption recovery and performance qualification remain op
 **Evidence** The [Linux experiment and timings](../../integrations/sessions/README.md#local-evidence)
 link the [shell and replay fixture](../../scripts/sessions/test_linux_view.sh)
 and [bounded view tests](../../integrations/sessions/tests/view.rs). The
-`capgate run` interface below remains proposed.
+`capgate run` interface below remains proposed. The [Linux broker trial](../linux-broker-trial.md) covers a static caller and a controlled local service.
 
 ## 1. Start with the experience
 

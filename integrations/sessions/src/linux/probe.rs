@@ -5,6 +5,13 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 
 pub fn check() -> Result<()> {
+    // Socket creation is blocked before any connection attempt.
+    assert_eq!(
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EPERM)
+    );
     let path = "src/auth/login.rs";
     let mut file = fs::File::open(path)?;
     let mut bytes = [0; 5];

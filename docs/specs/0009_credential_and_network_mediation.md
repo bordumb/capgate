@@ -8,7 +8,7 @@ remain open. Existing v1 grants authorize no network effects.
 **Evidence** [Provider tests](../../integrations/broker/tests/provider.rs),
 [terminal and provider byte checks](../../integrations/broker/tests/cli.rs)
 and [local measurements and mutation results](../../integrations/broker/README.md#local-acceptance)
-exercise the explicit pilot. No live forge or native client was used.
+exercise the explicit pilot. No live forge or native client was used. The [Linux broker trial](../linux-broker-trial.md) covers a static caller and a controlled local service.
 
 ## 1. Open the draft for me
 

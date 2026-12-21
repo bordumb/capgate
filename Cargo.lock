@@ -38,6 +38,7 @@ dependencies = [
  "capgate-protocol",
  "capgate-runtime",
  "capgate-sdk",
+ "serde_json",
 ]
 
 [[package]]
@@ -88,6 +89,7 @@ dependencies = [
  "capgate-files",
  "capgate-protocol",
  "libc",
+ "sha2",
 ]
 
 [[package]]

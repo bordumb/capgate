@@ -1,6 +1,8 @@
 //! Caller-side signing adapter and key-management helpers for `capgate` v1 (Spec 0001 §3–§4).
 
+pub mod audit;
 mod evidence;
+pub mod policy;
 mod provisioning;
 
 pub use evidence::*;
@@ -17,6 +19,7 @@ use std::path::Path;
 pub enum SdkError {
     Protocol(ProtocolError),
     Crypto(CryptoError),
+    Replay { record: u64, cause: CryptoError },
     Evidence(String),
     Io(std::io::Error),
     InvalidInput(&'static str),
@@ -51,6 +54,7 @@ impl core::fmt::Display for SdkError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Protocol(e) => write!(f, "{e}"),
+            Self::Replay { record, cause } => write!(f, "audit.jsonl record {record}: {cause}"),
             Self::Crypto(e) => write!(f, "{e}"),
             Self::Evidence(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
@@ -59,7 +63,16 @@ impl core::fmt::Display for SdkError {
     }
 }
 
-impl std::error::Error for SdkError {}
+impl std::error::Error for SdkError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Replay { cause, .. } | Self::Crypto(cause) => Some(cause),
+            Self::Io(e) => Some(e),
+            Self::Protocol(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 /// Parameters for minting a root or attenuated delegation hop.
 #[derive(Debug, Clone)]

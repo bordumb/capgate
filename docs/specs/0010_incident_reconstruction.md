@@ -1,7 +1,8 @@
 # Spec 0010 — Independent audit and incident reconstruction
 
-**Draft.** This proposes an offline investigation workflow over the existing
-verifier and explicitly identified extensions. All examples are synthetic.
+**Status** In progress. Offline v1 reconstruction and operator collection are implemented. Independent responder timing and cross-version incident review remain open.
+
+**Evidence** See the [offline guide and trials](../offline-review.md), [signed integration cases](../../crates/capgate-cli/tests/library_workflow/offline.rs) and [negative controls](../../scripts/verification/offline_mutations.py).
 
 ## 1. Did the write happen after I revoked access?
 
@@ -114,16 +115,16 @@ inputs.
 - [ ] Give a responder the opening case on a clean offline machine. Ask
   whether a retry is safe, what revocation achieved and which evidence is
   missing. Measure time to an accurate answer and record overclaims.
-- [ ] Rebuild the report independently. Compare ordered identifiers,
+- [x] Rebuild the report independently. Compare ordered identifiers,
   conclusions and coverage. Move the revocation outside the visible time
   filter and confirm it still explains the denial.
-- [ ] Supply a missing middle record, a conflicting anchor and a shortened
+- [x] Supply a missing middle record, a conflicting anchor and a shortened
   history ending before the trusted checkpoint. Require verification failure.
   Truncate after the checkpoint and require an explicit coverage limit.
-- [ ] Compare no output supplied, matching bytes, mismatched bytes and an
+- [x] Compare no output supplied, matching bytes, mismatched bytes and an
   empty successful write output. Never infer stored file contents from the
   last case. A mismatch must fail verification.
-- [ ] Include synthetic sensitive text in a write. Confirm the default
+- [x] Include synthetic sensitive text in a write. Confirm the default
   report and error diagnostics omit it. Repeat without a session mapping.
-- [ ] In a test build classify every allowed action as completed. Require
+- [x] In a test build classify every allowed action as completed. Require
   the opening case and a separate never-dispatched case to expose the error.

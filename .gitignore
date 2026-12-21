@@ -11,6 +11,7 @@ playground/dist
 
 # Local demo credentials, state and evidence
 /.capgate/
+/.capgate-review/
 *.key
 *.cap
 capgate.db*

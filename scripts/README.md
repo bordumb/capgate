@@ -11,6 +11,7 @@ Build the CLI and exercise a temporary gateway with synthetic data.
 ```sh
 cargo build --locked -p capgate-cli
 python3 scripts/cli/demo.py
+python3 scripts/cli/offline_demo.py
 ```
 
 For an interactive session, follow the [Codex](../integrations/codex/README.md)
@@ -24,6 +25,11 @@ python3 scripts/cli/client_acceptance.py codex claude
 python3 scripts/cli/test_client_model.py
 python3 scripts/cli/test_client_session.py
 ```
+
+The [offline guide](../docs/offline-review.md) covers independent collection
+with `scripts/cli/retain_custody.py` and repeatable policy comparisons.
+Run `python3 scripts/verification/offline_mutations.py` after fetching locked
+dependencies to check that the suite rejects false completion and prefix matching.
 
 Keep the session and grant helpers beside the commands that import them.
 

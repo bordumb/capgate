@@ -1,4 +1,6 @@
-//! An external Rust consumer of the public APIs. Only the parity test starts a CLI.
+//! An external Rust consumer of the public APIs and the CLI.
+#[path = "library_workflow/offline.rs"]
+mod offline;
 use capgate_crypto::{KeyPair, ValidatedEpoch, random_object_id};
 use capgate_protocol::{
     CallOperation, CanonicalName, DecisionKind, Deployment, EnforcementMode, ExecOutcome,
@@ -37,6 +39,10 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::scoped(MatchMode::Exact, "src/data", 1)
+    }
+
+    fn scoped(mode: MatchMode, path: &str, mask: u64) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "capgate-api-{}",
             to_hex(random_object_id().unwrap().as_bytes())
@@ -97,7 +103,7 @@ impl Fixture {
         .unwrap();
         let grant = GrantParams {
             scope: ResourceScope::parse_fs_cli(MatchMode::PrefixSubtree, "src").unwrap(),
-            mask: 1,
+            mask,
             can_delegate: true,
             not_before: now - 60,
             exp: now + 600,
@@ -109,7 +115,7 @@ impl Fixture {
             &parent,
             &leaf.public_key(),
             GrantParams {
-                scope: ResourceScope::parse_fs_cli(MatchMode::Exact, "src/data").unwrap(),
+                scope: ResourceScope::parse_fs_cli(mode, path).unwrap(),
                 can_delegate: false,
                 ..grant
             },

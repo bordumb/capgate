@@ -1,9 +1,13 @@
 //! File-based audit verification. The supplied sidecar is evidence, never a trust root.
-use crate::SdkError;
+use crate::{
+    SdkError,
+    audit::{Fingerprints, Investigation},
+};
 use capgate_crypto::{
-    AuditVerificationReport, ValidatedEpoch, VerifyOptions, verify_log_from_genesis,
+    AuditVerificationReport, ValidatedEpoch, VerifyOptions, replay_with_location,
 };
 use capgate_protocol::{Deployment, PolicyRecord, TrustBundle, parse_lower_hex};
+use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -93,8 +97,8 @@ fn read_blob(reader: &mut impl Read, max_len: usize, label: &str) -> Result<Vec<
 }
 
 /// Bound each epoch individually so large histories can be read incrementally.
-fn parse_sidecar(path: &Path) -> Result<BTreeMap<u64, ValidatedEpoch>, SdkError> {
-    let mut r = BufReader::new(open_regular(path)?);
+fn parse_sidecar(file: impl Read) -> Result<BTreeMap<u64, ValidatedEpoch>, SdkError> {
+    let mut r = BufReader::new(file);
     let mut history = BTreeMap::new();
     while !r.fill_buf()?.is_empty() {
         let policy = PolicyRecord::decode_exact(&read_blob(&mut r, 4096, "sidecar.policy")?)?;
@@ -117,10 +121,10 @@ fn parse_sidecar(path: &Path) -> Result<BTreeMap<u64, ValidatedEpoch>, SdkError>
     Ok(history)
 }
 
-fn parse_canonical_jsonl(path: &Path) -> Result<Vec<Vec<u8>>, SdkError> {
+fn parse_canonical_jsonl(file: impl Read) -> Result<Vec<Vec<u8>>, SdkError> {
     const MAX_JSONL_LINE: usize = capgate_protocol::MAX_RECORD_BYTES * 2 + 32;
 
-    let mut reader = BufReader::new(open_regular(path)?);
+    let mut reader = BufReader::new(file);
     let mut records = Vec::new();
     loop {
         let mut raw_line = Vec::new();
@@ -148,7 +152,9 @@ fn parse_canonical_jsonl(path: &Path) -> Result<Vec<Vec<u8>>, SdkError> {
             .strip_prefix("{\"record\":\"")
             .and_then(|s| s.strip_suffix("\"}"))
             .ok_or_else(|| SdkError::Evidence("invalid canonical JSONL line".into()))?;
-        let rec = parse_lower_hex(hex)?;
+        let rec = parse_lower_hex(hex).map_err(|e| {
+            SdkError::Evidence(format!("audit JSONL line {}: {e}", records.len() + 1))
+        })?;
         if rec.len() > capgate_protocol::MAX_RECORD_BYTES {
             return Err(SdkError::Evidence(
                 "binary record exceeds MAX_RECORD_BYTES".into(),
@@ -184,18 +190,53 @@ impl ReceiptBundle<'_> {
         deployment: &Deployment,
         requirements: VerificationRequirements,
     ) -> Result<AuditVerificationReport, SdkError> {
-        let records = parse_canonical_jsonl(self.jsonl)?;
-        let sidecar_hist = parse_sidecar(self.sidecar)?;
-        let trusted_hist = parse_sidecar(self.trusted_history)?;
-        let intervals = load_effective_intervals(self.effective_intervals)?;
+        Ok(self
+            .verify_inputs(deployment, requirements, BTreeMap::new())
+            .map_err(|error| match error {
+                SdkError::Replay { cause, .. } => SdkError::Crypto(cause),
+                other => other,
+            })?
+            .report)
+    }
+
+    /// Replay the complete log before building any index or applying a query.
+    /// Output bytes are supplied independently and verified against signed digests.
+    pub fn investigate(
+        &self,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+    ) -> Result<Investigation, SdkError> {
+        let verified = self.verify_inputs(deployment, requirements, outputs)?;
+        Investigation::from_verified(deployment, verified)
+    }
+
+    fn verify_inputs(
+        &self,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        supplied_outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+    ) -> Result<VerifiedInputs, SdkError> {
+        let (records, journal) = read_source("audit.jsonl", self.jsonl, |file| {
+            parse_canonical_jsonl(file)
+        })?;
+        let (sidecar_hist, sidecar) =
+            read_source("sidecar.bin", self.sidecar, |file| parse_sidecar(file))?;
+        let (trusted_hist, history) = read_source("history.bin", self.trusted_history, |file| {
+            parse_sidecar(file)
+        })?;
+        let windows = read_input(self.effective_intervals)
+            .map_err(|e| SdkError::Evidence(format!("intervals.txt: {e}")))?;
+        let intervals = parse_effective_intervals(&windows).map_err(SdkError::Evidence)?;
         // Ensure every sidecar epoch matches the independently pinned trusted history byte-for-byte.
         let sidecar_digests: BTreeSet<[u8; 64]> = sidecar_hist
             .values()
             .map(|ep| *ep.policy_digest().as_bytes())
             .collect();
         for (i, raw) in records.iter().enumerate() {
-            let (_, body, _) = capgate_protocol::ParsedRecord::peek_header(raw)?;
-            let common = capgate_protocol::ParsedRecord::peek_common(&body)?;
+            let common = capgate_protocol::ParsedRecord::peek_header(raw)
+                .and_then(|(_, body, _)| capgate_protocol::ParsedRecord::peek_common(&body))
+                .map_err(|e| SdkError::Evidence(format!("audit.jsonl record {}: {e}", i + 1)))?;
             if !sidecar_digests.contains(&common.policy_digest) {
                 return Err(SdkError::Evidence(format!(
                     "record {}: referenced policy digest missing from sidecar",
@@ -218,25 +259,48 @@ impl ReceiptBundle<'_> {
             }
         }
 
+        let outputs = supplied_outputs
+            .iter()
+            .map(|(&k, v)| (k, Sha512::digest(v).into()))
+            .collect();
         let mut opts = VerifyOptions {
             strict_verdict: requirements.strict_verdict,
             require_anchor: requirements.require_anchor,
             require_final_anchor: requirements.require_final_anchor,
             effective_intervals: Some(intervals),
+            supplied_outputs,
             ..Default::default()
         };
+        let mut anchor = None;
         if let Some(path) = self.anchor {
-            let (idx, hash) = parse_anchor(&read_bounded(open_regular(path)?, 256)?)
-                .map_err(SdkError::Evidence)?;
+            let bytes = read_bounded(open_regular(path)?, 256)?;
+            anchor = Some(Sha512::digest(&bytes).into());
+            let (idx, hash) = parse_anchor(&bytes).map_err(SdkError::Evidence)?;
             opts.expected_checkpoint_index = Some(idx);
             opts.expected_checkpoint_hash = Some(hash);
         }
-        Ok(verify_log_from_genesis(
-            &records,
-            deployment,
-            &trusted_hist,
-            &opts,
-        )?)
+        let report = replay_with_location(&records, deployment, &trusted_hist, &opts).map_err(
+            |failure| match failure.record {
+                Some(record) => SdkError::Replay {
+                    record,
+                    cause: failure.cause,
+                },
+                None => SdkError::Crypto(failure.cause),
+            },
+        )?;
+        Ok(VerifiedInputs {
+            report,
+            records,
+            fingerprints: Fingerprints {
+                journal,
+                sidecar,
+                history,
+                anchor,
+                outputs,
+                deployment: Sha512::digest(deployment.to_bytes()).into(),
+                windows: Sha512::digest(&windows).into(),
+            },
+        })
     }
 }
 
@@ -258,4 +322,34 @@ fn parse_anchor(raw: &[u8]) -> Result<(u64, [u8; 64]), String> {
     }
 
     Ok((idx, hash))
+}
+
+pub(crate) struct VerifiedInputs {
+    pub(crate) report: AuditVerificationReport,
+    pub(crate) records: Vec<Vec<u8>>,
+    pub(crate) fingerprints: Fingerprints,
+}
+
+// Hash exactly the bytes consumed by the parser, including framing, on the
+// same open descriptor. Both parsers require EOF before returning success.
+fn read_source<T>(
+    label: &str,
+    path: &Path,
+    parse: impl FnOnce(&mut dyn Read) -> Result<T, SdkError>,
+) -> Result<(T, [u8; 64]), SdkError> {
+    struct Source(std::fs::File, Sha512);
+    impl Read for Source {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(out)?;
+            self.1.update(&out[..n]);
+            Ok(n)
+        }
+    }
+    let mut source = Source(
+        open_regular(path)
+            .map_err(|e| SdkError::Evidence(format!("{label}: {}", SdkError::from(e))))?,
+        Sha512::new(),
+    );
+    let value = parse(&mut source).map_err(|e| SdkError::Evidence(format!("{label}: {e}")))?;
+    Ok((value, source.1.finalize().into()))
 }

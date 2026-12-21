@@ -1,0 +1,317 @@
+//! Offline investigation. No gateway, signing keys or workspace required.
+use super::{
+    CliResult,
+    args::{ParsedArgs, parse_id},
+};
+use capgate_protocol::{
+    CallOperation, CanonicalName, Deployment, ExecOutcome, MatchMode, ObjectId, ResourceScope,
+    parse_lower_hex, to_hex,
+};
+use capgate_sdk::{
+    ReceiptBundle, VerificationRequirements,
+    audit::{Event, EventKind, Investigation, Progress, Query},
+    read_input,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub(super) fn load(
+    dir: &Path,
+    trust: &Path,
+    strict: bool,
+    outputs: BTreeMap<ObjectId, Vec<u8>>,
+) -> CliResult<Investigation> {
+    if dir.canonicalize()? == trust.canonicalize()? {
+        return Err("supply separate independent custody inputs".into());
+    }
+    let history = trust.join("history.bin");
+    let sidecar = dir.join("sidecar.bin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let h = history
+            .metadata()
+            .map_err(|e| format!("history.bin: {e}"))?;
+        let s = sidecar
+            .metadata()
+            .map_err(|e| format!("sidecar.bin: {e}"))?;
+        if (h.dev(), h.ino()) == (s.dev(), s.ino()) {
+            return Err("history.bin must be retained independently of sidecar.bin".into());
+        }
+    }
+    let deployment =
+        read_input(&trust.join("deployment")).map_err(|e| format!("deployment: {e}"))?;
+    let (audience, workspace) = std::str::from_utf8(&deployment)?
+        .strip_suffix('\n')
+        .and_then(|v| v.split_once(' '))
+        .ok_or("expected deployment line with audience and workspace ID")?;
+    let deployment = Deployment {
+        audience: CanonicalName::parse(audience)?,
+        workspace: parse_id(workspace)?,
+    };
+    let anchor = trust.join("anchor");
+    let required = VerificationRequirements {
+        require_final_anchor: strict,
+        ..Default::default()
+    };
+    let has_anchor = match anchor.symlink_metadata() {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    Ok(ReceiptBundle {
+        jsonl: &dir.join("audit.jsonl"),
+        sidecar: &sidecar,
+        trusted_history: &history,
+        effective_intervals: &trust.join("intervals.txt"),
+        anchor: has_anchor.then_some(anchor.as_path()),
+    }
+    .investigate(&deployment, required, outputs)?)
+}
+
+fn id(x: ObjectId) -> String {
+    to_hex(x.as_bytes())
+}
+
+pub(super) fn fingerprints(a: &Investigation) -> Value {
+    let f = a.inputs();
+    json!({"deployment_canonical":to_hex(&f.deployment),"audit.jsonl":to_hex(&f.journal),
+    "sidecar.bin":to_hex(&f.sidecar),"history.bin":to_hex(&f.history),"intervals.txt":to_hex(&f.windows),
+    "anchor":f.anchor.map(|v|to_hex(&v)), "supplied_outputs":f.outputs.iter().map(|(k,v)| (id(*k),to_hex(v))).collect::<BTreeMap<_,_>>()})
+}
+
+fn event_row(a: &Investigation, e: &Event, paths: bool) -> Value {
+    let mut row = match e.kind {
+        EventKind::Checkpoint => json!({"kind":"checkpoint","summary":"Signed checkpoint"}),
+        EventKind::Authorization(receipt) => {
+            let x = a.action(receipt).expect("verified action");
+            let status = match x.progress {
+                Progress::Denied(_) => "denied",
+                Progress::Pending => "pending at supplied head, no dispatch recorded",
+                Progress::Claimed { .. } => "claimed without outcome, reconcile before retry",
+                Progress::Reported { .. } => "see reported outcome",
+            };
+            let op = x.operation.tool_name();
+            let location = if paths {
+                format!(" {}", x.resource().path_str())
+            } else {
+                String::new()
+            };
+            let summary = format!(
+                "{op}{location} {:?} {:?} · {status} · receipt {}",
+                x.decision,
+                x.reason,
+                id(receipt)
+            );
+            json!({"kind":"authorization","summary":summary,"receipt":id(receipt),"operation_id":id(x.operation_id),
+                "operation":op,"decision":format!("{:?}",x.decision),"reason":format!("{:?}",x.reason),
+                "status":status,"path":paths.then_some(location),"grants":x.grants.iter().map(|g|to_hex(g)).collect::<Vec<_>>(),
+                "policy":to_hex(&x.policy),"prior_sequence":x.prior_sequence(),"previously_revoked":x.previously_revoked()})
+        }
+        EventKind::Dispatch { receipt, attempt } => {
+            json!({"kind":"dispatch","receipt":id(receipt),"attempt":id(attempt),
+            "summary":format!("Dispatch claimed · attempt {} · receipt {}",id(attempt),id(receipt))})
+        }
+        EventKind::Outcome {
+            receipt,
+            attempt,
+            outcome,
+            output_verified,
+        } => {
+            let output = match outcome {
+                ExecOutcome::Unknown | ExecOutcome::TimedOut => "reconcile before retry",
+                ExecOutcome::NotExecuted => "reported cancellation",
+                ExecOutcome::Failed => "reported failure",
+                ExecOutcome::Succeeded
+                    if a.action(receipt).unwrap().operation == CallOperation::WriteFile =>
+                {
+                    "empty write output, storage unverified"
+                }
+                ExecOutcome::Succeeded if output_verified => "supplied bytes match",
+                ExecOutcome::Succeeded => "output bytes unavailable",
+            };
+            json!({"kind":"outcome","receipt":id(receipt),"attempt":id(attempt),"outcome":format!("{outcome:?}"),
+                "verified_supplied_output":output_verified,"summary":format!("Reported {outcome:?} · {output} · attempt {}",id(attempt))})
+        }
+        EventKind::Revocation {
+            receipt,
+            order,
+            grant,
+        } => {
+            json!({"kind":"revocation","grant":to_hex(&grant),"receipt":id(receipt),"order":id(order),
+            "summary":format!("Revocation applied · grant {} · receipt {}",to_hex(&grant),id(receipt))})
+        }
+    };
+    row["index"] = json!(e.index);
+    row["recorded_at"] = json!(e.recorded_at);
+    row["covered"] = json!(e.covered);
+    row["record_sha512"] = json!(to_hex(&e.record_sha512));
+    row
+}
+
+fn explain(a: &Investigation, q: &Query, paths: bool, strict: bool) -> CliResult<Value> {
+    let r = a.report();
+    let events = a.timeline(q)?;
+    let mut revocations = BTreeMap::new();
+    for e in &events {
+        if let EventKind::Revocation { grant, .. } = e.kind {
+            revocations.entry(grant).or_insert(e.index);
+        }
+    }
+    let mut timeline = Vec::with_capacity(events.len());
+    for e in events {
+        let mut row = event_row(a, e, paths);
+        row["outside_time_filter"] = json!(
+            q.since.is_some_and(|t| e.recorded_at < t)
+                || q.until.is_some_and(|t| e.recorded_at >= t)
+        );
+        if let EventKind::Authorization(receipt) = e.kind {
+            let links = a
+                .action(receipt)
+                .unwrap()
+                .grants
+                .iter()
+                .filter_map(|g| revocations.get(g))
+                .collect::<Vec<_>>();
+            if !links.is_empty() {
+                row["related_revocations"] = json!(links);
+                let summary = row["summary"].as_str().unwrap();
+                row["summary"] = json!(format!("{summary} · related revocation records {links:?}"));
+            }
+        }
+        timeline.push(row);
+    }
+    let local = a.latest_checkpoint();
+    let mut omissions = vec![
+        "identities",
+        "session attribution",
+        "payloads",
+        "key material",
+        "output contents",
+    ];
+    if !paths {
+        omissions.push("paths");
+    }
+    Ok(
+        json!({"format":"capgate-audit-1","derived":true,"version":env!("CARGO_PKG_VERSION"),
+        "reviewed_at":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),"inputs_sha512":fingerprints(a),
+        "options":{"path_filter":q.resource.is_some(),"path":q.resource.as_ref().filter(|_|paths).map(|s|s.path_str()),
+            "operation_id":q.operation_id.map(id),"operation":q.operation.map(|o|o.tool_name()),"receipt":q.receipt.map(id),"grant":q.grant.map(|g|to_hex(&g)),
+            "since":q.since,"until":q.until,"require_final_anchor":strict,"show_paths":paths},
+        "omissions":omissions,"coverage":{"verified_from_genesis":true,"records":r.record_count,
+        "head":to_hex(&r.head_hash),"local_checkpoint":local,"independent_checkpoint":r.anchored.then_some(r.record_count-r.unanchored_suffix_records),
+        "unanchored_suffix":r.unanchored_suffix_records,"signed_backend_ids":r.backends_seen,"host_verified":false,"executable_verified":false,
+        "pending":a.actions().filter(|x|x.progress==Progress::Pending).count(),
+        "claimed_without_outcome":a.actions().filter(|x|matches!(x.progress,Progress::Claimed{..})).count(),
+        "unknown":r.unknown_count,"timed_out":a.actions().filter(|x|matches!(x.progress,Progress::Reported{outcome:ExecOutcome::TimedOut,..})).count(),"outputs_verified":r.verified_output_ids.len(),
+        "successful_reads_or_lists_without_output":a.actions().filter(|x|x.operation!=CallOperation::WriteFile && matches!(x.progress,Progress::Reported{outcome:ExecOutcome::Succeeded,output_verified:false,..})).count()},
+        "limits":"An earlier dispatch may complete after revocation. Storage, delivery, identity and effects outside this log remain unverified. Empty results are inconclusive.",
+        "timeline":timeline}),
+    )
+}
+
+fn print_report(report: Value, machine: bool) -> CliResult<()> {
+    let mut out = std::io::stdout().lock();
+    if machine {
+        writeln!(out, "{report}")?;
+        return Ok(());
+    }
+    let c = &report["coverage"];
+    writeln!(
+        out,
+        "Derived report · verified from genesis through #{} · latest local checkpoint {}",
+        c["records"], c["local_checkpoint"]
+    )?;
+    writeln!(
+        out,
+        "Independent checkpoint {} · {} later records without truncation coverage",
+        c["independent_checkpoint"]
+            .as_u64()
+            .map_or("absent".into(), |v| format!("#{v}")),
+        c["unanchored_suffix"]
+    )?;
+    for row in report["timeline"].as_array().unwrap() {
+        writeln!(
+            out,
+            "#{}  {}  {}{}",
+            row["index"],
+            row["recorded_at"],
+            row["summary"].as_str().unwrap(),
+            if row["covered"] == true {
+                ""
+            } else {
+                " [unanchored]"
+            }
+        )?;
+    }
+    writeln!(
+        out,
+        "{}\nWithheld {} · use --json for source digests and full links",
+        report["limits"].as_str().unwrap(),
+        report["omissions"]
+    )?;
+    Ok(())
+}
+
+pub(super) fn run(rest: &[String]) -> CliResult<()> {
+    let [cmd, dir, flags @ ..] = rest else {
+        return Err("usage: audit explain INCIDENT --trust CUSTODY [--json]".into());
+    };
+    if cmd != "explain" {
+        return Err("expected audit explain".into());
+    }
+    let p = ParsedArgs::parse(
+        flags,
+        &[
+            "--trust",
+            "--path",
+            "--operation",
+            "--receipt",
+            "--operation-id",
+            "--grant",
+            "--since",
+            "--until",
+            "--output-for",
+            "--output",
+        ],
+        &["--json", "--show-paths", "--require-final-anchor"],
+    )?;
+    let query = Query {
+        resource: p
+            .opt("--path")
+            .map(|v| ResourceScope::parse_fs(MatchMode::Exact, v))
+            .transpose()?,
+        operation: p
+            .opt("--operation")
+            .map(|v| CallOperation::from_tool_name(v).ok_or("unsupported operation"))
+            .transpose()?,
+        grant: p
+            .opt("--grant")
+            .map(|v| -> CliResult<_> {
+                Ok(parse_lower_hex(v)?
+                    .try_into()
+                    .map_err(|_| "expected 64-byte grant digest")?)
+            })
+            .transpose()?,
+        operation_id: p.opt("--operation-id").map(parse_id).transpose()?,
+        receipt: p.opt("--receipt").map(parse_id).transpose()?,
+        since: p.opt_number("--since")?,
+        until: p.opt_number("--until")?,
+    };
+    let outputs = match (p.opt("--output-for"), p.opt_path("--output")) {
+        (None, None) => BTreeMap::new(),
+        (Some(r), Some(path)) => BTreeMap::from([(parse_id(r)?, read_input(path)?)]),
+        _ => return Err("supply --output-for RECEIPT and --output FILE together".into()),
+    };
+    let strict = p.has("--require-final-anchor");
+    let a = load(Path::new(dir), p.path("--trust")?, strict, outputs)?;
+    print_report(
+        explain(&a, &query, p.has("--show-paths"), strict)?,
+        p.has("--json"),
+    )
+}

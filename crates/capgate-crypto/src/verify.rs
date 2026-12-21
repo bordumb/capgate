@@ -742,13 +742,32 @@ pub fn verify_log_from_genesis(
     history: &BTreeMap<u64, ValidatedEpoch>,
     options: &VerifyOptions,
 ) -> Result<AuditVerificationReport, CryptoError> {
-    if options.strict_verdict {
-        return Err(CryptoError::StrictVerdictUnavailable);
-    }
-    if options.effective_intervals.is_none() {
-        return Err(CryptoError::MissingIntervals);
-    }
-    replay::verify_log_inner(records, deployment, history, options)
+    replay_with_location(records, deployment, history, options).map_err(|failure| failure.cause)
+}
+
+/// A record number is present only for failures during that record's replay.
+/// Never expose a partial result or any bytes from the submitted evidence.
+#[derive(Debug)]
+pub struct ReplayFailure {
+    pub record: Option<u64>,
+    pub cause: CryptoError,
+}
+
+pub fn replay_with_location(
+    records: &[Vec<u8>],
+    deployment: &Deployment,
+    history: &BTreeMap<u64, ValidatedEpoch>,
+    options: &VerifyOptions,
+) -> Result<AuditVerificationReport, ReplayFailure> {
+    let mut record = None;
+    let result = if options.strict_verdict {
+        Err(CryptoError::StrictVerdictUnavailable)
+    } else if options.effective_intervals.is_none() {
+        Err(CryptoError::MissingIntervals)
+    } else {
+        replay::verify_log_inner(records, deployment, history, options, &mut record)
+    };
+    result.map_err(|cause| ReplayFailure { record, cause })
 }
 
 /// Narrow result returned by internal durable-store startup reconciliation (contains counts only;
@@ -769,7 +788,13 @@ pub fn verify_log_for_store_reconciliation(
     deployment: &Deployment,
     history: &BTreeMap<u64, ValidatedEpoch>,
 ) -> Result<ReconciliationSummary, CryptoError> {
-    let report = replay::verify_log_inner(records, deployment, history, &VerifyOptions::default())?;
+    let report = replay::verify_log_inner(
+        records,
+        deployment,
+        history,
+        &VerifyOptions::default(),
+        &mut None,
+    )?;
     Ok(ReconciliationSummary {
         record_count: report.record_count,
         allowed_count: report.allowed_count,

@@ -146,6 +146,7 @@ pub(super) fn verify_log_inner(
     deployment: &Deployment,
     history: &BTreeMap<u64, ValidatedEpoch>,
     options: &VerifyOptions,
+    current: &mut Option<u64>,
 ) -> Result<AuditVerificationReport, CryptoError> {
     if options.strict_verdict {
         return Err(CryptoError::StrictVerdictUnavailable);
@@ -166,6 +167,7 @@ pub(super) fn verify_log_inner(
         let index = (i as u64)
             .checked_add(1)
             .ok_or_else(|| CryptoError::LogVerificationFailed("log index overflow".into()))?;
+        *current = Some(index);
         let record = chain.authenticate(raw, index, deployment, &trust)?;
         match record.domain {
             RecordDomain::Auth => replay.authorize(&record, &mut trust)?,
@@ -174,6 +176,7 @@ pub(super) fn verify_log_inner(
             RecordDomain::Checkpoint => replay.checkpoint(&record, options)?,
         }
     }
+    *current = None;
     replay.finish(records.len() as u64, chain.prev_hash, options)
 }
 

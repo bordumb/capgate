@@ -1,7 +1,8 @@
 # Spec 0008 — Policy discovery and simulation
 
-**Draft.** The proposed commands run offline. They cannot grant access or
-change the policy used by a running gateway.
+**Status** In progress. Offline suggestion and held-out comparison run on verified v1 records. The unfamiliar policy-owner trial and measured decision time remain open.
+
+**Evidence** See the [offline guide and trials](../offline-review.md), [signed integration cases](../../crates/capgate-cli/tests/library_workflow/offline.rs) and [negative controls](../../scripts/verification/offline_mutations.py).
 
 ## 1. What would break if I narrowed this grant?
 
@@ -111,14 +112,14 @@ the deployment recommendation.
 - [ ] Give a new maintainer the opening task. Ask them to identify the
   extra nine files, the rare task that could break and the separate
   decision needed to grant access. Record time to a defensible decision.
-- [ ] Include a denied probe repeated 1,000 times, a successful directory
+- [x] Include a denied probe repeated 1,000 times, a successful directory
   listing and an exact retry. Confirm none broadens the proposed reads.
-- [ ] Keep an uncommon recovery task out of training. Require the report to
+- [x] Keep an uncommon recovery task out of training. Require the report to
   surface its first divergence and a live isolated trial to show its impact.
-- [ ] Include a wider edited candidate, a retired subject, a missing anchor
+- [x] Include a wider edited candidate, a retired subject, a missing anchor
   and an unknown outcome. Require visible new allows or explicit uncertainty.
 - [ ] Compare simulated and actual first decisions on identical starting
   states. Deliberately use a string prefix instead of a component boundary
   in a test build. The comparison must catch `src/auth` matching `src/authz`.
-- [ ] Confirm the offline run changes no grants, sequence numbers, logs or
+- [x] Confirm the offline run changes no grants, sequence numbers, logs or
   files outside its designated report directory.

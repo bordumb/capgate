@@ -149,7 +149,7 @@ impl ParsedArgs {
     }
 }
 
-fn parse_id(s: &str) -> Result<ObjectId, String> {
+pub(super) fn parse_id(s: &str) -> Result<ObjectId, String> {
     let raw = parse_lower_hex(s).map_err(|e| e.to_string())?;
     let arr: [u8; 16] = raw
         .try_into()

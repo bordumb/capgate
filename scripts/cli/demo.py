@@ -22,7 +22,7 @@ class Grant:
 
 
 def provision(directory, binary, *, grants=(Grant("src"), Grant("src/auth")),
-              lifetime=120, socket_path="gateway.sock"):
+              lifetime=120, socket_path="gateway.sock", on_leaf=None):
     if not 1 <= len(grants) <= 8:
         raise ValueError("Expected 1 to 8 grants")
 
@@ -38,7 +38,10 @@ def provision(directory, binary, *, grants=(Grant("src"), Grant("src/auth")),
     # Use generated filenames only. Policy labels never become paths.
     issuers = ["root", *(f"issuer-{i}" for i in range(1, len(grants)))]
     for name in [*issuers, "leaf", "gateway"]:
-        run("keygen", "--suite", "hybrid", "--out-key", name + ".key", "--out-pub", name + ".pub")
+        generated = run("keygen", "--suite", "hybrid", "--out-key", name + ".key", "--out-pub", name + ".pub")
+
+        if name == "leaf" and on_leaf is not None:
+            on_leaf(generated.split("kid=")[1])
 
     deployment = ["--audience", "demo", "--workspace", secrets.token_hex(16)]
     gateway = [*deployment, "--state", "gateway.db", "--gateway-key", "gateway.key", "--workspace-dir", "ws"]

@@ -42,10 +42,14 @@ jobs:
         env:
           CAPGATE_TEST_NODE_PROXY: "1"
       - run: cargo test --release -p capgate-protocol --locked
+      - run: cargo test --release --locked -p capgate-cli --test library_workflow offline:: -- --include-ignored
+      - run: python3 scripts/verification/offline_mutations.py
       - run: node scripts/verification/check_vectors.mjs
       - run: node --check packages/mcp-proxy/src/cli.mjs
       - run: python3 scripts/cli/test_client_model.py
       - run: cargo build --locked -p capgate-cli && python3 scripts/cli/demo.py
+
+      - run: python3 scripts/cli/offline_demo.py
 
   history:
     runs-on: ubuntu-latest

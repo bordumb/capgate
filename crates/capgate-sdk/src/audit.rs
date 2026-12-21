@@ -1,0 +1,348 @@
+//! Offline views over verified v1 history. Never include submitted contents
+//! or key material in an event. A caller can inspect originals by log index.
+use crate::{SdkError, evidence::VerifiedInputs};
+use capgate_crypto::{AuditVerificationReport, TombstoneKey};
+use capgate_protocol::{
+    ActionSubmission, AuthRecordBody, CallOperation, DecisionFrameV1, DecisionKind, Deployment,
+    DispatchRecordBody, EvaluateActionRequestV1, ExecOutcome, ExecRecordBody, ObjectId,
+    ParsedRecord, ReasonCode, RecordDomain, RequestKind, ResourceScope, RevokeSubmission,
+    decode_envelope,
+};
+use sha2::{Digest, Sha512};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub struct Fingerprints {
+    pub deployment: [u8; 64],
+    pub journal: [u8; 64],
+    pub sidecar: [u8; 64],
+    pub history: [u8; 64],
+    pub windows: [u8; 64],
+    pub anchor: Option<[u8; 64]>,
+    pub outputs: BTreeMap<ObjectId, [u8; 64]>,
+}
+
+/// Local lookup identifier. Match the permanent tombstone identity, not a
+/// revocation ID alone, even when sibling issuers choose identical IDs.
+pub type GrantId = [u8; 64];
+
+fn grant_id(deployment: &Deployment, root: [u8; 32], hop: &capgate_protocol::HopBody) -> GrantId {
+    let key = TombstoneKey::from_hop(deployment, root, hop);
+    Sha512::new()
+        .chain_update(b"capgate/audit/grant/v1\0")
+        .chain_update(key.deployment_bytes)
+        .chain_update(key.root_kid)
+        .chain_update(key.chain_id.as_bytes())
+        .chain_update(key.parent_kid)
+        .chain_update(key.previous)
+        .chain_update(key.revocation_id.as_bytes())
+        .finalize()
+        .into()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Denied(ReasonCode),
+    Pending,
+    Claimed {
+        index: u64,
+        attempt: ObjectId,
+    },
+    Reported {
+        index: u64,
+        attempt: ObjectId,
+        outcome: ExecOutcome,
+        output_verified: bool,
+    },
+}
+
+pub struct Action {
+    pub index: u64,
+    pub recorded_at: u64,
+    pub policy: [u8; 64],
+    pub receipt: ObjectId,
+    pub operation_id: ObjectId,
+    pub leaf: [u8; 32],
+    pub chain: ObjectId,
+    pub operation: CallOperation,
+    pub grants: Vec<GrantId>,
+    pub progress: Progress,
+    pub decision: DecisionKind,
+    pub reason: ReasonCode,
+    pub(crate) request: EvaluateActionRequestV1,
+}
+
+impl Action {
+    pub fn resource(&self) -> &ResourceScope {
+        self.request.req_resource()
+    }
+    pub fn prior_sequence(&self) -> u64 {
+        self.request.state_seq()
+    }
+    pub fn previously_revoked(&self) -> bool {
+        self.request.state_revoked()
+    }
+    pub fn leaf_scope(&self) -> &ResourceScope {
+        self.request.hop_scopes()[self.request.hop_count() as usize - 1]
+            .as_ref()
+            .expect("validated active hop")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    Authorization(ObjectId),
+    Dispatch {
+        receipt: ObjectId,
+        attempt: ObjectId,
+    },
+    Outcome {
+        receipt: ObjectId,
+        attempt: ObjectId,
+        outcome: ExecOutcome,
+        output_verified: bool,
+    },
+    Revocation {
+        receipt: ObjectId,
+        order: ObjectId,
+        grant: GrantId,
+    },
+    Checkpoint,
+}
+
+pub struct Event {
+    pub index: u64,
+    pub recorded_at: u64,
+    pub kind: EventKind,
+    pub covered: bool,
+    pub record_sha512: [u8; 64],
+}
+
+#[derive(Default)]
+pub struct Query {
+    pub receipt: Option<ObjectId>,
+    pub operation_id: Option<ObjectId>,
+    pub grant: Option<GrantId>,
+    pub operation: Option<CallOperation>,
+    pub resource: Option<ResourceScope>,
+    /// Half-open range of recorded times. Matching actions retain their
+    /// complete lifecycle and relevant revocations outside the range.
+    pub since: Option<u64>,
+    pub until: Option<u64>,
+}
+
+pub struct Investigation {
+    report: AuditVerificationReport,
+    inputs: Fingerprints,
+    events: Vec<Event>,
+    actions: BTreeMap<ObjectId, Action>,
+}
+
+impl Investigation {
+    pub fn inputs(&self) -> &Fingerprints {
+        &self.inputs
+    }
+    pub fn report(&self) -> &AuditVerificationReport {
+        &self.report
+    }
+    pub fn latest_checkpoint(&self) -> Option<u64> {
+        self.events
+            .iter()
+            .rev()
+            .find(|e| e.kind == EventKind::Checkpoint)
+            .map(|e| e.index)
+    }
+    pub fn action(&self, receipt: ObjectId) -> Option<&Action> {
+        self.actions.get(&receipt)
+    }
+    pub fn actions(&self) -> impl Iterator<Item = &Action> {
+        self.events.iter().filter_map(|event| match event.kind {
+            EventKind::Authorization(receipt) => self.action(receipt),
+            _ => None,
+        })
+    }
+
+    pub fn timeline(&self, query: &Query) -> Result<Vec<&Event>, SdkError> {
+        if query.since.zip(query.until).is_some_and(|(a, b)| a >= b) {
+            return Err(SdkError::InvalidInput("empty time range"));
+        }
+        let in_range =
+            |at| query.since.is_none_or(|t| at >= t) && query.until.is_none_or(|t| at < t);
+        let mut receipts = BTreeSet::new();
+        let mut grants = BTreeSet::new();
+        for event in &self.events {
+            if !in_range(event.recorded_at) {
+                continue;
+            }
+            let id = match event.kind {
+                EventKind::Authorization(id)
+                | EventKind::Dispatch { receipt: id, .. }
+                | EventKind::Outcome { receipt: id, .. } => id,
+                _ => continue,
+            };
+            let action = &self.actions[&id];
+            if query.receipt.is_none_or(|r| r == id)
+                && query
+                    .operation_id
+                    .is_none_or(|id| id == action.operation_id)
+                && query.grant.is_none_or(|g| action.grants.contains(&g))
+                && query
+                    .resource
+                    .as_ref()
+                    .is_none_or(|scope| scope.contains(action.resource()))
+                && query.operation.is_none_or(|op| op == action.operation)
+            {
+                receipts.insert(id);
+                grants.extend(action.grants.iter().copied());
+            }
+        }
+        let no_action_filter =
+            query.resource.is_none() && query.operation.is_none() && query.operation_id.is_none();
+        Ok(self
+            .events
+            .iter()
+            .filter(|event| match event.kind {
+                EventKind::Authorization(id)
+                | EventKind::Dispatch { receipt: id, .. }
+                | EventKind::Outcome { receipt: id, .. } => receipts.contains(&id),
+                EventKind::Revocation { receipt, grant, .. } => {
+                    grants.contains(&grant)
+                        || (no_action_filter
+                            && in_range(event.recorded_at)
+                            && query.grant.is_none_or(|g| g == grant)
+                            && query.receipt.is_none_or(|r| r == receipt))
+                }
+                EventKind::Checkpoint => {
+                    no_action_filter
+                        && query.receipt.is_none()
+                        && query.grant.is_none()
+                        && in_range(event.recorded_at)
+                }
+            })
+            .collect())
+    }
+
+    pub(crate) fn from_verified(
+        deployment: &Deployment,
+        input: VerifiedInputs,
+    ) -> Result<Self, SdkError> {
+        let covered = input.report.record_count - input.report.unanchored_suffix_records;
+        let mut audit = Self {
+            report: input.report,
+            inputs: input.fingerprints,
+            actions: BTreeMap::new(),
+            events: Vec::with_capacity(input.records.len()),
+        };
+        for raw in input.records {
+            let (domain, body, _) = ParsedRecord::peek_header(&raw)?;
+            let common = ParsedRecord::peek_common(&body)?;
+            let index = common.log_index;
+            let kind = match domain {
+                RecordDomain::Auth => {
+                    audit.authorization(deployment, AuthRecordBody::decode_exact(&body)?)?
+                }
+                RecordDomain::Dispatch => {
+                    let claim = DispatchRecordBody::decode_exact(&body)?;
+                    let (receipt, attempt) = (claim.auth_receipt_id, claim.attempt_id);
+                    audit.set_progress(receipt, Progress::Claimed { index, attempt })?;
+                    EventKind::Dispatch { receipt, attempt }
+                }
+                RecordDomain::Exec => {
+                    let exec = ExecRecordBody::decode_exact(&body)?;
+                    let (receipt, attempt, outcome) =
+                        (exec.auth_receipt_id, exec.attempt_id, exec.outcome);
+                    let output_verified = audit.report.verified_output_ids.contains(&receipt);
+                    audit.set_progress(
+                        receipt,
+                        Progress::Reported {
+                            index,
+                            attempt,
+                            outcome,
+                            output_verified,
+                        },
+                    )?;
+                    EventKind::Outcome {
+                        receipt,
+                        attempt,
+                        outcome,
+                        output_verified,
+                    }
+                }
+                RecordDomain::Checkpoint => EventKind::Checkpoint,
+            };
+            audit.events.push(Event {
+                index,
+                recorded_at: common.recorded_at,
+                kind,
+                covered: index <= covered,
+                record_sha512: Sha512::digest(&raw).into(),
+            });
+        }
+        Ok(audit)
+    }
+
+    fn set_progress(&mut self, receipt: ObjectId, progress: Progress) -> Result<(), SdkError> {
+        self.actions
+            .get_mut(&receipt)
+            .ok_or(SdkError::InvalidInput("missing verified authorization"))?
+            .progress = progress;
+        Ok(())
+    }
+
+    fn authorization(
+        &mut self,
+        deployment: &Deployment,
+        auth: AuthRecordBody,
+    ) -> Result<EventKind, SdkError> {
+        let receipt = auth.receipt_id;
+        if auth.request_kind == RequestKind::Revoke {
+            let rev = RevokeSubmission::decode_exact(&auth.evidence)?;
+            let hops = rev.target_chain().hops();
+            let grant = grant_id(
+                deployment,
+                hops[0].body().parent_kid,
+                hops[rev.order().index as usize].body(),
+            );
+            return Ok(EventKind::Revocation {
+                receipt,
+                order: rev.order().order_id,
+                grant,
+            });
+        }
+        let sub = ActionSubmission::decode_exact(&auth.evidence)?;
+        let hops = sub.chain().hops();
+        let grants = hops
+            .iter()
+            .map(|hop| grant_id(deployment, hops[0].body().parent_kid, hop.body()))
+            .collect();
+        let (_, payload) = decode_envelope(&auth.eval_request)?;
+        let request = EvaluateActionRequestV1::decode_exact(payload)?;
+        let (_, payload) = decode_envelope(&auth.decision)?;
+        let decision = DecisionFrameV1::decode_exact(payload)?;
+        let progress = match decision.decision {
+            DecisionKind::Allow => Progress::Pending,
+            DecisionKind::Deny => Progress::Denied(decision.reason),
+            DecisionKind::RevokedAck => {
+                return Err(SdkError::InvalidInput("unexpected action decision"));
+            }
+        };
+        self.actions.insert(
+            receipt,
+            Action {
+                index: auth.common.log_index,
+                recorded_at: auth.common.recorded_at,
+                policy: auth.common.policy_digest,
+                receipt,
+                operation_id: sub.action().action_id(),
+                leaf: *sub.action().leaf_kid(),
+                chain: sub.action().chain_id(),
+                operation: sub.action().call().operation(),
+                grants,
+                progress,
+                request,
+                decision: decision.decision,
+                reason: decision.reason,
+            },
+        );
+        Ok(EventKind::Authorization(receipt))
+    }
+}

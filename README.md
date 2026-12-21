@@ -23,6 +23,14 @@ DENY   src/auth/login.rs  Revoked
 
 The last line starts with `VERIFIED` and includes `pending=0`, `anchored=true` and `unanchored_suffix=0`. The demo checks the returned text, keeps the provisioned trust history separate from the log export, then removes its temporary directory. Its checkpoint lives on the same host. Protect checkpoints independently in a real deployment.
 
+## Review a narrower grant offline
+
+Run `python3 scripts/cli/offline_demo.py` after building. Two sample reviews
+read login code. A third needs a shared cookie file. The [offline
+guide](docs/offline-review.md) shows how to find the first changed decision,
+check checkpoint coverage and inspect the additional files exposed by a
+prefix. The proposal never changes a running gateway.
+
 ## Try a real client
 
 After building, choose [Codex](integrations/codex/README.md) or
@@ -100,9 +108,10 @@ Legacy stores halted with `export_halted = 1` and no pins require `capgate check
 - [Spec 0005 — Transparent filesystem access for isolated agent sessions (draft)](docs/specs/0005_transparent_filesystem.md)
 - [Spec 0006 — Dynamic access requests (draft)](docs/specs/0006_dynamic_access_requests.md)
 - [Spec 0007 — Reviewable workspace changes (draft)](docs/specs/0007_reviewable_workspace_changes.md)
-- [Spec 0008 — Policy discovery and simulation (draft)](docs/specs/0008_policy_discovery_and_simulation.md)
+- [Spec 0008 — Policy discovery and simulation](docs/specs/0008_policy_discovery_and_simulation.md)
 - [Spec 0009 — Credential and network mediation (draft)](docs/specs/0009_credential_and_network_mediation.md)
-- [Spec 0010 — Independent audit and incident reconstruction (draft)](docs/specs/0010_incident_reconstruction.md)
+- [Spec 0010 — Independent audit and incident reconstruction](docs/specs/0010_incident_reconstruction.md)
+- [Spec 0016 — Metered capabilities and threshold approvals](docs/specs/0016_bounded_service_budgets.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)
 

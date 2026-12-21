@@ -1,8 +1,10 @@
 mod args;
+mod audit;
 mod caller;
 mod delegate;
 mod evidence;
 mod gateway;
+mod policy;
 mod setup;
 
 use capgate_protocol::RequestKind;
@@ -18,7 +20,10 @@ Setup      keygen, provision, migrate-epoch-windows
 Delegate   grant, attenuate, revoke
 Gateway    serve, checkpoint
 Caller     mcp-proxy, sign-action, submit, submit-revoke
-Evidence   verify-receipt
+Evidence   verify-receipt, audit explain, policy suggest, policy simulate
+  capgate policy suggest --evidence DIR --trust DIR --subject ROLE --out FILE [--inventory FILE]
+  capgate policy simulate --evidence DIR --trust DIR --candidate FILE [--show-paths]
+  capgate audit explain INCIDENT --trust CUSTODY [--path PATH] [--json] [--require-final-anchor]
 
 Split caller
   capgate mcp-proxy --socket PATH --gateway-pub PATH --chain PATH --leaf-key PATH
@@ -45,7 +50,7 @@ fn run(args: &[String]) -> CliResult<()> {
         }
     }
     let cmd = args.first().map(String::as_str).ok_or(
-        "usage: capgate <keygen|provision|migrate-epoch-windows|serve|grant|attenuate|revoke|sign-action|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt> [flags]",
+        "usage: capgate <keygen|provision|migrate-epoch-windows|serve|grant|attenuate|revoke|sign-action|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt|audit|policy> [flags]",
     )?;
     let rest = &args[1..];
 
@@ -62,6 +67,8 @@ fn run(args: &[String]) -> CliResult<()> {
         "submit-revoke" => caller::submit(rest, RequestKind::Revoke),
         "checkpoint" => gateway::checkpoint(rest),
         "mcp-proxy" => caller::mcp_proxy(rest),
+        "policy" => policy::run(rest),
+        "audit" => audit::run(rest),
         "verify-receipt" => evidence::verify_receipt(rest),
         other => Err(format!("unknown subcommand: {other}").into()),
     }

@@ -446,3 +446,73 @@ fn lost_metered_reply_returns_structured_code_and_blocks_sibling_overdraft() {
         .unwrap();
     assert_eq!(count, 1);
 }
+
+#[test]
+fn synthetic_provider_key_stays_out_of_session_files_reports_and_diagnostics() {
+    let t = Temp::new();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_capgate-broker-lab"))
+            .args(args)
+            .current_dir(&t.0)
+            .env_clear()
+            .output()
+            .unwrap()
+    };
+    let demo = run(&["demo", "lab"]);
+    assert!(demo.status.success());
+    let key = std::fs::read(t.0.join("lab/roles/service")).unwrap();
+    assert!(!key.is_empty());
+    let markers = [
+        key.clone(),
+        capgate_protocol::to_hex(&key).into_bytes(),
+        serde_json::to_vec(&key).unwrap(),
+        format!("{key:?}").into_bytes(),
+    ];
+    let exposes_key = |bytes: &[u8]| {
+        markers
+            .iter()
+            .any(|m| bytes.windows(m.len()).any(|window| window == m))
+    };
+    assert!(exposes_key(&key));
+    let denied = run(&[
+        "submit",
+        "lab",
+        "analytics",
+        "second",
+        "2",
+        "lab/query.json",
+    ]);
+    assert!(!denied.status.success());
+    assert!(!denied.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&denied.stdout).unwrap()["reply"]["status"]["Denied"],
+        "Unresolved"
+    );
+    let unresolved = run(&["status", "lab", "unresolved"]);
+    assert!(unresolved.status.success());
+    let audit = run(&[
+        "audit",
+        "lab/evidence.jsonl",
+        "lab/policy.json",
+        "lab/anchor.json",
+        "--require-final-anchor",
+    ]);
+    assert!(audit.status.success());
+    for process in [demo, denied, unresolved, audit] {
+        assert!(!exposes_key(&process.stdout));
+        assert!(!exposes_key(&process.stderr));
+    }
+    for file in [
+        "draft.json",
+        "policy.json",
+        "evidence.jsonl",
+        "anchor.json",
+        "query.json",
+        "restart.json",
+        "login.json",
+        "payments.json",
+    ] {
+        let bytes = std::fs::read(t.0.join("lab").join(file)).unwrap();
+        assert!(!exposes_key(&bytes), "sensitive bytes in {file}");
+    }
+}

@@ -11,7 +11,12 @@ client qualification remain open. Existing v1 grants authorize no network effect
 [provider tests](../../integrations/broker/tests/provider.rs),
 [terminal and provider byte checks](../../integrations/broker/tests/cli.rs)
 and [local measurements and mutation results](../../integrations/broker/README.md#local-acceptance)
-exercise the explicit pilot. No live forge or native client was used. The [Linux broker trial](../linux-broker-trial.md) covers a static caller and a controlled local service.
+exercise the explicit pilot. The [Linux broker trial](../linux-broker-trial.md)
+covers a static caller and a controlled local service. No live forge or
+native client was used. Disclosure checks search the fixture files, normal
+and rejected command output, diagnostics and exported evidence for the
+synthetic service key in raw, hexadecimal and decimal array encodings.
+These checks cannot rule out partial leaks or other representations.
 
 ## 1. Open the draft for me
 
@@ -143,6 +148,10 @@ dispatch and provider confirmation as distinct [events](0010_incident_reconstruc
 Store sensitive content separately with explicit retention and access rules.
 
 ## 6. Acceptance at both ends
+
+Checked items refer to the controlled service. The pilot signs an association
+between an accepted snapshot and a configured destination. It cannot prove
+that a remote Git commit contains those bytes.
 
 - [ ] Let a developer approve the opening task. Inspect the destination
   independently. Require one draft, the reviewed head and matching text.

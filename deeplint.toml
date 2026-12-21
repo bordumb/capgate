@@ -1,0 +1,79 @@
+# Capgate architectural and dependency boundary policy (Spec 0003, Spec 0011-0014).
+
+[review]
+unsafe_allowed_modules = [
+    "capgate_files",
+    "capgate_crypto::ipc_wire",
+    "capgate_runtime::executor",
+    "capgate_runtime::state",
+    "capgate_runtime::transport",
+]
+
+[[crate_policies]]
+name = "capgate-files leaf allowlist"
+packages = ["capgate-files"]
+allowed = ["libc"]
+
+[[crate_policies]]
+name = "capgate-protocol zero-IO core allowlist"
+packages = ["capgate-protocol"]
+allowed = ["serde_json"]
+
+[[crate_policies]]
+name = "capgate-crypto authority allowlist"
+packages = ["capgate-crypto"]
+allowed = [
+    "capgate-protocol",
+    "ed25519-dalek",
+    "getrandom",
+    "libc",
+    "ml-dsa",
+    "serde_json",
+    "sha2",
+    "zeroize",
+]
+
+[[crate_policies]]
+name = "capgate-sdk caller adapter allowlist (no runtime or rusqlite)"
+packages = ["capgate-sdk"]
+allowed = [
+    "capgate-crypto",
+    "capgate-files",
+    "capgate-protocol",
+    "libc",
+    "sha2",
+]
+
+[[crate_policies]]
+name = "capgate-runtime gateway allowlist (no sdk or cli)"
+packages = ["capgate-runtime"]
+allowed = [
+    "capgate-crypto",
+    "capgate-files",
+    "capgate-protocol",
+    "getrandom",
+    "libc",
+    "rusqlite",
+    "sha2",
+]
+
+[[crate_policies]]
+name = "capgate-cli binary allowlist (no direct rusqlite)"
+packages = ["capgate-cli"]
+allowed = [
+    "capgate-crypto",
+    "capgate-protocol",
+    "capgate-runtime",
+    "capgate-sdk",
+    "serde_json",
+]
+
+[[transitive_crate_policies]]
+name = "Forbid SQLite and runtime in pure protocol, crypto, files, and caller SDK"
+packages = [
+    "capgate-files",
+    "capgate-protocol",
+    "capgate-crypto",
+    "capgate-sdk",
+]
+forbidden = ["rusqlite", "capgate-runtime", "capgate-cli"]

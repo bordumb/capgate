@@ -927,3 +927,137 @@ fn sdk_caller_client_and_audit_submission_metadata_work_without_cli_subprocesses
     );
     let _ = fs::remove_dir_all(&sock_dir);
 }
+
+#[test]
+fn sdk_keyring_supports_intermediate_fan_out_to_single_leaf_key_and_offline_replay() {
+    let f = Fixture::new();
+    let reopen = reopening();
+    let jsonl = f.dir.join("fanout-audit.jsonl");
+    let sidecar = f.dir.join("fanout-sidecar.bin");
+    let anchor = f.dir.join("fanout-anchor.txt");
+    fs::write(f.workspace.join("src/notes.md"), "initial").unwrap();
+
+    // Mint two attenuated child grants from the SAME intermediate parent chain (`f.issuer`)
+    // to the SAME worker leaf key (`f.leaf`) — sharing `chain_id`, differing in `terminal_hop_digest`.
+    let root = load_secret_key(&f.dir.join("root")).unwrap();
+    let parent_raw = mint_root_grant(
+        &root,
+        &f.issuer.public_key(),
+        f.epoch.policy().deployment.clone(),
+        GrantParams {
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src").unwrap(),
+            mask: 5,
+            can_delegate: true,
+            not_before: f.now - 30,
+            exp: f.now + 300,
+        },
+    )
+    .unwrap();
+    let c_data_raw = attenuate_grant(
+        &f.issuer,
+        &parent_raw,
+        &f.leaf.public_key(),
+        GrantParams {
+            scope: ResourceScope::parse_fs(MatchMode::Exact, "src/data").unwrap(),
+            mask: 1,
+            can_delegate: false,
+            not_before: f.now - 20,
+            exp: f.now + 240,
+        },
+    )
+    .unwrap();
+    let c_notes_raw = attenuate_grant(
+        &f.issuer,
+        &parent_raw,
+        &f.leaf.public_key(),
+        GrantParams {
+            scope: ResourceScope::parse_fs(MatchMode::Exact, "src/notes.md").unwrap(),
+            mask: 5,
+            can_delegate: false,
+            not_before: f.now - 20,
+            exp: f.now + 240,
+        },
+    )
+    .unwrap();
+    let c_data = capgate_protocol::DelegationChain::decode_exact(&c_data_raw).unwrap();
+    let c_notes = capgate_protocol::DelegationChain::decode_exact(&c_notes_raw).unwrap();
+    assert_eq!(
+        c_data.hops()[0].body().chain_id,
+        c_notes.hops()[0].body().chain_id
+    );
+
+    let mut kr =
+        capgate_sdk::CapabilityKeyring::new(&f.leaf, vec![(c_data, 1), (c_notes, 1)], Vec::new())
+            .unwrap();
+
+    let cfg = GatewayConfig {
+        deployment: f.epoch.policy().deployment.clone(),
+        state: &f.state,
+        gateway_key: &f.dir.join("gateway"),
+        workspace: &f.workspace,
+        exports: Some(ExportPaths {
+            jsonl: &jsonl,
+            sidecar: &sidecar,
+        }),
+    };
+    let mut gw = cfg.open(load_secret_key).unwrap();
+
+    // Both streams start at seq=1 independently and advance independently!
+    let (idx0, sub0) = kr
+        .sign_call(
+            f.epoch.policy(),
+            f.now,
+            TypedToolCall::new(
+                CallOperation::ReadFile,
+                ResourceScope::parse_fs(MatchMode::Exact, "src/data").unwrap(),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(idx0, 0);
+    let r0 = gw.submit_action(&sub0).unwrap();
+    assert_eq!(r0.decision.decision, DecisionKind::Allow);
+    kr.observe_decision(idx0, &r0.decision);
+
+    let (idx1, sub1) = kr
+        .sign_call(
+            f.epoch.policy(),
+            f.now,
+            TypedToolCall::new(
+                CallOperation::WriteFile,
+                ResourceScope::parse_fs(MatchMode::Exact, "src/notes.md").unwrap(),
+                Some("updated".into()),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(idx1, 1);
+    let r1 = gw.submit_action(&sub1).unwrap();
+    assert_eq!(r1.decision.decision, DecisionKind::Allow);
+    kr.observe_decision(idx1, &r1.decision);
+    drop(gw);
+
+    cfg.checkpoint(Some(&anchor), load_secret_key).unwrap();
+    drop(reopen);
+
+    // Offline replay from genesis + reopened SQLite projection consistency must agree 100%!
+    let report = ReceiptBundle {
+        jsonl: &jsonl,
+        sidecar: &sidecar,
+        trusted_history: &f.dir.join("history"),
+        effective_intervals: &f.dir.join("windows"),
+        anchor: Some(&anchor),
+    }
+    .verify(
+        &f.epoch.policy().deployment,
+        VerificationRequirements {
+            require_anchor: true,
+            require_final_anchor: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.allowed_count, 2);
+    assert_eq!(report.succeeded_count, 2);
+}

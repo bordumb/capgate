@@ -176,12 +176,13 @@ impl TombstoneKey {
     }
 }
 
-/// Unique key identifying a leaf replay sequence stream (§4.D.2).
+/// Unique key identifying a leaf replay sequence stream (§4.D.2, Spec 0017).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StreamKey {
     pub deployment_bytes: Vec<u8>,
     pub root_kid: [u8; 32],
     pub chain_id: ObjectId,
+    pub terminal_hop_digest: [u8; 64],
     pub leaf_kid: [u8; 32],
 }
 
@@ -191,6 +192,7 @@ pub struct VerifiedChain {
     pub root_kid: [u8; 32],
     pub root_suite: SuiteId,
     pub chain_id: ObjectId,
+    pub terminal_hop_digest: [u8; 64],
     pub leaf_key: EncodedKey,
     pub leaf_kid: [u8; 32],
     pub chain_digest: CanonicalDigest64,
@@ -334,6 +336,7 @@ pub fn verify_chain(
         root_kid,
         root_suite,
         chain_id: root_hop.chain_id,
+        terminal_hop_digest: prev_digest,
         leaf_key: prev_issuer,
         leaf_kid: prev_kid,
         chain_digest,
@@ -458,6 +461,7 @@ pub fn verify_action_submission(
         deployment_bytes: epoch.policy.deployment.to_bytes(),
         root_kid: chain.root_kid,
         chain_id: chain.chain_id,
+        terminal_hop_digest: chain.terminal_hop_digest,
         leaf_kid: chain.leaf_kid,
     };
     Ok(VerifiedAction {

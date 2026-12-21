@@ -7,15 +7,20 @@ pub mod ipc;
 pub mod keyring;
 pub mod policy;
 mod provisioning;
+mod verified_inputs;
 
-pub use evidence::*;
+pub use evidence::{
+    CustodyEpochInput, EventStreamVerificationReport, ReceiptBundle, VerificationRequirements,
+    init_custody_dir, load_effective_intervals, pack_trusted_history, read_input,
+    verify_event_stream_continuity,
+};
 #[cfg(unix)]
 pub use ipc::{CallerActionResult, CallerClient, CallerPublicationReport, IpcClientError};
 pub use keyring::{
     CapabilityKeyring, KeyringError, MAX_KEYRING_CHAINS, evaluate_chain_fit,
     select_unambiguous_chain,
 };
-pub use provisioning::*;
+pub use provisioning::Provisioning;
 
 use capgate_crypto::{CryptoError, KeyPair, digest_slot, random_object_id};
 use capgate_protocol::{

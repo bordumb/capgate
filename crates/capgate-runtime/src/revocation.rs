@@ -1,5 +1,6 @@
 //! Issuer binding and durable grant revocation.
 use super::*;
+use capgate_crypto::ValidatedEpoch;
 
 impl Gateway {
     /// Principal-bound revocation submission (§4.A.4:119): requires the authenticated channel peer
@@ -38,130 +39,31 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
 
         let epoch = load_current_epoch(&tx)?;
-        let trust::Trust {
-            revoked: revs,
-            trusted: trusted_kids,
-        } = trust::for_chain(&tx, gw_kid, sub.target_chain())?;
-        let hwm = load_clock_hwm(&tx)?;
-        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
+        let trust_state = trust::for_chain(&tx, gw_kid, sub.target_chain())?;
+        let now = self
+            .clock
+            .sample_checked(load_clock_hwm(&tx)?, epoch.policy().skew)?;
         ensure_epoch_active_at(&tx, epoch.policy().epoch, now)?;
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
-        ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
+        ensure_not_retroactively_revoked(&trust_state.revoked, &gw_kid, now)?;
 
         let dep_bytes = epoch.policy().deployment.to_bytes();
-        let existing_order: Option<(Vec<u8>, Vec<u8>)> = tx
-            .query_row(
-                "SELECT submission_bytes, auth_record FROM order_ids WHERE deployment = ?1 AND issuer_kid = ?2 AND order_id = ?3",
-                params![
-                    dep_bytes,
-                    sub.order().issuer_kid.as_slice(),
-                    sub.order().order_id.as_bytes().as_slice(),
-                ],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        if let Some((orig_sub, orig_rec)) = existing_order {
-            if orig_sub != revoke_bytes {
-                return Err(RuntimeError::OrderIdReuse);
-            }
-            let (_, body, _) = capgate_protocol::ParsedRecord::peek_header(&orig_rec)?;
-            let auth = AuthRecordBody::decode_exact(&body)?;
-            let (_, dp) = decode_envelope(&auth.decision)?;
-            let dec = DecisionFrameV1::decode_exact(dp)?;
-            return Ok(ActionResult {
-                auth_receipt_id: auth.receipt_id,
-                decision: dec,
-                replayed: true,
-                outcome: None,
-                output: None,
-            });
+        if let Some(replayed) = lookup_replayed_revoke(&tx, &dep_bytes, sub, revoke_bytes)? {
+            return Ok(replayed);
         }
 
-        let verified = verify_revoke_submission(sub, &epoch, now)?;
-        let rev_comp_owners = ownership::for_hops(&tx, sub.target_chain().hops())?;
-        ensure_delegated_components_valid(&rev_comp_owners, sub.target_chain().hops())?;
-        // Check historical trust-role exclusion on ALL target hops before commit (P1-H2);
-        // keep time and revocation-cutoff checks scoped to the issuer prefix only.
-        for hop in sub.target_chain().hops() {
-            let hkid = capgate_crypto::key_id(&hop.body().child);
-            if trusted_kids.contains(&hkid) {
-                return Err(RuntimeError::Crypto(
-                    capgate_crypto::CryptoError::InvalidDelegation(
-                        "revocation target-chain key collides with historically trusted root or receipt key",
-                    ),
-                ));
-            }
-        }
-        ensure_not_retroactively_revoked(&revs, verified.root_kid(), now)?;
-        if !verified.signed_by_root() {
-            ensure_delegated_kids_valid(&revs, &trusted_kids, &[sub.order().issuer_kid], now)?;
-            let target_idx = sub.order().index as usize;
-            let prefix_kids: Vec<[u8; 32]> = sub
-                .target_chain()
-                .hops()
-                .iter()
-                .take(target_idx)
-                .map(|h| capgate_crypto::key_id(&h.body().child))
-                .collect();
-            ensure_delegated_kids_valid(&revs, &trusted_kids, &prefix_kids, now)?;
-        }
-        if !verified.signed_by_root() {
-            for t in verified.issuer_prefix_tombstones() {
-                let tk = tombstone_db_key(t);
-                let hit: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM tombstones WHERE tombstone_key = ?1",
-                        params![tk],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| RuntimeError::State(e.to_string()))?;
-                if hit.is_some() {
-                    return Err(RuntimeError::Crypto(CryptoError::KeyRevoked { at: now }));
-                }
-            }
-        }
-
-        let root_key = root_binding_key(
+        let verified = verify_revoke_against_snapshot(&tx, sub, &epoch, &trust_state, now)?;
+        crate::authorization::bind_or_verify_root_grant(
+            &tx,
             &epoch.policy().deployment,
             verified.root_kid(),
             verified.chain_id(),
-        );
-        let hop0 = sub.target_chain().hops()[0].raw_signed();
-        let existing_root: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT hop0_bytes FROM root_bindings WHERE root_key = ?1",
-                params![root_key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        match existing_root {
-            Some(existing) if existing.as_slice() != hop0 => {
-                return Err(RuntimeError::Conflict("conflicting root grant in revoke"));
-            }
-            None => {
-                tx.execute(
-                    "INSERT INTO root_bindings (root_key, hop0_bytes) VALUES (?1, ?2)",
-                    params![root_key, hop0],
-                )
-                .map_err(|e| RuntimeError::State(e.to_string()))?;
-            }
-            _ => {}
-        }
+            sub.target_chain().hops()[0].raw_signed(),
+            "conflicting root grant in revoke",
+        )?;
 
         let tk = tombstone_db_key(verified.target_tombstone());
-        let already_rev = tx
-            .query_row(
-                "SELECT 1 FROM tombstones WHERE tombstone_key = ?1",
-                params![tk],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(|e| RuntimeError::State(e.to_string()))?
-            .is_some();
-
+        let already_rev = tombstone_exists(&tx, &tk)?;
         let common = next_record_common(&tx, &epoch, gw_kid, now)?;
         let log_index = common.log_index;
         let auth_receipt_id = random_object_id()?;
@@ -190,28 +92,7 @@ impl Gateway {
             rec_hash.as_bytes(),
         )?;
         ownership::record_hops(&tx, sub.target_chain().hops())?;
-        tx.execute(
-            "INSERT OR IGNORE INTO tombstones (tombstone_key) VALUES (?1)",
-            params![tk],
-        )
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
-        tx.execute(
-            "INSERT INTO order_ids (deployment, issuer_kid, order_id, submission_bytes, auth_record) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                dep_bytes,
-                sub.order().issuer_kid.as_slice(),
-                sub.order().order_id.as_bytes().as_slice(),
-                revoke_bytes,
-                rec_bytes,
-            ],
-        )
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
-        tx.execute(
-            "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
-            params![now as i64],
-        )
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
+        persist_revoke_state_rows(&tx, &dep_bytes, &tk, sub, revoke_bytes, &rec_bytes, now)?;
         commit_log_event(tx, &self.gateway_key, &epoch, now)?;
 
         Ok(ActionResult {
@@ -222,6 +103,141 @@ impl Gateway {
             output: None,
         })
     }
+}
+
+fn lookup_replayed_revoke(
+    tx: &rusqlite::Transaction<'_>,
+    dep_bytes: &[u8],
+    sub: &RevokeSubmission,
+    revoke_bytes: &[u8],
+) -> Result<Option<ActionResult>, RuntimeError> {
+    let existing_order: Option<(Vec<u8>, Vec<u8>)> = tx
+        .query_row(
+            "SELECT submission_bytes, auth_record FROM order_ids WHERE deployment = ?1 AND issuer_kid = ?2 AND order_id = ?3",
+            params![
+                dep_bytes,
+                sub.order().issuer_kid.as_slice(),
+                sub.order().order_id.as_bytes().as_slice(),
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    let Some((orig_sub, orig_rec)) = existing_order else {
+        return Ok(None);
+    };
+    if orig_sub != revoke_bytes {
+        return Err(RuntimeError::OrderIdReuse);
+    }
+    let (_, body, _) = capgate_protocol::ParsedRecord::peek_header(&orig_rec)?;
+    let auth = AuthRecordBody::decode_exact(&body)?;
+    let (_, dp) = decode_envelope(&auth.decision)?;
+    let dec = DecisionFrameV1::decode_exact(dp)?;
+    Ok(Some(ActionResult {
+        auth_receipt_id: auth.receipt_id,
+        decision: dec,
+        replayed: true,
+        outcome: None,
+        output: None,
+    }))
+}
+
+fn verify_revoke_against_snapshot(
+    tx: &rusqlite::Transaction<'_>,
+    sub: &RevokeSubmission,
+    epoch: &ValidatedEpoch,
+    trust_state: &trust::Trust,
+    now: u64,
+) -> Result<capgate_crypto::VerifiedRevocation, RuntimeError> {
+    let verified = verify_revoke_submission(sub, epoch, now)?;
+    let rev_comp_owners = ownership::for_hops(tx, sub.target_chain().hops())?;
+    ensure_delegated_components_valid(&rev_comp_owners, sub.target_chain().hops())?;
+    // Check historical trust-role exclusion on ALL target hops before commit (P1-H2);
+    // keep time and revocation-cutoff checks scoped to the issuer prefix only.
+    for hop in sub.target_chain().hops() {
+        let hkid = capgate_crypto::key_id(&hop.body().child);
+        if trust_state.trusted.contains(&hkid) {
+            return Err(RuntimeError::Crypto(
+                capgate_crypto::CryptoError::InvalidDelegation(
+                    "revocation target-chain key collides with historically trusted root or receipt key",
+                ),
+            ));
+        }
+    }
+    ensure_not_retroactively_revoked(&trust_state.revoked, verified.root_kid(), now)?;
+    if !verified.signed_by_root() {
+        ensure_delegated_kids_valid(
+            &trust_state.revoked,
+            &trust_state.trusted,
+            &[sub.order().issuer_kid],
+            now,
+        )?;
+        let target_idx = sub.order().index as usize;
+        let prefix_kids: Vec<[u8; 32]> = sub
+            .target_chain()
+            .hops()
+            .iter()
+            .take(target_idx)
+            .map(|h| capgate_crypto::key_id(&h.body().child))
+            .collect();
+        ensure_delegated_kids_valid(
+            &trust_state.revoked,
+            &trust_state.trusted,
+            &prefix_kids,
+            now,
+        )?;
+        for t in verified.issuer_prefix_tombstones() {
+            if tombstone_exists(tx, &tombstone_db_key(t))? {
+                return Err(RuntimeError::Crypto(CryptoError::KeyRevoked { at: now }));
+            }
+        }
+    }
+    Ok(verified)
+}
+
+fn tombstone_exists(tx: &rusqlite::Transaction<'_>, tk: &[u8]) -> Result<bool, RuntimeError> {
+    tx.query_row(
+        "SELECT 1 FROM tombstones WHERE tombstone_key = ?1",
+        params![tk],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .map(|opt| opt.is_some())
+    .map_err(|e| RuntimeError::State(e.to_string()))
+}
+
+fn persist_revoke_state_rows(
+    tx: &rusqlite::Transaction<'_>,
+    dep_bytes: &[u8],
+    tk: &[u8],
+    sub: &RevokeSubmission,
+    revoke_bytes: &[u8],
+    rec_bytes: &[u8],
+    now: u64,
+) -> Result<(), RuntimeError> {
+    tx.execute(
+        "INSERT OR IGNORE INTO tombstones (tombstone_key) VALUES (?1)",
+        params![tk],
+    )
+    .map_err(|e| RuntimeError::State(e.to_string()))?;
+    tx.execute(
+        "INSERT INTO order_ids (deployment, issuer_kid, order_id, submission_bytes, auth_record) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            dep_bytes,
+            sub.order().issuer_kid.as_slice(),
+            sub.order().order_id.as_bytes().as_slice(),
+            revoke_bytes,
+            rec_bytes,
+        ],
+    )
+    .map_err(|e| RuntimeError::State(e.to_string()))?;
+    tx.execute(
+        "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
+        params![now as i64],
+    )
+    .map_err(|e| RuntimeError::State(e.to_string()))?;
+    Ok(())
 }
 
 struct ParsedRevoke<'a> {

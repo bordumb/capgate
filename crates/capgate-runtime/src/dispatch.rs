@@ -1,5 +1,6 @@
 //! Claim under current policy, then record the separate execution outcome.
 use super::*;
+use capgate_crypto::ValidatedEpoch;
 
 impl Gateway {
     /// Transaction 2: recheck eligibility under lock and bind persisted bytes before claiming.
@@ -22,20 +23,18 @@ impl Gateway {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
 
         let epoch = load_current_epoch(&tx)?;
-        let trust::Trust {
-            revoked: revs,
-            trusted: trusted_kids,
-        } = trust::for_chain(&tx, gw_kid, sub.chain())?;
+        let trust_state = trust::for_chain(&tx, gw_kid, sub.chain())?;
         if epoch.policy().mode != exec_mode {
             return Err(RuntimeError::Conflict(
                 "executor mode does not match active policy mode",
             ));
         }
-        let hwm = load_clock_hwm(&tx)?;
-        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
+        let now = self
+            .clock
+            .sample_checked(load_clock_hwm(&tx)?, epoch.policy().skew)?;
         ensure_epoch_active_at(&tx, epoch.policy().epoch, now)?;
         epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
-        ensure_not_retroactively_revoked(&revs, &gw_kid, now)?;
+        ensure_not_retroactively_revoked(&trust_state.revoked, &gw_kid, now)?;
 
         let attempt_id = attempts::pending_id(
             &tx,
@@ -43,73 +42,13 @@ impl Gateway {
             input.original,
             sub.action().call_bytes(),
         )?;
-
-        let mut eligible = true;
-        let disp_comp_owners = ownership::for_hops(&tx, sub.chain().hops())?;
-        if let Ok(verified) = verify_action_submission(sub, &epoch, now) {
-            if ensure_not_retroactively_revoked(&revs, &verified.chain().root_kid, now).is_err()
-                || ensure_delegated_kids_valid(
-                    &revs,
-                    &trusted_kids,
-                    &verified.chain().hop_kids,
-                    now,
-                )
-                .is_err()
-                || ensure_delegated_components_valid(&disp_comp_owners, sub.chain().hops()).is_err()
-            {
-                eligible = false;
-            }
-            for t in &verified.chain().tombstones {
-                let tk = tombstone_db_key(t);
-                let hit: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM tombstones WHERE tombstone_key = ?1",
-                        params![tk],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| RuntimeError::State(e.to_string()))?;
-                if hit.is_some() {
-                    eligible = false;
-                    break;
-                }
-            }
-            if eligible {
-                let check_env = verified.build_eval_envelope(sub.action().seq() - 1, false)?;
-                let (_, rp) = decode_envelope(&check_env)?;
-                let req = capgate_protocol::EvaluateActionRequestV1::decode_exact(rp)?;
-                if capgate_protocol::evaluate_action(&req).decision != DecisionKind::Allow {
-                    eligible = false;
-                }
-            }
-        } else {
-            eligible = false;
-        }
-
-        let (prev_idx, prev_hash) = log_head(&tx)?;
-        let log_index = prev_idx
-            .checked_add(1)
-            .ok_or_else(|| RuntimeError::State("log_index overflow".into()))?;
+        let eligible = check_dispatch_eligibility(&tx, sub, &epoch, &trust_state, now)?;
+        let common = next_record_common(&tx, &epoch, gw_kid, now)?;
+        let log_index = common.log_index;
         let exec_id = CanonicalName::parse(&exec_id_str)?;
 
         if !eligible {
-            let body = ExecRecordBody {
-                common: RecordCommon {
-                    deployment: epoch.policy().deployment.clone(),
-                    log_index,
-                    recorded_at: now,
-                    policy_digest: *epoch.policy_digest().as_bytes(),
-                    signer_kid: gw_kid,
-                    previous_record_hash: prev_hash,
-                },
-                auth_receipt_id,
-                attempt_id,
-                executor_id: exec_id,
-                started_at: 0,
-                outcome: ExecOutcome::NotExecuted,
-                output_digest: [0u8; 64],
-            }
-            .to_bytes();
+            let body = build_not_executed_record(common, auth_receipt_id, attempt_id, exec_id);
             let (rec_bytes, rec_hash) =
                 sign_log_record(&self.gateway_key, RecordDomain::Exec, &body)?;
             insert_log_row(
@@ -129,20 +68,7 @@ impl Gateway {
             return Ok(None);
         }
 
-        let body = DispatchRecordBody {
-            common: RecordCommon {
-                deployment: epoch.policy().deployment.clone(),
-                log_index,
-                recorded_at: now,
-                policy_digest: *epoch.policy_digest().as_bytes(),
-                signer_kid: gw_kid,
-                previous_record_hash: prev_hash,
-            },
-            auth_receipt_id,
-            attempt_id,
-            executor_id: exec_id,
-        }
-        .to_bytes();
+        let body = build_dispatch_record(common, auth_receipt_id, attempt_id, exec_id);
         let (rec_bytes, rec_hash) =
             sign_log_record(&self.gateway_key, RecordDomain::Dispatch, &body)?;
         insert_log_row(
@@ -249,4 +175,80 @@ impl Gateway {
         commit_log_event(tx, &self.gateway_key, &epoch, now)?;
         Ok(())
     }
+}
+
+fn check_dispatch_eligibility(
+    tx: &rusqlite::Transaction<'_>,
+    sub: &ActionSubmission,
+    epoch: &ValidatedEpoch,
+    trust_state: &trust::Trust,
+    now: u64,
+) -> Result<bool, RuntimeError> {
+    let disp_comp_owners = ownership::for_hops(tx, sub.chain().hops())?;
+    let Ok(verified) = verify_action_submission(sub, epoch, now) else {
+        return Ok(false);
+    };
+    if ensure_not_retroactively_revoked(&trust_state.revoked, &verified.chain().root_kid, now)
+        .is_err()
+        || ensure_delegated_kids_valid(
+            &trust_state.revoked,
+            &trust_state.trusted,
+            &verified.chain().hop_kids,
+            now,
+        )
+        .is_err()
+        || ensure_delegated_components_valid(&disp_comp_owners, sub.chain().hops()).is_err()
+    {
+        return Ok(false);
+    }
+    for t in &verified.chain().tombstones {
+        let hit: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM tombstones WHERE tombstone_key = ?1",
+                params![tombstone_db_key(t)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        if hit.is_some() {
+            return Ok(false);
+        }
+    }
+    let check_env = verified.build_eval_envelope(sub.action().seq() - 1, false)?;
+    let (_, rp) = decode_envelope(&check_env)?;
+    let req = capgate_protocol::EvaluateActionRequestV1::decode_exact(rp)?;
+    Ok(capgate_protocol::evaluate_action(&req).decision == DecisionKind::Allow)
+}
+
+fn build_not_executed_record(
+    common: RecordCommon,
+    auth_receipt_id: ObjectId,
+    attempt_id: ObjectId,
+    executor_id: CanonicalName,
+) -> Vec<u8> {
+    ExecRecordBody {
+        common,
+        auth_receipt_id,
+        attempt_id,
+        executor_id,
+        started_at: 0,
+        outcome: ExecOutcome::NotExecuted,
+        output_digest: [0u8; 64],
+    }
+    .to_bytes()
+}
+
+fn build_dispatch_record(
+    common: RecordCommon,
+    auth_receipt_id: ObjectId,
+    attempt_id: ObjectId,
+    executor_id: CanonicalName,
+) -> Vec<u8> {
+    DispatchRecordBody {
+        common,
+        auth_receipt_id,
+        attempt_id,
+        executor_id,
+    }
+    .to_bytes()
 }

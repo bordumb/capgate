@@ -131,6 +131,7 @@ and research requirements.
 - [Spec 0014 — Adapters and tests](docs/specs/0014_adapters_and_tests.md)
 - [Spec 0015 — Remaining runtime gaps](docs/specs/0015_remaining_runtime_gaps.md)
 - [Spec 0016 — Metered capabilities and threshold approvals](docs/specs/0016_bounded_service_budgets.md)
+- [Spec 0017 — Leaf-grant stream identity and verifiable event cursors](docs/specs/0017_leaf_streams_and_verifiable_event_cursors.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)
 

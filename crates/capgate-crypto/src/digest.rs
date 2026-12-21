@@ -1,8 +1,8 @@
 //! Domain-separated transcript digests and commitment helpers (Spec 0001 §4.A.1–A.2).
 
 use capgate_protocol::{
-    CanonicalDigest64, DomainId, EncodedKey, HashAlgId, PolicyRecord, SuiteId, TrustBundle,
-    build_transcript,
+    CanonicalDigest64, DelegationChain, DomainId, EncodedKey, HashAlgId, PolicyRecord, SuiteId,
+    TrustBundle, build_transcript,
 };
 use sha2::{Digest, Sha384, Sha512};
 
@@ -57,4 +57,18 @@ pub fn policy_digest(policy: &PolicyRecord) -> CanonicalDigest64 {
         DomainId::PolicyDigest,
         &policy.to_bytes(),
     )
+}
+
+/// Compute `terminal_hop_digest = D(last_issuer_suite, HopDigest, signed_hops[last])` (Spec 0017).
+pub fn terminal_hop_digest(chain: &DelegationChain) -> [u8; 64] {
+    let last = chain
+        .hops()
+        .last()
+        .expect("validated DelegationChain always has 1..=8 hops");
+    digest_slot(
+        last.body().parent_suite,
+        DomainId::HopDigest,
+        last.raw_signed(),
+    )
+    .into_bytes()
 }

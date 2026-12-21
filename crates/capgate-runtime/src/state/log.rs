@@ -81,6 +81,7 @@ impl StateStore {
             deployment_bytes: epoch.policy().deployment.to_bytes(),
             root_kid: hop0.body().parent_kid,
             chain_id: hop0.body().chain_id,
+            terminal_hop_digest: capgate_crypto::terminal_hop_digest(chain),
             leaf_kid: *leaf_kid,
         });
         let seq: Option<i64> = self
@@ -103,6 +104,72 @@ impl StateStore {
         load_log_records_conn(&self.conn)
     }
 
+    /// Return the current committed SQLite `log_index` head (`0` when the log is empty).
+    pub fn current_log_index(&self) -> Result<u64, RuntimeError> {
+        let max_idx: Option<i64> = self
+            .conn
+            .query_row("SELECT MAX(log_index) FROM log", [], |r| r.get(0))
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        Ok(max_idx.unwrap_or(0) as u64)
+    }
+
+    /// Stream committed log rows strictly after `cursor` in ascending `log_index` order
+    /// without materializing the full log in memory.
+    pub fn visit_log_records_after(
+        &self,
+        cursor: u64,
+        mut visit: impl FnMut(u64, &[u8], &[u8; 64]) -> Result<std::ops::ControlFlow<()>, RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT log_index, record_bytes, record_hash FROM log WHERE log_index > ?1 ORDER BY log_index ASC",
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![cursor as i64])
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| RuntimeError::State(e.to_string()))?
+        {
+            let log_index =
+                row.get::<_, i64>(0)
+                    .map_err(|e| RuntimeError::State(e.to_string()))? as u64;
+            let record_bytes = row
+                .get_ref(1)
+                .map_err(|e| RuntimeError::State(e.to_string()))?
+                .as_bytes()
+                .map_err(|e| RuntimeError::State(e.to_string()))?;
+            let hash_bytes = row
+                .get_ref(2)
+                .map_err(|e| RuntimeError::State(e.to_string()))?
+                .as_bytes()
+                .map_err(|e| RuntimeError::State(e.to_string()))?;
+            let record_hash: [u8; 64] = hash_bytes
+                .try_into()
+                .map_err(|_| RuntimeError::State("corrupt log record_hash length".into()))?;
+            if visit(log_index, record_bytes, &record_hash)?.is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Return committed log rows strictly after `cursor` in ascending `log_index` order.
+    pub fn log_records_after(&self, cursor: u64) -> Result<Vec<CommittedLogRow>, RuntimeError> {
+        let mut out = Vec::new();
+        self.visit_log_records_after(cursor, |log_index, record_bytes, record_hash| {
+            out.push(CommittedLogRow {
+                log_index,
+                record_bytes: record_bytes.to_vec(),
+                record_hash: *record_hash,
+            });
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
+        Ok(out)
+    }
+
     pub fn non_checkpoint_since_last(&self) -> Result<u64, RuntimeError> {
         let count: i64 = self
             .conn
@@ -114,6 +181,12 @@ impl StateStore {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         Ok(count as u64)
     }
+}
+
+pub struct CommittedLogRow {
+    pub log_index: u64,
+    pub record_bytes: Vec<u8>,
+    pub record_hash: [u8; 64],
 }
 pub(crate) fn load_clock_hwm(conn: &Connection) -> Result<u64, RuntimeError> {
     let v: i64 = conn
@@ -141,6 +214,7 @@ pub(crate) fn stream_db_key(s: &StreamKey) -> Vec<u8> {
     w.write_blob(&s.deployment_bytes);
     w.write_bytes(&s.root_kid);
     w.write_bytes(s.chain_id.as_bytes());
+    w.write_bytes(&s.terminal_hop_digest);
     w.write_bytes(&s.leaf_kid);
     w.into_bytes()
 }

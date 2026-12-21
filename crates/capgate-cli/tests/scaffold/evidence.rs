@@ -670,12 +670,173 @@ fn serve_events_jsonl_streams_live_metadata_without_leaking_write_payloads() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(events.len(), 3);
+    assert_eq!(
+        events.len(),
+        6,
+        "expected Auth+Dispatch+Exec, Deny Auth, Revoke Auth, Shutdown Checkpoint"
+    );
     assert_eq!(events[0]["kind"], "action");
+    assert_eq!(events[0]["log_index"], 1);
     assert_eq!(events[0]["decision"], "Allow");
     assert_eq!(events[0]["path"], "src/auth/note.txt");
-    assert_eq!(events[1]["decision"], "Deny");
-    assert_eq!(events[1]["reason"], "ResourceDenied");
-    assert_eq!(events[2]["kind"], "revoke");
-    assert_eq!(events[2]["decision"], "RevokedAck");
+    assert!(events[0]["terminal_hop_digest"].as_str().unwrap().len() == 128);
+    assert_eq!(events[1]["kind"], "dispatch");
+    assert_eq!(events[1]["log_index"], 2);
+    assert_eq!(events[1]["previous_record_hash"], events[0]["record_hash"]);
+    assert_eq!(events[2]["kind"], "exec");
+    assert_eq!(events[2]["log_index"], 3);
+    assert_eq!(events[2]["outcome"], "Succeeded");
+    assert_eq!(events[2]["previous_record_hash"], events[1]["record_hash"]);
+    assert_eq!(events[3]["kind"], "action");
+    assert_eq!(events[3]["log_index"], 4);
+    assert_eq!(events[3]["decision"], "Deny");
+    assert_eq!(events[3]["reason"], "ResourceDenied");
+    assert_eq!(events[3]["previous_record_hash"], events[2]["record_hash"]);
+    assert_eq!(events[4]["kind"], "revoke");
+    assert_eq!(events[4]["log_index"], 5);
+    assert_eq!(events[4]["decision"], "RevokedAck");
+    assert_eq!(events[4]["previous_record_hash"], events[3]["record_hash"]);
+    assert_eq!(events[5]["kind"], "checkpoint");
+    assert_eq!(events[5]["log_index"], 6);
+    assert_eq!(events[5]["record_count"], 5);
+    assert_eq!(events[5]["head_record_hash"], events[4]["record_hash"]);
+
+    // Verify out-of-band cryptographic checkpoint signature and hash-chain continuity.
+    let gw_pub = capgate_sdk::load_public_key(&dir.join("gw.pub")).unwrap();
+    let ws_bytes: [u8; 16] = capgate_protocol::parse_lower_hex(ws_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let dep = capgate_protocol::Deployment {
+        audience: capgate_protocol::CanonicalName::parse(aud).unwrap(),
+        workspace: capgate_protocol::ObjectId::from_bytes(ws_bytes).unwrap(),
+    };
+    let report = capgate_sdk::verify_event_stream_continuity(&raw_stream, &dep, &gw_pub).unwrap();
+    assert_eq!(report.first_log_index, 1);
+    assert_eq!(report.last_log_index, 6);
+    assert_eq!(report.events_verified, 6);
+    assert_eq!(report.checkpoints_verified, 1);
+    assert!(report.anchored_by_final_checkpoint);
+
+    // Dropping a middle event line must fail continuity verification immediately.
+    let mut dropped: Vec<&str> = raw_stream.lines().collect();
+    dropped.remove(2);
+    let broken_stream = format!("{}\n", dropped.join("\n"));
+    assert!(capgate_sdk::verify_event_stream_continuity(&broken_stream, &dep, &gw_pub).is_err());
+
+    // Offline checkpoint while `serve` is stopped MUST be caught up losslessly on next `serve` reopen!
+    assert!(
+        capgate()
+            .args([
+                "checkpoint",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let sock2 = dir.join("live2.sock");
+    let mut srv2 = capgate()
+        .args([
+            "serve",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--state",
+            db.to_str().unwrap(),
+            "--gateway-key",
+            dir.join("gw.key").to_str().unwrap(),
+            "--workspace-dir",
+            ws.to_str().unwrap(),
+            "--socket",
+            sock2.to_str().unwrap(),
+            "--events-jsonl",
+            events_path.to_str().unwrap(),
+            "--max-requests",
+            "1",
+        ])
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if sock2.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(sock2.exists());
+    // Replaying exact `deny_sub` satisfies `--max-requests 1` without failing, and clean shutdown exits.
+    assert!(
+        capgate()
+            .args([
+                "submit",
+                "--socket",
+                sock2.to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--leaf-key",
+                dir.join("ev_leaf.key").to_str().unwrap(),
+                "--submission",
+                deny_sub.to_str().unwrap(),
+                "--allow-denied-receipt",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(srv2.wait().unwrap().success());
+    let caught_up_stream = std::fs::read_to_string(&events_path).unwrap();
+    let report2 =
+        capgate_sdk::verify_event_stream_continuity(&caught_up_stream, &dep, &gw_pub).unwrap();
+    assert_eq!(report2.first_log_index, 1);
+    assert_eq!(report2.last_log_index, 7);
+    assert_eq!(report2.events_verified, 7);
+    assert_eq!(report2.checkpoints_verified, 2);
+
+    // Torn trailing line in `events.jsonl` MUST fail closed (`exit 2`) on `serve` reopen!
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&events_path)
+            .unwrap();
+        f.write_all(b"{\"kind\":\"action\",\"log_index\":99")
+            .unwrap();
+    }
+    let sock3 = dir.join("live3.sock");
+    assert_eq!(
+        capgate()
+            .args([
+                "serve",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--socket",
+                sock3.to_str().unwrap(),
+                "--events-jsonl",
+                events_path.to_str().unwrap(),
+                "--max-requests",
+                "1",
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
 }

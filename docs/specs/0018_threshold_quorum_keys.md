@@ -1,0 +1,49 @@
+# Spec 0018 — Stateless threshold quorum public keys (`SuiteId::ThresholdV1`)
+
+**Status** Complete. Bounded `k`-of-`n` (`1 <= k <= n <= 4`) composite threshold public keys verify across root trust anchors, intermediate delegation hops, revocations, actions and offline log replay without modifying CPGE v1 frames.
+
+**Evidence** [Threshold crypto, component-separation and anti-transplant tests](../../crates/capgate-crypto/tests/crypto_vectors.rs), [SDK detached co-signing and offline replay tests](../../crates/capgate-cli/tests/library_workflow.rs) and [CLI `threshold-key` and `cosign` break-glass workflow tests](../../crates/capgate-cli/tests/scaffold/flags.rs) verify positive quorum paths and malformed/sub-quorum rejections.
+
+## 1. Co-sign sensitive authority without sharing private keys
+
+> A narrowed worker occasionally needs a 2-minute wider grant, or an organization wants `2-of-3` custodians on its offline root key. Let an automated policy analyzer and an on-call lead (`2-of-2`) co-sign that exact delegation hop or revocation from separate machines, then let the worker execute at normal single-key speed.
+
+Unilateral keys force operators to choose between a single point of compromise and external multi-party infrastructure. Putting bounded threshold verification directly inside Capgate's key-bound suite layer solves multi-party root custody, co-signed break-glass sub-delegation ([Spec 0006](0006_dynamic_access_requests.md)), and multi-approver budget exceptions ([Spec 0016](0016_bounded_service_budgets.md)) with one stateless mechanism.
+
+## 2. Canonical encoding and transcript binding
+
+Assign `SuiteId::ThresholdV1 = 5` with `HashAlgId::Sha512` (`SuiteId = 4` remains reserved for `SlhDsaShake256f`).
+
+### Public key layout
+
+```text
+ThresholdPublicKey = k:u8 | n:u8 | member_key[n]
+```
+
+- Require `1 <= k <= n <= 4`.
+- Every `member_key` is a canonical base-suite `EncodedKey` (`SuiteId` `1`, `2`, or `3`). Nested threshold keys are rejected at decode time.
+- Member keys MUST be strictly sorted in ascending lexicographical order of `kid(member_key)` with no duplicate `kid`.
+- All component public keys across all `n` members (splitting `HybridEd25519MlDsa65` into its ML-DSA-65 and Ed25519 components per RFC 10073 §9.3) MUST be pairwise disjoint internally, disjoint from every entry in the active `TrustBundle`, and disjoint from every other hop in a `DelegationChain`.
+- Profile enforcement inspects every member key: `ProfileId::Default` requires every member to be Suite `1` or `2` (and every `(parent_member, child_member)` pair across a delegation edge to satisfy `Default.allows_edge`); `ProfileId::Ed25519Compat` requires every member to be Suite `3`; `ProfileId::Cnsa2` remains restricted strictly to standalone Suite `2` (`Cnsa2MlDsa87`).
+
+### Self-delimiting quorum signature layout
+
+```text
+ThresholdSignature = bitmap:u8 | member_sig[popcount(bitmap)]
+member_sig         = member_suite:u8 | raw_sig[base_signature_len(member_suite)]
+```
+
+- Require `bitmap != 0`, `(bitmap >> n) == 0` (all bits `>= n` zero), and `popcount(bitmap) == k` (exact `k` signatures; extra signatures are rejected as non-canonical).
+- For the `j`-th set bit in `bitmap` (in ascending member index order `0..n`), `member_suite` MUST equal `member_key[j].suite`, and `raw_sig` MUST verify under `member_key[j]` for the enclosing `DomainId` over the quorum-bound payload:
+
+```text
+QuorumMemberPayload = "capgate/threshold/v1" | kid(ThresholdPublicKey):b32 | j:u8 | payload
+```
+
+Binding `kid(ThresholdPublicKey)` and slot index `j` inside the member payload prevents transplanting a member's detached signature share into a standalone single-key signature, a different `(k', n')` quorum containing the same member, or another member index.
+
+## 3. Detached co-signing workflow and boundaries
+
+- **Zero private-key aggregation:** `capgate threshold-key` assembles `quorum.pub` from member `.pub` files. `capgate cosign prepare-grant|prepare-attenuate|prepare-revoke` emits a deterministic unsigned intent containing the target domain, `ThresholdPublicKey`, canonical object body, and context metadata. Each custodian runs `capgate cosign sign-share` locally with their private key, and `capgate cosign assemble` verifies `k` shares before emitting a standard `.cap` or `.rev` artifact.
+- **Zero CPGE evaluator expansion:** Signature verification completes in `capgate-crypto` prior to constructing `EvaluateActionRequestV1`. Once a `k`-of-`n` parent hop delegates to a standard `1-of-1` leaf key, subsequent `ActionPoP` calls execute at single-signature cost.
+- **Two-adapter check:** Identical `ThresholdV1` verification governs a `2-of-2` break-glass filesystem grant widening `services/checkout/tax` to `services/checkout` and a `2-of-3` administrative quorum authorizing a remote schema/API operation or emergency subtree revocation, with zero workflow or provider state in the protocol.

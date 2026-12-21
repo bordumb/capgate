@@ -1061,3 +1061,214 @@ fn sdk_keyring_supports_intermediate_fan_out_to_single_leaf_key_and_offline_repl
     assert_eq!(report.allowed_count, 2);
     assert_eq!(report.succeeded_count, 2);
 }
+
+#[cfg(unix)]
+#[test]
+fn sdk_threshold_root_and_socket_quorum_revocation_verify_offline_from_genesis() {
+    let dir = std::env::temp_dir().join(format!(
+        "cg-th-{}",
+        &to_hex(random_object_id().unwrap().as_bytes())[..12]
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("ws/src")).unwrap();
+    fs::write(dir.join("ws/src/data"), "quorum-protected").unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let r1 = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let r2 = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let r3 = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let outsider = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let gw_kp = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let leaf = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    capgate_sdk::save_secret_key(&dir.join("gw.key"), &gw_kp).unwrap();
+
+    // Provision a deployment whose Root Trust Anchor IS a 2-of-3 ThresholdV1 public key!
+    let threshold_root = capgate_sdk::build_threshold_public_key(
+        2,
+        vec![r1.public_key(), r2.public_key(), r3.public_key()],
+    )
+    .unwrap();
+    let deployment = Deployment {
+        audience: CanonicalName::parse("quorum.root").unwrap(),
+        workspace: ObjectId::from_bytes([0x5a; 16]).unwrap(),
+    };
+    let epoch = capgate_sdk::Provisioning {
+        deployment: deployment.clone(),
+        profile: ProfileId::Ed25519Compat,
+        mode: EnforcementMode::Cooperative,
+        epoch: 1,
+        ttl_limit: 86_400,
+        skew: 30,
+        root: threshold_root.clone(),
+        gateway: gw_kp.public_key(),
+        valid_from: now - 300,
+        valid_until: now + 3600,
+    }
+    .build()
+    .unwrap();
+
+    let state = dir.join("state.db");
+    let pol_path = dir.join("policy.bin");
+    let trust_path = dir.join("trust.bin");
+    let jsonl = dir.join("audit.jsonl");
+    let sidecar = dir.join("sidecar.bin");
+    let anchor = dir.join("anchor.txt");
+    let custody = dir.join("custody");
+    let sock = PathBuf::from(format!(
+        "/tmp/cgq-{}",
+        &to_hex(random_object_id().unwrap().as_bytes())[..10]
+    ));
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&sock)
+            .unwrap();
+    }
+    let sock_file = sock.join("s.sock");
+
+    {
+        let _guard = reopening();
+        capgate_runtime::ProvisionFiles {
+            policy: Some(&pol_path),
+            trust: Some(&trust_path),
+            ..Default::default()
+        }
+        .provision(&state, &dir.join("ws"), &epoch, now - 300, now + 3600)
+        .unwrap();
+    }
+
+    // Co-sign root grant with `r1` and `r3`.
+    let grant_intent = capgate_sdk::prepare_threshold_root_grant(
+        &threshold_root,
+        &leaf.public_key(),
+        deployment.clone(),
+        GrantParams {
+            scope: ResourceScope::parse_fs(MatchMode::Exact, "src/data").unwrap(),
+            mask: 1,
+            can_delegate: false,
+            not_before: now - 30,
+            exp: now + 300,
+        },
+    )
+    .unwrap();
+    let gs1 = capgate_sdk::sign_threshold_intent_share(&grant_intent, &r1).unwrap();
+    let gs3 = capgate_sdk::sign_threshold_intent_share(&grant_intent, &r3).unwrap();
+    let chain_bytes = capgate_sdk::assemble_threshold_intent(&grant_intent, &[gs1, gs3]).unwrap();
+
+    // Co-sign root revocation order with `r2` and `r3`.
+    let rev_intent = capgate_sdk::prepare_threshold_revocation(
+        &threshold_root,
+        &chain_bytes,
+        0,
+        epoch.policy(),
+        now,
+    )
+    .unwrap();
+    let rs2 = capgate_sdk::sign_threshold_intent_share(&rev_intent, &r2).unwrap();
+    let rs3 = capgate_sdk::sign_threshold_intent_share(&rev_intent, &r3).unwrap();
+    let rev_bytes = capgate_sdk::assemble_threshold_intent(&rev_intent, &[rs2, rs3]).unwrap();
+
+    let mut gw = {
+        let _guard = reopening();
+        GatewayConfig {
+            deployment: deployment.clone(),
+            state: &state,
+            gateway_key: &dir.join("gw.key"),
+            workspace: &dir.join("ws"),
+            exports: None,
+        }
+        .open(load_secret_key)
+        .unwrap()
+    };
+    let server = capgate_runtime::GatewayServer::bind(&gw, &sock_file, 0o600, None).unwrap();
+    let srv_thread = std::thread::spawn(move || server.serve(&mut gw, Some(3)).unwrap());
+
+    let gw_pub = gw_kp.public_key();
+    let mut leaf_client = capgate_sdk::CallerClient::connect(&sock_file, &gw_pub, &leaf).unwrap();
+    let chain = capgate_protocol::DelegationChain::decode_exact(&chain_bytes).unwrap();
+    let sub = sign_typed_action(
+        &chain,
+        &leaf,
+        epoch.policy(),
+        1,
+        now,
+        TypedToolCall::new(
+            CallOperation::ReadFile,
+            ResourceScope::parse_fs(MatchMode::Exact, "src/data").unwrap(),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let act_res = leaf_client.submit_action(&sub).unwrap();
+    assert_eq!(act_res.decision.decision, DecisionKind::Allow);
+    assert_eq!(act_res.output.as_deref(), Some(&b"quorum-protected"[..]));
+
+    // An outsider NOT in the 2-of-3 quorum is rejected with WrongPrincipal when attempting to
+    // deliver the quorum revocation over IPC!
+    let mut outsider_client =
+        capgate_sdk::CallerClient::connect(&sock_file, &gw_pub, &outsider).unwrap();
+    assert!(outsider_client.submit_revoke(&rev_bytes).is_err());
+
+    // Any genuine quorum member (even `r1`, who didn't sign `rs2`/`rs3`!) can deliver the
+    // assembled `2-of-3` revocation over IPC!
+    let mut r1_client = capgate_sdk::CallerClient::connect(&sock_file, &gw_pub, &r1).unwrap();
+    let rev_res = r1_client.submit_revoke(&rev_bytes).unwrap();
+    assert_eq!(rev_res.decision.decision, DecisionKind::RevokedAck);
+    assert_eq!(srv_thread.join().unwrap(), 3);
+
+    {
+        let _guard = reopening();
+        GatewayConfig {
+            deployment: deployment.clone(),
+            state: &state,
+            gateway_key: &dir.join("gw.key"),
+            workspace: &dir.join("ws"),
+            exports: Some(ExportPaths {
+                jsonl: &jsonl,
+                sidecar: &sidecar,
+            }),
+        }
+        .checkpoint(Some(&anchor), load_secret_key)
+        .unwrap();
+    }
+    let pol_bytes = fs::read(&pol_path).unwrap();
+    let trust_bytes = fs::read(&trust_path).unwrap();
+    capgate_sdk::init_custody_dir(
+        &deployment,
+        &[capgate_sdk::CustodyEpochInput {
+            policy_bytes: &pol_bytes,
+            trust_bytes: &trust_bytes,
+            valid_from: now - 300,
+            valid_until: now + 3600,
+        }],
+        Some(&anchor),
+        &custody,
+    )
+    .unwrap();
+
+    let report = ReceiptBundle {
+        jsonl: &jsonl,
+        sidecar: &sidecar,
+        trusted_history: &custody.join("history.bin"),
+        effective_intervals: &custody.join("intervals.txt"),
+        anchor: Some(&custody.join("anchor")),
+    }
+    .verify(
+        &deployment,
+        VerificationRequirements {
+            require_anchor: true,
+            require_final_anchor: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.allowed_count, 1);
+    assert_eq!(report.revoked_count, 1);
+    let _ = fs::remove_dir_all(&sock);
+    let _ = fs::remove_dir_all(&dir);
+}

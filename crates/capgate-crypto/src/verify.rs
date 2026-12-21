@@ -2,15 +2,17 @@
 //! signed record emission, and genesis-to-head offline audit log verification (Spec 0001 §4.A, §4.E).
 
 use crate::{
-    CryptoError, KeyPair, digest_slot, key_id, policy_digest, trust_digest, verify_domain,
+    CryptoError, KeyPair, decode_canonical_threshold_key, digest_slot, key_id, policy_digest,
+    trust_digest, verify_domain,
 };
 use capgate_protocol::{
     ActionRequestFields, ActionSubmission, AuthRecordBody, BackendId, CallOperation,
     CanonicalDigest64, CheckpointRecordBody, DecisionKind, DelegationChain, Deployment,
     DispatchRecordBody, DomainId, EncodedKey, EvaluateActionRequestV1, ExecOutcome, ExecRecordBody,
-    HOST_FLAGS_ENFORCED_ALL, MAX_HOPS, ObjectId, ParsedRecord, PolicyRecord, ProtocolError, Reader,
-    RecordDomain, RequestKind, RevokeRequestV1, RevokeSubmission, SuiteId, TrustBundle, TrustEntry,
-    TrustRole, decode_envelope, evaluate_action, verify_decision_response,
+    HOST_FLAGS_ENFORCED_ALL, MAX_HOPS, ObjectId, ParsedRecord, PolicyRecord, ProfileId,
+    ProtocolError, Reader, RecordDomain, RequestKind, RevokeRequestV1, RevokeSubmission, SuiteId,
+    ThresholdPublicKeyPayload, TrustBundle, TrustEntry, TrustRole, decode_envelope,
+    evaluate_action, verify_decision_response,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,7 +28,54 @@ pub fn component_keys(key: &EncodedKey) -> Vec<Vec<u8>> {
             }
         }
         SuiteId::Cnsa2MlDsa87 | SuiteId::Ed25519Compat => vec![key.raw.clone()],
+        SuiteId::ThresholdV1 => match ThresholdPublicKeyPayload::decode_exact(&key.raw) {
+            Ok(tp) => tp.members.iter().flat_map(component_keys).collect(),
+            Err(_) => vec![key.raw.clone()],
+        },
     }
+}
+
+/// Validate `key` against `profile`, including member-level suite checks and canonical sort/component
+/// rules when `key.suite == SuiteId::ThresholdV1` (Spec 0018 §2).
+pub fn validate_key_for_profile(key: &EncodedKey, profile: ProfileId) -> Result<(), CryptoError> {
+    if !profile.allows_suite(key.suite) {
+        return Err(CryptoError::SuiteRejectedByProfile(key.suite));
+    }
+    if key.suite == SuiteId::ThresholdV1 {
+        let tp = decode_canonical_threshold_key(key)?;
+        for member in &tp.members {
+            if !profile.allows_suite(member.suite) {
+                return Err(CryptoError::SuiteRejectedByProfile(member.suite));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a delegation edge `parent -> child` against `profile`, checking every `(parent_base, child_base)`
+/// member pair when either endpoint uses `SuiteId::ThresholdV1` (Spec 0018 §2).
+pub fn validate_edge_for_profile(
+    profile: ProfileId,
+    parent: &EncodedKey,
+    child: &EncodedKey,
+) -> Result<(), CryptoError> {
+    if !profile.allows_edge(parent.suite, child.suite) {
+        return Err(CryptoError::EdgeRejectedByProfile {
+            parent: parent.suite,
+            child: child.suite,
+        });
+    }
+    for p_base in parent.effective_base_suites()? {
+        for c_base in child.effective_base_suites()? {
+            if !profile.allows_edge(p_base, c_base) {
+                return Err(CryptoError::EdgeRejectedByProfile {
+                    parent: p_base,
+                    child: c_base,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// An immutable, validated `(PolicyRecord, TrustBundle)` snapshot for a single epoch.
@@ -66,9 +115,7 @@ impl ValidatedEpoch {
         let mut keys_by_kid = BTreeMap::new();
         let mut seen_components = BTreeSet::new();
         for entry in &trust.entries {
-            if !policy.profile.allows_suite(entry.key.suite) {
-                return Err(CryptoError::SuiteRejectedByProfile(entry.key.suite));
-            }
+            validate_key_for_profile(&entry.key, policy.profile)?;
             let kid = key_id(&entry.key);
             let sort_key = (entry.role, kid);
             if let Some(prev) = prev_sort_key
@@ -260,19 +307,8 @@ pub fn verify_chain(
         if h.parent_kid != prev_kid || h.parent_suite != prev_issuer.suite {
             return Err(CryptoError::InvalidDelegation("parent key/suite mismatch"));
         }
-        if !epoch.policy.profile.allows_suite(h.child.suite) {
-            return Err(CryptoError::SuiteRejectedByProfile(h.child.suite));
-        }
-        if !epoch
-            .policy
-            .profile
-            .allows_edge(prev_issuer.suite, h.child.suite)
-        {
-            return Err(CryptoError::EdgeRejectedByProfile {
-                parent: prev_issuer.suite,
-                child: h.child.suite,
-            });
-        }
+        validate_key_for_profile(&h.child, epoch.policy.profile)?;
+        validate_edge_for_profile(epoch.policy.profile, &prev_issuer, &h.child)?;
         if i > 0 && !hops[i - 1].body().can_delegate {
             return Err(CryptoError::InvalidDelegation("parent lacks can_delegate"));
         }

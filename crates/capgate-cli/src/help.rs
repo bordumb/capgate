@@ -17,6 +17,17 @@ pub(super) fn command_usage(cmd: &str) -> Option<&'static str> {
         "keygen" => Some(
             "Usage: capgate keygen --suite <hybrid|cnsa2|ed25519> --out-key PATH --out-pub PATH",
         ),
+        "threshold-key" => {
+            Some("Usage: capgate threshold-key --threshold <1..4> --member PATH ... --out PATH")
+        }
+        "cosign" => Some(
+            "Usage:\n  \
+capgate cosign prepare-grant --threshold-pub PATH --child-pub PATH --audience NAME --workspace ID --match <exact|prefix> --scope PATH (--mask MASK | --ops ...) --not-before SEC --exp SEC --out PATH [--can-delegate]\n  \
+capgate cosign prepare-attenuate --threshold-pub PATH --parent-chain PATH --child-pub PATH --match <exact|prefix> --scope PATH (--mask MASK | --ops ...) --not-before SEC --exp SEC --out PATH [--can-delegate]\n  \
+capgate cosign prepare-revoke --threshold-pub PATH --target-chain PATH --index <0..7> --policy PATH --out PATH [--issued-at SEC]\n  \
+capgate cosign sign-share --intent PATH --signer-key PATH --out PATH\n  \
+capgate cosign assemble --intent PATH --share PATH ... --out PATH",
+        ),
         "provision" => Some(
             "Usage: capgate provision --audience NAME --workspace ID --profile <default|cnsa2|ed25519> \
 --mode <enforced|cooperative> --epoch N --root-pub PATH --gateway-pub PATH \

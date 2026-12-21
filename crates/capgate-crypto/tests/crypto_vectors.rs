@@ -537,3 +537,108 @@ fn activation_boundary_belongs_to_the_next_epoch() {
         matches!(replay_first_record(1000, &[0]), Err(CryptoError::LogVerificationFailed(msg)) if msg.contains("active epoch is 2"))
     );
 }
+
+#[test]
+fn threshold_v1_quorum_enforces_k_of_n_anti_transplant_and_rfc10073_separation() {
+    use capgate_crypto::{
+        assemble_threshold_public_key, assemble_threshold_signature, sign_threshold_member_share,
+        validate_key_for_profile,
+    };
+    use capgate_protocol::{ProfileId, ThresholdSignaturePayload};
+
+    let m1 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let m2 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let m3 = KeyPair::generate(SuiteId::Cnsa2MlDsa87).unwrap();
+
+    // 2-of-3 mixed PQ quorum (Suite 1 + Suite 2) is valid under ProfileId::Default!
+    let q23 =
+        assemble_threshold_public_key(2, vec![m3.public_key(), m1.public_key(), m2.public_key()])
+            .unwrap();
+    validate_key_for_profile(&q23, ProfileId::Default).unwrap();
+    assert!(validate_key_for_profile(&q23, ProfileId::Cnsa2).is_err());
+    assert!(validate_key_for_profile(&q23, ProfileId::Ed25519Compat).is_err());
+
+    let msg = b"break-glass-hop-payload";
+    let s1 = sign_threshold_member_share(&q23, &m1, DomainId::DelegationHop, msg).unwrap();
+    let s2 = sign_threshold_member_share(&q23, &m2, DomainId::DelegationHop, msg).unwrap();
+    let s3 = sign_threshold_member_share(&q23, &m3, DomainId::DelegationHop, msg).unwrap();
+
+    // Every 2-member combination verifies.
+    for pair in [
+        &[s1.clone(), s2.clone()],
+        &[s1.clone(), s3.clone()],
+        &[s2.clone(), s3.clone()],
+    ] {
+        let sig = assemble_threshold_signature(&q23, DomainId::DelegationHop, msg, pair).unwrap();
+        verify_domain(&q23, DomainId::DelegationHop, msg, &sig).unwrap();
+    }
+
+    // 1-of-3 (sub-quorum), duplicate slot, and 3-of-3 (non-canonical over-signing) all fail closed!
+    assert!(
+        assemble_threshold_signature(
+            &q23,
+            DomainId::DelegationHop,
+            msg,
+            std::slice::from_ref(&s1)
+        )
+        .is_err()
+    );
+    assert!(
+        assemble_threshold_signature(
+            &q23,
+            DomainId::DelegationHop,
+            msg,
+            &[s1.clone(), s1.clone()]
+        )
+        .is_err()
+    );
+    assert!(
+        assemble_threshold_signature(
+            &q23,
+            DomainId::DelegationHop,
+            msg,
+            &[s1.clone(), s2.clone(), s3.clone()]
+        )
+        .is_err()
+    );
+    // Forged raw 1-bit bitmap directly fed into `verify_domain` also fails closed.
+    let sub_quorum_raw = ThresholdSignaturePayload {
+        bitmap: 1u8 << s1.0,
+        shares: vec![(m1.suite(), s1.1.clone())],
+    }
+    .to_bytes()
+    .unwrap();
+    assert!(verify_domain(&q23, DomainId::DelegationHop, msg, &sub_quorum_raw).is_err());
+
+    // Anti-transplant: member 1's share signed for `q23` CANNOT verify under a different `2-of-2`
+    // quorum `q22` containing `m1` and `m2`, nor as a standalone `m1` signature!
+    let q22 = assemble_threshold_public_key(2, vec![m1.public_key(), m2.public_key()]).unwrap();
+    let s2_for_q22 = sign_threshold_member_share(&q22, &m2, DomainId::DelegationHop, msg).unwrap();
+    let s1_slot_in_q22 = sign_threshold_member_share(&q22, &m1, DomainId::DelegationHop, msg)
+        .unwrap()
+        .0;
+    assert!(
+        assemble_threshold_signature(
+            &q22,
+            DomainId::DelegationHop,
+            msg,
+            &[(s1_slot_in_q22, s1.1.clone()), s2_for_q22]
+        )
+        .is_err()
+    );
+    assert!(verify_domain(&m1.public_key(), DomainId::DelegationHop, msg, &s1.1).is_err());
+
+    // RFC 10073 §9.3: smuggling an Ed25519 component from `m1` as a standalone member or
+    // smuggling an Ed25519Compat member into `ProfileId::Default` must fail closed!
+    let ed_only = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let q_mixed_ed =
+        assemble_threshold_public_key(2, vec![m1.public_key(), ed_only.public_key()]).unwrap();
+    assert!(validate_key_for_profile(&q_mixed_ed, ProfileId::Default).is_err());
+
+    let reused_ed_pk = capgate_protocol::EncodedKey::new(
+        SuiteId::Ed25519Compat,
+        m1.public_key().raw[1952..].to_vec(),
+    )
+    .unwrap();
+    assert!(assemble_threshold_public_key(2, vec![m1.public_key(), reused_ed_pk]).is_err());
+}

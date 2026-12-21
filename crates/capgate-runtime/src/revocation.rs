@@ -3,19 +3,61 @@ use super::*;
 use capgate_crypto::ValidatedEpoch;
 
 impl Gateway {
-    /// Principal-bound revocation submission (§4.A.4:119): requires the authenticated channel peer
-    /// `peer_kid` to equal `Order.issuer_kid` BEFORE checking `order_ids` for exact retry lookup.
+    /// Principal-bound revocation submission (§4.A.4:119, Spec 0018): requires the authenticated
+    /// channel peer `peer_kid` to equal `Order.issuer_kid` (or to be an authenticated member key
+    /// inside a `ThresholdV1` quorum issuer) BEFORE checking `order_ids` for exact retry lookup.
     pub fn submit_revoke_as(
         &mut self,
         peer_kid: &[u8; 32],
         revoke_bytes: &[u8],
     ) -> Result<ActionResult, RuntimeError> {
         let sub = ParsedRevoke::parse(revoke_bytes)?;
-        if &sub.submission.order().issuer_kid != peer_kid {
+        if !self.peer_matches_revoke_issuer(peer_kid, &sub.submission)? {
             return Err(RuntimeError::WrongPrincipal);
         }
         self.ensure_admitting_and_catchup()?;
         self.submit_parsed_revoke(&sub)
+    }
+
+    fn peer_matches_revoke_issuer(
+        &self,
+        peer_kid: &[u8; 32],
+        sub: &RevokeSubmission,
+    ) -> Result<bool, RuntimeError> {
+        let issuer_kid = &sub.order().issuer_kid;
+        if issuer_kid == peer_kid {
+            return Ok(true);
+        }
+        let hops = sub.target_chain().hops();
+        let idx = sub.order().index as usize;
+        let epoch = self.store.current_epoch()?;
+        let candidate_key = if issuer_kid == &hops[0].body().parent_kid {
+            epoch
+                .entries()
+                .iter()
+                .find(|e| {
+                    e.role == TrustRole::Root && &capgate_crypto::key_id(&e.key) == issuer_kid
+                })
+                .map(|e| &e.key)
+        } else if idx > 0
+            && idx < hops.len()
+            && issuer_kid == &hops[idx].body().parent_kid
+            && &capgate_crypto::key_id(&hops[idx - 1].body().child) == issuer_kid
+        {
+            Some(&hops[idx - 1].body().child)
+        } else {
+            None
+        };
+        if let Some(key) = candidate_key
+            && key.suite == capgate_protocol::SuiteId::ThresholdV1
+        {
+            let tp = capgate_crypto::decode_canonical_threshold_key(key)?;
+            return Ok(tp
+                .members
+                .iter()
+                .any(|m| &capgate_crypto::key_id(m) == peer_kid));
+        }
+        Ok(false)
     }
 
     /// Submit a signed `RevokeSubmission` in a single `BEGIN IMMEDIATE` transaction.

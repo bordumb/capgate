@@ -34,6 +34,8 @@ pub const MIN_TTL_LIMIT_S: u64 = 1;
 pub const MAX_TTL_LIMIT_S: u64 = 86_400;
 pub const MAX_SKEW_S: u64 = 30;
 pub const HOST_FLAGS_ENFORCED_ALL: u8 = 0x07;
+pub const MAX_THRESHOLD_MEMBERS: usize = 4;
+pub const THRESHOLD_PAYLOAD_PREFIX: &[u8] = b"capgate/threshold/v1";
 pub const CONTEXT_PREFIX: &[u8] = b"capgate/v1";
 
 /// Protocol parsing and validation errors (fail closed).
@@ -163,6 +165,8 @@ pub enum SuiteId {
     Cnsa2MlDsa87 = 2,
     /// Opt-in classical compatibility (RFC 8032 Ed25519, strict canonical verification).
     Ed25519Compat = 3,
+    /// Stateless k-of-n (1 <= k <= n <= 4) composite quorum public key (Spec 0018).
+    ThresholdV1 = 5,
 }
 
 impl SuiteId {
@@ -172,30 +176,46 @@ impl SuiteId {
             2 => Some(Self::Cnsa2MlDsa87),
             3 => Some(Self::Ed25519Compat),
             // 4 is reserved for a future SLH-DSA profile.
+            5 => Some(Self::ThresholdV1),
             _ => None,
         }
+    }
+
+    pub const fn is_base_suite(self) -> bool {
+        matches!(
+            self,
+            Self::HybridEd25519MlDsa65 | Self::Cnsa2MlDsa87 | Self::Ed25519Compat
+        )
     }
 
     pub const fn hash_alg(self) -> HashAlgId {
         match self {
             Self::Cnsa2MlDsa87 => HashAlgId::Sha384,
-            Self::HybridEd25519MlDsa65 | Self::Ed25519Compat => HashAlgId::Sha512,
+            Self::HybridEd25519MlDsa65 | Self::Ed25519Compat | Self::ThresholdV1 => {
+                HashAlgId::Sha512
+            }
         }
     }
 
+    /// Fixed public key byte length for base suites (`1..=3`). For variable-length `ThresholdV1`,
+    /// returns `0` — callers MUST validate/decode via [`EncodedKey`].
     pub const fn public_key_len(self) -> usize {
         match self {
             Self::HybridEd25519MlDsa65 => 1984,
             Self::Cnsa2MlDsa87 => 2592,
             Self::Ed25519Compat => 32,
+            Self::ThresholdV1 => 0,
         }
     }
 
+    /// Fixed signature byte length for base suites (`1..=3`). For self-delimiting `ThresholdV1`,
+    /// returns `0` — callers MUST validate/decode via `Reader::read_signature_for_suite`.
     pub const fn signature_len(self) -> usize {
         match self {
             Self::HybridEd25519MlDsa65 => 3373,
             Self::Cnsa2MlDsa87 => 4627,
             Self::Ed25519Compat => 64,
+            Self::ThresholdV1 => 0,
         }
     }
 
@@ -237,9 +257,14 @@ impl ProfileId {
 
     pub const fn allows_suite(self, suite: SuiteId) -> bool {
         match self {
-            Self::Default => matches!(suite, SuiteId::HybridEd25519MlDsa65 | SuiteId::Cnsa2MlDsa87),
+            Self::Default => matches!(
+                suite,
+                SuiteId::HybridEd25519MlDsa65 | SuiteId::Cnsa2MlDsa87 | SuiteId::ThresholdV1
+            ),
             Self::Cnsa2 => matches!(suite, SuiteId::Cnsa2MlDsa87),
-            Self::Ed25519Compat => matches!(suite, SuiteId::Ed25519Compat),
+            Self::Ed25519Compat => {
+                matches!(suite, SuiteId::Ed25519Compat | SuiteId::ThresholdV1)
+            }
         }
     }
 
@@ -250,6 +275,11 @@ impl ProfileId {
                 (SuiteId::HybridEd25519MlDsa65, SuiteId::HybridEd25519MlDsa65)
                     | (SuiteId::Cnsa2MlDsa87, SuiteId::Cnsa2MlDsa87)
                     | (SuiteId::Cnsa2MlDsa87, SuiteId::HybridEd25519MlDsa65)
+                    | (SuiteId::ThresholdV1, SuiteId::HybridEd25519MlDsa65)
+                    | (SuiteId::ThresholdV1, SuiteId::Cnsa2MlDsa87)
+                    | (SuiteId::ThresholdV1, SuiteId::ThresholdV1)
+                    | (SuiteId::HybridEd25519MlDsa65, SuiteId::ThresholdV1)
+                    | (SuiteId::Cnsa2MlDsa87, SuiteId::ThresholdV1)
             ),
             Self::Cnsa2 => matches!(
                 (parent, child),
@@ -259,6 +289,9 @@ impl ProfileId {
                 matches!(
                     (parent, child),
                     (SuiteId::Ed25519Compat, SuiteId::Ed25519Compat)
+                        | (SuiteId::ThresholdV1, SuiteId::Ed25519Compat)
+                        | (SuiteId::Ed25519Compat, SuiteId::ThresholdV1)
+                        | (SuiteId::ThresholdV1, SuiteId::ThresholdV1)
                 )
             }
         }
@@ -642,7 +675,7 @@ mod tests {
     fn only_assigned_v1_identifiers_decode() {
         for id in 0..=u8::MAX {
             assert_eq!(HashAlgId::from_u8(id).is_some(), matches!(id, 1..=2));
-            assert_eq!(SuiteId::from_u8(id).is_some(), matches!(id, 1..=3));
+            assert_eq!(SuiteId::from_u8(id).is_some(), matches!(id, 1..=3 | 5));
             assert_eq!(ProfileId::from_u8(id).is_some(), matches!(id, 1..=3));
             assert_eq!(DomainId::from_u8(id).is_some(), matches!(id, 1..=16));
             assert_eq!(EnvelopeKind::from_u8(id).is_some(), matches!(id, 1..=3));

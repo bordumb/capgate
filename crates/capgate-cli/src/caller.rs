@@ -1,31 +1,52 @@
 use super::CliResult;
 use super::args::ParsedArgs;
 use capgate_protocol::{
-    CallOperation, DecisionKind, ExecOutcome, MatchMode, PolicyRecord, ReadSlice, RequestKind,
-    ResourceScope, TypedToolCall, to_hex,
+    CallOperation, DecisionKind, ExecOutcome, MatchMode, PolicyRecord, ReadSlice, ReasonCode,
+    RequestKind, ResourceScope, TypedToolCall, to_hex,
 };
 use capgate_runtime::{ActionResult, Artifact, McpSession, PublishedSubmission, RuntimeError};
 use capgate_sdk::{load_public_key, load_secret_key, read_input, sign_typed_action};
 use std::io::Write;
 
-fn print_receipt(kind: RequestKind, res: &ActionResult) -> CliResult<()> {
-    let line = match kind {
-        RequestKind::Action => format!(
-            "decision={:?} reason={:?} replayed={} outcome={:?} receipt_id={}",
-            res.decision.decision,
-            res.decision.reason,
-            res.replayed,
-            res.outcome,
-            to_hex(res.auth_receipt_id.as_bytes())
-        ),
+fn print_receipt(kind: RequestKind, res: &ActionResult, as_json: bool) -> CliResult<()> {
+    let line = if as_json {
+        let receipt_hex = to_hex(res.auth_receipt_id.as_bytes());
+        match kind {
+            RequestKind::Action => serde_json::json!({
+                "decision": format!("{:?}", res.decision.decision),
+                "reason": format!("{:?}", res.decision.reason),
+                "replayed": res.replayed,
+                "outcome": res.outcome.map(|o| format!("{o:?}")),
+                "receipt_id": receipt_hex,
+            })
+            .to_string(),
+            RequestKind::Revoke => serde_json::json!({
+                "decision": format!("{:?}", res.decision.decision),
+                "reason": format!("{:?}", res.decision.reason),
+                "replayed": res.replayed,
+                "receipt_id": receipt_hex,
+            })
+            .to_string(),
+        }
+    } else {
+        match kind {
+            RequestKind::Action => format!(
+                "decision={:?} reason={:?} replayed={} outcome={:?} receipt_id={}",
+                res.decision.decision,
+                res.decision.reason,
+                res.replayed,
+                res.outcome,
+                to_hex(res.auth_receipt_id.as_bytes())
+            ),
 
-        RequestKind::Revoke => format!(
-            "decision={:?} reason={:?} replayed={} receipt_id={}",
-            res.decision.decision,
-            res.decision.reason,
-            res.replayed,
-            to_hex(res.auth_receipt_id.as_bytes())
-        ),
+            RequestKind::Revoke => format!(
+                "decision={:?} reason={:?} replayed={} receipt_id={}",
+                res.decision.decision,
+                res.decision.reason,
+                res.replayed,
+                to_hex(res.auth_receipt_id.as_bytes())
+            ),
+        }
     };
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{line}")
@@ -35,9 +56,13 @@ fn print_receipt(kind: RequestKind, res: &ActionResult) -> CliResult<()> {
 }
 
 pub(super) fn submit(rest: &[String], kind: RequestKind) -> CliResult<()> {
-    let (input, principal) = match kind {
-        RequestKind::Action => ("--submission", "--leaf-key"),
-        RequestKind::Revoke => ("--revocation", "--issuer-key"),
+    let (input, principal, bool_flags): (&str, &str, &[&str]) = match kind {
+        RequestKind::Action => (
+            "--submission",
+            "--leaf-key",
+            &["--allow-denied-receipt", "--json"],
+        ),
+        RequestKind::Revoke => ("--revocation", "--issuer-key", &["--json"]),
     };
     let p = ParsedArgs::parse(
         rest,
@@ -54,8 +79,10 @@ pub(super) fn submit(rest: &[String], kind: RequestKind) -> CliResult<()> {
             "--gateway-pub",
             principal,
         ],
-        &[],
+        bool_flags,
     )?;
+    let allow_denied = p.has("--allow-denied-receipt");
+    let as_json = p.has("--json");
     let (report, checkpoint, printed) = if p.opt("--socket").is_some() {
         #[cfg(not(unix))]
         return Err("remote --socket submission requires Unix".into());
@@ -71,7 +98,7 @@ pub(super) fn submit(rest: &[String], kind: RequestKind) -> CliResult<()> {
                 RequestKind::Action => client.submit_action_report(&bytes)?,
                 RequestKind::Revoke => client.submit_revoke_report(&bytes)?,
             };
-            let printed = print_receipt(kind, &report.receipt);
+            let printed = print_receipt(kind, &report.receipt, as_json);
             (report, Ok(()), printed)
         }
     } else {
@@ -84,7 +111,7 @@ pub(super) fn submit(rest: &[String], kind: RequestKind) -> CliResult<()> {
         let report =
             p.gateway()?
                 .submit_file(kind, p.path(input)?, load_secret_key, |receipt| {
-                    printed = print_receipt(kind, receipt)
+                    printed = print_receipt(kind, receipt, as_json)
                 })?;
         (
             PublishedSubmission {
@@ -95,7 +122,7 @@ pub(super) fn submit(rest: &[String], kind: RequestKind) -> CliResult<()> {
             printed,
         )
     };
-    finish_submission(kind, report, checkpoint, printed)
+    finish_submission(kind, report, checkpoint, printed, allow_denied)
 }
 
 // The one-shot observer prints before publication. A remote caller receives the
@@ -105,6 +132,7 @@ fn finish_submission(
     report: PublishedSubmission,
     checkpoint: Result<(), RuntimeError>,
     printed: CliResult<()>,
+    allow_denied: bool,
 ) -> CliResult<()> {
     let res = report.receipt;
     let mut errors = Vec::new();
@@ -127,6 +155,13 @@ fn finish_submission(
     }
     if kind == RequestKind::Action {
         if res.decision.decision != DecisionKind::Allow {
+            if allow_denied
+                && res.decision.decision == DecisionKind::Deny
+                && res.decision.reason != ReasonCode::Malformed
+                && res.outcome.is_none()
+            {
+                return Ok(());
+            }
             return Err(format!("denied: {:?}", res.decision.reason).into());
         }
         if res.replayed {
@@ -269,6 +304,7 @@ mod tests {
             report,
             Err(RuntimeError::CheckpointRequired),
             Err("stdout write failed".into()),
+            true,
         )
         .unwrap_err()
         .to_string();

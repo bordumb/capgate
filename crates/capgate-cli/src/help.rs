@@ -64,15 +64,15 @@ Cooperative:  capgate mcp-proxy --audience NAME --workspace ID --state PATH --ga
         ),
         "submit" => Some(
             "Usage:\n  \
-Split caller: capgate submit --socket PATH --gateway-pub PATH --leaf-key PATH --submission PATH\n  \
+Split caller: capgate submit --socket PATH --gateway-pub PATH --leaf-key PATH --submission PATH [--allow-denied-receipt] [--json]\n  \
 Local store:  capgate submit --audience NAME --workspace ID --state PATH --gateway-key PATH \
---workspace-dir DIR --submission PATH [--export-jsonl PATH --export-sidecar PATH]",
+--workspace-dir DIR --submission PATH [--export-jsonl PATH --export-sidecar PATH] [--allow-denied-receipt] [--json]",
         ),
         "submit-revoke" => Some(
             "Usage:\n  \
-Split caller: capgate submit-revoke --socket PATH --gateway-pub PATH --issuer-key PATH --revocation PATH\n  \
+Split caller: capgate submit-revoke --socket PATH --gateway-pub PATH --issuer-key PATH --revocation PATH [--json]\n  \
 Local store:  capgate submit-revoke --audience NAME --workspace ID --state PATH --gateway-key PATH \
---workspace-dir DIR --revocation PATH [--export-jsonl PATH --export-sidecar PATH]",
+--workspace-dir DIR --revocation PATH [--export-jsonl PATH --export-sidecar PATH] [--json]",
         ),
         "verify-receipt" => Some(
             "Usage: capgate verify-receipt --audience NAME --workspace ID --jsonl PATH --sidecar PATH \

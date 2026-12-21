@@ -49,7 +49,7 @@ def archive(name, version, offline):
         return response.read()
 
 
-def review(package, offline):
+def inspect_archive(package, offline):
     name, version = package["name"], package["version"]
     if package["source"] != REGISTRY:
         raise ValueError(f"{name}: unreviewed dependency source")
@@ -71,7 +71,14 @@ def review(package, offline):
     if (metadata["name"], metadata["version"]) != (name, version):
         raise ValueError(f"{name} {version}: manifest identity mismatch")
     declared = metadata.get("license")
-    if declared not in CHOICES or "license-file" in metadata:
+    if not isinstance(declared, str) or "license-file" in metadata:
+        raise ValueError(f"{name} {version}: license review required for {declared!r}")
+    return name, version, declared, digest
+
+
+def review(package, offline):
+    name, version, declared, digest = inspect_archive(package, offline)
+    if declared not in CHOICES:
         raise ValueError(f"{name} {version}: license review required for {declared!r}")
     return name, version, declared, CHOICES[declared], digest
 

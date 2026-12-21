@@ -58,3 +58,13 @@ their publisher. Avoid implying endorsement, official release status or proof
 coverage that has not been established. See [Apache-2.0 sections 4 and 6](https://www.apache.org/licenses/LICENSE-2.0)
 for redistribution and trademark terms. These guidelines do not change the
 license or claim a registered trademark.
+
+## Experimental workspaces
+
+The non-publishable broker and session workspaces use additional crates.
+[Their inventory](pilot-dependencies.csv) lists archives outside the root
+lockfile. Run `python3 scripts/compliance/check_pilot_dependencies.py` to
+verify it. This check records declarations and flags unknown combinations.
+It grants no release approval. The `zerocopy` and `zerocopy-derive`
+expressions need maintainer review before any distribution. The root
+release check continues to reject unapproved expressions.

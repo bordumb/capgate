@@ -70,6 +70,10 @@ pub struct Action {
     pub decision: DecisionKind,
     pub reason: ReasonCode,
     pub input_verified: bool,
+    issued_at: u64,
+    pop_signature_len: usize,
+    submission_sha512: [u8; 64],
+    write_content_sha512: Option<[u8; 64]>,
     pub(crate) request: EvaluateActionRequestV1,
 }
 
@@ -79,6 +83,21 @@ impl Action {
     }
     pub fn prior_sequence(&self) -> u64 {
         self.request.state_seq()
+    }
+    pub fn action_seq(&self) -> u64 {
+        self.request.action_seq()
+    }
+    pub fn issued_at(&self) -> u64 {
+        self.issued_at
+    }
+    pub fn pop_signature_len(&self) -> usize {
+        self.pop_signature_len
+    }
+    pub fn submission_sha512(&self) -> &[u8; 64] {
+        &self.submission_sha512
+    }
+    pub fn write_content_sha512(&self) -> Option<&[u8; 64]> {
+        self.write_content_sha512.as_ref()
     }
     pub fn previously_revoked(&self) -> bool {
         self.request.state_revoked()
@@ -138,6 +157,7 @@ pub struct Investigation {
     events: Vec<Event>,
     actions: BTreeMap<ObjectId, Action>,
     verified_inputs: BTreeSet<ObjectId>,
+    raw_submissions: BTreeMap<ObjectId, Vec<u8>>,
 }
 
 impl Investigation {
@@ -149,6 +169,11 @@ impl Investigation {
     }
     pub fn verified_input_ids(&self) -> &BTreeSet<ObjectId> {
         &self.verified_inputs
+    }
+    /// Explicit opt-in accessor returning the verified raw `ActionSubmission` bytes for `receipt`
+    /// so authorized SDK investigators can inspect caller-signed originals without re-parsing JSONL.
+    pub fn verified_action_submission(&self, receipt: ObjectId) -> Option<&[u8]> {
+        self.raw_submissions.get(&receipt).map(Vec::as_slice)
     }
     pub fn latest_checkpoint(&self) -> Option<u64> {
         self.events
@@ -239,6 +264,7 @@ impl Investigation {
             actions: BTreeMap::new(),
             events: Vec::with_capacity(input.records.len()),
             verified_inputs: BTreeSet::new(),
+            raw_submissions: BTreeMap::new(),
         };
         for raw in input.records {
             let (domain, body, _) = ParsedRecord::peek_header(&raw)?;
@@ -330,6 +356,11 @@ impl Investigation {
             });
         }
         let sub = ActionSubmission::decode_exact(&auth.evidence)?;
+        let submission_sha512: [u8; 64] = Sha512::digest(&auth.evidence).into();
+        let pop_signature_len = sub.signature().len();
+        let issued_at = sub.action().issued_at();
+        let write_content_sha512 = (sub.action().call().operation() == CallOperation::WriteFile)
+            .then(|| Sha512::digest(sub.action().call().content().as_bytes()).into());
         let mut input_verified = false;
         if let Some(candidate) = supplied_inputs.get(&receipt) {
             if sub.action().call().operation() != CallOperation::WriteFile {
@@ -375,11 +406,16 @@ impl Investigation {
                 grants,
                 progress,
                 input_verified,
+                issued_at,
+                pop_signature_len,
+                submission_sha512,
+                write_content_sha512,
                 request,
                 decision: decision.decision,
                 reason: decision.reason,
             },
         );
+        self.raw_submissions.insert(receipt, auth.evidence);
         Ok(EventKind::Authorization(receipt))
     }
 }

@@ -110,3 +110,10 @@ pub fn random_object_id() -> Result<capgate_protocol::ObjectId, CryptoError> {
         }
     }
 }
+
+/// Generate a fresh 32-byte cryptographic challenge nonce from the operating system CSPRNG.
+pub fn random_nonce_32() -> Result<[u8; 32], CryptoError> {
+    let mut buf = [0u8; 32];
+    getrandom::fill(&mut buf).map_err(|_| CryptoError::RandomFailure)?;
+    Ok(buf)
+}

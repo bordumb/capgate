@@ -808,3 +808,122 @@ fn capability_keyring_prefers_narrowest_chain_and_rejects_ties() {
             .is_err()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn sdk_caller_client_and_audit_submission_metadata_work_without_cli_subprocesses() {
+    let f = Fixture::scoped(MatchMode::Exact, "src/data", 5);
+    let sock_dir = PathBuf::from(format!(
+        "/tmp/cg-{}",
+        &to_hex(random_object_id().unwrap().as_bytes())[..12]
+    ));
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&sock_dir)
+            .unwrap();
+    }
+    let sock = sock_dir.join("s.sock");
+    let jsonl = f.dir.join("sdk-audit.jsonl");
+    let sidecar = f.dir.join("sdk-sidecar.bin");
+    let anchor = f.dir.join("sdk-anchor.txt");
+
+    let mut gw = {
+        let _guard = reopening();
+        let cfg = GatewayConfig {
+            deployment: f.epoch.policy().deployment.clone(),
+            state: &f.state,
+            gateway_key: &f.dir.join("gateway"),
+            workspace: &f.workspace,
+            exports: None,
+        };
+        cfg.open(load_secret_key).unwrap()
+    };
+    let server = capgate_runtime::GatewayServer::bind(&gw, &sock, 0o600, None).unwrap();
+    let srv_thread = std::thread::spawn(move || {
+        let count = server.serve(&mut gw, Some(3)).unwrap();
+        drop(server);
+        drop(gw);
+        count
+    });
+
+    let gw_pub = capgate_sdk::load_public_key(&f.dir.join("gateway.pub")).unwrap();
+    let mut client = capgate_sdk::CallerClient::connect(&sock, &gw_pub, &f.leaf).unwrap();
+    let start_seq = client.next_seq(&f.chain).unwrap();
+    assert_eq!(start_seq, 1);
+
+    let chain = capgate_protocol::DelegationChain::decode_exact(&f.chain).unwrap();
+    let mut stream = capgate_sdk::ActionStream::new(chain, &f.leaf, start_seq).unwrap();
+    let payload_str = "pure-rust-sdk-write-v1";
+    let write_call = TypedToolCall::new(
+        CallOperation::WriteFile,
+        ResourceScope::parse_fs(MatchMode::Exact, "src/data").unwrap(),
+        Some(payload_str.into()),
+    )
+    .unwrap();
+    let signed_sub = stream
+        .sign_next(client.policy(), f.now, write_call)
+        .unwrap();
+    let res = client.submit_action(&signed_sub).unwrap();
+    assert_eq!(res.decision.decision, DecisionKind::Allow);
+    assert_eq!(res.outcome, Some(ExecOutcome::Succeeded));
+    stream.observe_decision(&res.decision);
+    assert_eq!(stream.next_seq(), Some(2));
+
+    let rev_bytes = sign_revoke_submission(&f.chain, 1, &f.issuer, client.policy(), f.now).unwrap();
+    let mut issuer_client = capgate_sdk::CallerClient::connect(&sock, &gw_pub, &f.issuer).unwrap();
+    let rev_res = issuer_client.submit_revoke(&rev_bytes).unwrap();
+    assert_eq!(rev_res.decision.decision, DecisionKind::RevokedAck);
+    assert_eq!(srv_thread.join().unwrap(), 3);
+
+    let reopen = reopening();
+    let cfg = GatewayConfig {
+        deployment: f.epoch.policy().deployment.clone(),
+        state: &f.state,
+        gateway_key: &f.dir.join("gateway"),
+        workspace: &f.workspace,
+        exports: Some(ExportPaths {
+            jsonl: &jsonl,
+            sidecar: &sidecar,
+        }),
+    };
+    cfg.checkpoint(Some(&anchor), load_secret_key).unwrap();
+    drop(reopen);
+
+    let inv = ReceiptBundle {
+        jsonl: &jsonl,
+        sidecar: &sidecar,
+        trusted_history: &f.dir.join("history"),
+        effective_intervals: &f.dir.join("windows"),
+        anchor: Some(&anchor),
+    }
+    .investigate(
+        &f.epoch.policy().deployment,
+        VerificationRequirements {
+            require_anchor: true,
+            require_final_anchor: true,
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+
+    let act = inv.action(res.auth_receipt_id).unwrap();
+    assert_eq!(act.action_seq(), 1);
+    assert_eq!(act.issued_at(), f.now);
+    assert_eq!(act.pop_signature_len(), 64);
+    assert_eq!(
+        act.submission_sha512(),
+        &capgate_crypto::raw_sha512(&signed_sub)
+    );
+    assert_eq!(
+        act.write_content_sha512(),
+        Some(&capgate_crypto::raw_sha512(payload_str.as_bytes()))
+    );
+    assert_eq!(
+        inv.verified_action_submission(res.auth_receipt_id),
+        Some(signed_sub.as_slice())
+    );
+    let _ = fs::remove_dir_all(&sock_dir);
+}

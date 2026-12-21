@@ -2,11 +2,15 @@
 
 pub mod audit;
 mod evidence;
+#[cfg(unix)]
+pub mod ipc;
 pub mod keyring;
 pub mod policy;
 mod provisioning;
 
 pub use evidence::*;
+#[cfg(unix)]
+pub use ipc::{CallerActionResult, CallerClient, CallerPublicationReport, IpcClientError};
 pub use keyring::{
     CapabilityKeyring, KeyringError, MAX_KEYRING_CHAINS, evaluate_chain_fit,
     select_unambiguous_chain,
@@ -48,6 +52,8 @@ pub enum SdkError {
         other_partition_tasks: usize,
     },
     NoTaskEvidence,
+    #[cfg(unix)]
+    Ipc(IpcClientError),
     Io(std::io::Error),
     InvalidInput(&'static str),
 }
@@ -103,6 +109,8 @@ impl core::fmt::Display for SdkError {
                 "no {partition} tasks mapped for subject ({other_partition_tasks} tasks in opposite partition)"
             ),
             Self::NoTaskEvidence => f.write_str("task selection lacks evidence"),
+            #[cfg(unix)]
+            Self::Ipc(e) => write!(f, "{e}"),
             Self::Evidence(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::InvalidInput(m) => write!(f, "invalid input: {m}"),
@@ -116,6 +124,8 @@ impl std::error::Error for SdkError {
             Self::Replay { cause, .. } | Self::Crypto(cause) => Some(cause),
             Self::Io(e) => Some(e),
             Self::EvidenceSource { cause, .. } => Some(cause.as_ref()),
+            #[cfg(unix)]
+            Self::Ipc(e) => Some(e),
             Self::Protocol(e) => Some(e),
             _ => None,
         }

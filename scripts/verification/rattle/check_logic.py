@@ -108,6 +108,7 @@ from Rattle.capgate_core.specs.Trace use
 from native.List use drop, take
 from std.Bool use false, true
 from std.List use [], ◌++◌, ◌∷◌
+from std.Option use none
 from std.Path use refl, ◌≡◌
 """
     for i, case in enumerate(fixed()):
@@ -131,6 +132,23 @@ wrong_origin = refl
 
 no_trailing : C.canonical C.revoke (exchange1 ++ [ 0 ]) ≡ false
 no_trailing = refl
+
+-- First octet of the second digest. The payload checks accept the
+-- surrounding fields and the reply only echoes the first digest.
+abbrev out_of_range : Bytes
+out_of_range = take 108 exchange1 ++ [ 256 ] ++ drop 109 exchange1
+
+unchanged_payload_check : C.valid C.revoke out_of_range ≡ true
+unchanged_payload_check = refl
+
+no_wide_input : C.canonical C.revoke out_of_range ≡ false
+no_wide_input = refl
+
+no_wide_decode : C.decode C.revoke out_of_range ≡ none
+no_wide_decode = refl
+
+no_wide_origin : C.decode (C.decision_for out_of_range) response1 ≡ none
+no_wide_origin = refl
 """
     yield TRACE_CHECKS
 

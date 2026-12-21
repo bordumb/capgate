@@ -5,12 +5,12 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌, ◌<◌
 from Rattle.capgate_core.crate.proofs.Laws use capacity, encode, octets, read_back, write_back
 use Rattle.capgate_core.specs.Model as M
 from Rattle.capgate_core.specs.Model use Bytes
-from native.Bool use eqb, ltb
+from native.Bool use eqb, ltb, ltb-eq-true_iff
 from native.List use
     drop, drop_left, length, length-append, length-drop, length-take_of_le, take, take-append-drop,
     take_left
 from native.Nat use mod-lt
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, and-eq-true_iff, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
@@ -141,10 +141,28 @@ equal [] [] = true
 equal (x ∷ xs) (y ∷ ys) = eqb x y && equal xs ys
 equal _ _ = false
 
+-- The model represents a byte slice as a list of naturals. Check opaque
+-- fields too, so accepting a frame establishes the range for every element.
+abbrev pub byte_values : Bytes → Bool
+byte_values [] = true
+byte_values (x ∷ xs) = ltb x 256 && byte_values xs
+
+pub checked_octets : (xs : Bytes) → byte_values xs ≡ true → octets xs
+checked_octets [] _ = tt
+checked_octets (x ∷ xs) checked =
+    let (first, tail) = (and-eq-true_iff (ltb x 256) (byte_values xs)).0 checked in
+    ((ltb-eq-true_iff x 256).0 first, checked_octets xs tail)
+
+pub check_octets : (xs : Bytes) → octets xs → byte_values xs ≡ true
+check_octets [] _ = refl
+check_octets (x ∷ xs) (small, rest) =
+    (and-eq-true_iff (ltb x 256) (byte_values xs)).1
+      ((ltb-eq-true_iff x 256).1 small, check_octets xs rest)
+
 -- Framing is a separate check. A malformed payload in a valid envelope
 -- still has a unique answer, so decision_for accepts that denial only.
 abbrev pub framed : Bytes → Bool
-framed xs = ltb 0 (M.size xs) && eqb (length xs) (12 + M.size xs)
+framed xs = ltb 0 (M.size xs) && eqb (length xs) (12 + M.size xs) && byte_values xs
 
 abbrev pub valid : Kind → Bytes → Bool
 valid action xs = eqb (M.size xs) 1584 && M.action (drop 12 xs)
@@ -152,7 +170,7 @@ valid revoke xs = eqb (M.size xs) 160 && M.revoke (drop 12 xs)
 valid (decision_for request) xs = framed request && equal xs (M.reply (drop 12 request))
 
 abbrev pub canonical : Kind → Bytes → Bool
-canonical k xs = eqb (length xs) (total (columns k)) && valid k xs
+canonical k xs = eqb (length xs) (total (columns k)) && byte_values xs && valid k xs
 
 abbrev pub decode : (k : Kind) → Bytes → Option (Fields (columns k))
 decode k xs = cond (canonical k xs) (some (unpack (columns k) xs)) none
@@ -165,13 +183,13 @@ pub accept :
 accept k xs h = ap (λ b. cond b (some (unpack (columns k) xs)) none) h
 
 pub frame_round_trip : (k : Kind) (xs : Bytes)
-    → octets xs
     → canonical k xs ≡ true
     → (fields : Fields (columns k)) × fits (columns k) fields
       × (decode k xs ≡ some fields)
       × (pack (columns k) fields ≡ xs)
-frame_round_trip k xs all valid_frame =
+frame_round_trip k xs valid_frame =
     let len : length xs ≡ total (columns k) = grind_qf in
+    let all = checked_octets xs grind_qf in
     let (fit, back) = read_octets (columns k) xs all len in
     (unpack (columns k) xs, fit, accept k xs valid_frame, back)
 
@@ -201,5 +219,6 @@ pub fields_round_trip : (k : Kind) (fields : Fields (columns k))
     → octets (pack (columns k) fields) × (decode k (pack (columns k) fields) ≡ some fields)
 fields_round_trip k fields fit valid_content =
     let (all, len) = packed (columns k) fields fit in
+    let checked = check_octets (pack (columns k) fields) all in
     (all,
       accept k (pack (columns k) fields) grind_qf ∙ ap some (read_fields (columns k) fields fit))

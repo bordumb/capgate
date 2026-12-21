@@ -16,7 +16,7 @@ in this change. Repeat the checks after edits.
 |---|---|---|
 | [Candidate implementation](../core/evaluator/src/main.rt) | Pinned [reference grammar](../scripts/verification/rattle/check_grammar.py) accepted 4 files and 17 bodies. Both malformed controls failed in each run. | No Rattle type checking, proof generation or code generation. |
 | [Rust projection and protocol oracle](../scripts/verification/rattle/differential.py) | macOS arm64, 3,739 independent exchanges, a 7-step history and 8 scripted traces passed. Six separately compiled mutations differed at the expected reply field or interruption. | Rust compiler and test I/O, no Linux ELF. |
-| [Ordered policy](../core/evaluator/specs/Model.antt), [transfer monitor](../core/evaluator/specs/Trace.antt), [typed codec](../core/evaluator/proofs/Codec.antt) and [laws](../core/evaluator/proofs/Laws.antt) | AnTT accepted 246 declarations with zero holes. Each of the 21 fixed replies checked by `refl` both for the payload and against its complete originating request. | Standalone mathematical definitions and consequences. Native natural-number extension enabled. |
+| [Ordered policy](../core/evaluator/specs/Model.antt), [transfer monitor](../core/evaluator/specs/Trace.antt), [typed codec](../core/evaluator/proofs/Codec.antt) and [laws](../core/evaluator/proofs/Laws.antt) | AnTT accepted 254 declarations with zero holes. Each of the 21 fixed replies checked by `refl` both for the payload and against its complete originating request. | Standalone mathematical definitions and consequences. Native natural-number extension enabled. |
 | [Exchange adapter](../core/evaluator/specs/Adapter.antt) and [assertions](../scripts/verification/rattle/AdapterCases.antt) | The separate macOS project admitted 68 declarations including the model and trace. It checks short reads, partial and complete writes with nonempty received buffers, and malformed shapes against the pinned Rattle exchange type. | Native naturals, characters and strings enabled. The proof connecting these calls to generated contracts remains open. |
 | [Six mutation controls](../scripts/verification/rattle/check_logic.py) | Changing decoder tag, separator, successor, latch, digest source or output descriptor produced the expected type mismatch in a previously accepted assertion. | Mutations of the relation under fixed assertions. Generated implementation-proof mutations remain open. |
 
@@ -30,7 +30,7 @@ operation, fd, requested count and result for each scripted transfer.
 
 On macOS the uncached standalone report used the default limit of
 50,000,000 steps per task. Its largest elaboration task was 2,209,363
-steps in `Laws`, and its largest kernel task was 599,768 in the generated
+steps in `Laws`, and its largest kernel task was 601,315 in the generated
 fixture module. These measurements exclude Rattle code generation.
 
 An isolated, offline Alpine arm64 VM running Linux 6.18.60 accepted the `d86024d`
@@ -58,8 +58,11 @@ passed
 
 The [typed layout proofs](../core/evaluator/proofs/Codec.antt) cover all
 three complete envelopes. Each integer column has a declared width. Each
-opaque byte column includes its exact padding. Decoding and repacking a
-canonical octet sequence returns the same bytes. Packing and decoding
+opaque byte column includes its exact padding. Canonical acceptance alone
+establishes that each natural is an octet and that decoding and repacking
+returns the same bytes. A fixture replaces one element of the second digest
+with 256 and checks rejection as both a revoke frame and the purported
+origin of an otherwise matching decision. Packing and decoding
 fields with valid widths and contents returns those fields. Outside the
 canonical predicate the decoder returns no value. A decision is valid only
 for its supplied framed request, including the specified denial for a

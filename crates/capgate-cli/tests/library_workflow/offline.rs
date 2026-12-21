@@ -383,6 +383,65 @@ fn held_out_recovery_matches_live_trial_and_does_not_change_the_source() {
 }
 
 #[test]
+fn training_accepts_renewed_keys_only_under_the_same_standing_constraints() {
+    for (mask, same_shape) in [(1, true), (3, false)] {
+        let mut f = Fixture::new();
+        let mut g = f.prepare();
+        g.submit_action(&f.action(1, "src/data")).unwrap();
+        let previous = to_hex(&f.leaf.kid());
+        let root = load_secret_key(&f.dir.join("root")).unwrap();
+        let terms = GrantParams {
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src").unwrap(),
+            mask,
+            can_delegate: true,
+            not_before: f.now - 10,
+            exp: f.now + 500,
+        };
+        let parent = mint_root_grant(
+            &root,
+            &f.issuer.public_key(),
+            f.epoch.policy().deployment.clone(),
+            terms.clone(),
+        )
+        .unwrap();
+        f.leaf = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+        f.chain = attenuate_grant(
+            &f.issuer,
+            &parent,
+            &f.leaf.public_key(),
+            GrantParams {
+                scope: ResourceScope::parse_fs(MatchMode::Exact, "src/data").unwrap(),
+                can_delegate: false,
+                ..terms
+            },
+        )
+        .unwrap();
+        g.submit_action(&f.action(1, "src/data")).unwrap();
+        f.capture(&mut g, true);
+        f.tasks(3, 6);
+        let mapping = f.custody().join("tasks.txt");
+        let both = fs::read_to_string(&mapping)
+            .unwrap()
+            .replace("held-out", "training");
+        fs::write(&mapping, &both).unwrap();
+        f.reject("suggest", SUGGEST);
+        fs::write(
+            &mapping,
+            both.replacen(&to_hex(&f.leaf.kid()), &previous, 1),
+        )
+        .unwrap();
+        if same_shape {
+            assert_eq!(
+                f.report("suggest", SUGGEST)["suggestion"]["successful_operations"],
+                2
+            );
+        } else {
+            f.reject("suggest", SUGGEST);
+        }
+    }
+}
+
+#[test]
 fn subject_selection_does_not_hide_overlapping_tasks_in_other_roles() {
     let f = Fixture::new();
     let mut g = f.prepare();

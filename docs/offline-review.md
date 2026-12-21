@@ -105,7 +105,9 @@ The collector is responsible for mapping authenticity, coverage and variant
 labels. One file may describe several roles. Session names and index ranges
 must remain unique across all roles. The report counts unselected actions. Unseen tasks remain unknown.
 
-Suggestions require one standing leaf and baseline. Choose `--operation
+Suggestions require one standing policy, scope and mask at every hop.
+Renewed leaf keys and grant IDs may differ across sessions when each is
+independently mapped to the same role. Choose `--operation
 read_file` (default) or `--operation list_directory` separately. Listing
 can reveal names. A candidate replaces the whole leaf mask with the selected
 operation. An optional inventory is an authorized sorted distinct list of

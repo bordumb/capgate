@@ -209,9 +209,9 @@ impl Dataset<'_> {
         let mut excluded = BTreeMap::<_, Vec<u64>>::new();
         for e in &self.examples {
             let a = e.action;
-            if baseline(a) != expected || a.leaf != first.leaf || a.grants != first.grants {
+            if baseline(a) != expected {
                 return Err(SdkError::InvalidInput(
-                    "mixed authority, select one standing leaf",
+                    "mixed authority, select one standing policy and grant shape",
                 ));
             }
             let reason = match a.progress {

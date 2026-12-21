@@ -186,7 +186,8 @@ fi
     grep -r "pub fn login" .
     for private in /proc /dev /gw /caller /ipc /witness "$1/gw/ws/src/auth/login.rs" "$1/gw/ws/src/private.rs"; do test ! -e "$private"; done
 ' fixture "$PWD"
-if [ -f broker-trial ]; then
+if [ -n "${BROKER_BIN:-}" ]; then
+    test -f broker-trial
     sh -e ./broker-trial
 fi
 application_rc=0

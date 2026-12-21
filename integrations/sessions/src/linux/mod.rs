@@ -1,5 +1,6 @@
 //! Operator-only runner for a disposable VM. No system installation or setuid bit.
 mod frozen_check;
+mod handoff;
 mod measure;
 mod operator;
 mod policy;
@@ -242,6 +243,12 @@ pub fn run() -> Result<ExitCode> {
     match args.as_slice() {
         [name, sep, program, rest @ ..] if name == "private" && sep == "--" => {
             return private(program, rest);
+        }
+        [name, file, sep, command @ ..]
+            if name == "handoff" && sep == "--" && !command.is_empty() =>
+        {
+            require_private()?;
+            handoff::run(Path::new(file), command)?;
         }
         [name] if name == "mount" => {
             require_private()?;

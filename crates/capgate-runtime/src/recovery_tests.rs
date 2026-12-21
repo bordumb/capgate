@@ -7,6 +7,7 @@ use capgate_protocol::{
     CallOperation, DelegationChain, DomainId, EnforcementMode, HopBody, MatchMode, PolicyRecord,
     ProfileId, ResourceScope, SCHEMA_VERSION, SuiteId, ToolCallRecord, TrustBundle, TrustEntry,
 };
+use rusqlite::params;
 use std::{
     cell::Cell,
     fs,

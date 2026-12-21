@@ -66,7 +66,7 @@ fn simulate(
     let c = sim.comparison;
     let rows=sim.rows.iter().map(|row|{
         let a=row.action;
-        json!({"session":row.session,"index":a.index,"receipt":to_hex(a.receipt.as_bytes()),"operation":a.operation.tool_name(),
+        json!({"session":row.session,"index":a.index,"receipt":to_hex(a.receipt.as_bytes()),"operation":a.operation_label.as_str(),
         "path":p.has("--show-paths").then_some(a.resource().path_str()),"recorded":format!("{:?}",a.decision),
         "recorded_reason":format!("{:?}",a.reason),"hypothetical_reason":row.hypothetical.map(|r|format!("{r:?}")),
         "change":format!("{:?}",row.change),"independent_comparison":row.independent})

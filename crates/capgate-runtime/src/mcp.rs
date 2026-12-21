@@ -77,7 +77,8 @@ fn select_session_chain(
         let mut contains = true;
         for hop in slot.chain.hops() {
             mask &= hop.body().mask;
-            if !hop.body().scope.contains(target) {
+            if !capgate_protocol::carve_out_rule_matches(&hop.body().scope, hop.excludes(), target)
+            {
                 contains = false;
             }
         }
@@ -396,23 +397,23 @@ impl<'a> McpSession<'a> {
                 if self.phase != Phase::Ready {
                     return write_rpc_error(out, &id, -32002, "server not initialized");
                 }
-                let chain_idx = match select_session_chain(
-                    &self.chains,
-                    &self.exclusions,
-                    call.operation(),
-                    call.resource(),
-                ) {
-                    Ok(idx) => idx,
-                    Err(reason) => {
-                        return write_error_data(
-                            out,
-                            Some(&id),
-                            -32001,
-                            &format!("denied locally before signing: {reason}"),
-                            Some(r#""decision":"Deny","reason":"LocalKeyringPolicy""#),
-                        );
-                    }
+                let Some(op) = call.operation_opt() else {
+                    return write_rpc_error(out, &id, -32601, "unsupported non-filesystem tool");
                 };
+                let chain_idx =
+                    match select_session_chain(&self.chains, &self.exclusions, op, call.resource())
+                    {
+                        Ok(idx) => idx,
+                        Err(reason) => {
+                            return write_error_data(
+                                out,
+                                Some(&id),
+                                -32001,
+                                &format!("denied locally before signing: {reason}"),
+                                Some(r#""decision":"Deny","reason":"LocalKeyringPolicy""#),
+                            );
+                        }
+                    };
                 let seq = self.chains[chain_idx].seq.ok_or(RuntimeError::Conflict(
                     "stream sequence exhausted; use a fresh leaf key",
                 ))?;
@@ -420,7 +421,6 @@ impl<'a> McpSession<'a> {
                     .duration_since(UNIX_EPOCH)
                     .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
                     .as_secs();
-                let op = call.operation();
                 let active_chain = &self.chains[chain_idx].chain;
                 let submit = match &mut self.endpoint {
                     Endpoint::Local { gw, leaf, exports } => {
@@ -913,7 +913,9 @@ impl<'a> MultiplexedMcpSession<'a> {
                     .duration_since(UNIX_EPOCH)
                     .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
                     .as_secs();
-                let op = call.operation();
+                let Some(op) = call.operation_opt() else {
+                    return write_rpc_error(out, &id, -32601, "unsupported non-filesystem tool");
+                };
                 let (submit, seq_slot) = match &mut self.endpoint {
                     MultiplexedEndpoint::Local {
                         gw,

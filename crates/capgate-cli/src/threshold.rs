@@ -1,12 +1,13 @@
 use super::CliResult;
-use super::args::ParsedArgs;
+use super::args::{ParsedArgs, ParsedGrant};
 use super::help::{is_help, print_help};
 use capgate_protocol::{PolicyRecord, to_hex};
 use capgate_runtime::Artifact;
 use capgate_sdk::{
     assemble_threshold_intent, build_threshold_public_key, load_public_key, load_secret_key,
-    prepare_threshold_attenuation, prepare_threshold_revocation, prepare_threshold_root_grant,
-    public_key_id, read_input, save_public_key, sign_threshold_intent_share,
+    prepare_threshold_attenuation, prepare_threshold_attenuation_v2, prepare_threshold_revocation,
+    prepare_threshold_root_grant, prepare_threshold_root_grant_v2, public_key_id, read_input,
+    save_public_key, sign_threshold_intent_share,
 };
 use std::io::Write;
 use std::path::Path;
@@ -70,13 +71,14 @@ fn cosign_prepare_grant(tail: &[String]) -> CliResult<()> {
     if is_help(tail) {
         return print_help(PREPARE_GRANT_USAGE);
     }
-    let p = ParsedArgs::parse(
+    let p = ParsedArgs::parse_with_multi(
         tail,
         &[
             "--threshold-pub",
             "--child-pub",
             "--audience",
             "--workspace",
+            "--namespace",
             "--match",
             "--scope",
             "--mask",
@@ -85,14 +87,21 @@ fn cosign_prepare_grant(tail: &[String]) -> CliResult<()> {
             "--exp",
             "--out",
         ],
+        &["--exclude-exact", "--exclude-prefix", "--quota"],
         &["--can-delegate"],
     )?;
-    let bytes = prepare_threshold_root_grant(
-        &load_public_key(p.path("--threshold-pub")?)?,
-        &load_public_key(p.path("--child-pub")?)?,
-        p.deployment()?,
-        p.grant()?,
-    )?;
+    let deployment = p.deployment()?;
+    let grant_params = p.grant_any()?;
+    let threshold_pub = load_public_key(p.path("--threshold-pub")?)?;
+    let child_pub = load_public_key(p.path("--child-pub")?)?;
+    let bytes = match grant_params {
+        ParsedGrant::V1(params) => {
+            prepare_threshold_root_grant(&threshold_pub, &child_pub, deployment, params)?
+        }
+        ParsedGrant::V2(params) => {
+            prepare_threshold_root_grant_v2(&threshold_pub, &child_pub, deployment, params)?
+        }
+    };
     p.write(Artifact::Grant(&bytes), &["--threshold-pub", "--child-pub"])
 }
 
@@ -100,12 +109,13 @@ fn cosign_prepare_attenuate(tail: &[String]) -> CliResult<()> {
     if is_help(tail) {
         return print_help(PREPARE_ATTENUATE_USAGE);
     }
-    let p = ParsedArgs::parse(
+    let p = ParsedArgs::parse_with_multi(
         tail,
         &[
             "--threshold-pub",
             "--parent-chain",
             "--child-pub",
+            "--namespace",
             "--match",
             "--scope",
             "--mask",
@@ -114,14 +124,21 @@ fn cosign_prepare_attenuate(tail: &[String]) -> CliResult<()> {
             "--exp",
             "--out",
         ],
+        &["--exclude-exact", "--exclude-prefix", "--quota"],
         &["--can-delegate"],
     )?;
-    let bytes = prepare_threshold_attenuation(
-        &load_public_key(p.path("--threshold-pub")?)?,
-        &read_input(p.path("--parent-chain")?)?,
-        &load_public_key(p.path("--child-pub")?)?,
-        p.grant()?,
-    )?;
+    let grant_params = p.grant_any()?;
+    let threshold_pub = load_public_key(p.path("--threshold-pub")?)?;
+    let parent_chain = read_input(p.path("--parent-chain")?)?;
+    let child_pub = load_public_key(p.path("--child-pub")?)?;
+    let bytes = match grant_params {
+        ParsedGrant::V1(params) => {
+            prepare_threshold_attenuation(&threshold_pub, &parent_chain, &child_pub, params)?
+        }
+        ParsedGrant::V2(params) => {
+            prepare_threshold_attenuation_v2(&threshold_pub, &parent_chain, &child_pub, params)?
+        }
+    };
     p.write(
         Artifact::Grant(&bytes),
         &["--threshold-pub", "--parent-chain", "--child-pub"],

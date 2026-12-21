@@ -1,9 +1,6 @@
 # Spec 0016 — Metered capabilities and threshold approvals
 
-**Status** In progress. The isolated Rust pilot exercises the acceptance
-scenarios below against two controlled adapters. Production protocol,
-runtime and Rattle integration and qualification remain open. Capgate v1
-grants carry static operation masks only.
+**Status** In progress. Core `schema = 2` monotonic 2-slot subtree quota attenuation, `TombstoneKey`-keyed ancestor reservation settlement/release/locking, `ResourceAdapter` cost derivation, and vendor-independent offline quota replay are implemented in `capgate-*` ([Spec 0019](0019_schema_v2_composable_protocol.md)), alongside the isolated Rust broker pilot. Out-of-band approval routing and Rattle `EvaluateActionV2` proof cutover remain open. Capgate v1 (`schema = 1`) grants carry static operation masks only.
 
 **Evidence** [Separate adapter implementations](../../integrations/broker/tests/independent.rs)
 run a SQLite diagnostic query and an in-memory workload scheduler through

@@ -52,6 +52,7 @@ pub enum CryptoError {
         record: u64,
     },
     UnmatchedOutput(capgate_protocol::ObjectId),
+    UnmatchedEffect(capgate_protocol::ObjectId),
     MissingAnchor,
     LogVerificationFailed(String),
 }
@@ -94,6 +95,7 @@ impl core::fmt::Display for CryptoError {
             Self::MissingIntervals => f.write_str("policy mismatch: effective_intervals schedule is required for offline log verification"),
             Self::ReconstructedRequestMismatch { record } => write!(f, "log verification failed: record {record}: reconstructed CPGE request bytes mismatch"),
             Self::UnmatchedOutput(id) => write!(f, "log verification failed: supplied output for {id:?} did not match any Succeeded Exec record"),
+            Self::UnmatchedEffect(id) => write!(f, "log verification failed: supplied effect for {id:?} did not match any Exec record effect_digest"),
             Self::MissingAnchor => f.write_str("log verification failed: trusted anchor checkpoint missing or truncated"),
             Self::LogVerificationFailed(m) => write!(f, "log verification failed: {m}"),
         }

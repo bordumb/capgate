@@ -6,7 +6,7 @@
 
 ## 1. Staging
 
-v0.1 targets a Rust reference backend throughout. Stage 1 targets a separate Rattle executable on Linux x86-64 in v0.2. Later stages are research milestones. Keep the Rust oracle and existing v1 evidence readable. No verified deployment may silently downgrade after a timeout, unsupported host, failed check or missing artifact.
+v0.1 targets a Rust reference backend throughout. Stage 1 targets a separate Rattle executable on Linux x86-64 in v0.2 for `EvaluateActionV1` (`kind = 1`) and `RevokeV1` (`kind = 2`). `Policy.schema = 2` requests (`EvaluateActionV2`, `kind = 6`, [Spec 0019](0019_schema_v2_composable_protocol.md)) execute on `Backend 1` (`reference-rust`) and are rejected by `--strict-verdict` until a proved Rattle `EvaluateActionV2` build passes Stage 1 qualification. Later stages are research milestones. Keep the Rust oracle and existing v1 evidence readable. No verified deployment may silently downgrade after a timeout, unsupported host, failed check or missing artifact.
 
 ## 2. Invariants
 

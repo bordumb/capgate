@@ -1,6 +1,6 @@
 //! Detached stateless `k`-of-`n` co-signing workflows for `SuiteId::ThresholdV1` (Spec 0018).
 
-use crate::{GrantParams, SdkError};
+use crate::{ChildHopSpec, GrantParams, GrantV2Params, SdkError, check_parent_to_child_narrowing};
 use capgate_crypto::{
     KeyPair, assemble_threshold_public_key, assemble_threshold_signature,
     decode_canonical_threshold_key, digest_slot, key_id, policy_digest, random_object_id,
@@ -8,7 +8,8 @@ use capgate_crypto::{
 };
 use capgate_protocol::{
     DelegationChain, Deployment, DomainId, EncodedKey, HopBody, MAX_CHAIN_BYTES, MAX_HOPS,
-    PolicyRecord, ProtocolError, Reader, RevokeOrderBody, RevokeSubmission, SuiteId, Writer,
+    NAMESPACE_FILESYSTEM, PolicyRecord, ProtocolError, Reader, RevokeOrderBody, RevokeSubmission,
+    SuiteId, Writer,
 };
 
 const INTENT_MAGIC: &[u8; 4] = b"CGTH";
@@ -173,15 +174,18 @@ pub fn prepare_threshold_attenuation(
             "threshold parent public key does not match parent chain leaf",
         ));
     }
-    if (params.mask & !last_body.mask) != 0
-        || params.not_before < last_body.not_before
-        || params.exp > last_body.exp
-        || !last_body.scope.contains(&params.scope)
-    {
-        return Err(SdkError::InvalidInput(
-            "child grant must strictly narrow parent mask, window, and scope",
-        ));
-    }
+    check_parent_to_child_narrowing(
+        parent_chain.hops(),
+        &ChildHopSpec {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            mask: params.mask,
+            not_before: params.not_before,
+            exp: params.exp,
+            scope: &params.scope,
+            excludes: &[],
+            quotas: &[],
+        },
+    )?;
     let next_index = last_body
         .index
         .checked_add(1)
@@ -212,6 +216,80 @@ pub fn prepare_threshold_attenuation(
     };
     let body_bytes = body.to_bytes();
     let _ = HopBody::decode_exact(&body_bytes)?;
+    Ok(ParsedThresholdIntent {
+        kind: ThresholdIntentKind::Attenuation,
+        threshold_key: threshold_parent_pub.clone(),
+        context_bytes: parent_chain.raw().to_vec(),
+        body_bytes,
+    }
+    .encode())
+}
+
+/// Prepare an unsigned schema-v2 (`Hop.version = 2`) root-grant intent for a `ThresholdV1` root authority.
+pub fn prepare_threshold_root_grant_v2(
+    threshold_root_pub: &EncodedKey,
+    child: &EncodedKey,
+    deployment: Deployment,
+    params: GrantV2Params,
+) -> Result<Vec<u8>, SdkError> {
+    if child.suite == SuiteId::ThresholdV1 && !params.can_delegate {
+        return Err(SdkError::InvalidInput(
+            "ThresholdV1 child hop requires --can-delegate (leaf ActionPoP requires a base suite)",
+        ));
+    }
+    let _ = decode_canonical_threshold_key(threshold_root_pub)?;
+    let ext = params.canonical_v2_ext()?;
+    let body = HopBody {
+        chain_id: random_object_id()?,
+        index: 0,
+        revocation_id: random_object_id()?,
+        parent_kid: key_id(threshold_root_pub),
+        parent_suite: SuiteId::ThresholdV1,
+        child: child.clone(),
+        deployment,
+        scope: params.scope,
+        mask: params.mask,
+        can_delegate: params.can_delegate,
+        not_before: params.not_before,
+        exp: params.exp,
+        previous: [0u8; 64],
+    };
+    let body_bytes = body.to_v2_bytes(&ext)?;
+    let _ = HopBody::decode_any_exact(&body_bytes)?;
+    Ok(ParsedThresholdIntent {
+        kind: ThresholdIntentKind::RootGrant,
+        threshold_key: threshold_root_pub.clone(),
+        context_bytes: Vec::new(),
+        body_bytes,
+    }
+    .encode())
+}
+
+/// Prepare an unsigned schema-v2 (`Hop.version = 2`) child-attenuation intent for a `ThresholdV1` parent.
+pub fn prepare_threshold_attenuation_v2(
+    threshold_parent_pub: &EncodedKey,
+    parent_chain_bytes: &[u8],
+    child: &EncodedKey,
+    params: GrantV2Params,
+) -> Result<Vec<u8>, SdkError> {
+    let _ = decode_canonical_threshold_key(threshold_parent_pub)?;
+    let parent_chain = DelegationChain::decode_exact(parent_chain_bytes)?;
+    let last = parent_chain
+        .hops()
+        .last()
+        .ok_or(SdkError::InvalidInput("empty parent chain"))?;
+    if &last.body().child != threshold_parent_pub {
+        return Err(SdkError::InvalidInput(
+            "threshold parent public key does not match parent chain leaf",
+        ));
+    }
+    let body_bytes = crate::build_attenuated_v2_hop_bytes(
+        &parent_chain,
+        key_id(threshold_parent_pub),
+        SuiteId::ThresholdV1,
+        child,
+        params,
+    )?;
     Ok(ParsedThresholdIntent {
         kind: ThresholdIntentKind::Attenuation,
         threshold_key: threshold_parent_pub.clone(),

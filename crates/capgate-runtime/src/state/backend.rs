@@ -1,0 +1,634 @@
+//! SQLite WAL implementation of [`StateWriteTx`] and [`StateBackend`] for [`StateStore`].
+
+use super::*;
+use crate::ActionResult;
+use crate::adapter::{
+    ActionTxCommit, ActionTxPrep, AttemptTxCommit, BackendAdmissionState, QuotaPoolCounts,
+    RevokePrep, RevokeStage, RevokeTxCommit, StateBackend, StateWriteTx, StoredAttempt,
+    TxCommitKind, TxHeadContext,
+};
+use capgate_crypto::VerifiedAction;
+use capgate_protocol::{DelegationChain, ExecOutcome, MAX_HOPS, MAX_QUOTA_SLOTS, ParsedRecord};
+
+struct SqliteWriteTx<'a> {
+    tx: rusqlite::Transaction<'a>,
+}
+
+impl StateWriteTx for SqliteWriteTx<'_> {
+    fn head_context(
+        &self,
+        signer_kid: [u8; 32],
+        chain: Option<&DelegationChain>,
+    ) -> Result<TxHeadContext, RuntimeError> {
+        let epoch = load_current_epoch(&self.tx)?;
+        let active_window = load_active_window(&self.tx, epoch.policy().epoch)?;
+        let clock_hwm = load_clock_hwm(&self.tx)?;
+        let (prev_log_index, prev_record_hash) = log_head(&self.tx)?;
+        let non_checkpoint_since_last = non_checkpoint_since_last_tx(&self.tx)?;
+        let (trust, component_owners) = match chain {
+            Some(c) => (
+                trust::for_chain(&self.tx, signer_kid, &epoch, c)?,
+                ownership::for_hops(&self.tx, c.hops())?,
+            ),
+            None => (trust::for_signer(&self.tx, signer_kid)?, BTreeMap::new()),
+        };
+        Ok(TxHeadContext {
+            epoch,
+            active_window,
+            clock_hwm,
+            prev_log_index,
+            prev_record_hash,
+            non_checkpoint_since_last,
+            trust,
+            component_owners,
+        })
+    }
+
+    fn prepare_action(
+        &mut self,
+        deployment: &Deployment,
+        verified: &VerifiedAction,
+        submission_bytes: &[u8],
+    ) -> Result<ActionTxPrep, RuntimeError> {
+        let sub = verified.submission();
+        bind_or_verify_root_grant(
+            &self.tx,
+            deployment,
+            &verified.chain().root_kid,
+            verified.chain().chain_id,
+            sub.chain().hops()[0].raw_signed(),
+            "conflicting root grant for lineage",
+        )?;
+        let sk = stream_db_key(verified.stream());
+        if let Some((receipt_id, decision)) =
+            lookup_replayed_action(&self.tx, &sk, sub.action().action_id(), submission_bytes)?
+        {
+            return Ok(ActionTxPrep::Replayed {
+                receipt_id,
+                decision,
+            });
+        }
+        let (state_seq, state_revoked) =
+            load_action_stream_state(&self.tx, &sk, &verified.chain().tombstones)?;
+        let hop_quota_used = if verified.requires_v2_eval() {
+            quotas::for_chain(&self.tx, verified, None)?
+        } else {
+            [[0u64; MAX_QUOTA_SLOTS]; MAX_HOPS]
+        };
+        Ok(ActionTxPrep::Fresh {
+            state_seq,
+            state_revoked,
+            hop_quota_used,
+        })
+    }
+
+    fn commit_action(&mut self, commit: ActionTxCommit<'_>) -> Result<(), RuntimeError> {
+        let sub = commit.verified.submission();
+        let sk = stream_db_key(commit.verified.stream());
+        insert_log_row(
+            &self.tx,
+            commit.log_index,
+            RecordDomain::Auth,
+            commit.record_bytes,
+            commit.record_hash,
+        )?;
+        ownership::record_hops(&self.tx, sub.chain().hops())?;
+        if commit.decision.decision == DecisionKind::Allow {
+            quotas::reserve(
+                &self.tx,
+                commit.auth_receipt_id,
+                commit.verified,
+                commit.req_cost,
+            )?;
+        }
+        persist_action_rows(&self.tx, &sk, &commit)
+    }
+
+    fn load_attempt(&self, auth_receipt_id: ObjectId) -> Result<StoredAttempt, RuntimeError> {
+        attempts::load_stored(&self.tx, auth_receipt_id)
+    }
+
+    fn check_dispatch_state(
+        &self,
+        verified: &VerifiedAction,
+        reserved_cost: [u64; MAX_QUOTA_SLOTS],
+    ) -> Result<(bool, [[u64; MAX_QUOTA_SLOTS]; MAX_HOPS]), RuntimeError> {
+        let revoked = any_tombstone_set(&self.tx, &verified.chain().tombstones)?;
+        let used = if verified.requires_v2_eval() {
+            quotas::for_chain(&self.tx, verified, Some(reserved_cost))?
+        } else {
+            [[0u64; MAX_QUOTA_SLOTS]; MAX_HOPS]
+        };
+        Ok((revoked, used))
+    }
+
+    fn commit_attempt_step(&mut self, step: AttemptTxCommit<'_>) -> Result<(), RuntimeError> {
+        match step {
+            AttemptTxCommit::ClaimDispatch {
+                auth_receipt_id,
+                executor_id,
+                started_at,
+                log_index,
+                record_bytes,
+                record_hash,
+                now,
+            } => commit_claim_dispatch(
+                &self.tx,
+                auth_receipt_id,
+                executor_id,
+                started_at,
+                (log_index, record_bytes, record_hash),
+                now,
+            ),
+            AttemptTxCommit::CompleteExec {
+                auth_receipt_id,
+                outcome,
+                log_index,
+                record_bytes,
+                record_hash,
+                now,
+            } => commit_complete_exec(
+                &self.tx,
+                auth_receipt_id,
+                outcome,
+                (log_index, record_bytes, record_hash),
+                now,
+            ),
+            AttemptTxCommit::CompleteReconcile {
+                auth_receipt_id,
+                resolved_outcome,
+                log_index,
+                record_bytes,
+                record_hash,
+                now,
+            } => commit_complete_reconcile(
+                &self.tx,
+                auth_receipt_id,
+                resolved_outcome,
+                (log_index, record_bytes, record_hash),
+                now,
+            ),
+        }
+    }
+
+    fn prepare_revoke(&mut self, stage: RevokeStage<'_>) -> Result<RevokePrep, RuntimeError> {
+        match stage {
+            RevokeStage::CheckReplay {
+                deployment,
+                sub,
+                revoke_bytes,
+            } => {
+                let dep_bytes = deployment.to_bytes();
+                let res = lookup_replayed_revoke(&self.tx, &dep_bytes, sub, revoke_bytes)?;
+                Ok(RevokePrep::Replayed(res))
+            }
+            RevokeStage::BindAndCheck {
+                deployment,
+                verified,
+                hop0_bytes,
+                now,
+            } => {
+                if !verified.signed_by_root()
+                    && any_tombstone_set(&self.tx, verified.issuer_prefix_tombstones())?
+                {
+                    return Err(RuntimeError::Crypto(
+                        capgate_crypto::CryptoError::KeyRevoked { at: now },
+                    ));
+                }
+                bind_or_verify_root_grant(
+                    &self.tx,
+                    deployment,
+                    verified.root_kid(),
+                    verified.chain_id(),
+                    hop0_bytes,
+                    "conflicting root grant in revoke",
+                )?;
+                let tk = tombstone_db_key(verified.target_tombstone());
+                Ok(RevokePrep::TargetAlreadyRevoked(tombstone_exists(
+                    &self.tx, &tk,
+                )?))
+            }
+        }
+    }
+
+    fn commit_revoke(&mut self, commit: RevokeTxCommit<'_>) -> Result<(), RuntimeError> {
+        let sub = commit.verified.submission();
+        let dep_bytes = commit.deployment.to_bytes();
+        let tk = tombstone_db_key(commit.verified.target_tombstone());
+        insert_log_row(
+            &self.tx,
+            commit.log_index,
+            RecordDomain::Auth,
+            commit.record_bytes,
+            commit.record_hash,
+        )?;
+        ownership::record_hops(&self.tx, sub.target_chain().hops())?;
+        self.tx
+            .execute(
+                "INSERT OR IGNORE INTO tombstones (tombstone_key) VALUES (?1)",
+                params![tk],
+            )
+            .map_err(sql_err)?;
+        self.tx
+            .execute(
+                "INSERT INTO order_ids (deployment, issuer_kid, order_id, submission_bytes, auth_record) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    dep_bytes,
+                    sub.order().issuer_kid.as_slice(),
+                    sub.order().order_id.as_bytes().as_slice(),
+                    commit.revoke_bytes,
+                    commit.record_bytes,
+                ],
+            )
+            .map_err(sql_err)?;
+        advance_clock_hwm(&self.tx, commit.now)
+    }
+
+    fn commit_checkpoint(
+        &mut self,
+        log_index: u64,
+        record_bytes: &[u8],
+        record_hash: &[u8; 64],
+        now: u64,
+    ) -> Result<(), RuntimeError> {
+        insert_log_row(
+            &self.tx,
+            log_index,
+            RecordDomain::Checkpoint,
+            record_bytes,
+            record_hash,
+        )?;
+        advance_clock_hwm(&self.tx, now)
+    }
+}
+
+impl StateBackend for StateStore {
+    fn with_write_tx<T>(
+        &mut self,
+        kind: TxCommitKind,
+        f: impl FnOnce(&mut dyn StateWriteTx) -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        let mut wrap = SqliteWriteTx { tx };
+        let value = f(&mut wrap)?;
+        #[cfg(test)]
+        crate::recovery_tests::boundary(match kind {
+            TxCommitKind::Event => "before",
+            TxCommitKind::Checkpoint => "checkpoint",
+        });
+        wrap.tx.commit().map_err(sql_err)?;
+        #[cfg(test)]
+        crate::recovery_tests::boundary(match kind {
+            TxCommitKind::Event => "after",
+            TxCommitKind::Checkpoint => "checkpointed",
+        });
+        let _ = kind;
+        Ok(value)
+    }
+
+    fn current_epoch(&self) -> Result<ValidatedEpoch, RuntimeError> {
+        self.current_epoch()
+    }
+
+    fn verify_live_signer_at(
+        &self,
+        epoch: &ValidatedEpoch,
+        signer_kid: [u8; 32],
+        now: u64,
+    ) -> Result<(), RuntimeError> {
+        ensure_epoch_active_at(&self.conn, epoch.policy().epoch, now)?;
+        epoch.lookup_key(&signer_kid, TrustRole::ReceiptSigner, now)?;
+        trust::check_signer(&self.conn, signer_kid, now)
+    }
+
+    fn clock_high_water(&self) -> Result<u64, RuntimeError> {
+        self.clock_high_water()
+    }
+
+    fn admission_state(&self) -> Result<BackendAdmissionState, RuntimeError> {
+        Ok(BackendAdmissionState {
+            workspace_binding: self.workspace_binding()?,
+            export_halted: self.is_export_halted()?,
+            checkpoint_required: self.is_checkpoint_required()?,
+            non_checkpoint_since_last: self.non_checkpoint_since_last()?,
+            has_incomplete_attempts: self.has_incomplete_attempts()?,
+        })
+    }
+
+    fn incomplete_attempts(&self) -> Result<Vec<IncompleteAttempt>, RuntimeError> {
+        self.incomplete_attempts()
+    }
+
+    fn terminal_outcome(&self, auth_receipt_id: ObjectId) -> Result<ExecOutcome, RuntimeError> {
+        self.terminal_outcome(auth_receipt_id)
+    }
+
+    fn next_seq_for_stream(
+        &self,
+        chain_bytes: &[u8],
+        leaf_kid: &[u8; 32],
+    ) -> Result<u64, RuntimeError> {
+        self.next_seq_for_stream(chain_bytes, leaf_kid)
+    }
+
+    fn visit_log_records_after(
+        &self,
+        cursor: u64,
+        visit: &mut crate::adapter::LogRecordVisitor<'_>,
+    ) -> Result<(), RuntimeError> {
+        StateStore::visit_log_records_after(self, cursor, visit)
+    }
+
+    fn quota_usage(&self, tombstone: &TombstoneKey) -> Result<QuotaPoolCounts, RuntimeError> {
+        self.quota_usage(tombstone)
+    }
+
+    fn non_checkpoint_since_last(&self) -> Result<u64, RuntimeError> {
+        StateStore::non_checkpoint_since_last(self)
+    }
+
+    fn mark_checkpoint_required(&mut self) -> Result<(), RuntimeError> {
+        StateStore::mark_checkpoint_required(self)
+    }
+
+    fn current_log_index(&self) -> Result<u64, RuntimeError> {
+        StateStore::current_log_index(self)
+    }
+
+    fn load_log_records(&self) -> Result<Vec<Vec<u8>>, RuntimeError> {
+        StateStore::load_log_records(self)
+    }
+
+    fn local_db_path(&self) -> Option<&Path> {
+        Some(self.db_path())
+    }
+
+    fn ensure_not_backend_path(&self, candidate: &Path) -> Result<(), RuntimeError> {
+        self.ensure_not_store_path(candidate)
+    }
+
+    fn lock_lease(&self) -> Option<std::sync::Arc<std::fs::File>> {
+        Some(StateStore::lock_lease(self))
+    }
+}
+
+fn sql_err(e: rusqlite::Error) -> RuntimeError {
+    RuntimeError::State(e.to_string())
+}
+
+fn advance_clock_hwm(tx: &rusqlite::Transaction<'_>, now: u64) -> Result<(), RuntimeError> {
+    tx.execute(
+        "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
+        params![now as i64],
+    )
+    .map_err(sql_err)?;
+    Ok(())
+}
+
+fn bind_or_verify_root_grant(
+    tx: &rusqlite::Transaction<'_>,
+    deployment: &Deployment,
+    root_kid: &[u8; 32],
+    chain_id: ObjectId,
+    hop0: &[u8],
+    conflict_msg: &'static str,
+) -> Result<(), RuntimeError> {
+    let root_key = crate::root_binding_key(deployment, root_kid, chain_id);
+    let existing_root: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT hop0_bytes FROM root_bindings WHERE root_key = ?1",
+            params![root_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    match existing_root {
+        Some(existing) if existing.as_slice() != hop0 => Err(RuntimeError::Conflict(conflict_msg)),
+        None => {
+            tx.execute(
+                "INSERT INTO root_bindings (root_key, hop0_bytes) VALUES (?1, ?2)",
+                params![root_key, hop0],
+            )
+            .map_err(sql_err)?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn lookup_replayed_action(
+    tx: &rusqlite::Transaction<'_>,
+    sk: &[u8],
+    action_id: ObjectId,
+    submission_bytes: &[u8],
+) -> Result<Option<(ObjectId, DecisionFrameV1)>, RuntimeError> {
+    let existing: Option<(Vec<u8>, Vec<u8>)> = tx
+        .query_row(
+            "SELECT submission_bytes, auth_record FROM action_ids WHERE stream_key = ?1 AND action_id = ?2",
+            params![sk, action_id.as_bytes().as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some((orig_sub, orig_rec)) = existing else {
+        return Ok(None);
+    };
+    if orig_sub != submission_bytes {
+        return Err(RuntimeError::ActionIdReuse);
+    }
+    let (_, body, _) = ParsedRecord::peek_header(&orig_rec)?;
+    let auth = AuthRecordBody::decode_exact(&body)?;
+    let (_, dp) = decode_envelope(&auth.decision)?;
+    Ok(Some((auth.receipt_id, DecisionFrameV1::decode_exact(dp)?)))
+}
+
+fn load_action_stream_state(
+    tx: &rusqlite::Transaction<'_>,
+    sk: &[u8],
+    tombstones: &[TombstoneKey],
+) -> Result<(u64, bool), RuntimeError> {
+    let state_seq: u64 = tx
+        .query_row(
+            "SELECT seq FROM streams WHERE stream_key = ?1",
+            params![sk],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+        .map(|v| v as u64)
+        .unwrap_or(0);
+    let state_revoked = any_tombstone_set(tx, tombstones)?;
+    Ok((state_seq, state_revoked))
+}
+
+fn tombstone_exists(tx: &rusqlite::Transaction<'_>, tk: &[u8]) -> Result<bool, RuntimeError> {
+    tx.query_row(
+        "SELECT 1 FROM tombstones WHERE tombstone_key = ?1",
+        params![tk],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .map(|opt| opt.is_some())
+    .map_err(sql_err)
+}
+
+fn any_tombstone_set(
+    tx: &rusqlite::Transaction<'_>,
+    tombstones: &[TombstoneKey],
+) -> Result<bool, RuntimeError> {
+    for t in tombstones {
+        if tombstone_exists(tx, &tombstone_db_key(t))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn persist_action_rows(
+    tx: &rusqlite::Transaction<'_>,
+    sk: &[u8],
+    commit: &ActionTxCommit<'_>,
+) -> Result<(), RuntimeError> {
+    let sub = commit.verified.submission();
+    advance_clock_hwm(tx, commit.now)?;
+    tx.execute(
+        "INSERT INTO action_ids (stream_key, action_id, submission_bytes, auth_record) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            sk,
+            sub.action().action_id().as_bytes().as_slice(),
+            commit.submission_bytes,
+            commit.record_bytes,
+        ],
+    )
+    .map_err(sql_err)?;
+    if commit.decision.decision == DecisionKind::Allow {
+        tx.execute(
+            "INSERT INTO streams (stream_key, seq) VALUES (?1, ?2) \
+             ON CONFLICT(stream_key) DO UPDATE SET seq = excluded.seq",
+            params![sk, commit.decision.next_seq as i64],
+        )
+        .map_err(sql_err)?;
+        let attempt_id = crate::random_object_id()?;
+        tx.execute(
+            "INSERT INTO attempts (auth_receipt_id, attempt_id, status, submission_bytes, call_bytes) \
+             VALUES (?1, ?2, 'PENDING', ?3, ?4)",
+            params![
+                commit.auth_receipt_id.as_bytes().as_slice(),
+                attempt_id.as_bytes().as_slice(),
+                commit.submission_bytes,
+                sub.action().call_bytes(),
+            ],
+        )
+        .map_err(sql_err)?;
+    }
+    Ok(())
+}
+
+fn commit_claim_dispatch(
+    tx: &rusqlite::Transaction<'_>,
+    auth_receipt_id: ObjectId,
+    executor_id: &capgate_protocol::CanonicalName,
+    started_at: u64,
+    rec: (u64, &[u8], &[u8; 64]),
+    now: u64,
+) -> Result<(), RuntimeError> {
+    insert_log_row(tx, rec.0, RecordDomain::Dispatch, rec.1, rec.2)?;
+    let changed = tx
+        .execute(
+            "UPDATE attempts SET status = 'CLAIMED', executor_id = ?2, started_at = ?3 \
+             WHERE auth_receipt_id = ?1 AND status = 'PENDING'",
+            params![
+                auth_receipt_id.as_bytes().as_slice(),
+                executor_id.as_str(),
+                started_at as i64,
+            ],
+        )
+        .map_err(sql_err)?;
+    if changed != 1 {
+        return Err(RuntimeError::Attempt(crate::AttemptError::NotPending));
+    }
+    advance_clock_hwm(tx, now)
+}
+
+fn commit_complete_exec(
+    tx: &rusqlite::Transaction<'_>,
+    auth_receipt_id: ObjectId,
+    outcome: ExecOutcome,
+    rec: (u64, &[u8], &[u8; 64]),
+    now: u64,
+) -> Result<(), RuntimeError> {
+    insert_log_row(tx, rec.0, RecordDomain::Exec, rec.1, rec.2)?;
+    attempts::finish(tx, auth_receipt_id, outcome)?;
+    match outcome {
+        ExecOutcome::Succeeded => quotas::settle(tx, auth_receipt_id)?,
+        ExecOutcome::NotExecuted | ExecOutcome::PreconditionFailed | ExecOutcome::Failed => {
+            quotas::release(tx, auth_receipt_id)?;
+        }
+        ExecOutcome::TimedOut | ExecOutcome::Unknown => {
+            quotas::lock_terminal(tx, auth_receipt_id)?;
+        }
+    }
+    advance_clock_hwm(tx, now)
+}
+
+fn commit_complete_reconcile(
+    tx: &rusqlite::Transaction<'_>,
+    auth_receipt_id: ObjectId,
+    resolved_outcome: ExecOutcome,
+    rec: (u64, &[u8], &[u8; 64]),
+    now: u64,
+) -> Result<(), RuntimeError> {
+    insert_log_row(tx, rec.0, RecordDomain::Reconcile, rec.1, rec.2)?;
+    attempts::record_reconciled(tx, auth_receipt_id, resolved_outcome)?;
+    match resolved_outcome {
+        ExecOutcome::Succeeded => quotas::settle(tx, auth_receipt_id)?,
+        ExecOutcome::Failed => quotas::release(tx, auth_receipt_id)?,
+        _ => {
+            return Err(RuntimeError::State(
+                "invalid resolved_outcome for Reconcile commit".into(),
+            ));
+        }
+    }
+    advance_clock_hwm(tx, now)
+}
+
+fn lookup_replayed_revoke(
+    tx: &rusqlite::Transaction<'_>,
+    dep_bytes: &[u8],
+    sub: &RevokeSubmission,
+    revoke_bytes: &[u8],
+) -> Result<Option<ActionResult>, RuntimeError> {
+    let existing_order: Option<(Vec<u8>, Vec<u8>)> = tx
+        .query_row(
+            "SELECT submission_bytes, auth_record FROM order_ids WHERE deployment = ?1 AND issuer_kid = ?2 AND order_id = ?3",
+            params![
+                dep_bytes,
+                sub.order().issuer_kid.as_slice(),
+                sub.order().order_id.as_bytes().as_slice(),
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some((orig_sub, orig_rec)) = existing_order else {
+        return Ok(None);
+    };
+    if orig_sub != revoke_bytes {
+        return Err(RuntimeError::OrderIdReuse);
+    }
+    let (_, body, _) = ParsedRecord::peek_header(&orig_rec)?;
+    let auth = AuthRecordBody::decode_exact(&body)?;
+    let (_, dp) = decode_envelope(&auth.decision)?;
+    let dec = DecisionFrameV1::decode_exact(dp)?;
+    Ok(Some(ActionResult {
+        auth_receipt_id: auth.receipt_id,
+        decision: dec,
+        replayed: true,
+        outcome: None,
+        output: None,
+    }))
+}

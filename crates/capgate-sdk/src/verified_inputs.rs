@@ -14,6 +14,7 @@ pub struct Fingerprints {
     pub anchor: Option<[u8; 64]>,
     pub outputs: BTreeMap<ObjectId, [u8; 64]>,
     pub inputs: BTreeMap<ObjectId, [u8; 64]>,
+    pub effects: BTreeMap<ObjectId, [u8; 64]>,
 }
 
 pub(crate) struct VerifiedInputs {

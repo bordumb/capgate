@@ -1,11 +1,12 @@
 //! Strict packed little-endian codecs and validated types for Spec 0001 §4.A and §4.D.3.
 
 use crate::{
-    BackendId, CallOperation, CanonicalDigest64, EnforcementMode, ExecOutcome, HashAlgId,
-    MAX_CALL_BYTES, MAX_CHAIN_BYTES, MAX_HOPS, MAX_NAME_BYTES, MAX_READ_SLICE_BYTES,
-    MAX_RECORD_BYTES, MAX_SCOPE_LEN, MAX_SKEW_S, MAX_THRESHOLD_MEMBERS, MAX_TRUST_ENTRIES,
-    MAX_TTL_LIMIT_S, MIN_TTL_LIMIT_S, PROTOCOL_VERSION, ProfileId, ProtocolError, RecordDomain,
-    RequestKind, SCHEMA_VERSION, SCHEMA_VERSION_V2, SCOPE_BYTES, SuiteId, TrustRole,
+    ADAPTER_CALL_V2_TAG, BackendId, CallOperation, CanonicalDigest64, EnforcementMode, ExecOutcome,
+    HOP_VERSION_V2, HashAlgId, KNOWN_CAPS_MASK, MAX_CALL_BYTES, MAX_CHAIN_BYTES, MAX_HOP_EXCLUDES,
+    MAX_HOPS, MAX_NAME_BYTES, MAX_QUOTA_SLOTS, MAX_READ_SLICE_BYTES, MAX_RECORD_BYTES,
+    MAX_SCOPE_LEN, MAX_SKEW_S, MAX_THRESHOLD_MEMBERS, MAX_TRUST_ENTRIES, MAX_TTL_LIMIT_S,
+    MIN_TTL_LIMIT_S, NAMESPACE_FILESYSTEM, PROTOCOL_VERSION, ProfileId, ProtocolError,
+    RecordDomain, RequestKind, SCHEMA_VERSION, SCHEMA_VERSION_V2, SCOPE_BYTES, SuiteId, TrustRole,
 };
 
 /// Checked little-endian byte reader that enforces exact lengths without overflow or panic.
@@ -271,17 +272,19 @@ impl CanonicalName {
     }
 }
 
-/// Scope resource kind (only `FsPath = 1` is active in v1).
+/// Scope resource kind (`FsPath = 1` for workspace paths, `ResourcePath = 2` for non-filesystem adapters).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ScopeKind {
     FsPath = 1,
+    ResourcePath = 2,
 }
 
 impl ScopeKind {
     pub const fn from_u8(raw: u8) -> Option<Self> {
         match raw {
             1 => Some(Self::FsPath),
+            2 => Some(Self::ResourcePath),
             _ => None,
         }
     }
@@ -289,7 +292,7 @@ impl ScopeKind {
 
 /// Scope match mode.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MatchMode {
     Exact = 1,
     PrefixSubtree = 2,
@@ -315,18 +318,32 @@ pub struct ResourceScope {
 }
 
 impl ResourceScope {
-    /// Parse a canonical path string (no implicit normalization; rejects `./`, `/`, `..`, etc.).
-    pub fn parse_fs(match_mode: MatchMode, path: &str) -> Result<Self, ProtocolError> {
+    /// Parse a canonical slash-separated segment scope under an explicit [`ScopeKind`].
+    pub fn parse_with_kind(
+        kind: ScopeKind,
+        match_mode: MatchMode,
+        path: &str,
+    ) -> Result<Self, ProtocolError> {
         let bytes = path.as_bytes();
         validate_fs_path(bytes)?;
         let mut pattern = [0u8; MAX_SCOPE_LEN];
         pattern[..bytes.len()].copy_from_slice(bytes);
         Ok(Self {
-            kind: ScopeKind::FsPath,
+            kind,
             match_mode,
             len: bytes.len() as u16,
             pattern,
         })
+    }
+
+    /// Parse a canonical filesystem path string (no implicit normalization; rejects `./`, `/`, `..`, etc.).
+    pub fn parse_fs(match_mode: MatchMode, path: &str) -> Result<Self, ProtocolError> {
+        Self::parse_with_kind(ScopeKind::FsPath, match_mode, path)
+    }
+
+    /// Parse a canonical non-filesystem resource path string (`ScopeKind::ResourcePath = 2`).
+    pub fn parse_resource(match_mode: MatchMode, path: &str) -> Result<Self, ProtocolError> {
+        Self::parse_with_kind(ScopeKind::ResourcePath, match_mode, path)
     }
 
     /// CLI convenience: strip at most one leading `./` before parsing as canonical `FsPath`.
@@ -893,6 +910,250 @@ impl PolicyRecord {
     }
 }
 
+/// Validated quantitative quota bound `(slot_id in 0..=1, 0 < max_per_call <= max_total)` on a v2 hop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaLimit {
+    slot_id: u8,
+    max_per_call: u64,
+    max_total: u64,
+}
+
+impl QuotaLimit {
+    pub fn new(slot_id: u8, max_per_call: u64, max_total: u64) -> Result<Self, ProtocolError> {
+        if (slot_id as usize) >= MAX_QUOTA_SLOTS {
+            return Err(ProtocolError::InvalidEnum {
+                field: "quota.slot_id",
+                value: slot_id,
+            });
+        }
+        if max_per_call == 0 || max_per_call > max_total {
+            return Err(ProtocolError::InvalidPolicy(
+                "quota requires 0 < max_per_call <= max_total",
+            ));
+        }
+        Ok(Self {
+            slot_id,
+            max_per_call,
+            max_total,
+        })
+    }
+
+    pub const fn slot_id(self) -> u8 {
+        self.slot_id
+    }
+
+    pub const fn max_per_call(self) -> u64 {
+        self.max_per_call
+    }
+
+    pub const fn max_total(self) -> u64 {
+        self.max_total
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, ProtocolError> {
+        let slot_id = r.read_u8()?;
+        let max_per_call = r.read_u64()?;
+        let max_total = r.read_u64()?;
+        Self::new(slot_id, max_per_call, max_total)
+    }
+
+    pub fn encode(self, w: &mut Writer) {
+        w.write_u8(self.slot_id);
+        w.write_u64(self.max_per_call);
+        w.write_u64(self.max_total);
+    }
+}
+
+/// Check whether `target` (`MatchMode::Exact`) is matched by `include \ excludes` (Spec 0019 §2.B).
+pub fn carve_out_rule_matches(
+    include: &ResourceScope,
+    excludes: &[ResourceScope],
+    target: &ResourceScope,
+) -> bool {
+    include.contains(target) && !excludes.iter().any(|ex| ex.contains(target))
+}
+
+/// Exact set-theoretic containment `(child_inc \ child_ex) ⊆ (parent_inc \ parent_ex)` on segment trees
+/// (Spec 0019 §2.B). Rejects self-contradictory empty child rules (`child_inc ⊆ c_ex`) and any child
+/// rule that drops or narrows an overlapping parent exclusion.
+pub fn carve_out_rule_contains(
+    parent_inc: &ResourceScope,
+    parent_ex: &[ResourceScope],
+    child_inc: &ResourceScope,
+    child_ex: &[ResourceScope],
+) -> bool {
+    if !parent_inc.contains(child_inc) {
+        return false;
+    }
+    if child_ex.iter().any(|c_ex| c_ex.contains(child_inc)) {
+        return false;
+    }
+    for p_ex in parent_ex {
+        let overlaps = p_ex.contains(child_inc) || child_inc.contains(p_ex);
+        if !overlaps {
+            continue;
+        }
+        if p_ex.contains(child_inc) {
+            return false;
+        }
+        if !child_ex.iter().any(|c_ex| c_ex.contains(p_ex)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validate canonical carve-out exclusions against `include_scope` (strictly contained, sorted by
+/// `(match_mode, path_bytes)`, and pairwise non-redundant).
+pub fn validate_canonical_excludes(
+    include_scope: &ResourceScope,
+    excludes: &[ResourceScope],
+) -> Result<(), ProtocolError> {
+    if excludes.len() > MAX_HOP_EXCLUDES {
+        return Err(ProtocolError::LengthOutOfBounds {
+            field: "hop.excludes",
+            len: excludes.len(),
+        });
+    }
+    let mut prev_sort: Option<(u8, &[u8])> = None;
+    for (idx, ex) in excludes.iter().enumerate() {
+        if ex.kind() != include_scope.kind() {
+            return Err(ProtocolError::InvalidScope(
+                "exclude scope kind must match hop include scope kind",
+            ));
+        }
+        if !include_scope.contains(ex) || include_scope == ex {
+            return Err(ProtocolError::InvalidScope(
+                "exclude scope must be a strict proper subset of hop include scope",
+            ));
+        }
+        let sort_key = (ex.match_mode() as u8, ex.path_bytes());
+        if let Some(prev) = prev_sort
+            && sort_key <= prev
+        {
+            return Err(ProtocolError::InvalidScope(
+                "hop excludes must be strictly sorted by (match_mode, pattern)",
+            ));
+        }
+        prev_sort = Some(sort_key);
+        for (other_idx, other) in excludes.iter().enumerate() {
+            if idx != other_idx && ex.contains(other) {
+                return Err(ProtocolError::InvalidScope(
+                    "redundant nested exclude scopes are forbidden",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Version-2 delegation hop extension (`Hop.version = 2`, Spec 0019 §2.B–C).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HopV2Ext {
+    namespace_id: u16,
+    excludes: Vec<ResourceScope>,
+    quotas: Vec<QuotaLimit>,
+}
+
+impl HopV2Ext {
+    pub fn new(
+        include_scope: &ResourceScope,
+        namespace_id: u16,
+        excludes: Vec<ResourceScope>,
+        quotas: Vec<QuotaLimit>,
+    ) -> Result<Self, ProtocolError> {
+        if namespace_id == 0 {
+            return Err(ProtocolError::InvalidPolicy("hop namespace_id must be > 0"));
+        }
+        if (namespace_id == NAMESPACE_FILESYSTEM) != (include_scope.kind() == ScopeKind::FsPath) {
+            return Err(ProtocolError::InvalidScope(
+                "namespace_id 1 requires FsPath; namespace_id >= 2 requires ResourcePath",
+            ));
+        }
+        validate_canonical_excludes(include_scope, &excludes)?;
+        if quotas.len() > MAX_QUOTA_SLOTS {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "hop.quotas",
+                len: quotas.len(),
+            });
+        }
+        let mut prev_slot: Option<u8> = None;
+        for q in &quotas {
+            if let Some(prev) = prev_slot
+                && q.slot_id() <= prev
+            {
+                return Err(ProtocolError::InvalidPolicy(
+                    "hop quota slots must be strictly sorted",
+                ));
+            }
+            prev_slot = Some(q.slot_id());
+        }
+        Ok(Self {
+            namespace_id,
+            excludes,
+            quotas,
+        })
+    }
+
+    pub const fn namespace_id(&self) -> u16 {
+        self.namespace_id
+    }
+
+    pub fn excludes(&self) -> &[ResourceScope] {
+        &self.excludes
+    }
+
+    pub fn quotas(&self) -> &[QuotaLimit] {
+        &self.quotas
+    }
+
+    pub fn quota_for_slot(&self, slot_id: u8) -> Option<QuotaLimit> {
+        self.quotas.iter().copied().find(|q| q.slot_id == slot_id)
+    }
+
+    pub fn decode_for_scope(
+        r: &mut Reader<'_>,
+        include_scope: &ResourceScope,
+    ) -> Result<Self, ProtocolError> {
+        let namespace_id = r.read_u16()?;
+        let ex_count = r.read_u8()? as usize;
+        if ex_count > MAX_HOP_EXCLUDES {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "hop.excludes",
+                len: ex_count,
+            });
+        }
+        let mut excludes = Vec::with_capacity(ex_count);
+        for _ in 0..ex_count {
+            excludes.push(ResourceScope::decode(r)?);
+        }
+        let q_count = r.read_u8()? as usize;
+        if q_count > MAX_QUOTA_SLOTS {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "hop.quotas",
+                len: q_count,
+            });
+        }
+        let mut quotas = Vec::with_capacity(q_count);
+        for _ in 0..q_count {
+            quotas.push(QuotaLimit::decode(r)?);
+        }
+        Self::new(include_scope, namespace_id, excludes, quotas)
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.write_u16(self.namespace_id);
+        w.write_u8(self.excludes.len() as u8);
+        for ex in &self.excludes {
+            ex.encode(w);
+        }
+        w.write_u8(self.quotas.len() as u8);
+        for q in &self.quotas {
+            q.encode(w);
+        }
+    }
+}
+
 /// `Hop = version:u16 | chain_id:id | index:u8 | revocation_id:id | parent_kid:b32 | parent_suite:u8 | child:Key | deployment | scope:Scope | mask:u64 | can_delegate:bool | not_before:time | exp:time | previous:b64`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HopBody {
@@ -919,8 +1180,33 @@ impl HopBody {
         Ok(h)
     }
 
+    /// Decode either a v1 (`Hop.version = 1`) or v2 (`Hop.version = 2`) hop body.
+    pub fn decode_any_exact(bytes: &[u8]) -> Result<(Self, Option<HopV2Ext>), ProtocolError> {
+        let mut r = Reader::new(bytes);
+        let ver = r.read_u16()?;
+        if ver != PROTOCOL_VERSION && ver != HOP_VERSION_V2 {
+            return Err(ProtocolError::UnsupportedVersion(ver));
+        }
+        let body = Self::decode_core(&mut r, ver == HOP_VERSION_V2)?;
+        let v2_ext = if ver == HOP_VERSION_V2 {
+            let ext = HopV2Ext::decode_for_scope(&mut r, &body.scope)?;
+            if ext.namespace_id() == NAMESPACE_FILESYSTEM && (body.mask & !KNOWN_CAPS_MASK) != 0 {
+                return Err(ProtocolError::InvalidMask);
+            }
+            Some(ext)
+        } else {
+            None
+        };
+        r.finish()?;
+        Ok((body, v2_ext))
+    }
+
     pub fn decode(r: &mut Reader<'_>) -> Result<Self, ProtocolError> {
         r.read_version()?;
+        Self::decode_core(r, false)
+    }
+
+    fn decode_core(r: &mut Reader<'_>, allow_v2_domains: bool) -> Result<Self, ProtocolError> {
         let chain_id = ObjectId::decode(r)?;
         let index = r.read_u8()?;
         if index as usize >= MAX_HOPS {
@@ -940,8 +1226,11 @@ impl HopBody {
         let child = EncodedKey::decode(r)?;
         let deployment = Deployment::decode(r)?;
         let scope = ResourceScope::decode(r)?;
+        if !allow_v2_domains && scope.kind() != ScopeKind::FsPath {
+            return Err(ProtocolError::InvalidScope("v1 hop requires FsPath scope"));
+        }
         let mask = r.read_u64()?;
-        if mask == 0 || (mask & !crate::KNOWN_CAPS_MASK) != 0 {
+        if mask == 0 || (!allow_v2_domains && (mask & !KNOWN_CAPS_MASK) != 0) {
             return Err(ProtocolError::InvalidMask);
         }
         let can_delegate = r.read_bool()?;
@@ -968,8 +1257,8 @@ impl HopBody {
         })
     }
 
-    pub fn encode(&self, w: &mut Writer) {
-        w.write_u16(PROTOCOL_VERSION);
+    fn encode_fields(&self, version: u16, w: &mut Writer) {
+        w.write_u16(version);
         self.chain_id.encode(w);
         w.write_u8(self.index);
         self.revocation_id.encode(w);
@@ -985,10 +1274,24 @@ impl HopBody {
         w.write_bytes(&self.previous);
     }
 
+    pub fn encode(&self, w: &mut Writer) {
+        self.encode_fields(PROTOCOL_VERSION, w);
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::with_capacity(320);
         self.encode(&mut w);
         w.into_bytes()
+    }
+
+    /// Encode a `Hop.version = 2` hop body carrying `ext`, re-verifying all canonical invariants.
+    pub fn to_v2_bytes(&self, ext: &HopV2Ext) -> Result<Vec<u8>, ProtocolError> {
+        let mut w = Writer::with_capacity(512);
+        self.encode_fields(HOP_VERSION_V2, &mut w);
+        ext.encode(&mut w);
+        let bytes = w.into_bytes();
+        let _ = Self::decode_any_exact(&bytes)?;
+        Ok(bytes)
     }
 }
 
@@ -996,6 +1299,7 @@ impl HopBody {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSignedHop {
     body: HopBody,
+    v2_ext: Option<HopV2Ext>,
     body_bytes: Vec<u8>,
     signature: Vec<u8>,
     raw_signed: Vec<u8>,
@@ -1004,6 +1308,23 @@ pub struct ParsedSignedHop {
 impl ParsedSignedHop {
     pub const fn body(&self) -> &HopBody {
         &self.body
+    }
+    pub const fn v2_ext(&self) -> Option<&HopV2Ext> {
+        self.v2_ext.as_ref()
+    }
+    pub const fn is_v2(&self) -> bool {
+        self.v2_ext.is_some()
+    }
+    pub fn namespace_id(&self) -> u16 {
+        self.v2_ext
+            .as_ref()
+            .map_or(NAMESPACE_FILESYSTEM, HopV2Ext::namespace_id)
+    }
+    pub fn excludes(&self) -> &[ResourceScope] {
+        self.v2_ext.as_ref().map_or(&[], HopV2Ext::excludes)
+    }
+    pub fn quotas(&self) -> &[QuotaLimit] {
+        self.v2_ext.as_ref().map_or(&[], HopV2Ext::quotas)
     }
     pub fn body_bytes(&self) -> &[u8] {
         &self.body_bytes
@@ -1050,7 +1371,7 @@ impl DelegationChain {
         for i in 0..count {
             let start = r.position();
             let body_slice = r.read_blob(MAX_CHAIN_BYTES, "hop.body")?;
-            let body = HopBody::decode_exact(body_slice)?;
+            let (body, v2_ext) = HopBody::decode_any_exact(body_slice)?;
             if body.index as usize != i {
                 return Err(ProtocolError::InvalidPolicy(
                     "hop index must match position",
@@ -1063,6 +1384,7 @@ impl DelegationChain {
             let end = r.position();
             hops.push(ParsedSignedHop {
                 body,
+                v2_ext,
                 body_bytes: body_slice.to_vec(),
                 signature,
                 raw_signed: bytes[start..end].to_vec(),
@@ -1207,8 +1529,166 @@ pub fn decode_read_slice_output(
     Ok((total_size, data))
 }
 
+/// Validated domain-blind schema-v2 call (`tag = 0x10`, Spec 0019 §2.A).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterCallV2 {
+    namespace_id: u16,
+    op_bit: u8,
+    target: ResourceScope,
+    expected_pre_state: Option<[u8; 64]>,
+    args_digest: [u8; 64],
+    adapter_body: Vec<u8>,
+}
+
+impl AdapterCallV2 {
+    pub fn new(
+        namespace_id: u16,
+        op_bit: u8,
+        target: ResourceScope,
+        expected_pre_state: Option<[u8; 64]>,
+        args_digest: [u8; 64],
+        adapter_body: Vec<u8>,
+    ) -> Result<Self, ProtocolError> {
+        if namespace_id == 0 {
+            return Err(ProtocolError::InvalidPolicy(
+                "call namespace_id must be > 0",
+            ));
+        }
+        if op_bit >= 64 {
+            return Err(ProtocolError::InvalidEnum {
+                field: "adapter_call.op_bit",
+                value: op_bit,
+            });
+        }
+        if target.match_mode() != MatchMode::Exact {
+            return Err(ProtocolError::InvalidScope("call resource must be Exact"));
+        }
+        if (namespace_id == NAMESPACE_FILESYSTEM) != (target.kind() == ScopeKind::FsPath) {
+            return Err(ProtocolError::InvalidScope(
+                "namespace_id 1 requires FsPath; namespace_id >= 2 requires ResourcePath",
+            ));
+        }
+        if namespace_id == NAMESPACE_FILESYSTEM {
+            validate_filesystem_adapter_v2(op_bit, expected_pre_state.is_some(), &adapter_body)?;
+        }
+        let pre_bytes = usize::from(expected_pre_state.is_some()) * 64;
+        let wire_len = 2 + 1 + 2 + 1 + SCOPE_BYTES + 1 + pre_bytes + 64 + 4 + adapter_body.len();
+        if wire_len > MAX_CALL_BYTES {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "call",
+                len: wire_len,
+            });
+        }
+        Ok(Self {
+            namespace_id,
+            op_bit,
+            target,
+            expected_pre_state,
+            args_digest,
+            adapter_body,
+        })
+    }
+
+    pub const fn namespace_id(&self) -> u16 {
+        self.namespace_id
+    }
+
+    pub const fn op_bit(&self) -> u8 {
+        self.op_bit
+    }
+
+    pub const fn target(&self) -> &ResourceScope {
+        &self.target
+    }
+
+    pub const fn expected_pre_state(&self) -> Option<&[u8; 64]> {
+        self.expected_pre_state.as_ref()
+    }
+
+    pub const fn args_digest(&self) -> &[u8; 64] {
+        &self.args_digest
+    }
+
+    pub fn adapter_body(&self) -> &[u8] {
+        &self.adapter_body
+    }
+
+    fn encode(&self, w: &mut Writer) {
+        w.write_u16(SCHEMA_VERSION_V2);
+        w.write_u8(ADAPTER_CALL_V2_TAG);
+        w.write_u16(self.namespace_id);
+        w.write_u8(self.op_bit);
+        self.target.encode(w);
+        match &self.expected_pre_state {
+            Some(pre) => {
+                w.write_bool(true);
+                w.write_bytes(pre);
+            }
+            None => w.write_bool(false),
+        }
+        w.write_bytes(&self.args_digest);
+        w.write_blob(&self.adapter_body);
+    }
+
+    fn decode_after_tag(mut r: Reader<'_>) -> Result<Self, ProtocolError> {
+        let namespace_id = r.read_u16()?;
+        let op_bit = r.read_u8()?;
+        let target = ResourceScope::decode(&mut r)?;
+        let has_pre = r.read_bool()?;
+        let expected_pre_state = if has_pre {
+            Some(r.read_array::<64>()?)
+        } else {
+            None
+        };
+        let args_digest = r.read_array::<64>()?;
+        let adapter_body = r.read_blob(MAX_CALL_BYTES, "adapter_call.body")?.to_vec();
+        r.finish()?;
+        Self::new(
+            namespace_id,
+            op_bit,
+            target,
+            expected_pre_state,
+            args_digest,
+            adapter_body,
+        )
+    }
+}
+
+fn validate_filesystem_adapter_v2(
+    op_bit: u8,
+    has_pre_state: bool,
+    adapter_body: &[u8],
+) -> Result<(), ProtocolError> {
+    match op_bit {
+        0 => {
+            if has_pre_state {
+                return Err(ProtocolError::InvalidPolicy(
+                    "filesystem read cannot carry expected_pre_state",
+                ));
+            }
+            if !adapter_body.is_empty() {
+                let _ = ReadSlice::decode_exact(adapter_body)?;
+            }
+            Ok(())
+        }
+        1 => {
+            if has_pre_state || !adapter_body.is_empty() {
+                return Err(ProtocolError::InvalidPolicy(
+                    "filesystem list_directory requires empty body and no expected_pre_state",
+                ));
+            }
+            Ok(())
+        }
+        2 => Ok(()),
+        _ => Err(ProtocolError::InvalidEnum {
+            field: "filesystem.op_bit",
+            value: op_bit,
+        }),
+    }
+}
+
 /// An immutable, exact-scope operation. Schema 1 carries text only on writes;
-/// schema 2 additionally permits 12-byte range parameters on `ReadFile`.
+/// schema 2 additionally permits 12-byte range parameters on `ReadFile` and domain-blind `AdapterCallV2`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedToolCall {
     schema: u16,
@@ -1222,6 +1702,7 @@ enum ToolKind {
     ReadSlice(ReadSlice),
     List,
     Write(String),
+    AdapterV2(Box<AdapterCallV2>),
 }
 
 impl TypedToolCall {
@@ -1241,6 +1722,11 @@ impl TypedToolCall {
     ) -> Result<Self, ProtocolError> {
         if schema != SCHEMA_VERSION && schema != SCHEMA_VERSION_V2 {
             return Err(ProtocolError::UnsupportedSchema(schema));
+        }
+        if resource.kind() != ScopeKind::FsPath {
+            return Err(ProtocolError::InvalidScope(
+                "legacy filesystem call requires FsPath scope",
+            ));
         }
         let kind = match (operation, content) {
             (CallOperation::ReadFile, None) => ToolKind::Read,
@@ -1273,8 +1759,10 @@ impl TypedToolCall {
         resource: ResourceScope,
         slice: ReadSlice,
     ) -> Result<Self, ProtocolError> {
-        if resource.match_mode() != MatchMode::Exact {
-            return Err(ProtocolError::InvalidScope("call resource must be Exact"));
+        if resource.kind() != ScopeKind::FsPath || resource.match_mode() != MatchMode::Exact {
+            return Err(ProtocolError::InvalidScope(
+                "call resource must be Exact FsPath",
+            ));
         }
         Ok(Self {
             schema: SCHEMA_VERSION_V2,
@@ -1283,12 +1771,25 @@ impl TypedToolCall {
         })
     }
 
+    pub fn new_adapter_v2(adapter: AdapterCallV2) -> Result<Self, ProtocolError> {
+        let resource = *adapter.target();
+        Ok(Self {
+            schema: SCHEMA_VERSION_V2,
+            resource,
+            kind: ToolKind::AdapterV2(Box::new(adapter)),
+        })
+    }
+
     pub fn with_schema(mut self, schema: u16) -> Result<Self, ProtocolError> {
         if schema != SCHEMA_VERSION && schema != SCHEMA_VERSION_V2 {
             return Err(ProtocolError::UnsupportedSchema(schema));
         }
-        if matches!(self.kind, ToolKind::ReadSlice(_)) && schema != SCHEMA_VERSION_V2 {
-            return Err(ProtocolError::InvalidScope("read_slice requires schema 2"));
+        if matches!(self.kind, ToolKind::ReadSlice(_) | ToolKind::AdapterV2(_))
+            && schema != SCHEMA_VERSION_V2
+        {
+            return Err(ProtocolError::InvalidScope(
+                "schema 2 call variant cannot be downgraded to schema 1",
+            ));
         }
         self.schema = schema;
         Ok(self)
@@ -1298,17 +1799,76 @@ impl TypedToolCall {
         self.schema
     }
 
-    pub const fn operation(&self) -> CallOperation {
-        match self.kind {
-            ToolKind::Read | ToolKind::ReadSlice(_) => CallOperation::ReadFile,
-            ToolKind::List => CallOperation::ListDirectory,
-            ToolKind::Write(_) => CallOperation::WriteFile,
+    pub const fn namespace_id(&self) -> u16 {
+        match &self.kind {
+            ToolKind::AdapterV2(a) => a.namespace_id(),
+            _ => NAMESPACE_FILESYSTEM,
         }
     }
 
-    pub const fn read_slice(&self) -> Option<ReadSlice> {
-        match self.kind {
-            ToolKind::ReadSlice(slice) => Some(slice),
+    pub const fn requested_caps(&self) -> u64 {
+        match &self.kind {
+            ToolKind::AdapterV2(a) => 1u64 << a.op_bit(),
+            ToolKind::Read | ToolKind::ReadSlice(_) => CallOperation::ReadFile.required_mask(),
+            ToolKind::List => CallOperation::ListDirectory.required_mask(),
+            ToolKind::Write(_) => CallOperation::WriteFile.required_mask(),
+        }
+    }
+
+    pub const fn adapter_v2(&self) -> Option<&AdapterCallV2> {
+        match &self.kind {
+            ToolKind::AdapterV2(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub const fn expected_pre_state(&self) -> Option<&[u8; 64]> {
+        match &self.kind {
+            ToolKind::AdapterV2(a) => a.expected_pre_state(),
+            _ => None,
+        }
+    }
+
+    /// Return the filesystem [`CallOperation`] when `namespace_id == 1`, or `None` for non-filesystem adapters.
+    pub const fn operation_opt(&self) -> Option<CallOperation> {
+        match &self.kind {
+            ToolKind::Read | ToolKind::ReadSlice(_) => Some(CallOperation::ReadFile),
+            ToolKind::List => Some(CallOperation::ListDirectory),
+            ToolKind::Write(_) => Some(CallOperation::WriteFile),
+            ToolKind::AdapterV2(a) if a.namespace_id() == NAMESPACE_FILESYSTEM => {
+                match a.op_bit() {
+                    0 => Some(CallOperation::ReadFile),
+                    1 => Some(CallOperation::ListDirectory),
+                    2 => Some(CallOperation::WriteFile),
+                    _ => None,
+                }
+            }
+            ToolKind::AdapterV2(_) => None,
+        }
+    }
+
+    /// Human/JSON operation label preserving canonical tool names for `namespace_id == 1` and
+    /// deterministic `ns<id>:op<bit>` labels for domain-blind adapters.
+    pub fn operation_label(&self) -> std::borrow::Cow<'static, str> {
+        if let Some(op) = self.operation_opt() {
+            std::borrow::Cow::Borrowed(op.tool_name())
+        } else if let ToolKind::AdapterV2(a) = &self.kind {
+            std::borrow::Cow::Owned(format!("ns{}:op{}", a.namespace_id(), a.op_bit()))
+        } else {
+            std::borrow::Cow::Borrowed("read_file")
+        }
+    }
+
+    pub fn read_slice(&self) -> Option<ReadSlice> {
+        match &self.kind {
+            ToolKind::ReadSlice(slice) => Some(*slice),
+            ToolKind::AdapterV2(a)
+                if a.namespace_id() == NAMESPACE_FILESYSTEM
+                    && a.op_bit() == 0
+                    && !a.adapter_body().is_empty() =>
+            {
+                ReadSlice::decode_exact(a.adapter_body()).ok()
+            }
             _ => None,
         }
     }
@@ -1320,7 +1880,25 @@ impl TypedToolCall {
     pub fn content(&self) -> &str {
         match &self.kind {
             ToolKind::Write(text) => text,
+            ToolKind::AdapterV2(a)
+                if a.namespace_id() == NAMESPACE_FILESYSTEM && a.op_bit() == 2 =>
+            {
+                core::str::from_utf8(a.adapter_body()).unwrap_or("")
+            }
             _ => "",
+        }
+    }
+
+    /// Raw write payload bytes for `namespace_id == 1` writes (including arbitrary binary `AdapterCallV2` writes).
+    pub fn write_bytes(&self) -> Option<&[u8]> {
+        match &self.kind {
+            ToolKind::Write(text) => Some(text.as_bytes()),
+            ToolKind::AdapterV2(a)
+                if a.namespace_id() == NAMESPACE_FILESYSTEM && a.op_bit() == 2 =>
+            {
+                Some(a.adapter_body())
+            }
+            _ => None,
         }
     }
 
@@ -1329,25 +1907,63 @@ impl TypedToolCall {
             ToolKind::Write(text) => text.len(),
             ToolKind::ReadSlice(_) => ReadSlice::WIRE_BYTES,
             ToolKind::Read | ToolKind::List => 0,
+            ToolKind::AdapterV2(a) => a.adapter_body().len(),
         }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::with_capacity(CALL_HEADER_BYTES + self.content_len());
         match &self.kind {
-            ToolKind::ReadSlice(slice) => {
-                let raw = slice.to_bytes();
-                encode_call(&mut w, self.schema, self.operation(), &self.resource, &raw);
+            ToolKind::AdapterV2(a) => {
+                let mut w = Writer::with_capacity(256 + a.adapter_body().len());
+                a.encode(&mut w);
+                w.into_bytes()
             }
-            _ => encode_call(
-                &mut w,
-                self.schema,
-                self.operation(),
-                &self.resource,
-                self.content().as_bytes(),
-            ),
+            ToolKind::ReadSlice(slice) => {
+                let mut w = Writer::with_capacity(CALL_HEADER_BYTES + ReadSlice::WIRE_BYTES);
+                let raw = slice.to_bytes();
+                encode_call(
+                    &mut w,
+                    self.schema,
+                    CallOperation::ReadFile,
+                    &self.resource,
+                    &raw,
+                );
+                w.into_bytes()
+            }
+            ToolKind::Read => {
+                let mut w = Writer::with_capacity(CALL_HEADER_BYTES);
+                encode_call(
+                    &mut w,
+                    self.schema,
+                    CallOperation::ReadFile,
+                    &self.resource,
+                    &[],
+                );
+                w.into_bytes()
+            }
+            ToolKind::List => {
+                let mut w = Writer::with_capacity(CALL_HEADER_BYTES);
+                encode_call(
+                    &mut w,
+                    self.schema,
+                    CallOperation::ListDirectory,
+                    &self.resource,
+                    &[],
+                );
+                w.into_bytes()
+            }
+            ToolKind::Write(text) => {
+                let mut w = Writer::with_capacity(CALL_HEADER_BYTES + text.len());
+                encode_call(
+                    &mut w,
+                    self.schema,
+                    CallOperation::WriteFile,
+                    &self.resource,
+                    text.as_bytes(),
+                );
+                w.into_bytes()
+            }
         }
-        w.into_bytes()
     }
 
     pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
@@ -1360,13 +1976,25 @@ impl TypedToolCall {
         let mut r = Reader::new(bytes);
         let schema = r.read_schema()?;
         let op_raw = r.read_u8()?;
+        if op_raw == ADAPTER_CALL_V2_TAG {
+            if schema != SCHEMA_VERSION_V2 {
+                return Err(ProtocolError::InvalidEnum {
+                    field: "call.operation",
+                    value: op_raw,
+                });
+            }
+            let adapter = AdapterCallV2::decode_after_tag(r)?;
+            return Self::new_adapter_v2(adapter);
+        }
         let operation = CallOperation::from_u8(op_raw).ok_or(ProtocolError::InvalidEnum {
             field: "call.operation",
             value: op_raw,
         })?;
         let resource = ResourceScope::decode(&mut r)?;
-        if resource.match_mode() != MatchMode::Exact {
-            return Err(ProtocolError::InvalidScope("call resource must be Exact"));
+        if resource.kind() != ScopeKind::FsPath || resource.match_mode() != MatchMode::Exact {
+            return Err(ProtocolError::InvalidScope(
+                "call resource must be Exact FsPath",
+            ));
         }
         let content = r.read_blob(MAX_CALL_BYTES, "call.content")?.to_vec();
         r.finish()?;
@@ -1379,6 +2007,11 @@ impl TypedToolCall {
         resource: ResourceScope,
         content: Vec<u8>,
     ) -> Result<Self, ProtocolError> {
+        if resource.kind() != ScopeKind::FsPath {
+            return Err(ProtocolError::InvalidScope(
+                "legacy filesystem call requires FsPath scope",
+            ));
+        }
         let kind = match operation {
             CallOperation::WriteFile => {
                 ToolKind::Write(String::from_utf8(content).map_err(|_| {
@@ -1401,6 +2034,19 @@ impl TypedToolCall {
             resource,
             kind,
         })
+    }
+}
+
+/// Deterministically derive `[op_count, byte_count]` cost for the built-in filesystem namespace
+/// (`namespace_id = 1`, Spec 0019 §2.C): `slot 0 = 1` operation, `slot 1 = write_bytes.len()` on
+/// writes, `slice.max_bytes()` on range reads, and `0` on `list_directory` / full `read_file`.
+pub fn derive_filesystem_cost(call: &TypedToolCall) -> [u64; MAX_QUOTA_SLOTS] {
+    if let Some(wb) = call.write_bytes() {
+        [1, wb.len() as u64]
+    } else if let Some(slice) = call.read_slice() {
+        [1, u64::from(slice.max_bytes())]
+    } else {
+        [1, 0]
     }
 }
 
@@ -1441,26 +2087,32 @@ impl TryFrom<ToolCallRecord> for TypedToolCall {
     }
 }
 
-impl From<TypedToolCall> for ToolCallRecord {
-    fn from(call: TypedToolCall) -> Self {
-        let schema = call.schema;
-        let operation = call.operation();
-        Self {
-            schema,
+impl TryFrom<TypedToolCall> for ToolCallRecord {
+    type Error = ProtocolError;
+    fn try_from(call: TypedToolCall) -> Result<Self, ProtocolError> {
+        let (operation, content) = match call.kind {
+            ToolKind::Read => (CallOperation::ReadFile, Vec::new()),
+            ToolKind::ReadSlice(slice) => (CallOperation::ReadFile, slice.to_bytes().to_vec()),
+            ToolKind::List => (CallOperation::ListDirectory, Vec::new()),
+            ToolKind::Write(text) => (CallOperation::WriteFile, text.into_bytes()),
+            ToolKind::AdapterV2(_) => {
+                return Err(ProtocolError::InvalidEnvelope(
+                    "ToolCallRecord supports only legacy filesystem calls, not AdapterCallV2",
+                ));
+            }
+        };
+        Ok(Self {
+            schema: call.schema,
             operation,
             resource: call.resource,
-            content: match call.kind {
-                ToolKind::Write(text) => text.into_bytes(),
-                ToolKind::ReadSlice(slice) => slice.to_bytes().to_vec(),
-                ToolKind::Read | ToolKind::List => Vec::new(),
-            },
-        }
+            content,
+        })
     }
 }
 
 impl ToolCallRecord {
     pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        TypedToolCall::decode_exact(bytes).map(Into::into)
+        TypedToolCall::decode_exact(bytes)?.try_into()
     }
 
     pub fn encode(&self, w: &mut Writer) {
@@ -1908,13 +2560,16 @@ impl AuthRecordBody {
                 len: 0,
             });
         }
-        let eval_request = r.read_blob(2048, "auth.eval_request")?.to_vec();
+        let eval_request = r.read_blob(16 * 1024, "auth.eval_request")?.to_vec();
         let (req_kind, _) = crate::decode_envelope(&eval_request)?;
-        let expected_env_kind = match request_kind {
-            RequestKind::Action => crate::EnvelopeKind::EvaluateActionV1,
-            RequestKind::Revoke => crate::EnvelopeKind::RevokeV1,
+        let valid_kind = match request_kind {
+            RequestKind::Action => matches!(
+                req_kind,
+                crate::EnvelopeKind::EvaluateActionV1 | crate::EnvelopeKind::EvaluateActionV2
+            ),
+            RequestKind::Revoke => req_kind == crate::EnvelopeKind::RevokeV1,
         };
-        if req_kind != expected_env_kind {
+        if !valid_kind {
             return Err(ProtocolError::InvalidEnvelope(
                 "auth.eval_request kind does not match request_kind",
             ));
@@ -2022,7 +2677,7 @@ impl DispatchRecordBody {
     }
 }
 
-/// `Exec = Common | auth_receipt_id:id | attempt_id:id | executor_id:name | started_at:time | outcome:u8 | output_digest:b64`.
+/// `Exec = Common | auth_receipt_id:id | attempt_id:id | executor_id:name | started_at:time | outcome:u8 | output_digest:b64 | [1:u8 | effect_digest:b64]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecRecordBody {
     pub common: RecordCommon,
@@ -2032,6 +2687,7 @@ pub struct ExecRecordBody {
     pub started_at: u64,
     pub outcome: ExecOutcome,
     pub output_digest: [u8; 64],
+    pub effect_digest: Option<[u8; 64]>,
 }
 
 impl ExecRecordBody {
@@ -2048,6 +2704,23 @@ impl ExecRecordBody {
             value: outcome_raw,
         })?;
         let output_digest = r.read_array::<64>()?;
+        let effect_digest = if r.remaining() == 0 {
+            None
+        } else {
+            let tag = r.read_u8()?;
+            if tag != 1 {
+                return Err(ProtocolError::NonZeroReserved);
+            }
+            if !matches!(
+                outcome,
+                ExecOutcome::Succeeded | ExecOutcome::PreconditionFailed
+            ) {
+                return Err(ProtocolError::InvalidPolicy(
+                    "effect_digest is permitted only on Succeeded or PreconditionFailed outcomes",
+                ));
+            }
+            Some(r.read_array::<64>()?)
+        };
         r.finish()?;
         if outcome == ExecOutcome::NotExecuted && started_at != 0 {
             return Err(ProtocolError::InvalidWindow);
@@ -2063,6 +2736,7 @@ impl ExecRecordBody {
             started_at,
             outcome,
             output_digest,
+            effect_digest,
         })
     }
 
@@ -2074,6 +2748,10 @@ impl ExecRecordBody {
         w.write_u64(self.started_at);
         w.write_u8(self.outcome as u8);
         w.write_bytes(&self.output_digest);
+        if let Some(eff) = &self.effect_digest {
+            w.write_u8(1);
+            w.write_bytes(eff);
+        }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -2120,6 +2798,138 @@ impl CheckpointRecordBody {
         self.common.encode(w);
         w.write_u64(self.record_count);
         w.write_bytes(&self.head_record_hash);
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        self.encode(&mut w);
+        w.into_bytes()
+    }
+}
+
+/// Post-`Unknown` / `TimedOut` idempotent reconciliation record (`RecordDomain::Reconcile = 20`,
+/// `Policy.schema >= 2`, Spec 0016 §3.3, Spec 0019 §2.C).
+///
+/// Preserves Spec 0001 §4.D.3's rule that only one terminal `Exec` record is legal per `ALLOW`
+/// while recording authoritative post-crash or post-timeout provider settlement (`Succeeded`) or
+/// zero-effect confirmation (`Failed` = `ConfirmedNoEffect`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileRecordBody {
+    common: RecordCommon,
+    auth_receipt_id: ObjectId,
+    attempt_id: ObjectId,
+    executor_id: CanonicalName,
+    resolved_outcome: ExecOutcome,
+    output_digest: [u8; 64],
+    effect_digest: Option<[u8; 64]>,
+}
+
+impl ReconcileRecordBody {
+    pub fn new(
+        common: RecordCommon,
+        auth_receipt_id: ObjectId,
+        attempt_id: ObjectId,
+        executor_id: CanonicalName,
+        resolved_outcome: ExecOutcome,
+        output_digest: [u8; 64],
+        effect_digest: Option<[u8; 64]>,
+    ) -> Result<Self, ProtocolError> {
+        if !matches!(
+            resolved_outcome,
+            ExecOutcome::Succeeded | ExecOutcome::Failed
+        ) {
+            return Err(ProtocolError::InvalidPolicy(
+                "reconcile resolved_outcome must be Succeeded or Failed (ConfirmedNoEffect)",
+            ));
+        }
+        if resolved_outcome != ExecOutcome::Succeeded {
+            if output_digest != [0; 64] {
+                return Err(ProtocolError::NonZeroReserved);
+            }
+            if effect_digest.is_some() {
+                return Err(ProtocolError::InvalidPolicy(
+                    "reconcile effect_digest is permitted only on Succeeded resolution",
+                ));
+            }
+        }
+        Ok(Self {
+            common,
+            auth_receipt_id,
+            attempt_id,
+            executor_id,
+            resolved_outcome,
+            output_digest,
+            effect_digest,
+        })
+    }
+
+    pub const fn common(&self) -> &RecordCommon {
+        &self.common
+    }
+    pub const fn auth_receipt_id(&self) -> ObjectId {
+        self.auth_receipt_id
+    }
+    pub const fn attempt_id(&self) -> ObjectId {
+        self.attempt_id
+    }
+    pub const fn executor_id(&self) -> &CanonicalName {
+        &self.executor_id
+    }
+    pub const fn resolved_outcome(&self) -> ExecOutcome {
+        self.resolved_outcome
+    }
+    pub const fn output_digest(&self) -> &[u8; 64] {
+        &self.output_digest
+    }
+    pub const fn effect_digest(&self) -> Option<&[u8; 64]> {
+        self.effect_digest.as_ref()
+    }
+
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(bytes);
+        let common = RecordCommon::decode(&mut r)?;
+        let auth_receipt_id = ObjectId::decode(&mut r)?;
+        let attempt_id = ObjectId::decode(&mut r)?;
+        let executor_id = CanonicalName::decode(&mut r)?;
+        let outcome_raw = r.read_u8()?;
+        let resolved_outcome =
+            ExecOutcome::from_u8(outcome_raw).ok_or(ProtocolError::InvalidEnum {
+                field: "reconcile.resolved_outcome",
+                value: outcome_raw,
+            })?;
+        let output_digest = r.read_array::<64>()?;
+        let effect_digest = if r.remaining() == 0 {
+            None
+        } else {
+            let tag = r.read_u8()?;
+            if tag != 1 {
+                return Err(ProtocolError::NonZeroReserved);
+            }
+            Some(r.read_array::<64>()?)
+        };
+        r.finish()?;
+        Self::new(
+            common,
+            auth_receipt_id,
+            attempt_id,
+            executor_id,
+            resolved_outcome,
+            output_digest,
+            effect_digest,
+        )
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        self.common.encode(w);
+        self.auth_receipt_id.encode(w);
+        self.attempt_id.encode(w);
+        self.executor_id.encode(w);
+        w.write_u8(self.resolved_outcome as u8);
+        w.write_bytes(&self.output_digest);
+        if let Some(eff) = &self.effect_digest {
+            w.write_u8(1);
+            w.write_bytes(eff);
+        }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {

@@ -787,18 +787,17 @@ fn classify_multiplexed_tool_args(
 pub fn reconstruct_tools_call_json(id: &RpcId, call: &TypedToolCall) -> String {
     let id_json = rpc_id_json(id);
     let path_json = json_str(call.resource().path_str());
-    let args_json = match call.operation() {
-        CallOperation::ReadFile | CallOperation::ListDirectory => {
-            format!("{{\"path\":{path_json}}}")
-        }
-        CallOperation::WriteFile => {
+    let label = call.operation_label();
+    let args_json = match call.operation_opt() {
+        Some(CallOperation::WriteFile) => {
             let content = call.content();
             format!("{{\"path\":{path_json},\"content\":{}}}", json_str(content))
         }
+        _ => format!("{{\"path\":{path_json}}}"),
     };
     format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"method\":\"tools/call\",\"params\":{{\"name\":\"{}\",\"arguments\":{args_json}}}}}",
-        call.operation().tool_name()
+        "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"method\":\"tools/call\",\"params\":{{\"name\":{},\"arguments\":{args_json}}}}}",
+        json_str(&label)
     )
 }
 

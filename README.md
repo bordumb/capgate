@@ -133,6 +133,7 @@ and research requirements.
 - [Spec 0016 — Metered capabilities and threshold approvals](docs/specs/0016_bounded_service_budgets.md)
 - [Spec 0017 — Leaf-grant stream identity and verifiable event cursors](docs/specs/0017_leaf_streams_and_verifiable_event_cursors.md)
 - [Spec 0018 — Stateless threshold quorum public keys (`SuiteId::ThresholdV1`)](docs/specs/0018_threshold_quorum_keys.md)
+- [Spec 0019 — Schema v2 composable protocol: domain-blind calls, carve-out scopes, subtree quotas, CAS, and effect commitments](docs/specs/0019_schema_v2_composable_protocol.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)
 

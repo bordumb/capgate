@@ -64,11 +64,7 @@ pub(super) fn rotate(
     Ok(())
 }
 
-#[derive(Default)]
-pub(crate) struct Trust {
-    pub(crate) revoked: BTreeMap<Kid, u64>,
-    pub(crate) trusted: BTreeSet<Kid>,
-}
+pub(crate) type Trust = crate::adapter::TrustSnapshot;
 
 fn lookup(conn: &Connection, keys: impl IntoIterator<Item = Kid>) -> Result<Trust, RuntimeError> {
     let mut stmt = conn
@@ -113,6 +109,10 @@ pub(crate) fn for_chain(
         keys.extend(capgate_crypto::expand_key_kids(&h.body().child));
     }
     lookup(conn, keys)
+}
+
+pub(crate) fn for_signer(conn: &Connection, signer: Kid) -> Result<Trust, RuntimeError> {
+    lookup(conn, [signer])
 }
 
 pub(crate) fn check_signer(conn: &Connection, signer: Kid, now: u64) -> Result<(), RuntimeError> {

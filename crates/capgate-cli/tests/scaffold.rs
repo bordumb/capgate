@@ -435,3 +435,302 @@ fn split_gateway_and_leaf_adapter_end_to_end() {
             .success()
     );
 }
+
+#[test]
+fn cli_schema_v2_carve_out_quota_cas_and_audit_effect_workflow() {
+    let dir = temp_dir("v2cli");
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/.env"), "SECRET=1\n").unwrap();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let aud = "cli-v2";
+    let ws_hex = "223344556677889900aabbccddeeff11";
+    let mode = if cfg!(target_os = "linux") {
+        "enforced"
+    } else {
+        "cooperative"
+    };
+
+    for name in ["root", "gw", "leaf"] {
+        assert!(
+            capgate()
+                .args([
+                    "keygen",
+                    "--suite",
+                    "ed25519",
+                    "--out-key",
+                    dir.join(format!("{name}.key")).to_str().unwrap(),
+                    "--out-pub",
+                    dir.join(format!("{name}.pub")).to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let db = dir.join("gw.db");
+    let pol = dir.join("ep1.policy");
+    let tr = dir.join("ep1.trust");
+    assert!(
+        capgate()
+            .args([
+                "provision",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--profile",
+                "ed25519",
+                "--mode",
+                mode,
+                "--schema",
+                "2",
+                "--epoch",
+                "1",
+                "--root-pub",
+                dir.join("root.pub").to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--valid-from",
+                &(now - 600).to_string(),
+                "--valid-until",
+                &(now + 86_400).to_string(),
+                "--state",
+                db.to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--out-policy",
+                pol.to_str().unwrap(),
+                "--out-trust",
+                tr.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let grant_cap = dir.join("leaf.cap");
+    assert!(
+        capgate()
+            .args([
+                "grant",
+                "--root-key",
+                dir.join("root.key").to_str().unwrap(),
+                "--child-pub",
+                dir.join("leaf.pub").to_str().unwrap(),
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--match",
+                "prefix",
+                "--scope",
+                "src",
+                "--exclude-exact",
+                "src/.env",
+                "--quota",
+                "0:1:2",
+                "--quota",
+                "1:32:32",
+                "--ops",
+                "write_file",
+                "--not-before",
+                &(now - 60).to_string(),
+                "--exp",
+                &(now + 600).to_string(),
+                "--out",
+                grant_cap.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let body_file = dir.join("payload.bin");
+    let raw_payload = b"\xff\x00binary-v2-payload";
+    std::fs::write(&body_file, raw_payload).unwrap();
+    let sub1 = dir.join("sub1.bin");
+    assert!(
+        capgate()
+            .args([
+                "sign-action",
+                "--chain",
+                grant_cap.to_str().unwrap(),
+                "--leaf-key",
+                dir.join("leaf.key").to_str().unwrap(),
+                "--policy",
+                pol.to_str().unwrap(),
+                "--seq",
+                "1",
+                "--tool",
+                "write_file",
+                "--path",
+                "src/artifact.bin",
+                "--expected-pre-state",
+                "absent",
+                "--body-file",
+                body_file.to_str().unwrap(),
+                "--out",
+                sub1.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let incident = dir.join("incident");
+    std::fs::create_dir_all(&incident).unwrap();
+    let jsonl = incident.join("audit.jsonl");
+    let sidecar = incident.join("sidecar.bin");
+    let anchor = dir.join("anchor.txt");
+
+    let submit_out = capgate()
+        .args([
+            "submit",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--state",
+            db.to_str().unwrap(),
+            "--gateway-key",
+            dir.join("gw.key").to_str().unwrap(),
+            "--workspace-dir",
+            ws.to_str().unwrap(),
+            "--submission",
+            sub1.to_str().unwrap(),
+            "--export-jsonl",
+            jsonl.to_str().unwrap(),
+            "--export-sidecar",
+            sidecar.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        submit_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&submit_out.stderr)
+    );
+    let receipt_json: serde_json::Value = serde_json::from_slice(&submit_out.stdout).unwrap();
+    let receipt_hex = receipt_json["receipt_id"].as_str().unwrap();
+
+    assert!(
+        capgate()
+            .args([
+                "checkpoint",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--export-jsonl",
+                jsonl.to_str().unwrap(),
+                "--export-sidecar",
+                sidecar.to_str().unwrap(),
+                "--out-anchor",
+                anchor.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let custody = dir.join("custody");
+    assert!(
+        capgate()
+            .args([
+                "custody",
+                "init",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--policy",
+                pol.to_str().unwrap(),
+                "--trust",
+                tr.to_str().unwrap(),
+                "--valid-from",
+                &(now - 600).to_string(),
+                "--valid-until",
+                &(now + 86_400).to_string(),
+                "--anchor",
+                anchor.to_str().unwrap(),
+                "--out",
+                custody.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let vr_out = capgate()
+        .args([
+            "verify-receipt",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--jsonl",
+            jsonl.to_str().unwrap(),
+            "--sidecar",
+            sidecar.to_str().unwrap(),
+            "--trusted-history",
+            custody.join("history.bin").to_str().unwrap(),
+            "--effective-intervals",
+            custody.join("intervals.txt").to_str().unwrap(),
+            "--anchor",
+            custody.join("anchor").to_str().unwrap(),
+            "--require-final-anchor",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(vr_out.status.success());
+    let vr_json: serde_json::Value = serde_json::from_slice(&vr_out.stdout).unwrap();
+    assert_eq!(
+        vr_json["quota_completeness_certified"],
+        serde_json::json!(true)
+    );
+    let pools = vr_json["quota_pools"].as_array().unwrap();
+    assert_eq!(pools.len(), 1);
+    assert_eq!(
+        pools[0]["settled"],
+        serde_json::json!([1, raw_payload.len()])
+    );
+    assert_eq!(pools[0]["ceiling"], serde_json::json!([2, 32]));
+
+    let explain_out = capgate()
+        .args([
+            "audit",
+            "explain",
+            incident.to_str().unwrap(),
+            "--trust",
+            custody.to_str().unwrap(),
+            "--effect-for",
+            receipt_hex,
+            "--effect",
+            ws.join("src/artifact.bin").to_str().unwrap(),
+            "--require-final-anchor",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        explain_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explain_out.stderr)
+    );
+    let exp_json: serde_json::Value = serde_json::from_slice(&explain_out.stdout).unwrap();
+    assert_eq!(exp_json["coverage"]["effects_verified"], 1);
+}

@@ -1,20 +1,21 @@
 use super::CliResult;
-use super::args::ParsedArgs;
+use super::args::{ParsedArgs, ParsedGrant};
 use capgate_protocol::PolicyRecord;
 use capgate_runtime::Artifact;
 use capgate_sdk::{
-    attenuate_grant, load_public_key, load_secret_key, mint_root_grant, read_input,
-    sign_revoke_submission,
+    attenuate_grant, attenuate_grant_v2, load_public_key, load_secret_key, mint_root_grant,
+    mint_root_grant_v2, read_input, sign_revoke_submission,
 };
 
 pub(super) fn grant(rest: &[String]) -> CliResult<()> {
-    let p = ParsedArgs::parse(
+    let p = ParsedArgs::parse_with_multi(
         rest,
         &[
             "--root-key",
             "--child-pub",
             "--audience",
             "--workspace",
+            "--namespace",
             "--match",
             "--scope",
             "--mask",
@@ -23,27 +24,29 @@ pub(super) fn grant(rest: &[String]) -> CliResult<()> {
             "--exp",
             "--out",
         ],
+        &["--exclude-exact", "--exclude-prefix", "--quota"],
         &["--can-delegate"],
     )?;
 
     let deployment = p.deployment()?;
-    let params = p.grant()?;
-    let bytes = mint_root_grant(
-        &load_secret_key(p.path("--root-key")?)?,
-        &load_public_key(p.path("--child-pub")?)?,
-        deployment,
-        params,
-    )?;
+    let grant_params = p.grant_any()?;
+    let root_key = load_secret_key(p.path("--root-key")?)?;
+    let child_pub = load_public_key(p.path("--child-pub")?)?;
+    let bytes = match grant_params {
+        ParsedGrant::V1(params) => mint_root_grant(&root_key, &child_pub, deployment, params)?,
+        ParsedGrant::V2(params) => mint_root_grant_v2(&root_key, &child_pub, deployment, params)?,
+    };
     p.write(Artifact::Grant(&bytes), &["--root-key", "--child-pub"])
 }
 
 pub(super) fn attenuate(rest: &[String]) -> CliResult<()> {
-    let p = ParsedArgs::parse(
+    let p = ParsedArgs::parse_with_multi(
         rest,
         &[
             "--parent-key",
             "--parent-chain",
             "--child-pub",
+            "--namespace",
             "--match",
             "--scope",
             "--mask",
@@ -52,16 +55,20 @@ pub(super) fn attenuate(rest: &[String]) -> CliResult<()> {
             "--exp",
             "--out",
         ],
+        &["--exclude-exact", "--exclude-prefix", "--quota"],
         &["--can-delegate"],
     )?;
 
-    let params = p.grant()?;
-    let bytes = attenuate_grant(
-        &load_secret_key(p.path("--parent-key")?)?,
-        &read_input(p.path("--parent-chain")?)?,
-        &load_public_key(p.path("--child-pub")?)?,
-        params,
-    )?;
+    let grant_params = p.grant_any()?;
+    let parent_key = load_secret_key(p.path("--parent-key")?)?;
+    let parent_chain = read_input(p.path("--parent-chain")?)?;
+    let child_pub = load_public_key(p.path("--child-pub")?)?;
+    let bytes = match grant_params {
+        ParsedGrant::V1(params) => attenuate_grant(&parent_key, &parent_chain, &child_pub, params)?,
+        ParsedGrant::V2(params) => {
+            attenuate_grant_v2(&parent_key, &parent_chain, &child_pub, params)?
+        }
+    };
     p.write(
         Artifact::Grant(&bytes),
         &["--parent-key", "--parent-chain", "--child-pub"],

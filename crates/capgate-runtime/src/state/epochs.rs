@@ -264,13 +264,10 @@ pub(super) fn install_epoch_windows(
     Ok(())
 }
 
-/// Enforce the active epoch's persisted half-open `[valid_from, valid_until)` window on live
-/// transactions (§4.A.2, §4.D.2, P1-3d).
-pub(crate) fn ensure_epoch_active_at(
+pub(crate) fn load_active_window(
     conn: &Connection,
     epoch: u64,
-    now: u64,
-) -> Result<(), RuntimeError> {
+) -> Result<(u64, u64), RuntimeError> {
     let row: Option<(i64, i64)> = conn
         .query_row(
             "SELECT valid_from, valid_until FROM epoch_windows WHERE epoch = ?1",
@@ -283,7 +280,17 @@ pub(crate) fn ensure_epoch_active_at(
     if vf_i < 0 || vu_i < 0 || vf_i >= vu_i {
         return Err(RuntimeError::Epoch(crate::EpochError::CorruptActiveWindow));
     }
-    let (vf, vu) = (vf_i as u64, vu_i as u64);
+    Ok((vf_i as u64, vu_i as u64))
+}
+
+/// Enforce the active epoch's persisted half-open `[valid_from, valid_until)` window on live
+/// transactions (§4.A.2, §4.D.2, P1-3d).
+pub(crate) fn ensure_epoch_active_at(
+    conn: &Connection,
+    epoch: u64,
+    now: u64,
+) -> Result<(), RuntimeError> {
+    let (vf, vu) = load_active_window(conn, epoch)?;
     if now < vf || now >= vu {
         return Err(RuntimeError::Epoch(crate::EpochError::InactiveCurrent));
     }

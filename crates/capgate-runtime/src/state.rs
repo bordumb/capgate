@@ -3,11 +3,13 @@
 
 pub(crate) mod attempts;
 pub use attempts::{AttemptPhase, IncompleteAttempt};
+mod backend;
 mod epochs;
 mod exports;
 mod log;
 pub(crate) mod ownership;
 mod paths;
+pub(crate) mod quotas;
 mod replay;
 pub(crate) mod trust;
 
@@ -237,6 +239,7 @@ impl StateStore {
             .map_err(|e| RuntimeError::State(e.to_string()))?;
         attempts::init_outcomes(&conn)?;
         ownership::rebuild(&conn)?;
+        quotas::rebuild(&conn, &initial_epoch.policy().deployment)?;
         prepare_lookup_indexes(&conn)?;
         Ok(Self {
             conn,
@@ -328,6 +331,7 @@ impl StateStore {
             configure_and_verify_pragmas(&conn)?;
         }
         ownership::rebuild(&conn)?;
+        quotas::rebuild(&conn, expected_deployment)?;
         prepare_lookup_indexes(&conn)?;
         Ok(Self {
             conn,
@@ -347,6 +351,7 @@ impl StateStore {
     pub(crate) fn db_path(&self) -> &Path {
         &self.db_path
     }
+    #[cfg(test)]
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }
@@ -363,6 +368,14 @@ impl StateStore {
             (None, None) => Ok(None),
             _ => Err(RuntimeError::State("corrupt workspace root binding".into())),
         }
+    }
+
+    /// Query settled, reserved, and released quota slot counts for `tombstone`.
+    pub fn quota_usage(
+        &self,
+        tombstone: &TombstoneKey,
+    ) -> Result<crate::adapter::QuotaPoolCounts, RuntimeError> {
+        quotas::usage(&self.conn, tombstone)
     }
 }
 /// Reject symlinks, non-regular files, and multiply-linked (hard-linked) DB files, and lock a

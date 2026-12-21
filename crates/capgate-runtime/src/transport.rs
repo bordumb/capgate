@@ -14,7 +14,7 @@
 //!   and unlinks only its own `(dev, ino)` socket on drop.
 
 use crate::{
-    ActionResult, ExportPaths, Gateway, PublishedSubmission, RuntimeError,
+    ActionResult, ExportPaths, Gateway, PublishedSubmission, RuntimeError, StateBackend,
     operations::submit_and_publish,
 };
 use capgate_crypto::ipc_wire::{
@@ -32,7 +32,8 @@ use capgate_crypto::{KeyPair, key_id, raw_sha512, verify_chain, verify_channel_a
 use capgate_protocol::{
     ActionSubmission, AuthRecordBody, CheckpointRecordBody, DecisionFrameV1, DelegationChain,
     DispatchRecordBody, EncodedKey, ExecRecordBody, ParsedRecord, PolicyRecord, Reader,
-    RecordDomain, RequestKind, RevokeSubmission, Writer, decode_envelope, to_hex,
+    ReconcileRecordBody, RecordDomain, RequestKind, RevokeSubmission, Writer, decode_envelope,
+    to_hex,
 };
 use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -77,6 +78,18 @@ impl GatewayServer {
         socket_path: &Path,
         socket_mode: u32,
         export: Option<ServerExportConfig>,
+    ) -> Result<Self, RuntimeError> {
+        Self::bind_inner(gateway, socket_path, socket_mode, export, |gw, exp| {
+            gw.validate_export_targets(&exp.jsonl_path, &exp.sidecar_path)
+        })
+    }
+
+    fn bind_inner<S: StateBackend>(
+        gateway: &Gateway<S>,
+        socket_path: &Path,
+        socket_mode: u32,
+        export: Option<ServerExportConfig>,
+        check_export: impl FnOnce(&Gateway<S>, &ServerExportConfig) -> Result<(), RuntimeError>,
     ) -> Result<Self, RuntimeError> {
         if socket_mode != 0o600 && socket_mode != 0o660 {
             return Err(RuntimeError::State(
@@ -162,7 +175,7 @@ impl GatewayServer {
         // Once created, the kernel can identify aliases on case-folding filesystems.
         gateway.validate_socket_path(socket_path)?;
         if let Some(exp) = &server.export {
-            gateway.validate_export_targets(&exp.jsonl_path, &exp.sidecar_path)?;
+            check_export(gateway, exp)?;
         }
         std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(socket_mode))
             .map_err(|e| RuntimeError::State(format!("chmod unix socket: {e}")))?;
@@ -187,6 +200,15 @@ impl GatewayServer {
         gateway: &Gateway,
         events_path: &Path,
     ) -> Result<Self, RuntimeError> {
+        self.init_event_stream(gateway, events_path)?;
+        Ok(self)
+    }
+
+    fn init_event_stream<S: StateBackend>(
+        &mut self,
+        gateway: &Gateway<S>,
+        events_path: &Path,
+    ) -> Result<(), RuntimeError> {
         use std::os::unix::fs::OpenOptionsExt;
         gateway.validate_socket_path(events_path)?;
         let norm_ev = crate::state::normalize_export_path_lossless(events_path)?;
@@ -225,14 +247,16 @@ impl GatewayServer {
             recover_verified_events_cursor(&mut file, gateway)?
         };
         self.events_stream = Some(Mutex::new((file, cursor)));
-        self.flush_pending_events_checked(gateway)?;
-        Ok(self)
+        self.flush_pending_events_checked(gateway)
     }
 
-    /// Flush any newly committed SQLite log records (`action`, `revoke`, `dispatch`, `exec`,
+    /// Flush any newly committed log records (`action`, `revoke`, `dispatch`, `exec`, `reconcile`,
     /// `checkpoint`) to the attached live `--events-jsonl` cursor stream in `log_index` order,
     /// streaming rows in `O(1)` memory and propagating any write/flush error.
-    pub fn flush_pending_events_checked(&self, gateway: &Gateway) -> Result<(), RuntimeError> {
+    pub fn flush_pending_events_checked<S: StateBackend>(
+        &self,
+        gateway: &Gateway<S>,
+    ) -> Result<(), RuntimeError> {
         let Some(stream_lock) = &self.events_stream else {
             return Ok(());
         };
@@ -240,9 +264,9 @@ impl GatewayServer {
             .lock()
             .map_err(|_| RuntimeError::State("events stream mutex poisoned".into()))?;
         let (ref mut file, ref mut cursor) = *guard;
-        gateway
-            .store()
-            .visit_log_records_after(*cursor, |log_index, record_bytes, record_hash| {
+        gateway.store().visit_log_records_after(
+            *cursor,
+            &mut |log_index, record_bytes, record_hash| {
                 let line = format_committed_log_event(log_index, record_bytes, record_hash)
                     .ok_or_else(|| {
                         RuntimeError::State(format!(
@@ -254,12 +278,73 @@ impl GatewayServer {
                     .map_err(ipc_io)?;
                 *cursor = log_index;
                 Ok(std::ops::ControlFlow::Continue(()))
-            })
+            },
+        )
     }
 
     /// Best-effort convenience wrapper around [`Self::flush_pending_events_checked`].
-    pub fn flush_pending_events(&self, gateway: &Gateway) {
+    pub fn flush_pending_events<S: StateBackend>(&self, gateway: &Gateway<S>) {
         let _ = self.flush_pending_events_checked(gateway);
+    }
+
+    /// Bind a Unix domain socket for any transactional [`StateBackend`]-backed [`Gateway`]
+    /// (without file-pinned SQLite sidecar exports).
+    pub fn bind_backend<S: StateBackend>(
+        gateway: &Gateway<S>,
+        socket_path: &Path,
+        socket_mode: u32,
+    ) -> Result<Self, RuntimeError> {
+        Self::bind_inner(gateway, socket_path, socket_mode, None, |_, _| Ok(()))
+    }
+
+    /// Attach a live `--events-jsonl` cursor stream to a [`Gateway`] backed by any [`StateBackend`].
+    pub fn with_event_stream_backend<S: StateBackend>(
+        mut self,
+        gateway: &Gateway<S>,
+        events_path: &Path,
+    ) -> Result<Self, RuntimeError> {
+        self.init_event_stream(gateway, events_path)?;
+        Ok(self)
+    }
+
+    /// Serve incoming authenticated client connections against any [`StateBackend`]-backed [`Gateway`].
+    pub fn serve_backend<S: StateBackend>(
+        &self,
+        gateway: &mut Gateway<S>,
+        max_requests: Option<u64>,
+    ) -> Result<u64, RuntimeError> {
+        if self.export.is_some() {
+            return Err(RuntimeError::Conflict(
+                "file-pinned ServerExportConfig requires Gateway<StateStore>; use serve()",
+            ));
+        }
+        let mut handled: u64 = 0;
+        loop {
+            if let Some(limit) = max_requests
+                && handled >= limit
+            {
+                return Ok(handled);
+            }
+            let (mut stream, _) = self
+                .listener
+                .accept()
+                .map_err(|e| RuntimeError::State(format!("accept unix connection: {e}")))?;
+            if let Ok(true) =
+                self.exchange_with(&mut stream, gateway, |gw, is_action, peer, pay| {
+                    let receipt = if is_action {
+                        gw.submit_action_as(peer, pay)?
+                    } else {
+                        gw.submit_revoke_as(peer, pay)?
+                    };
+                    Ok(PublishedSubmission {
+                        receipt,
+                        export: Ok(None),
+                    })
+                })
+            {
+                handled += 1;
+            }
+        }
     }
 
     /// Serve incoming authenticated client connections sequentially.
@@ -342,6 +427,32 @@ impl GatewayServer {
         stream: &mut UnixStream,
         gateway: &mut Gateway,
     ) -> Result<bool, RuntimeError> {
+        let paths = self.export.as_ref().map(|exp| ExportPaths {
+            jsonl: &exp.jsonl_path,
+            sidecar: &exp.sidecar_path,
+        });
+        self.exchange_with(stream, gateway, |gw, is_action, peer_kid, payload| {
+            submit_and_publish(gw, paths, |gw| {
+                if is_action {
+                    gw.submit_action_as(peer_kid, payload)
+                } else {
+                    gw.submit_revoke_as(peer_kid, payload)
+                }
+            })
+        })
+    }
+
+    fn exchange_with<S: StateBackend>(
+        &self,
+        stream: &mut UnixStream,
+        gateway: &mut Gateway<S>,
+        submit_fn: impl FnOnce(
+            &mut Gateway<S>,
+            bool,
+            &[u8; 32],
+            &[u8],
+        ) -> Result<PublishedSubmission, RuntimeError>,
+    ) -> Result<bool, RuntimeError> {
         stream.set_nonblocking(true).map_err(ipc_io)?;
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         let init = read_frame(stream, MAX_HANDSHAKE, deadline)?;
@@ -350,15 +461,8 @@ impl GatewayServer {
         let client_nonce = r.read_array::<32>()?;
         r.finish()?;
 
-        let epoch = gateway.store.current_epoch()?;
-        let now = gateway
-            .clock
-            .sample_checked(gateway.store.clock_high_water()?, epoch.policy().skew)?;
-        let conn = gateway.store.conn_mut();
-        crate::ensure_epoch_active_at(conn, epoch.policy().epoch, now)?;
+        let (epoch, _now) = gateway.verify_channel_epoch()?;
         let gw_kid = gateway.gateway_key.kid();
-        epoch.lookup_key(&gw_kid, capgate_protocol::TrustRole::ReceiptSigner, now)?;
-        crate::trust::check_signer(conn, gw_kid, now)?;
 
         let mut server_nonce = [0u8; 32];
         getrandom::fill(&mut server_nonce).map_err(|_| RuntimeError::RandomFailure)?;
@@ -392,7 +496,7 @@ impl GatewayServer {
         let response = if request.is_empty() {
             header(KIND_AUTH_OK).into_bytes()
         } else {
-            match self.handle_request_frame(request, gateway, &peer_kid) {
+            match self.handle_request_frame_with(request, gateway, &peer_kid, submit_fn) {
                 Ok(response) => response,
                 Err(err) => {
                     let mut error = header(KIND_ERROR);
@@ -422,11 +526,17 @@ impl GatewayServer {
         Ok(!request.is_empty())
     }
 
-    fn handle_request_frame(
+    fn handle_request_frame_with<S: StateBackend>(
         &self,
         frame: &[u8],
-        gateway: &mut Gateway,
+        gateway: &mut Gateway<S>,
         peer_kid: &[u8; 32],
+        submit_fn: impl FnOnce(
+            &mut Gateway<S>,
+            bool,
+            &[u8; 32],
+            &[u8],
+        ) -> Result<PublishedSubmission, RuntimeError>,
     ) -> Result<Vec<u8>, RuntimeError> {
         let mut r = Reader::new(frame);
         expect_header(&mut r, KIND_REQUEST)?;
@@ -441,16 +551,12 @@ impl GatewayServer {
         match method {
             METHOD_NEXT_SEQ => {
                 let chain = DelegationChain::decode_exact(payload)?;
-                let epoch = gateway.store().current_epoch()?;
-                let now = gateway
-                    .clock
-                    .sample_checked(gateway.store.clock_high_water()?, epoch.policy().skew)?;
-                crate::ensure_epoch_active_at(gateway.store.conn_mut(), epoch.policy().epoch, now)?;
+                let (epoch, now) = gateway.verify_channel_epoch()?;
                 let verified = verify_chain(&chain, &epoch, now)?;
                 if &verified.leaf_kid != peer_kid {
                     return Err(RuntimeError::WrongPrincipal);
                 }
-                let next_seq = gateway.store().next_seq_for_chain(&chain, peer_kid)?;
+                let next_seq = gateway.store().next_seq_for_stream(chain.raw(), peer_kid)?;
                 let mut w = Writer::new();
                 w.write_bytes(IPC_MAGIC);
                 w.write_u16(IPC_VERSION);
@@ -465,21 +571,11 @@ impl GatewayServer {
             | METHOD_REVOKE_REPORT
             | METHOD_ACTION_REPORT_V1
             | METHOD_REVOKE_REPORT_V1 => {
-                let paths = self.export.as_ref().map(|exp| ExportPaths {
-                    jsonl: &exp.jsonl_path,
-                    sidecar: &exp.sidecar_path,
-                });
                 let is_action = matches!(
                     method,
                     METHOD_SUBMIT_ACTION | METHOD_ACTION_REPORT | METHOD_ACTION_REPORT_V1
                 );
-                let mut report = submit_and_publish(gateway, paths, |gw| {
-                    if is_action {
-                        gw.submit_action_as(peer_kid, payload)
-                    } else {
-                        gw.submit_revoke_as(peer_kid, payload)
-                    }
-                });
+                let mut report = submit_fn(gateway, is_action, peer_kid, payload);
                 if let Ok(ref mut published) = report
                     && let Err(ev_err) = self.flush_pending_events_checked(gateway)
                     && published.export.is_ok()
@@ -499,9 +595,9 @@ impl GatewayServer {
 
 const MAX_EVENT_LINE_BYTES: usize = 524_288;
 
-fn recover_verified_events_cursor(
+fn recover_verified_events_cursor<S: StateBackend>(
     file: &mut std::fs::File,
-    gateway: &Gateway,
+    gateway: &Gateway<S>,
 ) -> Result<u64, RuntimeError> {
     use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
     use std::ops::ControlFlow;
@@ -513,9 +609,9 @@ fn recover_verified_events_cursor(
     let mut line_no: u64 = 0;
     let mut reached_eof = false;
 
-    gateway
-        .store()
-        .visit_log_records_after(0, |log_index, record_bytes, record_hash| {
+    gateway.store().visit_log_records_after(
+        0,
+        &mut |log_index, record_bytes, record_hash| {
             line_buf.clear();
             let n = (&mut reader)
                 .take((MAX_EVENT_LINE_BYTES + 1) as u64)
@@ -556,7 +652,8 @@ fn recover_verified_events_cursor(
             }
             verified_cursor = log_index;
             Ok(ControlFlow::Continue(()))
-        })?;
+        },
+    )?;
 
     if !reached_eof {
         line_buf.clear();
@@ -606,7 +703,7 @@ fn format_committed_log_event(
                         c.recorded_at,
                         dec.decision,
                         dec.reason,
-                        json_str(act.call().operation().tool_name()),
+                        json_str(&act.call().operation_label()),
                         json_str(act.call().resource().path_str()),
                         to_hex(act.chain_id().as_bytes()),
                         to_hex(act.leaf_kid()),
@@ -652,8 +749,12 @@ fn format_committed_log_event(
                 return None;
             }
             let prev_hex = to_hex(&c.previous_record_hash);
+            let eff_suffix = exec
+                .effect_digest
+                .map(|eff| format!(",\"effect_digest\":\"{}\"", to_hex(&eff)))
+                .unwrap_or_default();
             Some(format!(
-                "{{\"kind\":\"exec\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"auth_receipt_id\":\"{}\",\"attempt_id\":\"{}\",\"executor_id\":{},\"started_at\":{},\"outcome\":\"{:?}\",\"output_digest\":\"{}\"}}\n",
+                "{{\"kind\":\"exec\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"auth_receipt_id\":\"{}\",\"attempt_id\":\"{}\",\"executor_id\":{},\"started_at\":{},\"outcome\":\"{:?}\",\"output_digest\":\"{}\"{eff_suffix}}}\n",
                 c.log_index,
                 c.recorded_at,
                 to_hex(exec.auth_receipt_id.as_bytes()),
@@ -662,6 +763,28 @@ fn format_committed_log_event(
                 exec.started_at,
                 exec.outcome,
                 to_hex(&exec.output_digest),
+            ))
+        }
+        RecordDomain::Reconcile => {
+            let rec = ReconcileRecordBody::decode_exact(&body).ok()?;
+            let c = rec.common();
+            if c.log_index != expected_idx {
+                return None;
+            }
+            let prev_hex = to_hex(&c.previous_record_hash);
+            let eff_suffix = rec
+                .effect_digest()
+                .map(|eff| format!(",\"effect_digest\":\"{}\"", to_hex(eff)))
+                .unwrap_or_default();
+            Some(format!(
+                "{{\"kind\":\"reconcile\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"auth_receipt_id\":\"{}\",\"attempt_id\":\"{}\",\"executor_id\":{},\"resolved_outcome\":\"{:?}\",\"output_digest\":\"{}\"{eff_suffix}}}\n",
+                c.log_index,
+                c.recorded_at,
+                to_hex(rec.auth_receipt_id().as_bytes()),
+                to_hex(rec.attempt_id().as_bytes()),
+                json_str(rec.executor_id().as_str()),
+                rec.resolved_outcome(),
+                to_hex(rec.output_digest()),
             ))
         }
         RecordDomain::Checkpoint => {

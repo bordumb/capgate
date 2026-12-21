@@ -3,6 +3,7 @@ use crate::{
     SdkError,
     verified_inputs::{Fingerprints, VerifiedInputs},
 };
+pub use capgate_crypto::AdapterCostVerifier;
 use capgate_crypto::{
     AuditVerificationReport, ValidatedEpoch, VerifyOptions, replay_with_location,
 };
@@ -337,8 +338,25 @@ impl ReceiptBundle<'_> {
         deployment: &Deployment,
         requirements: VerificationRequirements,
     ) -> Result<AuditVerificationReport, SdkError> {
+        self.verify_with_cost_verifiers(deployment, requirements, BTreeMap::new())
+    }
+
+    /// Replay and verify the log while additionally enforcing deterministic domain-adapter cost
+    /// schedules via [`AdapterCostVerifier`] callbacks for `namespace_id >= 2` (Spec 0019 §2.C).
+    pub fn verify_with_cost_verifiers(
+        &self,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
+    ) -> Result<AuditVerificationReport, SdkError> {
         Ok(self
-            .verify_inputs(deployment, requirements, BTreeMap::new())
+            .verify_inputs_full(
+                deployment,
+                requirements,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                adapter_cost_verifiers,
+            )
             .map_err(|error| match error {
                 SdkError::Replay { cause, .. } => SdkError::Crypto(cause),
                 other => other,
@@ -346,11 +364,29 @@ impl ReceiptBundle<'_> {
             .report)
     }
 
-    pub(crate) fn verify_inputs(
+    pub(crate) fn verify_inputs_with_effects(
         &self,
         deployment: &Deployment,
         requirements: VerificationRequirements,
         supplied_outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+        supplied_effects: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+    ) -> Result<VerifiedInputs, SdkError> {
+        self.verify_inputs_full(
+            deployment,
+            requirements,
+            supplied_outputs,
+            supplied_effects,
+            BTreeMap::new(),
+        )
+    }
+
+    fn verify_inputs_full(
+        &self,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        supplied_outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+        supplied_effects: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+        adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
     ) -> Result<VerifiedInputs, SdkError> {
         let (records, journal) = read_source("audit.jsonl", self.jsonl, |file| {
             parse_canonical_jsonl(file)
@@ -366,65 +402,20 @@ impl ReceiptBundle<'_> {
                 cause: Box::new(cause),
             })?;
         let intervals = parse_effective_intervals(&windows).map_err(SdkError::Evidence)?;
-        // Ensure every sidecar epoch matches the independently pinned trusted history byte-for-byte.
-        let sidecar_digests: BTreeSet<[u8; 64]> = sidecar_hist
-            .values()
-            .map(|ep| *ep.policy_digest().as_bytes())
-            .collect();
-        for (i, raw) in records.iter().enumerate() {
-            let common = capgate_protocol::ParsedRecord::peek_header(raw)
-                .and_then(|(_, body, _)| capgate_protocol::ParsedRecord::peek_common(&body))
-                .map_err(|e| SdkError::Evidence(format!("audit.jsonl record {}: {e}", i + 1)))?;
-            if !sidecar_digests.contains(&common.policy_digest) {
-                return Err(SdkError::Evidence(format!(
-                    "record {}: referenced policy digest missing from sidecar",
-                    i + 1
-                )));
-            }
-        }
-        for (ep_num, sc_ep) in &sidecar_hist {
-            let tr_ep = trusted_hist.get(ep_num).ok_or_else(|| {
-                SdkError::Evidence(format!(
-                    "sidecar epoch {ep_num} missing from trusted history"
-                ))
-            })?;
-            if sc_ep.policy_bytes() != tr_ep.policy_bytes()
-                || sc_ep.trust_bytes() != tr_ep.trust_bytes()
-            {
-                return Err(SdkError::HistoryMismatch { epoch: *ep_num });
-            }
-        }
-
-        let outputs = supplied_outputs
-            .iter()
-            .map(|(&k, v)| (k, Sha512::digest(v).into()))
-            .collect();
+        verify_sidecar_against_trusted_history(&records, &sidecar_hist, &trusted_hist)?;
+        let outputs = hash_supplied_map(&supplied_outputs);
+        let effects = hash_supplied_map(&supplied_effects);
         let mut opts = VerifyOptions {
             strict_verdict: requirements.strict_verdict,
             require_anchor: requirements.require_anchor,
             require_final_anchor: requirements.require_final_anchor,
             effective_intervals: Some(intervals),
             supplied_outputs,
+            supplied_effects,
+            adapter_cost_verifiers,
             ..Default::default()
         };
-        let mut anchor = None;
-        if let Some(path) = self.anchor {
-            let file = open_regular(path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if file.metadata()?.nlink() != 1 {
-                    return Err(SdkError::InvalidInput(
-                        "anchor must be independently retained",
-                    ));
-                }
-            }
-            let bytes = read_bounded(file, 256)?;
-            anchor = Some(Sha512::digest(&bytes).into());
-            let (idx, hash) = capgate_protocol::parse_checkpoint_anchor(&bytes)?;
-            opts.expected_checkpoint_index = Some(idx);
-            opts.expected_checkpoint_hash = Some(hash);
-        }
+        let anchor = load_independent_anchor(self.anchor, &mut opts)?;
         let report = replay_with_location(&records, deployment, &trusted_hist, &opts).map_err(
             |failure| match failure.record {
                 Some(record) => SdkError::Replay {
@@ -434,21 +425,109 @@ impl ReceiptBundle<'_> {
                 None => SdkError::Crypto(failure.cause),
             },
         )?;
+        let fingerprints = build_verified_fingerprints(
+            (journal, sidecar, history, anchor),
+            (outputs, effects),
+            deployment,
+            &windows,
+        );
         Ok(VerifiedInputs {
             report,
             records,
-            fingerprints: Fingerprints {
-                journal,
-                sidecar,
-                history,
-                anchor,
-                outputs,
-                inputs: BTreeMap::new(),
-                deployment: Sha512::digest(deployment.to_bytes()).into(),
-                windows: Sha512::digest(&windows).into(),
-            },
+            fingerprints,
         })
     }
+}
+
+fn build_verified_fingerprints(
+    sources: ([u8; 64], [u8; 64], [u8; 64], Option<[u8; 64]>),
+    supplied: (
+        BTreeMap<capgate_protocol::ObjectId, [u8; 64]>,
+        BTreeMap<capgate_protocol::ObjectId, [u8; 64]>,
+    ),
+    deployment: &Deployment,
+    windows: &[u8],
+) -> Fingerprints {
+    Fingerprints {
+        journal: sources.0,
+        sidecar: sources.1,
+        history: sources.2,
+        anchor: sources.3,
+        outputs: supplied.0,
+        inputs: BTreeMap::new(),
+        effects: supplied.1,
+        deployment: Sha512::digest(deployment.to_bytes()).into(),
+        windows: Sha512::digest(windows).into(),
+    }
+}
+
+fn hash_supplied_map(
+    supplied: &BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+) -> BTreeMap<capgate_protocol::ObjectId, [u8; 64]> {
+    supplied
+        .iter()
+        .map(|(&k, v)| (k, Sha512::digest(v).into()))
+        .collect()
+}
+
+fn verify_sidecar_against_trusted_history(
+    records: &[Vec<u8>],
+    sidecar_hist: &BTreeMap<u64, ValidatedEpoch>,
+    trusted_hist: &BTreeMap<u64, ValidatedEpoch>,
+) -> Result<(), SdkError> {
+    let sidecar_digests: BTreeSet<[u8; 64]> = sidecar_hist
+        .values()
+        .map(|ep| *ep.policy_digest().as_bytes())
+        .collect();
+    for (i, raw) in records.iter().enumerate() {
+        let common = capgate_protocol::ParsedRecord::peek_header(raw)
+            .and_then(|(_, body, _)| capgate_protocol::ParsedRecord::peek_common(&body))
+            .map_err(|e| SdkError::Evidence(format!("audit.jsonl record {}: {e}", i + 1)))?;
+        if !sidecar_digests.contains(&common.policy_digest) {
+            return Err(SdkError::Evidence(format!(
+                "record {}: referenced policy digest missing from sidecar",
+                i + 1
+            )));
+        }
+    }
+    for (ep_num, sc_ep) in sidecar_hist {
+        let tr_ep = trusted_hist.get(ep_num).ok_or_else(|| {
+            SdkError::Evidence(format!(
+                "sidecar epoch {ep_num} missing from trusted history"
+            ))
+        })?;
+        if sc_ep.policy_bytes() != tr_ep.policy_bytes()
+            || sc_ep.trust_bytes() != tr_ep.trust_bytes()
+        {
+            return Err(SdkError::HistoryMismatch { epoch: *ep_num });
+        }
+    }
+    Ok(())
+}
+
+fn load_independent_anchor(
+    anchor_path: Option<&Path>,
+    opts: &mut VerifyOptions,
+) -> Result<Option<[u8; 64]>, SdkError> {
+    let Some(path) = anchor_path else {
+        return Ok(None);
+    };
+    let file = open_regular(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata()?.nlink() != 1 {
+            return Err(SdkError::InvalidInput(
+                "anchor must be independently retained",
+            ));
+        }
+    }
+    let bytes = read_bounded(file, 256)?;
+    let digest = Sha512::digest(&bytes).into();
+    let (idx, hash) = capgate_protocol::parse_checkpoint_anchor(&bytes)?;
+    opts.expected_checkpoint_index = Some(idx);
+    opts.expected_checkpoint_hash = Some(hash);
+    Ok(Some(digest))
 }
 
 // Hash exactly the bytes consumed by the parser, including framing, on the
@@ -526,7 +605,7 @@ pub fn verify_event_stream_continuity(
             .ok_or_else(|| SdkError::Evidence(format!("events line {line_no}: missing kind")))?;
         if !matches!(
             kind,
-            "action" | "revoke" | "dispatch" | "exec" | "checkpoint"
+            "action" | "revoke" | "dispatch" | "exec" | "reconcile" | "checkpoint"
         ) {
             return Err(SdkError::Evidence(format!(
                 "events line {line_no}: unknown kind {kind:?}"

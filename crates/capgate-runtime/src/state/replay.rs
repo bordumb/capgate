@@ -3,7 +3,7 @@
 //! that evidence define the expected rows and populate the outcome cache.
 use super::*;
 use capgate_crypto::AuditVerificationReport;
-use capgate_protocol::{CanonicalName, ExecOutcome, ParsedRecord};
+use capgate_protocol::{CanonicalName, ExecOutcome, ParsedRecord, ReconcileRecordBody};
 use rusqlite::{Row, types::ValueRef};
 use std::rc::Rc;
 
@@ -192,6 +192,15 @@ impl StoredLog {
                     let exec = ExecRecordBody::decode_exact(&body)?;
                     expected.complete(&exec)?;
                     attempts::record_outcome(conn, exec.auth_receipt_id, exec.outcome)?;
+                }
+                RecordDomain::Reconcile => {
+                    let rec = ReconcileRecordBody::decode_exact(&body)?;
+                    expected.reconcile_attempt(&rec)?;
+                    attempts::record_reconciled(
+                        conn,
+                        rec.auth_receipt_id(),
+                        rec.resolved_outcome(),
+                    )?;
                 }
                 RecordDomain::Checkpoint => {}
             }

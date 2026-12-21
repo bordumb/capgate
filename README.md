@@ -110,6 +110,10 @@ They have separate state, trust inputs and qualification requirements.
 
 ## Specifications
 
+The [local acceptance report](docs/spec-acceptance.md) lists the tested
+revision, which workflows ran on each platform and the remaining release
+and research requirements.
+
 - [Spec 0000 — Design philosophy](docs/specs/0000_design_philosophy.md)
 - [Spec 0001 — Protocol, authorization semantics, evidence and acceptance tests](docs/specs/0001_initial_spec.md)
 - [Spec 0002 — Rattle migration, proof obligations and release gates](docs/specs/0002_rattle_migration.md)

@@ -1272,3 +1272,352 @@ fn sdk_threshold_root_and_socket_quorum_revocation_verify_offline_from_genesis()
     let _ = fs::remove_dir_all(&sock);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn threshold_root_rotation_and_shared_intermediate_cosigner_verify_across_epochs() {
+    let dir = std::env::temp_dir().join(format!(
+        "cg-th-rot-{}",
+        &to_hex(random_object_id().unwrap().as_bytes())[..12]
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("ws/src/auth")).unwrap();
+    fs::create_dir_all(dir.join("ws/src/pay")).unwrap();
+    fs::write(dir.join("ws/src/auth/token.txt"), "auth-ok").unwrap();
+    fs::write(dir.join("ws/src/pay/ledger.txt"), "pay-ok").unwrap();
+
+    let t0 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // Hybrid PQ composite custodians (`SuiteId::HybridEd25519MlDsa65`) to prove RFC 10073 §9.3
+    // component ownership tracks `kid(base_member_key)` across epochs and sibling quorums!
+    let root_a = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let root_b = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let root_c = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let root_d = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let gw_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    capgate_sdk::save_secret_key(&dir.join("gw.key"), &gw_kp).unwrap();
+
+    let analyzer = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let auth_lead = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let pay_lead = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let worker_auth = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let worker_pay = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+
+    // Epoch 1: 2-of-3 root quorum (A, B, C).
+    let root_q1 = capgate_sdk::build_threshold_public_key(
+        2,
+        vec![
+            root_a.public_key(),
+            root_b.public_key(),
+            root_c.public_key(),
+        ],
+    )
+    .unwrap();
+    let deployment = Deployment {
+        audience: CanonicalName::parse("quorum.rotate").unwrap(),
+        workspace: ObjectId::from_bytes([0x6b; 16]).unwrap(),
+    };
+    let epoch1 = capgate_sdk::Provisioning {
+        deployment: deployment.clone(),
+        profile: ProfileId::Default,
+        mode: EnforcementMode::Cooperative,
+        epoch: 1,
+        ttl_limit: 86_400,
+        skew: 30,
+        root: root_q1.clone(),
+        gateway: gw_kp.public_key(),
+        valid_from: t0 - 300,
+        valid_until: t0 + 3600,
+    }
+    .build()
+    .unwrap();
+
+    let state = dir.join("state.db");
+    let jsonl = dir.join("audit.jsonl");
+    let sidecar = dir.join("sidecar.bin");
+    let anchor = dir.join("anchor.txt");
+    let custody = dir.join("custody");
+
+    let guard = reopening();
+    capgate_runtime::ProvisionFiles::default()
+        .provision(&state, &dir.join("ws"), &epoch1, t0 - 300, t0 + 3600)
+        .unwrap();
+
+    // Negative check: smuggling root custodian `root_a` into a delegated intermediate quorum MUST fail!
+    let bad_intermediate = capgate_sdk::build_threshold_public_key(
+        2,
+        vec![root_a.public_key(), auth_lead.public_key()],
+    )
+    .unwrap();
+    let bad_root_intent = capgate_sdk::prepare_threshold_root_grant(
+        &root_q1,
+        &bad_intermediate,
+        deployment.clone(),
+        GrantParams {
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src").unwrap(),
+            mask: 1,
+            can_delegate: true,
+            not_before: t0 - 20,
+            exp: t0 + 300,
+        },
+    )
+    .unwrap();
+    let b1 = capgate_sdk::sign_threshold_intent_share(&bad_root_intent, &root_a).unwrap();
+    let b2 = capgate_sdk::sign_threshold_intent_share(&bad_root_intent, &root_c).unwrap();
+    let bad_chain_raw =
+        capgate_sdk::assemble_threshold_intent(&bad_root_intent, &[b1, b2]).unwrap();
+    let bad_chain = capgate_protocol::DelegationChain::decode_exact(&bad_chain_raw).unwrap();
+    assert!(capgate_crypto::verify_chain(&bad_chain, &epoch1, t0).is_err());
+
+    // Execute an action under Epoch 1 rooted at (A, B, C).
+    let ep1_intent = capgate_sdk::prepare_threshold_root_grant(
+        &root_q1,
+        &worker_auth.public_key(),
+        deployment.clone(),
+        GrantParams {
+            scope: ResourceScope::parse_fs(MatchMode::Exact, "src/auth/token.txt").unwrap(),
+            mask: 1,
+            can_delegate: false,
+            not_before: t0 - 20,
+            exp: t0 + 300,
+        },
+    )
+    .unwrap();
+    let e1_s1 = capgate_sdk::sign_threshold_intent_share(&ep1_intent, &root_a).unwrap();
+    let e1_s2 = capgate_sdk::sign_threshold_intent_share(&ep1_intent, &root_c).unwrap();
+    let ep1_chain_raw =
+        capgate_sdk::assemble_threshold_intent(&ep1_intent, &[e1_s1, e1_s2]).unwrap();
+    let ep1_chain = capgate_protocol::DelegationChain::decode_exact(&ep1_chain_raw).unwrap();
+
+    let cfg = GatewayConfig {
+        deployment: deployment.clone(),
+        state: &state,
+        gateway_key: &dir.join("gw.key"),
+        workspace: &dir.join("ws"),
+        exports: Some(ExportPaths {
+            jsonl: &jsonl,
+            sidecar: &sidecar,
+        }),
+    };
+    {
+        let mut gw = cfg.open(load_secret_key).unwrap();
+        let sub1 = sign_typed_action(
+            &ep1_chain,
+            &worker_auth,
+            epoch1.policy(),
+            1,
+            t0,
+            TypedToolCall::new(
+                CallOperation::ReadFile,
+                ResourceScope::parse_fs(MatchMode::Exact, "src/auth/token.txt").unwrap(),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let res1 = gw.submit_action(&sub1).unwrap();
+        assert_eq!(res1.decision.decision, DecisionKind::Allow);
+        gw.finalize_checkpoint_or_halt().unwrap();
+    }
+
+    // Advance wall clock by >= 1s so Epoch 2's half-open `[t_rot, t_rot + 3600)` strictly follows Epoch 1's event.
+    let prev_hwm = StateStore::open_existing(&state, &deployment)
+        .unwrap()
+        .clock_high_water()
+        .unwrap();
+    let t_rot = loop {
+        let now_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        if now_s > prev_hwm {
+            break now_s;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+
+    // Rotate to Epoch 2: 2-of-3 root quorum (A, B, D), retiring C while retaining A and B!
+    let root_q2 = capgate_sdk::build_threshold_public_key(
+        2,
+        vec![
+            root_a.public_key(),
+            root_b.public_key(),
+            root_d.public_key(),
+        ],
+    )
+    .unwrap();
+    let epoch2 = capgate_sdk::Provisioning {
+        deployment: deployment.clone(),
+        profile: ProfileId::Default,
+        mode: EnforcementMode::Cooperative,
+        epoch: 2,
+        ttl_limit: 86_400,
+        skew: 30,
+        root: root_q2.clone(),
+        gateway: gw_kp.public_key(),
+        valid_from: t_rot - 60,
+        valid_until: t_rot + 3600,
+    }
+    .build()
+    .unwrap();
+    {
+        let mut store = StateStore::open_existing(&state, &deployment).unwrap();
+        store
+            .activate_epoch(
+                &epoch2,
+                epoch2.policy_digest().as_bytes(),
+                t_rot,
+                t_rot + 3600,
+            )
+            .unwrap();
+    }
+
+    // Under Epoch 2, create TWO sibling 2-of-2 intermediate quorums sharing `analyzer`:
+    //   Branch 1: (A, B, D) -> (analyzer, auth_lead) -> worker_auth
+    //   Branch 2: (A, B, D) -> (analyzer, pay_lead)  -> worker_pay
+    let q_auth = capgate_sdk::build_threshold_public_key(
+        2,
+        vec![analyzer.public_key(), auth_lead.public_key()],
+    )
+    .unwrap();
+    let q_pay = capgate_sdk::build_threshold_public_key(
+        2,
+        vec![analyzer.public_key(), pay_lead.public_key()],
+    )
+    .unwrap();
+
+    let mint_branch = |inter_q: &capgate_protocol::EncodedKey,
+                       lead: &KeyPair,
+                       worker: &KeyPair,
+                       subtree: &str,
+                       file: &str| {
+        let r_int = capgate_sdk::prepare_threshold_root_grant(
+            &root_q2,
+            inter_q,
+            deployment.clone(),
+            GrantParams {
+                scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, subtree).unwrap(),
+                mask: 1,
+                can_delegate: true,
+                not_before: t_rot - 10,
+                exp: t_rot + 600,
+            },
+        )
+        .unwrap();
+        let rs_a = capgate_sdk::sign_threshold_intent_share(&r_int, &root_a).unwrap();
+        let rs_d = capgate_sdk::sign_threshold_intent_share(&r_int, &root_d).unwrap();
+        let hop0_chain = capgate_sdk::assemble_threshold_intent(&r_int, &[rs_a, rs_d]).unwrap();
+
+        let a_int = capgate_sdk::prepare_threshold_attenuation(
+            inter_q,
+            &hop0_chain,
+            &worker.public_key(),
+            GrantParams {
+                scope: ResourceScope::parse_fs(MatchMode::Exact, file).unwrap(),
+                mask: 1,
+                can_delegate: false,
+                not_before: t_rot - 5,
+                exp: t_rot + 300,
+            },
+        )
+        .unwrap();
+        let as_an = capgate_sdk::sign_threshold_intent_share(&a_int, &analyzer).unwrap();
+        let as_ld = capgate_sdk::sign_threshold_intent_share(&a_int, lead).unwrap();
+        let full_raw = capgate_sdk::assemble_threshold_intent(&a_int, &[as_an, as_ld]).unwrap();
+        capgate_protocol::DelegationChain::decode_exact(&full_raw).unwrap()
+    };
+
+    let auth_chain = mint_branch(
+        &q_auth,
+        &auth_lead,
+        &worker_auth,
+        "src/auth",
+        "src/auth/token.txt",
+    );
+    let pay_chain = mint_branch(
+        &q_pay,
+        &pay_lead,
+        &worker_pay,
+        "src/pay",
+        "src/pay/ledger.txt",
+    );
+
+    {
+        let mut gw = cfg.open(load_secret_key).unwrap();
+        for (chain, worker, path) in [
+            (&auth_chain, &worker_auth, "src/auth/token.txt"),
+            (&pay_chain, &worker_pay, "src/pay/ledger.txt"),
+        ] {
+            let sub = sign_typed_action(
+                chain,
+                worker,
+                epoch2.policy(),
+                1,
+                t_rot,
+                TypedToolCall::new(
+                    CallOperation::ReadFile,
+                    ResourceScope::parse_fs(MatchMode::Exact, path).unwrap(),
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let res = gw.submit_action(&sub).unwrap();
+            assert_eq!(res.decision.decision, DecisionKind::Allow);
+            assert_eq!(res.outcome, Some(ExecOutcome::Succeeded));
+        }
+    }
+
+    // Reopen SQLite (running full `verify_log_consistency` + `ownership::rebuild`) and checkpoint!
+    cfg.checkpoint(Some(&anchor), load_secret_key).unwrap();
+    let intervals = StateStore::open_existing(&state, &deployment)
+        .unwrap()
+        .epoch_intervals()
+        .unwrap();
+    assert_eq!(intervals.len(), 2);
+    drop(guard);
+
+    // Offline verification from genesis across both epochs MUST succeed!
+    capgate_sdk::init_custody_dir(
+        &deployment,
+        &[
+            capgate_sdk::CustodyEpochInput {
+                policy_bytes: epoch1.policy_bytes(),
+                trust_bytes: epoch1.trust_bytes(),
+                valid_from: intervals[0].valid_from,
+                valid_until: intervals[0].valid_until,
+            },
+            capgate_sdk::CustodyEpochInput {
+                policy_bytes: epoch2.policy_bytes(),
+                trust_bytes: epoch2.trust_bytes(),
+                valid_from: intervals[1].valid_from,
+                valid_until: intervals[1].valid_until,
+            },
+        ],
+        Some(&anchor),
+        &custody,
+    )
+    .unwrap();
+
+    let report = ReceiptBundle {
+        jsonl: &jsonl,
+        sidecar: &sidecar,
+        trusted_history: &custody.join("history.bin"),
+        effective_intervals: &custody.join("intervals.txt"),
+        anchor: Some(&custody.join("anchor")),
+    }
+    .verify(
+        &deployment,
+        VerificationRequirements {
+            require_anchor: true,
+            require_final_anchor: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.allowed_count, 3);
+    assert_eq!(report.succeeded_count, 3);
+    let _ = fs::remove_dir_all(&dir);
+}

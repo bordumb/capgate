@@ -35,7 +35,6 @@ pub const MAX_TTL_LIMIT_S: u64 = 86_400;
 pub const MAX_SKEW_S: u64 = 30;
 pub const HOST_FLAGS_ENFORCED_ALL: u8 = 0x07;
 pub const MAX_THRESHOLD_MEMBERS: usize = 4;
-pub const THRESHOLD_PAYLOAD_PREFIX: &[u8] = b"capgate/threshold/v1";
 pub const CONTEXT_PREFIX: &[u8] = b"capgate/v1";
 
 /// Protocol parsing and validation errors (fail closed).
@@ -316,6 +315,7 @@ pub enum DomainId {
     Dispatch = 14,
     BundleDigest = 15,
     OrderDigest = 16,
+    ThresholdShare = 17,
 }
 
 impl DomainId {
@@ -337,6 +337,7 @@ impl DomainId {
             14 => Some(Self::Dispatch),
             15 => Some(Self::BundleDigest),
             16 => Some(Self::OrderDigest),
+            17 => Some(Self::ThresholdShare),
             _ => None,
         }
     }
@@ -675,7 +676,7 @@ mod tests {
             assert_eq!(HashAlgId::from_u8(id).is_some(), matches!(id, 1..=2));
             assert_eq!(SuiteId::from_u8(id).is_some(), matches!(id, 1..=3 | 5));
             assert_eq!(ProfileId::from_u8(id).is_some(), matches!(id, 1..=3));
-            assert_eq!(DomainId::from_u8(id).is_some(), matches!(id, 1..=16));
+            assert_eq!(DomainId::from_u8(id).is_some(), matches!(id, 1..=17));
             assert_eq!(EnvelopeKind::from_u8(id).is_some(), matches!(id, 1..=3));
             assert_eq!(DecisionKind::from_u8(id).is_some(), matches!(id, 0..=2));
             assert_eq!(ReasonCode::from_u8(id).is_some(), matches!(id, 0..=9));

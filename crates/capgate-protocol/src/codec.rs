@@ -477,11 +477,33 @@ impl Deployment {
 /// Decoded `ThresholdV1` public key payload (`k:u8 | n:u8 | member_key[n]`, Spec 0018).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThresholdPublicKeyPayload {
-    pub threshold: u8,
-    pub members: Vec<EncodedKey>,
+    threshold: u8,
+    members: Vec<EncodedKey>,
 }
 
 impl ThresholdPublicKeyPayload {
+    pub fn new(threshold: u8, members: Vec<EncodedKey>) -> Result<Self, ProtocolError> {
+        let n = members.len();
+        if threshold == 0
+            || (threshold as usize) > n
+            || n > MAX_THRESHOLD_MEMBERS
+            || members.iter().any(|m| !m.suite.is_base_suite())
+        {
+            return Err(ProtocolError::InvalidPolicy(
+                "threshold public key requires 1 <= k <= n <= 4 base-suite members",
+            ));
+        }
+        Ok(Self { threshold, members })
+    }
+
+    pub const fn threshold(&self) -> u8 {
+        self.threshold
+    }
+
+    pub fn members(&self) -> &[EncodedKey] {
+        &self.members
+    }
+
     pub fn decode_exact(raw: &[u8]) -> Result<Self, ProtocolError> {
         let mut r = Reader::new(raw);
         let payload = Self::decode(&mut r)?;
@@ -515,26 +537,13 @@ impl ThresholdPublicKeyPayload {
                 raw: mraw,
             });
         }
-        Ok(Self {
-            threshold: k,
-            members,
-        })
+        Self::new(k, members)
     }
 
     pub fn to_raw_bytes(&self) -> Result<Vec<u8>, ProtocolError> {
-        let n = self.members.len();
-        if self.threshold == 0
-            || (self.threshold as usize) > n
-            || n > MAX_THRESHOLD_MEMBERS
-            || self.members.iter().any(|m| !m.suite.is_base_suite())
-        {
-            return Err(ProtocolError::InvalidPolicy(
-                "threshold public key requires 1 <= k <= n <= 4 base-suite members",
-            ));
-        }
         let mut w = Writer::new();
         w.write_u8(self.threshold);
-        w.write_u8(n as u8);
+        w.write_u8(self.members.len() as u8);
         for m in &self.members {
             m.encode(&mut w);
         }
@@ -545,11 +554,39 @@ impl ThresholdPublicKeyPayload {
 /// Decoded `ThresholdV1` signature payload (`bitmap:u8 | (member_suite:u8 | sig)[popcount]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThresholdSignaturePayload {
-    pub bitmap: u8,
-    pub shares: Vec<(SuiteId, Vec<u8>)>,
+    bitmap: u8,
+    shares: Vec<(SuiteId, Vec<u8>)>,
 }
 
 impl ThresholdSignaturePayload {
+    pub fn new(bitmap: u8, shares: Vec<(SuiteId, Vec<u8>)>) -> Result<Self, ProtocolError> {
+        if bitmap == 0
+            || (bitmap >> MAX_THRESHOLD_MEMBERS) != 0
+            || bitmap.count_ones() as usize != shares.len()
+        {
+            return Err(ProtocolError::InvalidPolicy(
+                "threshold signature bitmap disagrees with share count",
+            ));
+        }
+        for (suite, sig) in &shares {
+            if suite.fixed_signature_len() != Some(sig.len()) {
+                return Err(ProtocolError::LengthOutOfBounds {
+                    field: "threshold.member_signature",
+                    len: sig.len(),
+                });
+            }
+        }
+        Ok(Self { bitmap, shares })
+    }
+
+    pub const fn bitmap(&self) -> u8 {
+        self.bitmap
+    }
+
+    pub fn shares(&self) -> &[(SuiteId, Vec<u8>)] {
+        &self.shares
+    }
+
     pub fn decode_exact(raw: &[u8]) -> Result<Self, ProtocolError> {
         let mut r = Reader::new(raw);
         let bitmap = r.read_u8()?;
@@ -575,27 +612,13 @@ impl ThresholdSignaturePayload {
             shares.push((msuite, sig));
         }
         r.finish()?;
-        Ok(Self { bitmap, shares })
+        Self::new(bitmap, shares)
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, ProtocolError> {
-        if self.bitmap == 0
-            || (self.bitmap >> MAX_THRESHOLD_MEMBERS) != 0
-            || self.bitmap.count_ones() as usize != self.shares.len()
-        {
-            return Err(ProtocolError::InvalidPolicy(
-                "threshold signature bitmap disagrees with share count",
-            ));
-        }
         let mut w = Writer::new();
         w.write_u8(self.bitmap);
         for (suite, sig) in &self.shares {
-            if suite.fixed_signature_len() != Some(sig.len()) {
-                return Err(ProtocolError::LengthOutOfBounds {
-                    field: "threshold.member_signature",
-                    len: sig.len(),
-                });
-            }
             w.write_u8(suite.as_u8());
             w.write_bytes(sig);
         }

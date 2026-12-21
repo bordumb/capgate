@@ -602,12 +602,11 @@ fn threshold_v1_quorum_enforces_k_of_n_anti_transplant_and_rfc10073_separation()
         .is_err()
     );
     // Forged raw 1-bit bitmap directly fed into `verify_domain` also fails closed.
-    let sub_quorum_raw = ThresholdSignaturePayload {
-        bitmap: 1u8 << s1.0,
-        shares: vec![(m1.suite(), s1.1.clone())],
-    }
-    .to_bytes()
-    .unwrap();
+    let sub_quorum_raw =
+        ThresholdSignaturePayload::new(1u8 << s1.0, vec![(m1.suite(), s1.1.clone())])
+            .unwrap()
+            .to_bytes()
+            .unwrap();
     assert!(verify_domain(&q23, DomainId::DelegationHop, msg, &sub_quorum_raw).is_err());
 
     // Anti-transplant: member 1's share signed for `q23` CANNOT verify under a different `2-of-2`
@@ -627,6 +626,18 @@ fn threshold_v1_quorum_enforces_k_of_n_anti_transplant_and_rfc10073_separation()
         .is_err()
     );
     assert!(verify_domain(&m1.public_key(), DomainId::DelegationHop, msg, &s1.1).is_err());
+    // Domain separation: `s1.1` is signed strictly under `DomainId::ThresholdShare = 17` over the
+    // length-delimited `qpayload`, so even feeding `qpayload` itself to standalone `verify_domain`
+    // under the outer `DomainId::DelegationHop` MUST fail closed!
+    let qpayload = capgate_crypto::quorum_member_payload(
+        DomainId::DelegationHop,
+        &capgate_crypto::key_id(&q23),
+        s1.0,
+        msg,
+    );
+    assert!(verify_domain(&m1.public_key(), DomainId::DelegationHop, &qpayload, &s1.1).is_err());
+    verify_domain(&m1.public_key(), DomainId::ThresholdShare, &qpayload, &s1.1).unwrap();
+    assert!(sign_threshold_member_share(&q23, &m1, DomainId::ThresholdShare, msg).is_err());
 
     // RFC 10073 §9.3: smuggling an Ed25519 component from `m1` as a standalone member or
     // smuggling an Ed25519Compat member into `ProfileId::Default` must fail closed!

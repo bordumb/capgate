@@ -63,6 +63,7 @@ T = "capgate/v1" | s:u8 | d:u8 | 11:u32 | C(d) | len(P):u64 | P
 5 Revocation     6 AuthReceipt     7 ExecReceipt      8 AuditCheckpoint
 9 HopDigest     10 ChainDigest    11 PolicyDigest    12 RecordDigest
 13 Output       14 Dispatch       15 BundleDigest    16 OrderDigest
+17 ThresholdShare
 ```
 
 `D(s,d,P)` is the 64-byte slot for the suite hash of T. Hash ID 1 stores all 64 SHA-512 bytes. ID 2 stores 48 SHA-384 bytes followed by exactly 16 zeros. Enforce this on input using `CanonicalDigest64`. An enclosing suite or expected request selects the algorithm. Never infer it from trailing zeros. `kid(K)` is the first 32 bytes of `D(K.suite,1,K)`. Reject ambiguous key IDs.

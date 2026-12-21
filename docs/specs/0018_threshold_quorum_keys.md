@@ -23,7 +23,7 @@ ThresholdPublicKey = k:u8 | n:u8 | member_key[n]
 - Require `1 <= k <= n <= 4`.
 - Every `member_key` is a canonical base-suite `EncodedKey` (`SuiteId` `1`, `2`, or `3`). Nested threshold keys are rejected at decode time.
 - Member keys MUST be strictly sorted in ascending lexicographical order of `kid(member_key)` with no duplicate `kid`.
-- All component public keys across all `n` members (splitting `HybridEd25519MlDsa65` into its ML-DSA-65 and Ed25519 components per RFC 10073 §9.3) MUST be pairwise disjoint internally, disjoint from every entry in the active `TrustBundle`, and disjoint from every other hop in a `DelegationChain`.
+- All component public keys across all `n` members (splitting `HybridEd25519MlDsa65` into its ML-DSA-65 and Ed25519 components per RFC 10073 §9.3) MUST be pairwise disjoint internally and disjoint across hops of any single `DelegationChain`. Across policy epochs and sibling delegation branches, each component public key is owned by its direct base member `kid(member_key)` (never the outer `kid(ThresholdPublicKey)`), permitting `k`-of-`n` quorum rotation `(A, B, C) -> (A, B, D)` and shared co-signing custodians across sibling branches while still rejecting any hybrid-to-standalone or cross-composite component reuse. Every member `kid` of a trusted `Root` quorum inherits `TrustRole::Root` for role-separation and delegated-hop exclusion checks.
 - Profile and role enforcement inspects every member key:
   - `TrustRole::ReceiptSigner` and non-delegating leaf `ActionPoP` (`can_delegate = false`) reject `SuiteId::ThresholdV1`: gateway receipt signing and live leaf action streams require a base suite (`1`, `2`, or `3`). `ThresholdV1` is permitted strictly on `TrustRole::Root` and `can_delegate = true` intermediate quorum authorities.
   - `ProfileId::Default` requires every member to be Suite `1` or `2` (and every `(parent_member, child_member)` pair across a delegation edge to satisfy `Default.allows_edge`); `ProfileId::Ed25519Compat` requires every member to be Suite `3`; `ProfileId::Cnsa2` remains restricted strictly to standalone Suite `2` (`Cnsa2MlDsa87`).
@@ -36,13 +36,13 @@ member_sig         = member_suite:u8 | raw_sig[base_signature_len(member_suite)]
 ```
 
 - Require `bitmap != 0`, `(bitmap >> n) == 0` (all bits `>= n` zero), and `popcount(bitmap) == k` (exact `k` signatures; extra signatures are rejected as non-canonical).
-- For the `j`-th set bit in `bitmap` (in ascending member index order `0..n`), `member_suite` MUST equal `member_key[j].suite`, and `raw_sig` MUST verify under `member_key[j]` for the enclosing `DomainId` over the quorum-bound payload:
+- For the `j`-th set bit in `bitmap` (in ascending member index order `0..n`), `member_suite` MUST equal `member_key[j].suite`, the enclosing `DomainId` MUST NOT be `DomainId::ThresholdShare` (`17`), and `raw_sig` MUST verify under `member_key[j]` strictly under `DomainId::ThresholdShare = 17` over the length-delimited quorum-bound payload:
 
 ```text
-QuorumMemberPayload = "capgate/threshold/v1" | kid(ThresholdPublicKey):b32 | j:u8 | payload
+QuorumMemberPayload = enclosing_domain:u8 | kid(ThresholdPublicKey):b32 | j:u8 | len(payload):u64 | payload
 ```
 
-Binding `kid(ThresholdPublicKey)` and slot index `j` inside the member payload prevents transplanting a member's detached signature share into a standalone single-key signature, a different `(k', n')` quorum containing the same member, or another member index.
+Signing member shares exclusively under `DomainId::ThresholdShare = 17` (rather than the enclosing domain) and binding `enclosing_domain`, `kid(ThresholdPublicKey)`, slot index `j`, and `len(payload)` prevents any member's detached signature share from verifying as a standalone single-key signature under the enclosing domain, transplanting into a different `(k', n')` quorum containing the same member, or moving across member slots.
 
 ## 3. Detached co-signing workflow and boundaries
 

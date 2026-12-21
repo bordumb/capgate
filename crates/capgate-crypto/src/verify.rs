@@ -29,9 +29,51 @@ pub fn component_keys(key: &EncodedKey) -> Vec<Vec<u8>> {
         }
         SuiteId::Cnsa2MlDsa87 | SuiteId::Ed25519Compat => vec![key.raw.clone()],
         SuiteId::ThresholdV1 => match ThresholdPublicKeyPayload::decode_exact(&key.raw) {
-            Ok(tp) => tp.members.iter().flat_map(component_keys).collect(),
+            Ok(tp) => tp.members().iter().flat_map(component_keys).collect(),
             Err(_) => vec![key.raw.clone()],
         },
+    }
+}
+
+/// Extract `(raw_component_bytes, direct_base_key_kid)` pairs for RFC 10073 §9.3 component
+/// ownership tracking across epochs and quorums (Spec 0018 §2).
+///
+/// Attributing each component of a `ThresholdV1` member to `kid(member_key)` rather than
+/// `kid(ThresholdPublicKey)` lets a complete base custodian key participate in `k`-of-`n` quorum
+/// rotations `(A,B,C) -> (A,B,D)` and sibling co-signing quorums `(Analyzer, Lead1)` +
+/// `(Analyzer, Lead2)`, while still rejecting any hybrid-to-standalone or cross-composite component
+/// splitting.
+pub fn owned_base_components(key: &EncodedKey) -> Vec<(Vec<u8>, [u8; 32])> {
+    match key.suite {
+        SuiteId::ThresholdV1 => match ThresholdPublicKeyPayload::decode_exact(&key.raw) {
+            Ok(tp) => tp
+                .members()
+                .iter()
+                .flat_map(|m| {
+                    let mkid = key_id(m);
+                    component_keys(m).into_iter().map(move |c| (c, mkid))
+                })
+                .collect(),
+            Err(_) => vec![(key.raw.clone(), key_id(key))],
+        },
+        _ => {
+            let bkid = key_id(key);
+            component_keys(key).into_iter().map(|c| (c, bkid)).collect()
+        }
+    }
+}
+
+/// Return `kid(key)` plus every member `kid` when `key.suite == SuiteId::ThresholdV1`, enforcing
+/// role separation and delegated-vs-trusted exclusion across individual quorum custodians.
+pub fn expand_key_kids(key: &EncodedKey) -> Vec<[u8; 32]> {
+    match key.suite {
+        SuiteId::ThresholdV1 => match ThresholdPublicKeyPayload::decode_exact(&key.raw) {
+            Ok(tp) => std::iter::once(key_id(key))
+                .chain(tp.members().iter().map(key_id))
+                .collect(),
+            Err(_) => vec![key_id(key)],
+        },
+        _ => vec![key_id(key)],
     }
 }
 
@@ -43,7 +85,7 @@ pub fn validate_key_for_profile(key: &EncodedKey, profile: ProfileId) -> Result<
     }
     if key.suite == SuiteId::ThresholdV1 {
         let tp = decode_canonical_threshold_key(key)?;
-        for member in &tp.members {
+        for member in tp.members() {
             if !profile.allows_suite(member.suite) {
                 return Err(CryptoError::SuiteRejectedByProfile(member.suite));
             }
@@ -88,6 +130,7 @@ pub struct ValidatedEpoch {
     trust_bytes: Vec<u8>,
     trust_digest: CanonicalDigest64,
     keys_by_kid: BTreeMap<[u8; 32], TrustEntry>,
+    trusted_role_by_kid: BTreeMap<[u8; 32], TrustRole>,
 }
 
 impl ValidatedEpoch {
@@ -110,10 +153,12 @@ impl ValidatedEpoch {
             return Err(CryptoError::PolicyMismatch("trust_digest mismatch"));
         }
 
-        // Verify strict (role, kid) sort order, unique key IDs, allowed suites, and component separation.
+        // Verify strict (role, kid) sort order, unique key IDs, allowed suites, role consistency
+        // across quorum custodians, and RFC 10073 §9.3 component separation.
         let mut prev_sort_key: Option<(TrustRole, [u8; 32])> = None;
         let mut keys_by_kid = BTreeMap::new();
-        let mut seen_components = BTreeSet::new();
+        let mut trusted_role_by_kid = BTreeMap::new();
+        let mut seen_components: BTreeMap<Vec<u8>, [u8; 32]> = BTreeMap::new();
         for entry in &trust.entries {
             if entry.role == TrustRole::ReceiptSigner && !entry.key.suite.is_base_suite() {
                 return Err(CryptoError::KeyRoleMismatch);
@@ -129,8 +174,17 @@ impl ValidatedEpoch {
             if keys_by_kid.insert(kid, entry.clone()).is_some() {
                 return Err(CryptoError::AmbiguousKeyId);
             }
-            for comp in component_keys(&entry.key) {
-                if !seen_components.insert(comp) {
+            for ekid in expand_key_kids(&entry.key) {
+                if let Some(&prev_role) = trusted_role_by_kid.get(&ekid) {
+                    if prev_role != entry.role {
+                        return Err(CryptoError::KeyRoleMismatch);
+                    }
+                } else {
+                    trusted_role_by_kid.insert(ekid, entry.role);
+                }
+            }
+            for (comp, base_kid) in owned_base_components(&entry.key) {
+                if *seen_components.entry(comp).or_insert(base_kid) != base_kid {
                     return Err(CryptoError::InvalidKeyEncoding(
                         "component public key reused across trust entries (RFC 10073 §9.3)",
                     ));
@@ -148,6 +202,7 @@ impl ValidatedEpoch {
             trust_bytes,
             trust_digest: expected_trust_digest,
             keys_by_kid,
+            trusted_role_by_kid,
         })
     }
 
@@ -190,7 +245,7 @@ impl ValidatedEpoch {
     }
 
     pub fn is_trusted_kid(&self, kid: &[u8; 32]) -> bool {
-        self.keys_by_kid.contains_key(kid)
+        self.trusted_role_by_kid.contains_key(kid)
     }
 
     pub fn entries(&self) -> &[TrustEntry] {
@@ -336,10 +391,12 @@ pub fn verify_chain(
             ));
         }
         let child_kid = key_id(&h.child);
-        if epoch.is_trusted_kid(&child_kid) {
-            return Err(CryptoError::InvalidDelegation(
-                "cannot delegate to a root or receipt key",
-            ));
+        for ekid in expand_key_kids(&h.child) {
+            if epoch.is_trusted_kid(&ekid) {
+                return Err(CryptoError::InvalidDelegation(
+                    "cannot delegate to a root or receipt key",
+                ));
+            }
         }
         if !seen_kids.insert(child_kid) {
             return Err(CryptoError::InvalidDelegation(

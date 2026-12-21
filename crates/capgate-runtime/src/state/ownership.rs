@@ -1,7 +1,7 @@
 //! Connection-local projection of component ownership. The signed log and epoch
 //! history remain authoritative. A crash discards the projection completely.
 use super::{RuntimeError, load_historical_trust_invariants, load_recorded_delegated_identities};
-use capgate_crypto::{component_keys, key_id};
+use capgate_crypto::owned_base_components;
 use capgate_protocol::{EncodedKey, ParsedSignedHop};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::BTreeMap;
@@ -89,9 +89,8 @@ pub(super) fn record<'a>(
     keys: impl Iterator<Item = &'a EncodedKey>,
 ) -> Result<(), RuntimeError> {
     for key in keys {
-        let kid = key_id(key);
-        for component in component_keys(key) {
-            insert(tx, &component, &kid)?;
+        for (component, base_kid) in owned_base_components(key) {
+            insert(tx, &component, &base_kid)?;
         }
     }
     Ok(())
@@ -113,7 +112,7 @@ pub(crate) fn for_hops(
 ) -> Result<Owners, RuntimeError> {
     let mut owners = Owners::new();
     for hop in hops {
-        for component in component_keys(&hop.body().child) {
+        for (component, _) in owned_base_components(&hop.body().child) {
             if let Some(kid) = lookup(conn, &component)? {
                 owners.insert(component, kid);
             }

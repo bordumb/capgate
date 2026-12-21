@@ -79,23 +79,24 @@ impl StateStore {
             load_recorded_delegated_identities(&tx)?;
         ownership::merge(&mut component_owner, recorded_comp_owner)?;
         for entry in &next.trust().entries {
-            let kid = capgate_crypto::key_id(&entry.key);
-            if let Some(&prev_cut) = revs.get(&kid)
-                && (entry.revoked_at == 0 || entry.revoked_at > prev_cut)
-            {
-                return Err(RuntimeError::Epoch(crate::EpochError::RelaxedCutoff));
+            for ekid in capgate_crypto::expand_key_kids(&entry.key) {
+                if let Some(&prev_cut) = revs.get(&ekid)
+                    && (entry.revoked_at == 0 || entry.revoked_at > prev_cut)
+                {
+                    return Err(RuntimeError::Epoch(crate::EpochError::RelaxedCutoff));
+                }
+                if let Some(&prev_role) = role_by_kid.get(&ekid)
+                    && prev_role != entry.role
+                {
+                    return Err(RuntimeError::Epoch(crate::EpochError::RoleChange));
+                }
+                if recorded_delegated_kids.contains(&ekid) {
+                    return Err(RuntimeError::Epoch(crate::EpochError::DelegatedPromotion));
+                }
             }
-            if let Some(&prev_role) = role_by_kid.get(&kid)
-                && prev_role != entry.role
-            {
-                return Err(RuntimeError::Epoch(crate::EpochError::RoleChange));
-            }
-            if recorded_delegated_kids.contains(&kid) {
-                return Err(RuntimeError::Epoch(crate::EpochError::DelegatedPromotion));
-            }
-            for comp in capgate_crypto::component_keys(&entry.key) {
+            for (comp, base_kid) in capgate_crypto::owned_base_components(&entry.key) {
                 if let Some(&owner_kid) = component_owner.get(&comp)
-                    && owner_kid != kid
+                    && owner_kid != base_kid
                 {
                     return Err(RuntimeError::Epoch(crate::EpochError::ComponentReuse));
                 }
@@ -417,22 +418,24 @@ pub(super) fn load_historical_trust_invariants(
                     .and_modify(|cur| *cur = (*cur).min(entry.revoked_at))
                     .or_insert(entry.revoked_at);
             }
-            if let Some(&prev_role) = role_by_kid.get(&kid) {
-                if prev_role != entry.role {
-                    return Err(RuntimeError::Epoch(crate::EpochError::HistoricalRoleChange));
+            for ekid in capgate_crypto::expand_key_kids(&entry.key) {
+                if let Some(&prev_role) = role_by_kid.get(&ekid) {
+                    if prev_role != entry.role {
+                        return Err(RuntimeError::Epoch(crate::EpochError::HistoricalRoleChange));
+                    }
+                } else {
+                    role_by_kid.insert(ekid, entry.role);
                 }
-            } else {
-                role_by_kid.insert(kid, entry.role);
             }
-            for comp in capgate_crypto::component_keys(&entry.key) {
+            for (comp, base_kid) in capgate_crypto::owned_base_components(&entry.key) {
                 if let Some(&owner_kid) = component_owner.get(&comp) {
-                    if owner_kid != kid {
+                    if owner_kid != base_kid {
                         return Err(RuntimeError::Epoch(
                             crate::EpochError::HistoricalComponentReuse,
                         ));
                     }
                 } else {
-                    component_owner.insert(comp, kid);
+                    component_owner.insert(comp, base_kid);
                 }
             }
         }
@@ -445,10 +448,9 @@ pub(crate) fn ensure_delegated_components_valid(
     hops: &[capgate_protocol::ParsedSignedHop],
 ) -> Result<(), RuntimeError> {
     for hop in hops {
-        let kid = capgate_crypto::key_id(&hop.body().child);
-        for comp in capgate_crypto::component_keys(&hop.body().child) {
+        for (comp, base_kid) in capgate_crypto::owned_base_components(&hop.body().child) {
             if let Some(&owner_kid) = component_owner.get(&comp)
-                && owner_kid != kid
+                && owner_kid != base_kid
             {
                 return Err(RuntimeError::Crypto(
                     capgate_crypto::CryptoError::InvalidKeyEncoding(
@@ -482,17 +484,18 @@ pub(super) fn load_recorded_delegated_identities(
                       kids: &mut BTreeSet<[u8; 32]>,
                       comp_owner: &mut BTreeMap<Vec<u8>, [u8; 32]>|
      -> Result<(), RuntimeError> {
-        let hkid = capgate_crypto::key_id(&hop.body().child);
-        kids.insert(hkid);
-        for comp in capgate_crypto::component_keys(&hop.body().child) {
+        for ekid in capgate_crypto::expand_key_kids(&hop.body().child) {
+            kids.insert(ekid);
+        }
+        for (comp, base_kid) in capgate_crypto::owned_base_components(&hop.body().child) {
             if let Some(&prev) = comp_owner.get(&comp) {
-                if prev != hkid {
+                if prev != base_kid {
                     return Err(RuntimeError::Epoch(
                         crate::EpochError::DelegatedComponentReuse,
                     ));
                 }
             } else {
-                comp_owner.insert(comp, hkid);
+                comp_owner.insert(comp, base_kid);
             }
         }
         Ok(())

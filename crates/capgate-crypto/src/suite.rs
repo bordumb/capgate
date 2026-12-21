@@ -5,8 +5,8 @@
 
 use crate::{CryptoError, component_keys, digest_slot, key_id, raw_sha512};
 use capgate_protocol::{
-    DomainId, EncodedKey, SuiteId, THRESHOLD_PAYLOAD_PREFIX, ThresholdPublicKeyPayload,
-    ThresholdSignaturePayload, build_transcript,
+    DomainId, EncodedKey, SuiteId, ThresholdPublicKeyPayload, ThresholdSignaturePayload,
+    build_transcript,
 };
 use ed25519_dalek::{Signature as EdSig, Signer as _, SigningKey as EdSk, VerifyingKey as EdVk};
 use ml_dsa::{
@@ -37,13 +37,20 @@ const MLDSA87_SIG_LEN: usize = 4627;
 const ED25519_LEN: usize = 32;
 const ED25519_SIG_LEN: usize = 64;
 
-/// Build the quorum-bound member payload `THRESHOLD_PAYLOAD_PREFIX || threshold_kid || slot || payload`
-/// (Spec 0018 §2), preventing cross-quorum or standalone signature share transplantation.
-pub fn quorum_member_payload(threshold_kid: &[u8; 32], slot_index: u8, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(THRESHOLD_PAYLOAD_PREFIX.len() + 33 + payload.len());
-    out.extend_from_slice(THRESHOLD_PAYLOAD_PREFIX);
+/// Build the length-delimited quorum-bound member payload
+/// `enclosing_domain:u8 || threshold_kid:b32 || slot_index:u8 || len_u64_le(payload) || payload`
+/// signed strictly under `DomainId::ThresholdShare = 17` (Spec 0018 §2).
+pub fn quorum_member_payload(
+    enclosing_domain: DomainId,
+    threshold_kid: &[u8; 32],
+    slot_index: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 32 + 1 + 8 + payload.len());
+    out.push(enclosing_domain as u8);
     out.extend_from_slice(threshold_kid);
     out.push(slot_index);
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     out.extend_from_slice(payload);
     out
 }
@@ -61,7 +68,7 @@ pub fn decode_canonical_threshold_key(
     let tp = ThresholdPublicKeyPayload::decode_exact(&key.raw)?;
     let mut prev_kid: Option<[u8; 32]> = None;
     let mut seen_components = BTreeSet::new();
-    for m in &tp.members {
+    for m in tp.members() {
         let mkid = key_id(m);
         if let Some(prev) = prev_kid
             && mkid <= prev
@@ -99,7 +106,7 @@ pub fn assemble_threshold_public_key(
         ));
     }
     members.sort_by_key(key_id);
-    let payload = ThresholdPublicKeyPayload { threshold, members };
+    let payload = ThresholdPublicKeyPayload::new(threshold, members)?;
     let raw = payload.to_raw_bytes()?;
     let encoded = EncodedKey::new(SuiteId::ThresholdV1, raw)?;
     let _ = decode_canonical_threshold_key(&encoded)?;
@@ -114,16 +121,21 @@ pub fn sign_threshold_member_share(
     domain: DomainId,
     payload: &[u8],
 ) -> Result<(u8, Vec<u8>), CryptoError> {
+    if domain == DomainId::ThresholdShare {
+        return Err(CryptoError::InvalidSignatureEncoding(
+            "ThresholdShare domain cannot wrap a nested threshold domain",
+        ));
+    }
     let tp = decode_canonical_threshold_key(threshold_key)?;
     let signer_kid = signer.kid();
     let slot = tp
-        .members
+        .members()
         .iter()
         .position(|m| key_id(m) == signer_kid && m.suite == signer.suite())
         .ok_or(CryptoError::UntrustedKey)? as u8;
     let tkid = key_id(threshold_key);
-    let qpayload = quorum_member_payload(&tkid, slot, payload);
-    let sig = signer.sign_domain(domain, &qpayload)?;
+    let qpayload = quorum_member_payload(domain, &tkid, slot, payload);
+    let sig = signer.sign_domain(DomainId::ThresholdShare, &qpayload)?;
     Ok((slot, sig))
 }
 
@@ -135,8 +147,13 @@ pub fn assemble_threshold_signature(
     payload: &[u8],
     shares: &[(u8, Vec<u8>)],
 ) -> Result<Vec<u8>, CryptoError> {
+    if domain == DomainId::ThresholdShare {
+        return Err(CryptoError::InvalidSignatureEncoding(
+            "ThresholdShare domain cannot wrap a nested threshold domain",
+        ));
+    }
     let tp = decode_canonical_threshold_key(threshold_key)?;
-    if shares.len() != tp.threshold as usize {
+    if shares.len() != tp.threshold() as usize {
         return Err(CryptoError::InvalidSignatureEncoding(
             "threshold signature requires exact k distinct member shares",
         ));
@@ -147,7 +164,7 @@ pub fn assemble_threshold_signature(
     let mut payload_shares = Vec::with_capacity(ordered.len());
     let tkid = key_id(threshold_key);
     for (slot, sig) in ordered {
-        if (slot as usize) >= tp.members.len() {
+        if (slot as usize) >= tp.members().len() {
             return Err(CryptoError::InvalidSignatureEncoding(
                 "threshold share slot index out of bounds",
             ));
@@ -159,16 +176,12 @@ pub fn assemble_threshold_signature(
             ));
         }
         bitmap |= bit;
-        let member = &tp.members[slot as usize];
-        let qpayload = quorum_member_payload(&tkid, slot, payload);
-        verify_domain(member, domain, &qpayload, &sig)?;
+        let member = &tp.members()[slot as usize];
+        let qpayload = quorum_member_payload(domain, &tkid, slot, payload);
+        verify_domain(member, DomainId::ThresholdShare, &qpayload, &sig)?;
         payload_shares.push((member.suite, sig));
     }
-    let raw_sig = ThresholdSignaturePayload {
-        bitmap,
-        shares: payload_shares,
-    }
-    .to_bytes()?;
+    let raw_sig = ThresholdSignaturePayload::new(bitmap, payload_shares)?.to_bytes()?;
     verify_domain(threshold_key, domain, payload, &raw_sig)?;
     Ok(raw_sig)
 }
@@ -297,35 +310,10 @@ fn verify_framed(
     payload: &[u8],
     signature: &[u8],
 ) -> Result<(), CryptoError> {
-    if key.suite == SuiteId::ThresholdV1 {
-        let tp = decode_canonical_threshold_key(key)?;
-        let sig = ThresholdSignaturePayload::decode_exact(signature)?;
-        let n = tp.members.len();
-        if (sig.bitmap >> n) != 0 || sig.bitmap.count_ones() as u8 != tp.threshold {
-            return Err(CryptoError::InvalidSignatureEncoding(
-                "threshold signature bitmap does not match required k-of-n quorum",
-            ));
-        }
-        let tkid = key_id(key);
-        let mut share_iter = sig.shares.iter();
-        for (slot, member) in tp.members.iter().enumerate() {
-            if (sig.bitmap & (1u8 << slot)) == 0 {
-                continue;
-            }
-            let (msuite, msig) = share_iter
-                .next()
-                .ok_or(CryptoError::InvalidSignatureEncoding(
-                    "missing threshold share",
-                ))?;
-            if *msuite != member.suite {
-                return Err(CryptoError::InvalidSignatureEncoding(
-                    "threshold share suite disagrees with member public key",
-                ));
-            }
-            let qpayload = quorum_member_payload(&tkid, slot as u8, payload);
-            verify_framed(domain, member, role_tag, &qpayload, msig)?;
-        }
-        return Ok(());
+    if !key.suite.is_base_suite() {
+        return Err(CryptoError::InvalidKeyEncoding(
+            "framed channel/broker authentication requires a base suite",
+        ));
     }
     if Some(signature.len()) != key.suite.fixed_signature_len() {
         return Err(CryptoError::InvalidSignatureEncoding(
@@ -391,18 +379,23 @@ pub fn verify_domain(
     signature: &[u8],
 ) -> Result<(), CryptoError> {
     if key.suite == SuiteId::ThresholdV1 {
+        if domain == DomainId::ThresholdShare {
+            return Err(CryptoError::InvalidSignatureEncoding(
+                "ThresholdShare domain cannot wrap a nested threshold domain",
+            ));
+        }
         let tp = decode_canonical_threshold_key(key)?;
         let sig = ThresholdSignaturePayload::decode_exact(signature)?;
-        let n = tp.members.len();
-        if (sig.bitmap >> n) != 0 || sig.bitmap.count_ones() as u8 != tp.threshold {
+        let n = tp.members().len();
+        if (sig.bitmap() >> n) != 0 || sig.bitmap().count_ones() as u8 != tp.threshold() {
             return Err(CryptoError::InvalidSignatureEncoding(
                 "threshold signature bitmap does not match required k-of-n quorum",
             ));
         }
         let tkid = key_id(key);
-        let mut share_iter = sig.shares.iter();
-        for (slot, member) in tp.members.iter().enumerate() {
-            if (sig.bitmap & (1u8 << slot)) == 0 {
+        let mut share_iter = sig.shares().iter();
+        for (slot, member) in tp.members().iter().enumerate() {
+            if (sig.bitmap() & (1u8 << slot)) == 0 {
                 continue;
             }
             let (msuite, msig) = share_iter
@@ -415,8 +408,8 @@ pub fn verify_domain(
                     "threshold share suite disagrees with member public key",
                 ));
             }
-            let qpayload = quorum_member_payload(&tkid, slot as u8, payload);
-            verify_domain(member, domain, &qpayload, msig)?;
+            let qpayload = quorum_member_payload(domain, &tkid, slot as u8, payload);
+            verify_domain(member, DomainId::ThresholdShare, &qpayload, msig)?;
         }
         return Ok(());
     }

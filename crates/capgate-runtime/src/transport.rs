@@ -224,7 +224,8 @@ impl GatewayServer {
                 ));
             }
         }
-        let file = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
             .create(true)
             .append(true)
             .mode(0o600)
@@ -240,36 +241,43 @@ impl GatewayServer {
         let cursor = if meta.len() == 0 {
             0
         } else {
-            gateway.store().current_log_index()?
+            recover_verified_events_cursor(&mut file, gateway)?
         };
         self.events_stream = Some(Mutex::new((file, cursor)));
-        self.flush_pending_events(gateway);
+        self.flush_pending_events_checked(gateway)?;
         Ok(self)
     }
 
     /// Flush any newly committed SQLite log records (`action`, `revoke`, `dispatch`, `exec`,
     /// `checkpoint`) to the attached live `--events-jsonl` cursor stream in `log_index` order.
     pub fn flush_pending_events(&self, gateway: &Gateway) {
+        let _ = self.flush_pending_events_checked(gateway);
+    }
+
+    fn flush_pending_events_checked(&self, gateway: &Gateway) -> Result<(), RuntimeError> {
         let Some(stream_lock) = &self.events_stream else {
-            return;
+            return Ok(());
         };
-        let Ok(mut guard) = stream_lock.lock() else {
-            return;
-        };
+        let mut guard = stream_lock
+            .lock()
+            .map_err(|_| RuntimeError::State("events stream mutex poisoned".into()))?;
         let (ref mut file, ref mut cursor) = *guard;
-        let Ok(rows) = gateway.store().log_records_after(*cursor) else {
-            return;
-        };
+        let rows = gateway.store().log_records_after(*cursor)?;
         for row in rows {
-            if let Some(line) =
+            let line =
                 format_committed_log_event(row.log_index, &row.record_bytes, &row.record_hash)
-                && file.write_all(line.as_bytes()).is_err()
-            {
-                return;
-            }
+                    .ok_or_else(|| {
+                        RuntimeError::State(format!(
+                            "failed to format committed log event at index {}",
+                            row.log_index
+                        ))
+                    })?;
+            file.write_all(line.as_bytes())
+                .and_then(|()| file.flush())
+                .map_err(ipc_io)?;
             *cursor = row.log_index;
         }
-        let _ = file.flush();
+        Ok(())
     }
 
     /// Serve incoming authenticated client connections sequentially.
@@ -502,6 +510,54 @@ impl GatewayServer {
             _ => Err(RuntimeError::State("unsupported IPC method".into())),
         }
     }
+}
+
+fn recover_verified_events_cursor(
+    file: &mut std::fs::File,
+    gateway: &Gateway,
+) -> Result<u64, RuntimeError> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0)).map_err(ipc_io)?;
+    let mut existing = String::new();
+    file.read_to_string(&mut existing).map_err(|_| {
+        RuntimeError::State(
+            "existing events-jsonl stream is not valid UTF-8; reconcile before serving".into(),
+        )
+    })?;
+    if existing.contains('\r') || !existing.ends_with('\n') {
+        return Err(RuntimeError::State(
+            "existing events-jsonl stream has CRLF or torn trailing line; reconcile before serving"
+                .into(),
+        ));
+    }
+    let existing_lines: Vec<&str> = existing[..existing.len() - 1].split('\n').collect();
+    let rows = gateway.store().log_records_after(0)?;
+    if existing_lines.len() > rows.len() {
+        return Err(RuntimeError::State(
+            "existing events-jsonl stream exceeds SQLite log length (wrong deployment or truncated DB)"
+                .into(),
+        ));
+    }
+    for (idx, (&actual_line, row)) in existing_lines.iter().zip(rows.iter()).enumerate() {
+        let expected_full =
+            format_committed_log_event(row.log_index, &row.record_bytes, &row.record_hash)
+                .ok_or_else(|| {
+                    RuntimeError::State(format!(
+                        "failed to reconstruct committed log event at index {}",
+                        row.log_index
+                    ))
+                })?;
+        let expected_trimmed = expected_full.trim_end_matches('\n');
+        if actual_line != expected_trimmed {
+            return Err(RuntimeError::State(format!(
+                "existing events-jsonl stream line {} diverges from SQLite log record {}",
+                idx + 1,
+                row.log_index
+            )));
+        }
+    }
+    file.seek(SeekFrom::End(0)).map_err(ipc_io)?;
+    Ok(existing_lines.len() as u64)
 }
 
 fn format_committed_log_event(

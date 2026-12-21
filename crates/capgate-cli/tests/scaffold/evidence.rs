@@ -723,4 +723,120 @@ fn serve_events_jsonl_streams_live_metadata_without_leaking_write_payloads() {
     dropped.remove(2);
     let broken_stream = format!("{}\n", dropped.join("\n"));
     assert!(capgate_sdk::verify_event_stream_continuity(&broken_stream, &dep, &gw_pub).is_err());
+
+    // Offline checkpoint while `serve` is stopped MUST be caught up losslessly on next `serve` reopen!
+    assert!(
+        capgate()
+            .args([
+                "checkpoint",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let sock2 = dir.join("live2.sock");
+    let mut srv2 = capgate()
+        .args([
+            "serve",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--state",
+            db.to_str().unwrap(),
+            "--gateway-key",
+            dir.join("gw.key").to_str().unwrap(),
+            "--workspace-dir",
+            ws.to_str().unwrap(),
+            "--socket",
+            sock2.to_str().unwrap(),
+            "--events-jsonl",
+            events_path.to_str().unwrap(),
+            "--max-requests",
+            "1",
+        ])
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if sock2.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(sock2.exists());
+    // Replaying exact `deny_sub` satisfies `--max-requests 1` without failing, and clean shutdown exits.
+    assert!(
+        capgate()
+            .args([
+                "submit",
+                "--socket",
+                sock2.to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--leaf-key",
+                dir.join("ev_leaf.key").to_str().unwrap(),
+                "--submission",
+                deny_sub.to_str().unwrap(),
+                "--allow-denied-receipt",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(srv2.wait().unwrap().success());
+    let caught_up_stream = std::fs::read_to_string(&events_path).unwrap();
+    let report2 =
+        capgate_sdk::verify_event_stream_continuity(&caught_up_stream, &dep, &gw_pub).unwrap();
+    assert_eq!(report2.first_log_index, 1);
+    assert_eq!(report2.last_log_index, 7);
+    assert_eq!(report2.events_verified, 7);
+    assert_eq!(report2.checkpoints_verified, 2);
+
+    // Torn trailing line in `events.jsonl` MUST fail closed (`exit 2`) on `serve` reopen!
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&events_path)
+            .unwrap();
+        f.write_all(b"{\"kind\":\"action\",\"log_index\":99")
+            .unwrap();
+    }
+    let sock3 = dir.join("live3.sock");
+    assert_eq!(
+        capgate()
+            .args([
+                "serve",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--socket",
+                sock3.to_str().unwrap(),
+                "--events-jsonl",
+                events_path.to_str().unwrap(),
+                "--max-requests",
+                "1",
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
 }

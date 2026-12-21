@@ -823,11 +823,12 @@ fn parse_json_str_at(bytes: &[u8], pos: &mut usize, end: usize) -> Result<String
     let mut out = String::new();
     while *pos < end {
         let b = bytes[*pos];
-        *pos += 1;
         if b == b'"' {
+            *pos += 1;
             return Ok(out);
         }
         if b == b'\\' {
+            *pos += 1;
             if *pos >= end {
                 return Err("unterminated escape".into());
             }
@@ -837,17 +838,61 @@ fn parse_json_str_at(bytes: &[u8], pos: &mut usize, end: usize) -> Result<String
                 b'"' => out.push('"'),
                 b'\\' => out.push('\\'),
                 b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000c}'),
                 b'n' => out.push('\n'),
                 b'r' => out.push('\r'),
                 b't' => out.push('\t'),
+                b'u' => {
+                    let u1 = read_hex4_u16(bytes, pos, end)?;
+                    if (0xd800..=0xdbff).contains(&u1) {
+                        if *pos + 2 > end || bytes[*pos] != b'\\' || bytes[*pos + 1] != b'u' {
+                            return Err("unpaired high UTF-16 surrogate in event JSON".into());
+                        }
+                        *pos += 2;
+                        let u2 = read_hex4_u16(bytes, pos, end)?;
+                        if !(0xdc00..=0xdfff).contains(&u2) {
+                            return Err("invalid low UTF-16 surrogate in event JSON".into());
+                        }
+                        let cp = 0x1_0000 + (((u1 - 0xd800) as u32) << 10) + ((u2 - 0xdc00) as u32);
+                        let ch = char::from_u32(cp)
+                            .ok_or_else(|| "invalid decoded surrogate scalar".to_owned())?;
+                        out.push(ch);
+                    } else if (0xdc00..=0xdfff).contains(&u1) {
+                        return Err("unpaired low UTF-16 surrogate in event JSON".into());
+                    } else {
+                        let ch = char::from_u32(u1 as u32)
+                            .ok_or_else(|| "invalid \\uXXXX scalar".to_owned())?;
+                        out.push(ch);
+                    }
+                }
                 _ => return Err("unsupported escape in event JSON".into()),
             }
         } else {
             if b < 0x20 {
                 return Err("unescaped control byte in event JSON".into());
             }
-            out.push(b as char);
+            let slice = core::str::from_utf8(&bytes[*pos..end])
+                .map_err(|_| "invalid UTF-8 in event JSON string".to_owned())?;
+            let ch = slice
+                .chars()
+                .next()
+                .ok_or_else(|| "unexpected empty UTF-8 slice".to_owned())?;
+            *pos += ch.len_utf8();
+            out.push(ch);
         }
     }
     Err("unterminated JSON string".into())
+}
+
+fn read_hex4_u16(bytes: &[u8], pos: &mut usize, end: usize) -> Result<u16, String> {
+    if *pos + 4 > end {
+        return Err("truncated \\uXXXX escape".into());
+    }
+    let hex_str = core::str::from_utf8(&bytes[*pos..*pos + 4])
+        .map_err(|_| "non-ASCII \\uXXXX escape".to_owned())?;
+    let val =
+        u16::from_str_radix(hex_str, 16).map_err(|_| "invalid hex in \\uXXXX escape".to_owned())?;
+    *pos += 4;
+    Ok(val)
 }

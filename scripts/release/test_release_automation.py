@@ -23,6 +23,22 @@ class ReleaseAutomationTests(unittest.TestCase):
         version = prepare_release.check_sync()
         self.assertRegex(version, r"^[0-9]+\.[0-9]+\.[0-9]+")
 
+    def test_lockfile_version_guard_rejects_stale_local_crate_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = root / "Cargo.lock"
+            lock.write_text(
+                'version = 4\n\n[[package]]\nname = "capgate-protocol"\nversion = "0.1.0"\n'
+            )
+            orig_root = prepare_release.ROOT
+            try:
+                prepare_release.ROOT = root
+                prepare_release.check_lockfile_versions(Path("Cargo.lock"), "0.1.0")
+                with self.assertRaises(ValueError):
+                    prepare_release.check_lockfile_versions(Path("Cargo.lock"), "0.1.1")
+            finally:
+                prepare_release.ROOT = orig_root
+
     def test_leak_scanner_rejects_private_docs_keys_and_tokens(self):
         cases = [
             ("pkg/docs/private/vision.md", b"confidential"),

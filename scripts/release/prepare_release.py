@@ -13,9 +13,27 @@ ROOT = Path(__file__).resolve().parents[2]
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
 
 
+WORKSPACE_LOCKFILES = (
+    Path("Cargo.lock"),
+    Path("integrations/sessions/Cargo.lock"),
+    Path("integrations/broker/Cargo.lock"),
+)
+
+
 def current_version() -> str:
     data = tomllib.loads((ROOT / "Cargo.toml").read_text())
     return data["workspace"]["package"]["version"]
+
+
+def check_lockfile_versions(lock_rel: Path, version: str) -> None:
+    lock_data = tomllib.loads((ROOT / lock_rel).read_text())
+    for pkg in lock_data.get("package", []):
+        name = pkg.get("name", "")
+        if name.startswith("capgate-") and "source" not in pkg:
+            if pkg.get("version") != version:
+                raise ValueError(
+                    f"{lock_rel}: local package {name} version {pkg.get('version')!r} != {version!r}"
+                )
 
 
 def check_sync(expected: str | None = None) -> str:
@@ -31,6 +49,16 @@ def check_sync(expected: str | None = None) -> str:
                 raise ValueError(
                     f"{manifest_path.relative_to(ROOT)}: internal dependency version {dep_ver!r} != {version!r}"
                 )
+    for manifest_path in sorted((ROOT / "integrations").glob("*/Cargo.toml")):
+        pkg_ver = (
+            tomllib.loads(manifest_path.read_text()).get("package", {}).get("version")
+        )
+        if pkg_ver != version:
+            raise ValueError(
+                f"{manifest_path.relative_to(ROOT)}: package version {pkg_ver!r} != {version!r}"
+            )
+    for lock_rel in WORKSPACE_LOCKFILES:
+        check_lockfile_versions(lock_rel, version)
     mcp_path = ROOT / "packages/mcp-proxy/package.json"
     mcp = json.loads(mcp_path.read_text())
     if mcp.get("version") != version:
@@ -42,23 +70,31 @@ def check_sync(expected: str | None = None) -> str:
             raise ValueError(
                 f"packages/mcp-proxy/package.json optionalDependency {pkg} {pkg_ver!r} != {version!r}"
             )
+    sdk_path = ROOT / "packages/sdk/package.json"
+    sdk = json.loads(sdk_path.read_text())
+    if sdk.get("version") != version:
+        raise ValueError(
+            f"packages/sdk/package.json version {sdk.get('version')!r} != {version!r}"
+        )
     return version
 
 
 def set_version(new_version: str) -> None:
     if not SEMVER_RE.fullmatch(new_version):
         raise ValueError(f"invalid semver version: {new_version!r}")
-    old_version = current_version()
-    root_toml = ROOT / "Cargo.toml"
-    root_toml.write_text(
-        re.sub(
-            r'(^version\s*=\s*)"[^"]+"',
-            rf'\1"{new_version}"',
-            root_toml.read_text(),
-            count=1,
-            flags=re.M,
+    for manifest_path in [
+        ROOT / "Cargo.toml",
+        *sorted((ROOT / "integrations").glob("*/Cargo.toml")),
+    ]:
+        manifest_path.write_text(
+            re.sub(
+                r'(^version\s*=\s*)"[^"]+"',
+                rf'\1"{new_version}"',
+                manifest_path.read_text(),
+                count=1,
+                flags=re.M,
+            )
         )
-    )
     for manifest_path in sorted((ROOT / "crates").glob("*/Cargo.toml")):
         manifest_path.write_text(
             re.sub(
@@ -67,17 +103,20 @@ def set_version(new_version: str) -> None:
                 manifest_path.read_text(),
             )
         )
-    mcp_path = ROOT / "packages/mcp-proxy/package.json"
-    mcp = json.loads(mcp_path.read_text())
-    mcp["version"] = new_version
-    if "optionalDependencies" in mcp:
-        mcp["optionalDependencies"] = {
-            k: new_version for k in mcp["optionalDependencies"]
-        }
-    mcp_path.write_text(json.dumps(mcp, indent=2) + "\n")
-    if new_version != old_version:
+    for pkg_json_rel in ("packages/mcp-proxy/package.json", "packages/sdk/package.json"):
+        pkg_path = ROOT / pkg_json_rel
+        pkg_data = json.loads(pkg_path.read_text())
+        pkg_data["version"] = new_version
+        if "optionalDependencies" in pkg_data:
+            pkg_data["optionalDependencies"] = {
+                k: new_version for k in pkg_data["optionalDependencies"]
+            }
+        pkg_path.write_text(json.dumps(pkg_data, indent=2) + "\n")
+    for lock_rel in WORKSPACE_LOCKFILES:
         subprocess.run(
-            ["cargo", "check", "--workspace", "--offline"], cwd=ROOT, check=True
+            ["cargo", "update", "-w", "--offline"],
+            cwd=(ROOT / lock_rel).parent,
+            check=True,
         )
     check_sync(new_version)
 

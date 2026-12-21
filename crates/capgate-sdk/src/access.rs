@@ -1202,7 +1202,7 @@ impl StoredAccessRecord {
         let raw_reason = core::str::from_utf8(reason_bytes)
             .map_err(|_| SdkError::InvalidInput("access.reason must be UTF-8"))?;
         let escaped_reason = escape_untrusted_reason(raw_reason)?;
-        let pop_signature = r.read_blob(16 * 1024, "access.pop_sig")?.to_vec();
+        let pop_signature = r.read_blob(64 * 1024, "access.pop_sig")?.to_vec();
         let stage_raw = r.read_u8()?;
         let stage = AccessRequestStage::from_u8(stage_raw).ok_or(ProtocolError::InvalidEnum {
             field: "access.stage",

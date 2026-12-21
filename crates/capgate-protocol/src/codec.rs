@@ -116,7 +116,7 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
 
-    /// Read canonical signature bytes for `suite` (fixed-length for base suites `1..=3`,
+    /// Read canonical signature bytes for `suite` (fixed-length for base suites `1..=4`,
     /// self-delimiting `bitmap:u8 | member_sig[popcount(bitmap)]` for `ThresholdV1`).
     pub fn read_signature_for_suite(&mut self, suite: SuiteId) -> Result<Vec<u8>, ProtocolError> {
         if let Some(fixed_len) = suite.fixed_signature_len() {
@@ -136,6 +136,11 @@ impl<'a> Reader<'a> {
                 field: "threshold.member_suite",
                 value: msuite_raw,
             })?;
+            if !msuite.is_threshold_member_suite() {
+                return Err(ProtocolError::InvalidPolicy(
+                    "threshold signature shares require member suites 1..=3",
+                ));
+            }
             let Some(msig_len) = msuite.fixed_signature_len() else {
                 return Err(ProtocolError::InvalidPolicy(
                     "nested threshold signature suites are forbidden",
@@ -505,10 +510,10 @@ impl ThresholdPublicKeyPayload {
         if threshold == 0
             || (threshold as usize) > n
             || n > MAX_THRESHOLD_MEMBERS
-            || members.iter().any(|m| !m.suite.is_base_suite())
+            || members.iter().any(|m| !m.suite.is_threshold_member_suite())
         {
             return Err(ProtocolError::InvalidPolicy(
-                "threshold public key requires 1 <= k <= n <= 4 base-suite members",
+                "threshold public key requires 1 <= k <= n <= 4 member keys from suites 1..=3",
             ));
         }
         Ok(Self { threshold, members })
@@ -587,6 +592,11 @@ impl ThresholdSignaturePayload {
             ));
         }
         for (suite, sig) in &shares {
+            if !suite.is_threshold_member_suite() {
+                return Err(ProtocolError::InvalidPolicy(
+                    "threshold signature shares require member suites 1..=3",
+                ));
+            }
             if suite.fixed_signature_len() != Some(sig.len()) {
                 return Err(ProtocolError::LengthOutOfBounds {
                     field: "threshold.member_signature",

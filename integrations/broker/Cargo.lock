@@ -50,11 +50,13 @@ name = "capgate-crypto"
 version = "0.1.1"
 dependencies = [
  "capgate-protocol",
+ "digest",
  "ed25519-dalek",
  "getrandom",
  "libc",
  "ml-dsa",
  "sha2",
+ "shake",
  "zeroize",
 ]
 

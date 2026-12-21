@@ -10,9 +10,11 @@ description = "Suite-versioned PQC-hybrid & CNSA 2.0 delegation chains and appro
 [dependencies]
 capgate-protocol = { version = "0.1.1", path = "../capgate-protocol" }
 ed25519-dalek = { version = "3.0", features = ["rand_core"] }
+digest = "0.11"
 getrandom = "0.4"
 ml-dsa = { version = "0.1.3", features = ["zeroize"] }
 sha2 = "0.11"
+shake = "0.1.0"
 zeroize = "1.8"
 
 [target.'cfg(unix)'.dependencies]

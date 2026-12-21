@@ -8,7 +8,7 @@ use capgate_protocol::{
     ObjectId, ResourceScope, parse_lower_hex, to_hex,
 };
 use capgate_sdk::{
-    ReceiptBundle, VerificationRequirements,
+    ReceiptBundle, UnitCatalog, VerificationRequirements,
     audit::{Event, EventKind, Investigation, Progress, Query},
     read_input,
 };
@@ -160,10 +160,10 @@ pub(super) fn fingerprints(a: &Investigation) -> Value {
     val
 }
 
-fn event_row(a: &Investigation, e: &Event, paths: bool) -> Value {
+fn event_row(a: &Investigation, e: &Event, paths: bool, units: &UnitCatalog) -> Value {
     let mut row = match e.kind {
         EventKind::Checkpoint => json!({"kind":"checkpoint","summary":"Signed checkpoint"}),
-        EventKind::Authorization(receipt) => format_authorization_row(a, receipt, paths),
+        EventKind::Authorization(receipt) => format_authorization_row(a, receipt, paths, units),
         EventKind::Dispatch { receipt, attempt } => {
             json!({"kind":"dispatch","receipt":id(receipt),"attempt":id(attempt),
             "summary":format!("Dispatch claimed · attempt {} · receipt {}",id(attempt),id(receipt))})
@@ -196,7 +196,12 @@ fn event_row(a: &Investigation, e: &Event, paths: bool) -> Value {
     row
 }
 
-fn format_authorization_row(a: &Investigation, receipt: ObjectId, paths: bool) -> Value {
+fn format_authorization_row(
+    a: &Investigation,
+    receipt: ObjectId,
+    paths: bool,
+    units: &UnitCatalog,
+) -> Value {
     let x = a.action(receipt).expect("verified action");
     let status = match x.progress {
         Progress::Denied(_) => "denied",
@@ -211,8 +216,18 @@ fn format_authorization_row(a: &Investigation, receipt: ObjectId, paths: bool) -
     } else {
         String::new()
     };
+    let cost = x.req_cost();
+    let slot_units = units.slot_labels(x.namespace_id);
+    let cost_note = if cost != [0; 2] {
+        format!(
+            " ({} {}, {} {})",
+            cost[0], slot_units[0], cost[1], slot_units[1]
+        )
+    } else {
+        String::new()
+    };
     let summary = format!(
-        "{op}{location} {:?} {:?} · {status} · receipt {}",
+        "{op}{location} {:?} {:?}{cost_note} · {status} · receipt {}",
         x.decision,
         x.reason,
         id(receipt)
@@ -225,6 +240,8 @@ fn format_authorization_row(a: &Investigation, receipt: ObjectId, paths: bool) -
         "namespace_id":x.namespace_id,
         "operation":op,
         "requested_caps":x.requested_caps,
+        "req_cost":cost,
+        "quota_units":slot_units,
         "decision":format!("{:?}",x.decision),
         "reason":format!("{:?}",x.reason),
         "status":status,
@@ -320,18 +337,22 @@ fn describe_outcome_detail(
     }
 }
 
-fn explain(a: &Investigation, q: &Query, paths: bool, strict: bool) -> CliResult<Value> {
-    let r = a.report();
-    let events = a.timeline(q)?;
+fn build_timeline_rows(
+    a: &Investigation,
+    q: &Query,
+    events: &[&Event],
+    paths: bool,
+    units: &UnitCatalog,
+) -> Vec<Value> {
     let mut revocations = BTreeMap::new();
-    for e in &events {
+    for e in events {
         if let EventKind::Revocation { grant, .. } = e.kind {
             revocations.entry(grant).or_insert(e.index);
         }
     }
     let mut timeline = Vec::with_capacity(events.len());
     for e in events {
-        let mut row = event_row(a, e, paths);
+        let mut row = event_row(a, e, paths, units);
         row["outside_time_filter"] = json!(
             q.since.is_some_and(|t| e.recorded_at < t)
                 || q.until.is_some_and(|t| e.recorded_at >= t)
@@ -352,6 +373,19 @@ fn explain(a: &Investigation, q: &Query, paths: bool, strict: bool) -> CliResult
         }
         timeline.push(row);
     }
+    timeline
+}
+
+fn explain(
+    a: &Investigation,
+    q: &Query,
+    paths: bool,
+    strict: bool,
+    units: &UnitCatalog,
+) -> CliResult<Value> {
+    let r = a.report();
+    let events = a.timeline(q)?;
+    let timeline = build_timeline_rows(a, q, &events, paths, units);
     let local = a.latest_checkpoint();
     let mut omissions = vec![
         "identities",
@@ -460,6 +494,7 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
             "--effect",
             "--release-manifest",
             "--publisher-key",
+            "--unit-catalog",
         ],
         &[
             "--json",
@@ -521,6 +556,7 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
     if !strict_verdict && release_manifest.is_some() {
         return Err("--release-manifest and --publisher-key require --strict-verdict".into());
     }
+    let units = super::policy::load_unit_catalog(&p)?;
     let a = load_with_release_manifest(
         Path::new(dir),
         p.path("--trust")?,
@@ -537,7 +573,7 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
         },
     )?;
     print_report(
-        explain(&a, &query, p.has("--show-paths"), strict)?,
+        explain(&a, &query, p.has("--show-paths"), strict, &units)?,
         p.has("--json"),
     )
 }

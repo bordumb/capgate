@@ -30,6 +30,7 @@ pub use keyring::{
     evaluate_chain_fit_for_ns, select_unambiguous_chain, select_unambiguous_chain_at,
     select_unambiguous_chain_for_caps,
 };
+pub use policy::UnitCatalog;
 pub use provisioning::Provisioning;
 pub use threshold::{
     ThresholdIntentKind, assemble_threshold_intent, build_threshold_public_key,

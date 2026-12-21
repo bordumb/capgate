@@ -2,8 +2,12 @@
 //! - Suite 1: RFC 10073 `id-MLDSA65-Ed25519-SHA512` (ML-DSA-65 first, composite `M'` + `ctx=Label`)
 //! - Suite 2: Pure FIPS 204 ML-DSA-87 (`M=T`, `ctx=C(d)`)
 //! - Suite 3: Strict RFC 8032 §5.1.7 Ed25519 (`M=SHA-512(T)`, canonical A/R/S, no small-order, uncofactored)
+//! - Suite 4: Pure FIPS 205 SLH-DSA-SHAKE-256f (`M=T`, `ctx=C(d)`, Spec 0022)
 
-use crate::{CryptoError, digest_slot, key_id, raw_sha512};
+use crate::{
+    CryptoError, digest_slot, key_id, raw_sha512,
+    slh_dsa::{SLH_DSA_SHAKE_256F_SEED_LEN, slh_public_key_from_seed, slh_verify_pure},
+};
 use capgate_protocol::{
     DomainId, EncodedKey, EnvelopeKind, SuiteId, ThresholdPublicKeyPayload,
     ThresholdSignaturePayload, build_transcript,
@@ -53,7 +57,9 @@ pub fn component_keys(key: &EncodedKey) -> Vec<Vec<u8>> {
                 vec![key.raw.clone()]
             }
         }
-        SuiteId::Cnsa2MlDsa87 | SuiteId::Ed25519Compat => vec![key.raw.clone()],
+        SuiteId::Cnsa2MlDsa87 | SuiteId::Ed25519Compat | SuiteId::SlhDsaShake256f => {
+            vec![key.raw.clone()]
+        }
         SuiteId::ThresholdV1 => match ThresholdPublicKeyPayload::decode_exact(&key.raw) {
             Ok(tp) => tp.members().iter().flat_map(component_keys).collect(),
             Err(_) => vec![key.raw.clone()],
@@ -123,10 +129,10 @@ pub fn assemble_threshold_public_key(
     if threshold == 0
         || (threshold as usize) > n
         || n > capgate_protocol::MAX_THRESHOLD_MEMBERS
-        || members.iter().any(|m| !m.suite.is_base_suite())
+        || members.iter().any(|m| !m.suite.is_threshold_member_suite())
     {
         return Err(CryptoError::InvalidKeyEncoding(
-            "threshold public key requires 1 <= k <= n <= 4 base-suite member keys",
+            "threshold public key requires 1 <= k <= n <= 4 member keys from suites 1..=3",
         ));
     }
     members.sort_by_key(key_id);
@@ -407,6 +413,9 @@ fn verify_framed(
             let prehash = raw_sha512(&transcript);
             verify_ed25519_strict(&key.raw, &prehash, signature)
         }
+        SuiteId::SlhDsaShake256f => {
+            slh_verify_pure(&key.raw, &transcript, domain.context, signature)
+        }
         SuiteId::ThresholdV1 => unreachable!("handled above"),
     }
 }
@@ -507,6 +516,7 @@ pub fn verify_domain(
             let digest = digest_slot(SuiteId::Ed25519Compat, domain, payload);
             verify_ed25519_strict(&key.raw, digest.as_bytes(), signature)
         }
+        SuiteId::SlhDsaShake256f => slh_verify_pure(&key.raw, &transcript, &ctx, signature),
         SuiteId::ThresholdV1 => unreachable!("handled above"),
     }
 }
@@ -521,6 +531,10 @@ enum KeyPairInner {
     },
     Ed25519Compat {
         ed_seed: [u8; 32],
+    },
+    SlhDsaShake256f {
+        slh_seed: [u8; SLH_DSA_SHAKE_256F_SEED_LEN],
+        pk_cached: [u8; 64],
     },
 }
 
@@ -540,6 +554,13 @@ impl Drop for KeyPair {
             }
             KeyPairInner::Cnsa2MlDsa87 { mldsa_seed } => mldsa_seed.zeroize(),
             KeyPairInner::Ed25519Compat { ed_seed } => ed_seed.zeroize(),
+            KeyPairInner::SlhDsaShake256f {
+                slh_seed,
+                pk_cached,
+            } => {
+                slh_seed.zeroize();
+                pk_cached.zeroize();
+            }
         }
     }
 }
@@ -571,6 +592,15 @@ impl KeyPair {
                 getrandom::fill(&mut ed_seed).map_err(|_| CryptoError::RandomFailure)?;
                 Ok(Self(KeyPairInner::Ed25519Compat { ed_seed }))
             }
+            SuiteId::SlhDsaShake256f => {
+                let mut slh_seed = [0u8; SLH_DSA_SHAKE_256F_SEED_LEN];
+                getrandom::fill(&mut slh_seed).map_err(|_| CryptoError::RandomFailure)?;
+                let pk_cached = slh_public_key_from_seed(&slh_seed);
+                Ok(Self(KeyPairInner::SlhDsaShake256f {
+                    slh_seed,
+                    pk_cached,
+                }))
+            }
             SuiteId::ThresholdV1 => Err(CryptoError::InvalidKeyEncoding(
                 "ThresholdV1 public keys are assembled from member public keys",
             )),
@@ -582,12 +612,13 @@ impl KeyPair {
             KeyPairInner::HybridEd25519MlDsa65 { .. } => SuiteId::HybridEd25519MlDsa65,
             KeyPairInner::Cnsa2MlDsa87 { .. } => SuiteId::Cnsa2MlDsa87,
             KeyPairInner::Ed25519Compat { .. } => SuiteId::Ed25519Compat,
+            KeyPairInner::SlhDsaShake256f { .. } => SuiteId::SlhDsaShake256f,
         }
     }
 
     /// Serialize secret seed material with suite prefix byte (for owner-only key files).
     pub fn to_secret_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(65);
+        let mut out = Vec::with_capacity(1 + SLH_DSA_SHAKE_256F_SEED_LEN);
         out.push(self.suite().as_u8());
         match &self.0 {
             KeyPairInner::HybridEd25519MlDsa65 {
@@ -599,6 +630,7 @@ impl KeyPair {
             }
             KeyPairInner::Cnsa2MlDsa87 { mldsa_seed } => out.extend_from_slice(mldsa_seed),
             KeyPairInner::Ed25519Compat { ed_seed } => out.extend_from_slice(ed_seed),
+            KeyPairInner::SlhDsaShake256f { slh_seed, .. } => out.extend_from_slice(slh_seed),
         }
         out
     }
@@ -644,6 +676,19 @@ impl KeyPair {
                 })?;
                 Ok(Self(KeyPairInner::Ed25519Compat { ed_seed }))
             }
+            SuiteId::SlhDsaShake256f => {
+                let slh_seed: [u8; SLH_DSA_SHAKE_256F_SEED_LEN] =
+                    rest.try_into().map_err(|_| {
+                        CryptoError::InvalidKeyEncoding(
+                            "slh-dsa-shake-256f secret must be 97 bytes",
+                        )
+                    })?;
+                let pk_cached = slh_public_key_from_seed(&slh_seed);
+                Ok(Self(KeyPairInner::SlhDsaShake256f {
+                    slh_seed,
+                    pk_cached,
+                }))
+            }
             SuiteId::ThresholdV1 => Err(CryptoError::InvalidKeyEncoding(
                 "ThresholdV1 has no monolithic secret key",
             )),
@@ -674,6 +719,10 @@ impl KeyPair {
                 let ed_sk = EdSk::from_bytes(ed_seed);
                 let raw = ed_sk.verifying_key().as_bytes().to_vec();
                 EncodedKey::new(SuiteId::Ed25519Compat, raw).expect("exact ed25519 pk len")
+            }
+            KeyPairInner::SlhDsaShake256f { pk_cached, .. } => {
+                EncodedKey::new(SuiteId::SlhDsaShake256f, pk_cached.to_vec())
+                    .expect("exact slh-dsa pk len")
             }
         }
     }
@@ -720,6 +769,10 @@ impl KeyPair {
                 let ed_sk = EdSk::from_bytes(ed_seed);
                 Ok(ed_sk.sign(digest.as_bytes()).to_bytes().to_vec())
             }
+            KeyPairInner::SlhDsaShake256f {
+                slh_seed,
+                pk_cached,
+            } => crate::slh_dsa::slh_sign_pure_with_pk(slh_seed, pk_cached, &transcript, &ctx),
         }
     }
 
@@ -787,6 +840,15 @@ impl KeyPair {
                 let ed_sk = EdSk::from_bytes(ed_seed);
                 Ok(ed_sk.sign(&prehash).to_bytes().to_vec())
             }
+            KeyPairInner::SlhDsaShake256f {
+                slh_seed,
+                pk_cached,
+            } => crate::slh_dsa::slh_sign_pure_with_pk(
+                slh_seed,
+                pk_cached,
+                &transcript,
+                domain.context,
+            ),
         }
     }
 }
@@ -892,6 +954,172 @@ fn validate_release_manifest_attestations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slh_dsa::{
+        SLH_DSA_SHAKE_256F_PK_LEN, SLH_DSA_SHAKE_256F_SEED_LEN, SLH_DSA_SHAKE_256F_SIG_LEN,
+        slh_public_key_from_seed, slh_sign_pure_deterministic, slh_verify_pure,
+    };
+    use capgate_protocol::to_hex;
+
+    #[test]
+    fn slh_dsa_shake_256f_roundtrips_rejects_mutations_and_interoperates_with_openssl() {
+        let mut seed = [0u8; SLH_DSA_SHAKE_256F_SEED_LEN];
+        for (i, b) in seed.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        let pk = slh_public_key_from_seed(&seed);
+        assert_eq!(pk.len(), SLH_DSA_SHAKE_256F_PK_LEN);
+
+        let mut sec_bytes = Vec::with_capacity(1 + SLH_DSA_SHAKE_256F_SEED_LEN);
+        sec_bytes.push(SuiteId::SlhDsaShake256f.as_u8());
+        sec_bytes.extend_from_slice(&seed);
+        let kp = KeyPair::from_secret_bytes(&sec_bytes).unwrap();
+        assert_eq!(kp.public_key().raw.as_slice(), &pk);
+
+        let payload = b"capgate-spec-0022-slh-dsa-transcript-payload";
+        let sig = kp.sign_domain(DomainId::RootGrant, payload).unwrap();
+        assert_eq!(sig.len(), SLH_DSA_SHAKE_256F_SIG_LEN);
+        verify_domain(&kp.public_key(), DomainId::RootGrant, payload, &sig).unwrap();
+
+        // Wrong DomainId context must fail closed.
+        assert!(verify_domain(&kp.public_key(), DomainId::DelegationHop, payload, &sig).is_err());
+
+        // Single-bit mutation in signature (R, FORS, and HT regions) must fail closed.
+        for idx in [0, 512, 25_000, SLH_DSA_SHAKE_256F_SIG_LEN - 1] {
+            let mut bad_sig = sig.clone();
+            bad_sig[idx] ^= 0x01;
+            assert!(
+                verify_domain(&kp.public_key(), DomainId::RootGrant, payload, &bad_sig).is_err()
+            );
+        }
+
+        // Single-bit mutation in public key must fail closed.
+        let mut bad_pk = kp.public_key();
+        bad_pk.raw[33] ^= 0x80;
+        assert!(verify_domain(&bad_pk, DomainId::RootGrant, payload, &sig).is_err());
+
+        // Truncated and trailing signature bytes must fail closed.
+        assert!(
+            verify_domain(
+                &kp.public_key(),
+                DomainId::RootGrant,
+                payload,
+                &sig[..sig.len() - 1]
+            )
+            .is_err()
+        );
+        let mut extra = sig.clone();
+        extra.push(0);
+        assert!(verify_domain(&kp.public_key(), DomainId::RootGrant, payload, &extra).is_err());
+
+        // If OpenSSL >= 3.5 with SLH-DSA-SHAKE-256f is present on PATH, verify bidirectional
+        // byte-for-byte FIPS 205 interoperability over `T(4, RootGrant, payload)` and `ctx = C(2)`.
+        if let Some(openssl_bin) =
+            ["/opt/homebrew/bin/openssl", "openssl"]
+                .into_iter()
+                .find(|bin| {
+                    std::process::Command::new(bin)
+                        .args(["list", "-signature-algorithms"])
+                        .output()
+                        .ok()
+                        .is_some_and(|o| {
+                            String::from_utf8_lossy(&o.stdout).contains("SLH-DSA-SHAKE-256f")
+                        })
+                })
+        {
+            let dir = std::env::temp_dir().join(format!("cg-slh-interop-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            // 1. OpenSSL generates keypair + signs `T(4, RootGrant, payload)` with `ctx = C(2)` -> Rust verifies!
+            let ossl_sk = dir.join("ossl_sk.der");
+            let ossl_pk = dir.join("ossl_pk.der");
+            let msg_path = dir.join("transcript.bin");
+            let ossl_sig_path = dir.join("ossl_sig.bin");
+            let transcript =
+                build_transcript(SuiteId::SlhDsaShake256f, DomainId::RootGrant, payload);
+            let ctx = DomainId::RootGrant.context_bytes();
+            std::fs::write(&msg_path, &transcript).unwrap();
+
+            assert!(
+                std::process::Command::new(openssl_bin)
+                    .args([
+                        "genpkey",
+                        "-algorithm",
+                        "SLH-DSA-SHAKE-256f",
+                        "-outform",
+                        "DER",
+                        "-out",
+                    ])
+                    .arg(&ossl_sk)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                std::process::Command::new(openssl_bin)
+                    .args(["pkey", "-inform", "DER", "-in"])
+                    .arg(&ossl_sk)
+                    .args(["-pubout", "-outform", "DER", "-out"])
+                    .arg(&ossl_pk)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let pk_der = std::fs::read(&ossl_pk).unwrap();
+            let sk_der = std::fs::read(&ossl_sk).unwrap();
+            // SPKI DER ends with the 64-byte raw public key; PKCS#8 DER ends with the 128-byte raw secret key.
+            let ossl_raw_pk = &pk_der[pk_der.len() - SLH_DSA_SHAKE_256F_PK_LEN..];
+            let ossl_raw_sk = &sk_der[sk_der.len() - 128..];
+            let mut extracted_seed = [0u8; SLH_DSA_SHAKE_256F_SEED_LEN];
+            extracted_seed.copy_from_slice(&ossl_raw_sk[..SLH_DSA_SHAKE_256F_SEED_LEN]);
+
+            // Keygen parity: Rust derives the exact same 64-byte `PK.seed || PK.root` from OpenSSL's 96-byte seed!
+            assert_eq!(&slh_public_key_from_seed(&extracted_seed), ossl_raw_pk);
+
+            let hex_ctx = format!("hexcontext-string:{}", to_hex(&ctx));
+            assert!(
+                std::process::Command::new(openssl_bin)
+                    .args(["pkeyutl", "-sign", "-keyform", "DER", "-inkey"])
+                    .arg(&ossl_sk)
+                    .arg("-in")
+                    .arg(&msg_path)
+                    .arg("-out")
+                    .arg(&ossl_sig_path)
+                    .args(["-pkeyopt", &hex_ctx, "-pkeyopt", "deterministic:1"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let ossl_sig = std::fs::read(&ossl_sig_path).unwrap();
+            slh_verify_pure(ossl_raw_pk, &transcript, &ctx, &ossl_sig).unwrap();
+
+            // Deterministic signing parity: Rust produces the exact same 49,856 signature bytes!
+            let rust_sig = slh_sign_pure_deterministic(&extracted_seed, &transcript, &ctx).unwrap();
+            assert_eq!(rust_sig, ossl_sig);
+
+            // 2. OpenSSL verifies signature produced by our fresh Rust keypair!
+            let mut rust_pk_spki = pk_der[..pk_der.len() - SLH_DSA_SHAKE_256F_PK_LEN].to_vec();
+            rust_pk_spki.extend_from_slice(&pk);
+            let rust_pk_path = dir.join("rust_pk.der");
+            let rust_sig_path = dir.join("rust_sig.bin");
+            std::fs::write(&rust_pk_path, &rust_pk_spki).unwrap();
+            std::fs::write(&rust_sig_path, &sig).unwrap();
+            assert!(
+                std::process::Command::new(openssl_bin)
+                    .args(["pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey",])
+                    .arg(&rust_pk_path)
+                    .arg("-in")
+                    .arg(&msg_path)
+                    .arg("-sigfile")
+                    .arg(&rust_sig_path)
+                    .args(["-pkeyopt", &hex_ctx])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn durable_records_are_disjoint_from_channel_proofs_and_other_roles() {
@@ -899,6 +1127,7 @@ mod tests {
             SuiteId::HybridEd25519MlDsa65,
             SuiteId::Cnsa2MlDsa87,
             SuiteId::Ed25519Compat,
+            SuiteId::SlhDsaShake256f,
         ] {
             let pair = KeyPair::generate(suite).unwrap();
             let key = pair.public_key();

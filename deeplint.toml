@@ -24,12 +24,14 @@ name = "capgate-crypto authority allowlist"
 packages = ["capgate-crypto"]
 allowed = [
     "capgate-protocol",
+    "digest",
     "ed25519-dalek",
     "getrandom",
     "libc",
     "ml-dsa",
     "serde_json",
     "sha2",
+    "shake",
     "zeroize",
 ]
 

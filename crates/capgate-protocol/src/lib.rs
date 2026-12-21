@@ -174,6 +174,8 @@ pub enum SuiteId {
     Cnsa2MlDsa87 = 2,
     /// Opt-in classical compatibility (RFC 8032 Ed25519, strict canonical verification).
     Ed25519Compat = 3,
+    /// Pure stateless hash-based post-quantum NIST FIPS 205 SLH-DSA-SHAKE-256f (Spec 0022).
+    SlhDsaShake256f = 4,
     /// Stateless k-of-n (1 <= k <= n <= 4) composite quorum public key (Spec 0018).
     ThresholdV1 = 5,
 }
@@ -184,13 +186,24 @@ impl SuiteId {
             1 => Some(Self::HybridEd25519MlDsa65),
             2 => Some(Self::Cnsa2MlDsa87),
             3 => Some(Self::Ed25519Compat),
-            // 4 is reserved for a future SLH-DSA profile.
+            4 => Some(Self::SlhDsaShake256f),
             5 => Some(Self::ThresholdV1),
             _ => None,
         }
     }
 
     pub const fn is_base_suite(self) -> bool {
+        matches!(
+            self,
+            Self::HybridEd25519MlDsa65
+                | Self::Cnsa2MlDsa87
+                | Self::Ed25519Compat
+                | Self::SlhDsaShake256f
+        )
+    }
+
+    /// Returns `true` for base suites permitted inside `ThresholdV1` (`1..=3`, Spec 0018 / Spec 0022 §3.2.2).
+    pub const fn is_threshold_member_suite(self) -> bool {
         matches!(
             self,
             Self::HybridEd25519MlDsa65 | Self::Cnsa2MlDsa87 | Self::Ed25519Compat
@@ -200,28 +213,31 @@ impl SuiteId {
     pub const fn hash_alg(self) -> HashAlgId {
         match self {
             Self::Cnsa2MlDsa87 => HashAlgId::Sha384,
-            Self::HybridEd25519MlDsa65 | Self::Ed25519Compat | Self::ThresholdV1 => {
-                HashAlgId::Sha512
-            }
+            Self::HybridEd25519MlDsa65
+            | Self::Ed25519Compat
+            | Self::SlhDsaShake256f
+            | Self::ThresholdV1 => HashAlgId::Sha512,
         }
     }
 
-    /// Fixed public key byte length for base suites (`1..=3`); `None` for variable-length `ThresholdV1`.
+    /// Fixed public key byte length for base suites (`1..=4`); `None` for variable-length `ThresholdV1`.
     pub const fn fixed_public_key_len(self) -> Option<usize> {
         match self {
             Self::HybridEd25519MlDsa65 => Some(1984),
             Self::Cnsa2MlDsa87 => Some(2592),
             Self::Ed25519Compat => Some(32),
+            Self::SlhDsaShake256f => Some(64),
             Self::ThresholdV1 => None,
         }
     }
 
-    /// Fixed signature byte length for base suites (`1..=3`); `None` for self-delimiting `ThresholdV1`.
+    /// Fixed signature byte length for base suites (`1..=4`); `None` for self-delimiting `ThresholdV1`.
     pub const fn fixed_signature_len(self) -> Option<usize> {
         match self {
             Self::HybridEd25519MlDsa65 => Some(3373),
             Self::Cnsa2MlDsa87 => Some(4627),
             Self::Ed25519Compat => Some(64),
+            Self::SlhDsaShake256f => Some(49_856),
             Self::ThresholdV1 => None,
         }
     }
@@ -231,7 +247,7 @@ impl SuiteId {
     }
 }
 
-/// Externally pinned cryptographic policy profile (Spec 0001 §4.A.1).
+/// Externally pinned cryptographic policy profile (Spec 0001 §4.A.1, Spec 0022 §3.2.2).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProfileId {
@@ -241,6 +257,9 @@ pub enum ProfileId {
     Cnsa2 = 2,
     /// Explicit classical compatibility: suite 3 only; edge (3,3).
     Ed25519Compat = 3,
+    /// Stateless hash-based root custody profile: suites 4, 1, 2 (plus ThresholdV1 over 1, 2);
+    /// downward PQ edges (4,4), (4,1), (4,2), (1,1), (2,2), (2,1) (Spec 0022 §3.2.2).
+    StatelessHash = 4,
 }
 
 impl ProfileId {
@@ -249,6 +268,7 @@ impl ProfileId {
             1 => Some(Self::Default),
             2 => Some(Self::Cnsa2),
             3 => Some(Self::Ed25519Compat),
+            4 => Some(Self::StatelessHash),
             _ => None,
         }
     }
@@ -259,6 +279,7 @@ impl ProfileId {
             Self::Default => SuiteId::HybridEd25519MlDsa65,
             Self::Cnsa2 => SuiteId::Cnsa2MlDsa87,
             Self::Ed25519Compat => SuiteId::Ed25519Compat,
+            Self::StatelessHash => SuiteId::SlhDsaShake256f,
         }
     }
 
@@ -272,6 +293,13 @@ impl ProfileId {
             Self::Ed25519Compat => {
                 matches!(suite, SuiteId::Ed25519Compat | SuiteId::ThresholdV1)
             }
+            Self::StatelessHash => matches!(
+                suite,
+                SuiteId::SlhDsaShake256f
+                    | SuiteId::HybridEd25519MlDsa65
+                    | SuiteId::Cnsa2MlDsa87
+                    | SuiteId::ThresholdV1
+            ),
         }
     }
 
@@ -301,6 +329,21 @@ impl ProfileId {
                         | (SuiteId::ThresholdV1, SuiteId::ThresholdV1)
                 )
             }
+            Self::StatelessHash => matches!(
+                (parent, child),
+                (SuiteId::SlhDsaShake256f, SuiteId::SlhDsaShake256f)
+                    | (SuiteId::SlhDsaShake256f, SuiteId::HybridEd25519MlDsa65)
+                    | (SuiteId::SlhDsaShake256f, SuiteId::Cnsa2MlDsa87)
+                    | (SuiteId::HybridEd25519MlDsa65, SuiteId::HybridEd25519MlDsa65)
+                    | (SuiteId::Cnsa2MlDsa87, SuiteId::Cnsa2MlDsa87)
+                    | (SuiteId::Cnsa2MlDsa87, SuiteId::HybridEd25519MlDsa65)
+                    | (SuiteId::SlhDsaShake256f, SuiteId::ThresholdV1)
+                    | (SuiteId::HybridEd25519MlDsa65, SuiteId::ThresholdV1)
+                    | (SuiteId::Cnsa2MlDsa87, SuiteId::ThresholdV1)
+                    | (SuiteId::ThresholdV1, SuiteId::HybridEd25519MlDsa65)
+                    | (SuiteId::ThresholdV1, SuiteId::Cnsa2MlDsa87)
+                    | (SuiteId::ThresholdV1, SuiteId::ThresholdV1)
+            ),
         }
     }
 }
@@ -704,8 +747,8 @@ mod tests {
     fn only_assigned_v1_identifiers_decode() {
         for id in 0..=u8::MAX {
             assert_eq!(HashAlgId::from_u8(id).is_some(), matches!(id, 1..=2));
-            assert_eq!(SuiteId::from_u8(id).is_some(), matches!(id, 1..=3 | 5));
-            assert_eq!(ProfileId::from_u8(id).is_some(), matches!(id, 1..=3));
+            assert_eq!(SuiteId::from_u8(id).is_some(), matches!(id, 1..=5));
+            assert_eq!(ProfileId::from_u8(id).is_some(), matches!(id, 1..=4));
             assert_eq!(DomainId::from_u8(id).is_some(), matches!(id, 1..=20));
             assert_eq!(
                 RecordDomain::from_u8(id).is_some(),
@@ -733,5 +776,15 @@ mod tests {
             ProfileId::Ed25519Compat.allows_edge(SuiteId::Ed25519Compat, SuiteId::Ed25519Compat)
         );
         assert!(!ProfileId::Ed25519Compat.allows_edge(HybridEd25519MlDsa65, HybridEd25519MlDsa65));
+        assert!(!Default.allows_suite(SlhDsaShake256f));
+        assert!(!Cnsa2.allows_suite(SlhDsaShake256f));
+        assert!(!ProfileId::Ed25519Compat.allows_suite(SlhDsaShake256f));
+        assert!(StatelessHash.allows_suite(SlhDsaShake256f));
+        assert!(StatelessHash.allows_edge(SlhDsaShake256f, SlhDsaShake256f));
+        assert!(StatelessHash.allows_edge(SlhDsaShake256f, HybridEd25519MlDsa65));
+        assert!(StatelessHash.allows_edge(SlhDsaShake256f, Cnsa2MlDsa87));
+        assert!(!StatelessHash.allows_edge(HybridEd25519MlDsa65, SlhDsaShake256f));
+        assert!(!StatelessHash.allows_edge(Cnsa2MlDsa87, SlhDsaShake256f));
+        assert!(!StatelessHash.allows_edge(ThresholdV1, SlhDsaShake256f));
     }
 }

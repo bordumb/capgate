@@ -114,6 +114,26 @@ fn custody_requires_disjoint_directories_and_independent_anchor() {
 }
 
 #[test]
+fn only_canonical_checkpoint_text_is_accepted() {
+    let f = Fixture::new();
+    let mut g = f.prepare();
+    g.submit_action(&f.action(1, "src/data")).unwrap();
+    f.capture(&mut g, true);
+    let anchor = fs::read_to_string(f.anchor()).unwrap();
+    f.report("audit", &["--require-final-anchor"]);
+    for invalid in [
+        format!("+{anchor}"),
+        format!("0{anchor}"),
+        anchor.replace(' ', "\t"),
+        anchor.replace('\n', "\r\n"),
+        anchor.trim_end().to_owned(),
+    ] {
+        fs::write(f.anchor(), invalid).unwrap();
+        f.reject("audit", &["--require-final-anchor"]);
+    }
+}
+
+#[test]
 fn absence_truncation_and_conflict_are_different() {
     let f = Fixture::new();
     let mut g = f.prepare();

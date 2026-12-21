@@ -285,7 +285,7 @@ impl ReceiptBundle<'_> {
             }
             let bytes = read_bounded(file, 256)?;
             anchor = Some(Sha512::digest(&bytes).into());
-            let (idx, hash) = parse_anchor(&bytes).map_err(SdkError::Evidence)?;
+            let (idx, hash) = capgate_protocol::parse_checkpoint_anchor(&bytes)?;
             opts.expected_checkpoint_index = Some(idx);
             opts.expected_checkpoint_hash = Some(hash);
         }
@@ -312,26 +312,6 @@ impl ReceiptBundle<'_> {
             },
         })
     }
-}
-
-fn parse_anchor(raw: &[u8]) -> Result<(u64, [u8; 64]), String> {
-    let text = std::str::from_utf8(raw).map_err(|_| "invalid UTF-8 in anchor")?;
-    let mut parts = text.split_whitespace();
-    let idx = parts
-        .next()
-        .ok_or("empty anchor")?
-        .parse()
-        .map_err(|_| "invalid anchor index")?;
-    let hash_raw =
-        parse_lower_hex(parts.next().ok_or("missing anchor hash")?).map_err(|e| e.to_string())?;
-    let hash: [u8; 64] = hash_raw
-        .try_into()
-        .map_err(|_| "anchor hash must be 64 bytes".to_string())?;
-    if parts.next().is_some() {
-        return Err("trailing data in anchor file".into());
-    }
-
-    Ok((idx, hash))
 }
 
 pub(crate) struct VerifiedInputs {

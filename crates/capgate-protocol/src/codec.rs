@@ -1832,6 +1832,22 @@ pub fn parse_digest_slot(
     CanonicalDigest64::from_slot(alg, raw).ok_or(ProtocolError::InvalidPadding)
 }
 
+/// Parse the single canonical operator checkpoint line emitted by the gateway.
+pub fn parse_checkpoint_anchor(raw: &[u8]) -> Result<(u64, [u8; 64]), ProtocolError> {
+    let invalid = || ProtocolError::InvalidEnvelope("invalid checkpoint anchor");
+    let line = core::str::from_utf8(raw)
+        .map_err(|_| invalid())?
+        .strip_suffix('\n')
+        .ok_or_else(invalid)?;
+    let (index, hash) = line.split_once(' ').ok_or_else(invalid)?;
+    if index.starts_with('0') || !index.bytes().all(|b| b.is_ascii_digit()) || hash.len() != 128 {
+        return Err(invalid());
+    }
+    let index = index.parse::<u64>().map_err(|_| invalid())?;
+    let digest = parse_lower_hex(hash)?.try_into().map_err(|_| invalid())?;
+    Ok((index, digest))
+}
+
 /// Strict lowercase ASCII hex decoder (rejects uppercase, non-ASCII, odd lengths without panicking).
 pub fn parse_lower_hex(s: &str) -> Result<Vec<u8>, ProtocolError> {
     if !s.is_ascii() {

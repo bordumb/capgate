@@ -1,6 +1,6 @@
 //! Path identity and retained descriptor checks shared by runtime operations.
 use crate::RuntimeError;
-use capgate_protocol::parse_lower_hex;
+use capgate_protocol::parse_checkpoint_anchor;
 use std::{
     collections::BTreeMap,
     io::Write,
@@ -408,31 +408,9 @@ pub(crate) fn parse_existing_anchor_pair(path: &Path) -> Result<Option<(u64, [u8
         return Ok(None);
     }
     let bytes = read_bounded_regular_file(path, 256, "anchor")?;
-    let s = core::str::from_utf8(&bytes)
-        .map_err(|_| "existing anchor is not a valid checkpoint anchor; refusing overwrite")?;
-    let Some(trimmed) = s.strip_suffix('\n') else {
-        return Err("existing anchor is not a valid checkpoint anchor; refusing overwrite".into());
-    };
-    let Some((idx_s, hash_s)) = trimmed.split_once(' ') else {
-        return Err("existing anchor is not a valid checkpoint anchor; refusing overwrite".into());
-    };
-    if idx_s.is_empty()
-        || !idx_s.bytes().all(|b| b.is_ascii_digit())
-        || hash_s.len() != 128
-        || !hash_s
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err("existing anchor is not a valid checkpoint anchor; refusing overwrite".into());
-    }
-    let idx = idx_s
-        .parse::<u64>()
-        .map_err(|_| "existing anchor index overflow; refusing overwrite".to_string())?;
-    let hash: [u8; 64] = parse_lower_hex(hash_s)
-        .map_err(|e| e.to_string())?
-        .try_into()
-        .map_err(|_| "existing anchor hash must be 64 bytes".to_string())?;
-    Ok(Some((idx, hash)))
+    parse_checkpoint_anchor(&bytes)
+        .map(Some)
+        .map_err(|_| "existing anchor is not a valid checkpoint anchor; refusing overwrite".into())
 }
 
 fn ensure_not_dir_target(label: &str, path: &Path) -> Result<(), String> {

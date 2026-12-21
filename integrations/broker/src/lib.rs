@@ -1,6 +1,8 @@
 //! Cooperative, versioned reference broker. Never accepts v1 grants or signs v1 records.
 pub mod adapters;
 mod authority;
+mod commitment;
+use commitment::Tag;
 mod journal;
 mod ledger;
 mod names;
@@ -8,7 +10,7 @@ mod revocation;
 mod state;
 
 pub use authority::*;
-use capgate_crypto::{KeyPair, key_id, raw_sha512, verify_broker_record};
+use capgate_crypto::{KeyPair, key_id, verify_broker_record};
 use capgate_protocol::{CanonicalName, EncodedKey, to_hex};
 pub use journal::*;
 pub use ledger::*;
@@ -72,9 +74,6 @@ fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
     let decoded: T = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
     require(encode(&decoded)? == bytes, Error::Invalid)?;
     Ok(decoded)
-}
-fn digest(value: &impl Serialize) -> Result<String> {
-    Ok(to_hex(&raw_sha512(&encode(value)?)))
 }
 const ACTION: &[u8] = b"capgate/lab/broker/1/action";
 const REQUEST: &[u8] = b"capgate/lab/broker/1/request";

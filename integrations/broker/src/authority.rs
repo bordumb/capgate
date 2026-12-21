@@ -170,7 +170,7 @@ impl Policy {
             }
             keys.insert(who.clone(), k);
         }
-        let digest = digest(&("broker-policy/2", &cfg))?;
+        let digest = commitment::policy_digest(signer.suite, &cfg)?;
         let policy = Self {
             cfg,
             keys,
@@ -418,8 +418,9 @@ impl Request {
     pub fn note(&self) -> &str {
         &self.note
     }
-    pub fn commitment(&self) -> Result<String> {
-        digest(self)
+    pub fn commitment(&self, policy: &Policy) -> Result<String> {
+        require(self.intent.policy == policy.digest, Error::Identity)?;
+        policy.digest_object(Tag::Review, self)
     }
     pub(crate) fn check<C: Call>(&self, p: &Policy) -> Result<()> {
         names::check_qualified(&self.intent.session, &self.id)?;

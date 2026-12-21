@@ -97,7 +97,11 @@ fn head(db: &Connection) -> Result<String> {
     .map_err(Into::into)
 }
 
-fn visit(db: &Connection, mut process: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+fn visit(
+    policy: &Policy,
+    db: &Connection,
+    mut process: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
     let mut stmt = db.prepare("SELECT i,bytes,digest FROM journal ORDER BY i")?;
     let mut rows = stmt.query([])?;
     let mut count = 0u64;
@@ -107,7 +111,7 @@ fn visit(db: &Connection, mut process: impl FnMut(&[u8]) -> Result<()>) -> Resul
         require(
             row.get::<_, i64>(0)? == count as i64
                 && bytes.len() <= MAX_RECORD
-                && row.get::<_, String>(2)? == to_hex(&raw_sha512(bytes)),
+                && row.get::<_, String>(2)? == policy.journal_digest(bytes)?,
             Error::Evidence,
         )?;
         process(bytes)?;
@@ -138,7 +142,7 @@ fn replay<C: Call>(
     inspect(&r.event)?;
     state.apply::<C>(p, r.at, r.event)?;
     state.index = r.number;
-    state.head = to_hex(&raw_sha512(bytes));
+    state.head = p.journal_digest(bytes)?;
     Ok(())
 }
 
@@ -187,7 +191,7 @@ impl<C: Call> Broker<C> {
         )?;
         let mut state = State::new(&policy);
         if !provision {
-            visit(&db, |bytes| {
+            visit(&policy, &db, |bytes| {
                 replay::<C>(&policy, &mut state, bytes, |_| Ok(()))
             })?;
         }
@@ -300,7 +304,7 @@ impl<C: Call> Broker<C> {
         };
         let bytes = encode(&record)?;
         require(bytes.len() <= MAX_RECORD, Error::Invalid)?;
-        let digest = to_hex(&raw_sha512(&bytes));
+        let digest = self.policy.journal_digest(&bytes)?;
         tx.execute(
             "INSERT INTO journal(i,bytes,digest) VALUES (?1,?2,?3)",
             rusqlite::params![
@@ -514,7 +518,7 @@ impl<C: Call> Broker<C> {
     pub fn evidence(&self) -> Result<Vec<u8>> {
         self.anchor()?;
         let mut out = Vec::new();
-        visit(&self.db, |r| {
+        visit(&self.policy, &self.db, |r| {
             out.extend_from_slice(r);
             out.push(b'\n');
             Ok(())

@@ -55,7 +55,7 @@ pub fn offline_client(args: &[String]) -> Result<()> {
         ("decide", [policy, proposal, role, reviewer, choice, digest, out]) => {
             let policy = pinned(policy)?;
             let r = request(&policy, proposal)?;
-            if r.commitment()? != *digest {
+            if r.commitment(&policy)? != *digest {
                 return Err(Error::Conflict);
             }
             let vote = r.decide(role, &key(reviewer)?, decision(choice)?)?;

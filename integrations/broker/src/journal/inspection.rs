@@ -22,7 +22,7 @@ impl Inspection {
         )?;
         db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
         let mut state = State::new(&policy);
-        visit(&db, |bytes| {
+        visit(&policy, &db, |bytes| {
             replay::<C>(&policy, &mut state, bytes, |_| Ok(()))
         })?;
         let at = clock();

@@ -220,6 +220,12 @@ from the typed call. There is no cost flag.
   Each supplementary issuance independently signs the complete
   request, origin, issuing pool and threshold decisions. This pilot issues
   no v1 delegation or CPGE frame.
+- [Commitments](src/commitment.rs) bind the pinned suite, object type
+  and payload length before hashing the exact canonical bytes. This applies
+  to journal links, approvals, receipts and dispatch keys. The ML-DSA-87
+  suite stores SHA-384 with 16 zero padding bytes. The other two suites use
+  SHA-512. Use a fresh pilot store and regenerate requests and anchors.
+  Older unframed commitments are incompatible.
 - [State](src/state.rs) orders revocation, approval, authorization and
   dispatch in one [journal](src/journal.rs). The store needs a private,
   stable operator directory, a trusted host clock and a single writer.

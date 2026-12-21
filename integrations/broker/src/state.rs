@@ -235,7 +235,7 @@ impl State {
             require(a.request == *r, Error::Conflict)?;
             return Ok(Some(r.id.clone()));
         }
-        if let Some(id) = self.pending.get(&digest(&r.intent)?)
+        if let Some(id) = self.pending.get(&p.digest_object(Tag::Intent, &r.intent)?)
             && self.review_status(p, id, now)? == ReviewStatus::Pending
         {
             return Ok(Some(id.clone()));
@@ -250,7 +250,7 @@ impl State {
             r.intent.deadline - at <= p.route(&r.intent.session)?.max_duration,
             Error::Expired,
         )?;
-        let fingerprint = digest(&r.intent)?;
+        let fingerprint = p.digest_object(Tag::Intent, &r.intent)?;
         // Session -> recipient is immutable. This identity-wide bound
         // also covers all requests in each of its sessions.
         let recent = self.recent.entry(r.intent.recipient).or_default();
@@ -429,19 +429,16 @@ impl State {
             .checked_add(1)
             .ok_or(Error::Sequence)
     }
-    fn effect(intent: &Intent) -> Result<String> {
+    fn effect(p: &Policy, intent: &Intent) -> Result<String> {
         // Read-only results belong to the requesting session. A mutation
         // or disclosure can still complete at the same destination even
         // when a client restarts under a different session.
         let owner =
             (intent.terms.inspection && !intent.terms.disclosure).then_some(&intent.session);
-        digest(&(
-            "effect/2",
-            &intent.policy,
-            owner,
-            &intent.terms,
-            &intent.payload,
-        ))
+        p.digest_object(
+            Tag::Effect,
+            &(&intent.policy, owner, &intent.terms, &intent.payload),
+        )
     }
     pub fn authorize(&self, p: &Policy, s: &Submission, at: u64) -> Result<String> {
         let id = self.authority(p, s, at, false)?;
@@ -450,7 +447,7 @@ impl State {
             Error::Sequence,
         )?;
         require(
-            !self.unresolved.contains_key(&Self::effect(&s.intent)?),
+            !self.unresolved.contains_key(&Self::effect(p, &s.intent)?),
             Error::Unresolved,
         )?;
         self.ledger.check(p, &id, &s.intent.terms)?;
@@ -476,7 +473,7 @@ impl State {
         let branch = match evaluated {
             Ok(leaf) => {
                 require(decision == Status::Pending, Error::Evidence)?;
-                let effect = Self::effect(&s.intent)?;
+                let effect = Self::effect(p, &s.intent)?;
                 self.ledger.reserve(p, &leaf, &s.intent.terms)?;
                 self.unresolved.insert(effect, s.id.clone());
                 self.sequences
@@ -513,7 +510,7 @@ impl State {
     }
     pub fn dispatch_key(&self, p: &Policy, id: &str) -> Result<String> {
         let a = self.operation(id)?;
-        digest(&("dispatch/1", &p.cfg.deployment, &a.receipt, &a.attempt))
+        p.digest_object(Tag::Dispatch, &(&p.cfg.deployment, &a.receipt, &a.attempt))
     }
     fn settle(&mut self, p: &Policy, id: &str, outcome: Status, reconciling: bool) -> Result<()> {
         let a = self.operation(id)?;
@@ -537,7 +534,7 @@ impl State {
         );
         require(legal, Error::Evidence)?;
         if !matches!(outcome, Status::Unknown | Status::ProviderConflict) {
-            let key = Self::effect(&a.sub.intent)?;
+            let key = Self::effect(p, &a.sub.intent)?;
             let branch = a.branch.clone().ok_or(Error::Evidence)?;
             let cost = a.sub.intent.terms.cost;
             self.ledger
@@ -587,14 +584,10 @@ impl State {
 }
 
 pub(crate) fn ids(p: &Policy, s: &Submission) -> Result<(String, String)> {
-    let receipt = digest(&(
-        "receipt/1",
-        &p.digest,
-        &s.id,
-        &s.intent,
-        s.sequence,
-        &s.approval,
-    ))?;
-    let attempt = digest(&("attempt/1", &receipt))?;
+    let receipt = p.digest_object(
+        Tag::Receipt,
+        &(&p.digest, &s.id, &s.intent, s.sequence, &s.approval),
+    )?;
+    let attempt = p.digest_object(Tag::Attempt, &receipt)?;
     Ok((receipt, attempt))
 }

@@ -253,7 +253,7 @@ fn display(policy: &Policy, req: &Request, status: Option<ReviewStatus>) -> Resu
         "terms":intent.terms(),
         "deadline_unix_s":intent.deadline(),
         "untrusted_note":req.note(),
-        "review_digest":req.commitment()?,
+        "review_digest":req.commitment(policy)?,
         "warning":if intent.terms().disclosure {Some("May notify collaborators and run automation. Review the entire outgoing payload.")} else {None}
     }))
 }
@@ -298,7 +298,7 @@ fn operator(cmd: &str, dir: &Path, args: &[String]) -> Result<()> {
         }
         ("vote", [id, role, choice, commitment]) => {
             let request = b.inspect(id)?;
-            if request.commitment()? != *commitment {
+            if request.commitment(b.policy())? != *commitment {
                 return Err(Error::Conflict);
             }
             let decision = decision(choice)?;

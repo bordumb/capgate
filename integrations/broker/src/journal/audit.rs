@@ -68,13 +68,13 @@ pub enum Fact {
 }
 
 impl Fact {
-    fn redact(e: &Event) -> Result<Self> {
+    fn redact(policy: &Policy, e: &Event) -> Result<Self> {
         Ok(match e {
             Event::Initial => Self::Initial,
             Event::Request(r) => Self::Requested {
                 request: r.id.clone(),
                 session: r.intent.session.clone(),
-                commitment: digest(&r.intent)?,
+                commitment: policy.digest_object(Tag::Intent, &r.intent)?,
                 deadline: r.intent.deadline,
             },
             Event::Vote(v) => Self::Reviewed {
@@ -104,7 +104,7 @@ impl Fact {
                 operation: s.id.clone(),
                 session: s.intent.session.clone(),
                 request: s.approval.clone(),
-                commitment: digest(&s.intent)?,
+                commitment: policy.digest_object(Tag::Intent, &s.intent)?,
                 unit: s.intent.terms.unit.clone(),
                 cost: s.intent.terms.cost,
                 decision: *decision,
@@ -217,7 +217,7 @@ pub fn audit<C: Call>(
         let mut fact = None;
         replay::<C>(policy, &mut state, line, |event| {
             independent.observe(policy, event)?;
-            fact = Some(Fact::redact(event)?);
+            fact = Some(Fact::redact(policy, event)?);
             Ok(())
         })?;
         timeline.push(Entry {

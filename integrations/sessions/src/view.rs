@@ -1,0 +1,245 @@
+//! A frozen, name-only index. Neither a handle nor an inode is a capability.
+use capgate_protocol::{CallOperation, MatchMode, Reader, ResourceScope};
+use std::collections::BTreeMap;
+
+pub const MAX_NODES: usize = 100_000;
+const MAX_ENTRIES: usize = 10_000;
+const MAX_HANDLES: usize = 1024;
+const MAX_BYTES: usize = 16 << 20;
+
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+pub enum Fault {
+    Denied,
+    Missing,
+    Stale,
+    Invalid,
+    Limit,
+    Unavailable,
+    Uncertain,
+}
+
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+pub enum Kind {
+    Directory,
+    File,
+}
+
+pub trait Source {
+    /// Always perform a fresh call. Do not cache results or automatically retry.
+    fn fetch(
+        &mut self,
+        operation: CallOperation,
+        resource: ResourceScope,
+    ) -> Result<Vec<u8>, Fault>;
+}
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub name: String,
+    pub inode: u64,
+    pub kind: Kind,
+}
+
+struct Node {
+    resource: Option<ResourceScope>,
+    kind: Kind,
+    children: BTreeMap<String, u64>,
+}
+
+pub struct View<S> {
+    source: S,
+    nodes: Vec<Node>,
+    handles: BTreeMap<u64, u64>,
+    next_handle: u64,
+}
+
+impl<S: Source> View<S> {
+    /// Index paths must be strictly ordered, starting with each parent before children.
+    /// Synthetic ancestors are the only visible nodes outside the delegated scope.
+    pub fn new(
+        source: S,
+        scope: &ResourceScope,
+        index: BTreeMap<String, Kind>,
+    ) -> Result<Self, Fault> {
+        if index.len() > MAX_NODES {
+            return Err(Fault::Limit);
+        }
+        let root = std::str::from_utf8(scope.path_bytes()).map_err(|_| Fault::Invalid)?;
+        match (scope.match_mode(), index.get(root)) {
+            (MatchMode::Exact, Some(Kind::File))
+            | (MatchMode::PrefixSubtree, Some(Kind::Directory)) => {}
+            _ => return Err(Fault::Invalid),
+        }
+        let mut nodes = vec![Node {
+            resource: None,
+            kind: Kind::Directory,
+            children: BTreeMap::new(),
+        }];
+        let mut paths = BTreeMap::from([(String::new(), 1)]);
+        for (path, kind) in index {
+            let resource =
+                ResourceScope::parse_fs(MatchMode::Exact, &path).map_err(|_| Fault::Invalid)?;
+            let resource = if scope.contains(&resource) {
+                Some(resource)
+            } else if root.strip_prefix(&path).is_some_and(|s| s.starts_with('/'))
+                && kind == Kind::Directory
+            {
+                None
+            } else {
+                continue;
+            };
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", &path));
+            let parent = *paths.get(parent).ok_or(Fault::Invalid)?;
+            let inode = nodes.len() as u64 + 1;
+            let directory = &mut nodes[parent as usize - 1];
+            if directory.kind != Kind::Directory || directory.children.len() >= MAX_ENTRIES {
+                return Err(Fault::Invalid);
+            }
+            directory.children.insert(name.into(), inode);
+            nodes.push(Node {
+                resource,
+                kind,
+                children: BTreeMap::new(),
+            });
+            paths.insert(path, inode);
+        }
+        Ok(Self {
+            source,
+            nodes,
+            handles: BTreeMap::new(),
+            next_handle: 1,
+        })
+    }
+    fn node(&self, inode: u64) -> Result<&Node, Fault> {
+        self.nodes
+            .get(inode.checked_sub(1).ok_or(Fault::Stale)? as usize)
+            .ok_or(Fault::Stale)
+    }
+    pub fn lookup(&mut self, parent: u64, name: &str) -> Result<u64, Fault> {
+        let dir = self.node(parent)?;
+        if let Some(&inode) = dir.children.get(name) {
+            return Ok(inode);
+        }
+        if dir.resource.is_none() || dir.kind != Kind::Directory {
+            return Err(Fault::Denied);
+        }
+        let mut path = dir.resource.as_ref().unwrap().path_bytes().to_vec();
+        path.push(b'/');
+        path.extend_from_slice(name.as_bytes());
+        if name.contains('/')
+            || ResourceScope::parse_fs(
+                MatchMode::Exact,
+                std::str::from_utf8(&path).map_err(|_| Fault::Denied)?,
+            )
+            .is_err()
+        {
+            return Err(Fault::Denied);
+        }
+        self.check_listing(parent)?;
+        Err(Fault::Missing)
+    }
+    fn check_listing(&mut self, inode: u64) -> Result<(), Fault> {
+        let dir = self.node(inode)?;
+        if dir.kind != Kind::Directory {
+            return Err(Fault::Invalid);
+        }
+        let Some(scope) = dir.resource else {
+            return Ok(());
+        };
+        let bytes = self.source.fetch(CallOperation::ListDirectory, scope)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(Fault::Limit);
+        }
+        let mut reader = Reader::new(&bytes);
+        let names = &self.node(inode)?.children;
+        if reader.read_u32().map_err(|_| Fault::Invalid)? as usize != names.len() {
+            return Err(Fault::Invalid);
+        }
+        for name in names.keys() {
+            if reader.read_blob(255, "entry").map_err(|_| Fault::Invalid)? != name.as_bytes() {
+                return Err(Fault::Invalid);
+            }
+        }
+        reader.finish().map_err(|_| Fault::Invalid)
+    }
+    fn file(&mut self, inode: u64) -> Result<Vec<u8>, Fault> {
+        let node = self.node(inode)?;
+        if node.kind != Kind::File {
+            return Err(Fault::Invalid);
+        }
+        let bytes = self.source.fetch(
+            CallOperation::ReadFile,
+            node.resource.ok_or(Fault::Invalid)?,
+        )?;
+        if bytes.len() > MAX_BYTES {
+            return Err(Fault::Limit);
+        }
+        Ok(bytes)
+    }
+    pub fn attributes(&mut self, inode: u64) -> Result<(Kind, u64), Fault> {
+        let kind = self.node(inode)?.kind;
+        let size = match kind {
+            Kind::File => self.file(inode)?.len() as u64,
+            Kind::Directory => {
+                self.check_listing(inode)?;
+                0
+            }
+        };
+        Ok((kind, size))
+    }
+    pub fn open(&mut self, inode: u64, kind: Kind) -> Result<u64, Fault> {
+        if self.handles.len() >= MAX_HANDLES {
+            return Err(Fault::Limit);
+        }
+        if self.attributes(inode)?.0 != kind {
+            return Err(Fault::Invalid);
+        }
+        let handle = self.next_handle;
+        self.next_handle = handle.checked_add(1).ok_or(Fault::Limit)?;
+        self.handles.insert(handle, inode);
+        Ok(handle)
+    }
+    pub fn check_handle(&self, inode: u64, handle: u64) -> Result<(), Fault> {
+        if self.handles.get(&handle) != Some(&inode) {
+            return Err(Fault::Stale);
+        }
+        Ok(())
+    }
+    pub fn release(&mut self, inode: u64, handle: u64) -> Result<(), Fault> {
+        self.check_handle(inode, handle)?;
+        self.handles.remove(&handle);
+        Ok(())
+    }
+    pub fn read(
+        &mut self,
+        inode: u64,
+        handle: u64,
+        offset: u64,
+        size: u32,
+    ) -> Result<Vec<u8>, Fault> {
+        self.check_handle(inode, handle)?;
+        let end = offset.checked_add(size.into()).ok_or(Fault::Invalid)?;
+        let bytes = self.file(inode)?;
+        let clamp = |n: u64| n.min(bytes.len() as u64) as usize;
+        Ok(bytes[clamp(offset)..clamp(end)].to_vec())
+    }
+    pub fn list(&mut self, inode: u64, handle: u64, offset: u64) -> Result<Vec<Entry>, Fault> {
+        self.check_handle(inode, handle)?;
+        self.check_listing(inode)?;
+        let children = &self.node(inode)?.children;
+        if offset > children.len() as u64 {
+            return Err(Fault::Invalid);
+        }
+        children
+            .iter()
+            .skip(offset as usize)
+            .map(|(name, &i)| {
+                Ok(Entry {
+                    name: name.clone(),
+                    inode: i,
+                    kind: self.node(i)?.kind,
+                })
+            })
+            .collect()
+    }
+}

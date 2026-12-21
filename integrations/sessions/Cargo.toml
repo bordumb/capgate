@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "capgate-session"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+libc = "0.2"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+sha2 = "0.11"
+getrandom = "0.4"
+capgate-runtime = { path = "../../crates/capgate-runtime" }
+capgate-sdk = { path = "../../crates/capgate-sdk" }
+capgate-protocol = { path = "../../crates/capgate-protocol" }
+capgate-crypto = { path = "../../crates/capgate-crypto" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = "=0.23.0"

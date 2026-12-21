@@ -1,7 +1,14 @@
 # Spec 0007 — Reviewable workspace changes
 
-**Draft.** This proposes a writable session view and a separate publication
-operation. The existing `write_file` tool changes its target directly.
+**Status** In progress. A private Linux mount and a managed revision store
+support a local reviewer. Both installed clients, authenticated multi-user
+review, test-result binding, crash trials and human review remain open.
+
+**Evidence** The [isolated editor fixture](../../scripts/sessions/test_linux_review.sh),
+[transactional tests](../../integrations/sessions/tests/review.rs) and
+[local report](../../integrations/sessions/README.md#local-evidence) cover
+the operator-only preview. The existing v1 `write_file` tool still changes
+its target directly.
 
 ## 1. Let me see the result before I accept it
 
@@ -123,7 +130,7 @@ publication as distinct events for [incident review](0010_incident_reconstructio
 - [ ] Exercise editor saves, delete and recreate, empty files, concurrent
   writers, ignored files, an unsupported change and exhausted storage.
   Show each resulting path exactly once in the final review.
-- [ ] Freeze with an open writer. Attempt another save, modify the base and
+- [x] Freeze with an open writer. Attempt another save, modify the base and
   revoke the session in separate runs. No stale approval can publish.
 - [ ] Race apply against discard and against a second reviewer. Interrupt
   every publication step and retry the exact request. Require one terminal
@@ -131,5 +138,5 @@ publication as distinct events for [incident review](0010_incident_reconstructio
 - [ ] Ask a new reviewer to identify a deletion and a failed test before
   deciding. Record missed changes, review time, private-storage overhead
   and the time from approval to visibility.
-- [ ] In a test build omit one changed file from the rendered diff. Require
+- [x] In a test build omit one changed file from the rendered diff. Require
   an independent comparison against the candidate manifest to detect it.

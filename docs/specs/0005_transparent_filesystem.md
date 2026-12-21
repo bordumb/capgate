@@ -1,8 +1,13 @@
 # Spec 0005 — Transparent filesystem access for isolated agent sessions
 
-**Draft for review.** The commands and filesystem described here are proposed.
-[0004](0004_release_readiness.md) records what works today. All acceptance
-items below start open.
+**Status** In progress. The disposable Linux shell and direct file API work
+through a read-only mount. The installed supervisor, simultaneous sessions,
+both real clients, interruption recovery and performance qualification remain open.
+
+**Evidence** The [Linux experiment and timings](../../integrations/sessions/README.md#local-evidence)
+link the [shell and replay fixture](../../scripts/sessions/test_linux_view.sh)
+and [bounded view tests](../../integrations/sessions/tests/view.rs). The
+`capgate run` interface below remains proposed.
 
 ## 1. Start with the experience
 
@@ -353,13 +358,15 @@ kernel, mount options, policy, timings and verifier report with the test run.
   revocation and teardown from a clean account. Record each privileged step,
   unexplained prompt, misleading error and manual edit. No global client
   configuration changes. Test cancellation before the mount becomes ready.
-- [ ] **Kernel feasibility.** Before integrating an agent, demonstrate the
+- [x] **Kernel feasibility.** Before integrating an agent, demonstrate the
   required I/O modes, handle revocation, mapping restrictions and namespace
   isolation on the target kernel. If a requirement needs additional OS
   controls, document and test them before the shell milestone.
 - [ ] **Ordinary shell.** Pass §1 with a real mount, both backing paths
   inaccessible, and no MCP process. Repeat with a small program using the
   filesystem API directly. Verify operation independence from command names.
+  The VM exercises these file operations. The operator-facing launch and
+  concurrent sibling session transcript still need to pass.
 - [ ] **Both clients.** Pass the same checks with installed Codex and Claude
   Code, including native readers and a child process. Verify startup discovery,
   terminal interaction, separate scratch storage and fresh reads after
@@ -393,4 +400,4 @@ Evaluate [macOS FSKit](https://developer.apple.com/documentation/fskit)
 against the same transcript and failure matrix before promising platform
 parity. Enterprise identity providers can supply trusted assignments without
 changes to command handling. No new release date or platform guarantee is
-implied by this draft.
+implied by the Linux experiment.

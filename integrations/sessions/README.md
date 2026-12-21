@@ -1,0 +1,200 @@
+# Linux session experiments
+
+Read the login stub with an ordinary shell. Keep its descriptor open, revoke
+the grant and try reading again. In a separate experiment, edit a private
+copy, inspect every change and publish one new managed revision.
+
+These are two disposable VM fixtures with a standalone Cargo workspace.
+No client installation, provider credentials, change to an existing checkout
+or modification to the v1 protocol is involved. Neither fixture installs a
+supervisor or enables `capgate run`.
+
+## Reproduce
+
+Use a **disposable Linux VM** with no host shares or network. The fixtures
+run as root inside that VM and use dedicated identities, mounts and
+namespaces. Never install `capgate-session` as setuid. Reserve UID/GID
+24001 for the client and 24002 for the review operator. The read fixture
+also needs a separate `daemon` account, `nobody` at 65534:65534, `su`,
+`/dev/fuse`, tmpfs, procfs and permission to create PID, mount and network
+namespaces. Use a static BusyBox with the shell, grep, find and sed applets.
+Use a static musl build of the session binary because the client jail has
+no system libraries.
+
+From the repo root on a Linux build machine with the matching Rust musl
+target and C toolchain already available, build both binaries. Substitute
+`x86_64` on an x86-64 builder. Only the ARM64 VM has been exercised here.
+
+```sh
+platform=aarch64-unknown-linux-musl
+cargo build --locked --release --target "$platform" -p capgate-cli
+cargo build --locked --release --target "$platform" --manifest-path integrations/sessions/Cargo.toml
+cargo test --locked --manifest-path integrations/sessions/Cargo.toml
+```
+
+Copy the binaries, two shell scripts and static BusyBox into the disposable
+guest. In this example they are all at the guest root. Run the following
+inside that guest.
+
+```sh
+export CAPGATE_BIN=/capgate SESSION_BIN=/capgate-session BUSYBOX_STATIC=/busybox.static
+SESSION_BENCHMARK=1 SESSION_EVIDENCE=/evidence sh /test_linux_view.sh -- /bin/sh -c 'cat src/auth/login.rs'
+sh /test_linux_review.sh
+```
+
+The [read fixture](../../scripts/sessions/test_linux_view.sh) accepts
+`-- /bin/sh` for a shell on a guest with an attached terminal. Omit the
+command to run only the deterministic checks. Use a fresh absolute
+`SESSION_EVIDENCE` path. On success the fixture copies public verification
+inputs and local traces there and removes its disposable files, including
+the private keys. Traces include receipt IDs, timing and byte counts.
+Treat evidence as sensitive. Use the retained inputs to rerun verification.
+
+```sh
+/capgate verify-receipt --audience test --workspace 1234567890abcdef1234567890abcdef \
+  --jsonl /evidence/log --sidecar /evidence/sidecar --trusted-history /evidence/history \
+  --effective-intervals /evidence/windows --anchor /evidence/head --require-final-anchor
+```
+
+The history and windows come from provisioning. The operator saves the
+checkpoint after stopping the gateway and reopening its database. Trusting
+these fixtures assumes control of that VM. Copying all files together
+does not independently establish the witness's identity.
+
+## Read-only path
+
+The operator creates and freezes a tmpfs snapshot before provisioning the
+Enforced gateway. The privileged bootstrap indexes canonical paths and
+types on that mount, rejects nested mounts, links, oversized objects and
+mutable backing storage, and then drops to the signing UID. The adapter
+checks the gateway public key, pinned policy, deployment and leaf. No
+backing file descriptor is passed to it. The gateway owns the only
+executor and uses its existing root binding. The operator is trusted to
+use the same snapshot at indexing and provisioning.
+
+The single-threaded [view](src/view.rs) submits a fresh signed action on
+each protected lookup, open, attribute read, directory batch and file
+read. Only a new authenticated successful terminal output is eligible
+for delivery. The direct I/O [mount](src/mount.rs) uses zero TTLs and
+disables asynchronous reads, writeback, readahead and readdirplus.
+Synthetic ancestors expose only the literal next grant component.
+A transport ambiguity stops the leaf stream. This experiment retires the
+leaf instead of automatically retrying uncertain work.
+
+The client starts unprivileged in a chroot with a fresh PID namespace
+and an empty environment except for its configured search, home and
+scratch paths. No procfs, gateway socket or backing path is mounted
+there. A seccomp filter refuses file-backed mappings for the whole
+client process tree. This limitation excludes dynamic clients. The
+fixture allows only static executables placed by the operator. Exit
+of the namespace init ends its descendants. Sessions run sequentially
+with fresh scratch directories. A shared, persistent service, simultaneous
+sessions, authenticated client login, cancellation recovery and reliable
+interactive signal forwarding remain open.
+
+## Managed editing path
+
+The [editing fixture](../../scripts/sessions/test_linux_review.sh) imports
+an independent bounded snapshot. A separate writable mount projects the
+granted subtree as its root, with working directory `/workspace`. The
+[managed store](src/review/store.rs) gives the operator exclusive access
+to the 0700 state directory and 0600 database. The trusted FUSE service
+shares that operator identity. Only the scoped editor interface is
+available through the mount. The client cannot invoke the operator's
+commands, select a destination or authorize publication.
+
+The experimental `private-edit/v1` contract grants reads of that subtree
+and independent rights for create, modify, remove and same-directory
+rename of files, and create/remove of directories. Rename requires source
+removal and destination creation or replacement. Creation of a previously
+deleted base file also checks modification rights. Stale inodes fail.
+Existing modes survive replacement, new files use 0644, new directories
+0755. The view itself is noexec. Other mode changes, links, renaming
+directories, cross-directory moves and publishing binary changes are
+unsupported. No v1 capability bit is accepted here.
+
+There are at most 1,024 objects in a revision, 1 MiB per file, 8 MiB total.
+Each generation starts with a private copy of the scoped entries. Each
+mutation runs in a FULL-synchronous SQLite transaction. Limits, expiry,
+revocation, clock regression and freeze failures leave the previous private
+state visible. Scratch and home are outside the candidate. Operator commands
+inside the isolated fixture use the following sequence.
+
+```sh
+./session review init
+id=$(./session review start src/auth 600)
+./session edit "$id" &
+./session edit-client -- /bin/sh
+./session review diff "$id"
+./session review apply "$id" "$review_id" "$operation_id"
+./session review status "$id"
+```
+
+The fixture waits for the mount before launch. Copy the digest from the last
+line of the complete review and choose a unique operation ID before applying.
+Replace `apply` with `discard` to decline. Repeat an uncertain decision
+with the **same** identifiers. A new generation is required after a stale
+base. Use `review revoke` to block edits and publication or `review abandon`
+to dispose of an empty, binary or interrupted unfrozen generation.
+
+Freeze serializes against writers. The manifest binds the managed store,
+owner, session generation, scope, rights, deadline, base and every changed
+path in byte order with operation, kind, mode, size and content digest.
+The report escapes every changed byte. Applying recomputes the digest and
+checks current authority and base before atomically advancing the managed
+head together with the decision. The local history separates edit, freeze,
+approval and publication. It carries no gateway signature. Test claims
+remain unverified. Logical cleanup removes private rows at the terminal
+decision. Revisions, manifest identities and history persist for the lifetime
+of this disposable store. There is no claim of secure erasure, crash-proof
+external storage, signed cross-machine approval or publication to Git.
+
+## Local evidence
+
+Tested on a disposable Alpine 3.23.8 aarch64 Linux 6.18.60-0-virt guest,
+3 virtual CPUs and 3 GiB RAM on Apple M1 Max. Both scripts exited zero.
+The static BusyBox shell demonstrated control and login reads, synthetic
+ancestors, list, find and recursive grep, EACCES on denied names and
+EROFS on mutations. The Rust [file API probe](src/linux/probe.rs)
+checked partial binary reads, EOF, a missing name, EPERM for both mapping
+modes, and revocation on the already open descriptor and a fresh open.
+A new exact grant still read the file without listing its backing parent.
+Reading the final byte of a 16 MiB file succeeded. One byte over failed
+before mounting. Killing the daemon and stopping the gateway each produced
+ENOTCONN with no output. The [view tests](tests/view.rs) cover additional
+listing, handle and size limits.
+
+The measured run above verified 2,251 records including 747 successful
+allows, four denials, three revocations and three checkpoints. Pending and
+unknown were zero. The final anchor covered the entire prefix. JSONL size
+was 33,410,220 bytes. The verifier had no independently supplied outputs.
+Gateway evidence describes whole-file actions. A one-byte response at the
+size limit alone required a 16 MiB gateway result, in addition to metadata
+and open checks. The prefix adapter's sampled peak RSS was 2,308 KiB.
+Mount start to first useful cat took 157,782 microseconds. The three
+revocation acknowledgments took 9,043, 7,915 and 9,601 microseconds.
+
+The [measurements](src/linux/measure.rs) below are local microseconds,
+ten samples each over the same four-entry directory. Each cell shows
+p50 / p95 / p99. With ten samples the last two are both the maximum.
+
+| Task | Native tmpfs | Direct signed gateway | Mounted |
+| --- | ---: | ---: | ---: |
+| Read stub | 1 / 7 / 7 | 15692 / 17972 / 17972 | 128679 / 164515 / 164515 |
+| List names | 4 / 11 / 11 | 19507 / 35383 / 35383 | 87162 / 127739 / 127739 |
+| Search four files | 11 / 15 / 15 | 80947 / 108171 / 108171 | 691222 / 815046 / 815046 |
+
+Even this tiny search took about 0.69 seconds at the median. A representative
+repository, cold-cache controls and a performance budget remain essential.
+
+The private fixture ran `sed -i`, tested deletion, creation, empty and hidden
+entries, rejected links and mode changes, denied an open writer after freeze,
+then verified an exact retry, a stale peer, discard and revocation.
+The starting snapshot stayed unchanged. Freeze took 822 microseconds,
+the database occupied 53,248 bytes at freeze and approval to a separate
+head query took 1,523 microseconds in this single run.
+[Transactional tests](tests/review.rs) exercise racing decisions,
+independent concurrent writers, omitted display blocks, expiry, tampering
+and SQL aborts at seven publication transitions. SQL fault injection
+does not establish power-loss behavior. No hosted clients or human review
+trials were run.

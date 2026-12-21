@@ -1,0 +1,277 @@
+//! Operator-only runner for a disposable VM. No system installation or setuid bit.
+mod measure;
+mod operator;
+mod policy;
+mod probe;
+mod snapshot;
+
+use capgate_session::{
+    gateway::Adapter,
+    mount::{self, CLIENT},
+    view::View,
+};
+use std::ffi::{CString, OsString};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, ExitCode};
+use std::{env, fs, io, ptr};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const SIGNER: u32 = 65534;
+
+fn check(code: i32) -> io::Result<()> {
+    if code < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn restrict(id: u32) -> io::Result<()> {
+    // SAFETY: single-threaded bootstrap. Empty group list. No ambient capabilities.
+    unsafe {
+        check(libc::setgroups(0, ptr::null()))?;
+        check(libc::setresgid(id, id, id))?;
+        check(libc::setresuid(id, id, id))?;
+        check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))?;
+    }
+    Ok(())
+}
+
+fn private(command: &OsString, args: &[OsString]) -> Result<ExitCode> {
+    // SAFETY: private mounts apply only to this supervisor and its descendants.
+    unsafe {
+        check(libc::unshare(
+            libc::CLONE_NEWNS | libc::CLONE_NEWNET | libc::CLONE_NEWPID,
+        ))?;
+        check(libc::mount(
+            ptr::null(),
+            c"/".as_ptr(),
+            ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            ptr::null(),
+        ))?;
+    }
+    let status = Command::new(command).args(args).status()?;
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+fn require_private() -> Result<()> {
+    if env::current_dir()?.metadata()?.uid() != 0
+        || !fs::read_to_string("/proc/self/status")?
+            .lines()
+            .any(|s| s.starts_with("NSpid:") && s.split_whitespace().count() >= 3)
+    {
+        return Err("private PID namespace required".into());
+    }
+    for ns in ["mnt", "net"] {
+        if fs::read_link(format!("/proc/self/ns/{ns}"))?
+            == fs::read_link(format!("/proc/1/ns/{ns}"))?
+        {
+            return Err("isolated namespace missing".into());
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Purpose {
+    SignedRead,
+    PrivateEdit,
+}
+impl Purpose {
+    fn owner(self) -> u32 {
+        match self {
+            Self::SignedRead => SIGNER,
+            Self::PrivateEdit => operator::REVIEWER,
+        }
+    }
+    fn mode(self) -> (&'static str, libc::c_ulong) {
+        match self {
+            Self::SignedRead => ("ro", libc::MS_RDONLY),
+            Self::PrivateEdit => ("rw", 0),
+        }
+    }
+}
+fn open_fuse(purpose: Purpose) -> Result<fs::File> {
+    let owner = purpose.owner();
+    let target = Path::new("jail/workspace");
+    let meta = target.symlink_metadata()?;
+    if !meta.is_dir()
+        || meta.uid() != 0
+        || meta.mode() & 0o777 != 0
+        || fs::read_dir(target)?.next().is_some()
+    {
+        return Err("insecure mountpoint".into());
+    }
+    let fd = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fuse")?;
+    let opts = CString::new(format!(
+        "fd={},rootmode=40000,user_id={owner},group_id={owner},allow_other,default_permissions,max_read=131072",
+        fd.as_raw_fd()
+    ))?;
+    // SAFETY: all C strings live through mount, which borrows this /dev/fuse file.
+    unsafe {
+        check(libc::mount(
+            c"capgate".as_ptr(),
+            c"jail/workspace".as_ptr(),
+            c"fuse".as_ptr(),
+            purpose.mode().1 | libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC,
+            opts.as_ptr().cast(),
+        ))?;
+    }
+    restrict(owner)?;
+    Ok(fd)
+}
+fn attach() -> Result<()> {
+    let entries = snapshot::index(Path::new("gw/ws"))?;
+    let fd = open_fuse(Purpose::SignedRead)?;
+    if fs::read_dir("gw/ws").is_ok() {
+        return Err("adapter can reach backing root".into());
+    }
+    let (adapter, scope) = Adapter::open(Path::new("caller"), "ipc/sock".into())?;
+    let view = View::new(adapter, &scope, entries).map_err(|e| format!("snapshot: {e:?}"))?;
+    mount::serve(view, fd)?;
+    Ok(())
+}
+
+fn supervise(args: &[OsString]) -> Result<ExitCode> {
+    // SAFETY: the child will be PID 1 in its own namespace. Once it exits,
+    // the kernel retires all remaining descendants before we can launch a peer.
+    unsafe {
+        check(libc::unshare(libc::CLONE_NEWPID))?;
+    }
+    let status = Command::new(env::current_exe()?)
+        .arg("child")
+        .args(args)
+        .status()?;
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+fn launch(purpose: Purpose, command: &OsString, args: &[OsString]) -> Result<()> {
+    // SAFETY: getpid reads the calling process's namespace-local PID.
+    if unsafe { libc::getpid() } != 1 {
+        return Err("isolated client namespace required".into());
+    }
+    let mountpoint = env::current_dir()?.join("jail/workspace");
+    if !fs::read_to_string("/proc/self/mountinfo")?
+        .lines()
+        .any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.nth(4) == mountpoint.to_str()
+                && fields.next().is_some_and(|opts| {
+                    [purpose.mode().0, "nodev", "nosuid", "noexec"]
+                        .iter()
+                        .all(|flag| opts.split(',').any(|f| f == *flag))
+                })
+                && line.contains(" - fuse capgate ")
+        })
+    {
+        return Err("expected session mount".into());
+    }
+    // SAFETY: single-threaded launcher. Do not pass descriptors beyond stdio.
+    unsafe {
+        check(libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) as i32)?;
+        check(libc::chroot(c"jail".as_ptr()))?;
+    }
+    env::set_current_dir("/")?;
+    restrict(CLIENT)?;
+    policy::static_programs_only()?;
+    env::set_current_dir("/workspace")?;
+    if fs::read("/run/capgate/control.txt")? != b"outside the protected workspace\n"
+        || !env::current_dir()?.is_dir()
+    {
+        return Err("session probe failed".into());
+    }
+    Err(Command::new(command)
+        .args(args)
+        .env_clear()
+        .env("HOME", "/home")
+        .env("PATH", "/bin")
+        .env("TMPDIR", "/tmp")
+        .exec()
+        .into())
+}
+
+pub fn run() -> Result<ExitCode> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [name] if name == "probe" => {
+            probe::check()?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        [name] if name == "probe-large" => {
+            probe::large()?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        [name] if name == "probe-writer" => {
+            probe::private_writer()?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        [name, which] if name == "measure" => {
+            measure::run(which.to_str().ok_or("invalid measurement")?)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        [name] if name == "clock" => {
+            let mut stamp = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: the timespec is writable and lives through the syscall.
+            unsafe {
+                check(libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut stamp))?;
+            }
+            println!("{}", stamp.tv_sec * 1_000_000 + stamp.tv_nsec / 1000);
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => {}
+    }
+    // SAFETY: reading process credentials has no preconditions.
+    if unsafe { libc::getuid() != 0 || libc::geteuid() != 0 } {
+        return Err("requires disposable VM supervisor".into());
+    }
+    match args.as_slice() {
+        [name, sep, program, rest @ ..] if name == "private" && sep == "--" => {
+            return private(program, rest);
+        }
+        [name] if name == "mount" => {
+            require_private()?;
+            attach()?;
+        }
+        [name, id] if name == "edit" => {
+            require_private()?;
+            let fd = open_fuse(Purpose::PrivateEdit)?;
+            let editor = capgate_session::review::Store::open(Path::new(operator::STORE))?
+                .editor(id.to_str().ok_or("invalid session id")?)?;
+            mount::serve_private(editor, fd)?;
+        }
+        [name, args @ ..] if name == "review" => {
+            require_private()?;
+            operator::command(args)?;
+        }
+        [name, sep, _, ..] if (name == "client" || name == "edit-client") && sep == "--" => {
+            require_private()?;
+            return supervise(&args);
+        }
+        [child, name, sep, program, rest @ ..]
+            if child == "child" && (name == "client" || name == "edit-client") && sep == "--" =>
+        {
+            require_private()?;
+            launch(
+                if name == "client" {
+                    Purpose::SignedRead
+                } else {
+                    Purpose::PrivateEdit
+                },
+                program,
+                rest,
+            )?;
+        }
+        _ => return Err("usage: private -- command | mount | client -- command".into()),
+    }
+    Ok(ExitCode::SUCCESS)
+}

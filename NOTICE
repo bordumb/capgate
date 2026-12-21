@@ -1,0 +1,12 @@
+Capgate
+Copyright 2026 Capgate Contributors
+
+All files in this repository outside the `ee/` directory are licensed under the
+Apache License, Version 2.0 (see `LICENSE`).
+
+Enterprise Edition Exclusion:
+All files under the `ee/` directory (including source code, schemas,
+specifications, documentation, and tests, when present in a source checkout)
+are excluded from the Apache License, Version 2.0 grant and are governed
+exclusively by the Capgate Enterprise Edition License in `ee/LICENSE`.
+Apache-2.0 source and binary release distributions omit `ee/` entirely.

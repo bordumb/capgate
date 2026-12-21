@@ -24,7 +24,11 @@ impl<S: StateBackend> Gateway<S> {
             let checkpointed = self.store.with_write_tx(TxCommitKind::Event, |tx| {
                 recover_row_in_tx(tx, &gw_key, &clock, row, exec_fallback)
             })?;
-            self.checkpoint_required_for_admission = !checkpointed;
+            if checkpointed {
+                self.checkpoint_required_for_admission = false;
+            } else {
+                self.persist_checkpoint_halt()?;
+            }
         }
         Ok((canceled, unknown))
     }

@@ -21,6 +21,7 @@ FORBIDDEN_PATH_PARTS = {
     ".env",
     ".git",
     "credentials",
+    "ee",
     "private",
     "witness",
 }
@@ -191,6 +192,12 @@ def verify_cli_tarball(
             != LICENSE_SHA256
         ):
             raise ValueError(f"{tarball.name}: root Apache-2.0 LICENSE mismatch")
+        if (ROOT / "NOTICE").is_file():
+            notice_path = bundle / "NOTICE"
+            if not notice_path.is_file() or notice_path.read_bytes() != (
+                ROOT / "NOTICE"
+            ).read_bytes():
+                raise ValueError(f"{tarball.name}: root Apache-2.0 NOTICE mismatch")
 
         build_info = json.loads((bundle / "build.json").read_text())
         if require_clean and build_info.get("modified"):
@@ -219,6 +226,10 @@ def verify_cli_tarball(
 
         sqlite_info: dict[str, str] = {}
         for row in bundled_deps:
+            if row["name"].startswith("capgate-ee"):
+                raise ValueError(
+                    f"{tarball.name}: forbidden Enterprise Edition crate {row['name']!r} in Apache-2.0 bundle"
+                )
             key = (row["name"], row["version"])
             if approved_inventory.get(key) != row:
                 raise ValueError(
@@ -267,6 +278,10 @@ def build_cyclonedx_sbom(
         }
     ]
     for row in bundled_deps:
+        if row["name"].startswith("capgate-ee"):
+            raise ValueError(
+                f"forbidden Enterprise Edition component {row['name']!r} in Apache-2.0 SBOM"
+            )
         components.append(
             {
                 "type": "library",

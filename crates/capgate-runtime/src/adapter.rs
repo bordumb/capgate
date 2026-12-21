@@ -60,9 +60,10 @@ pub enum AdapterExecOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdapterReconcileOutcome {
     /// Provider confirms the operation succeeded under `idempotency_key` with matching `call`;
-    /// gateway appends `RecordDomain::Reconcile(Succeeded)` and settles the locked reservation.
+    /// gateway computes `output_digest` under its `ReceiptSigner` suite, appends
+    /// `RecordDomain::Reconcile(Succeeded)`, and settles the locked reservation.
     Succeeded {
-        output_digest: [u8; 64],
+        output: Option<Vec<u8>>,
         effect_digest: Option<[u8; 64]>,
     },
     /// Provider confirms zero target mutation occurred for `idempotency_key`;
@@ -112,7 +113,8 @@ pub trait ResourceAdapter: Send + Sync {
 pub struct BackendAdmissionState {
     pub workspace_binding: Option<(u64, u64)>,
     pub export_halted: bool,
-    pub checkpoint_required: bool,
+    pub reopen_checkpoint_required: bool,
+    pub explicit_checkpoint_halt: bool,
     pub non_checkpoint_since_last: u64,
     pub has_incomplete_attempts: bool,
 }

@@ -1,0 +1,33 @@
+Capgate Enterprise Edition License
+Copyright (c) 2026 Capgate Contributors. All Rights Reserved.
+
+1. Scope of License
+This Capgate Enterprise Edition License ("EE License") governs all files,
+source code, binaries, database schemas, specifications, documentation, and
+test suites located within the `ee/` directory tree of the Capgate repository
+("Enterprise Software"). No rights or licenses are granted under any open-source
+license (including the root repository LICENSE) with respect to the Enterprise
+Software.
+
+2. Proprietary Rights and Restrictions
+Except as expressly authorized in a separate written commercial subscription or
+evaluation agreement executed by the copyright holder:
+(a) You may not copy, modify, merge, publish, distribute, sublicense, sell,
+    lease, host as a managed service, or otherwise make available the
+    Enterprise Software or derivative works thereof to any third party;
+(b) You may not use the Enterprise Software in production, staging, or
+    commercial environments without an active Enterprise Edition subscription;
+(c) You may not remove, alter, or obscure any proprietary notices, license
+    headers, or manifest restrictions (`publish = false`) in `ee/`.
+
+3. Open Evidence Guarantee
+Cryptographic delegation chains, signed receipts, audit journals (`audit.jsonl`),
+policy/trust sidecars (`sidecar.bin`), and checkpoint anchors produced while
+operating the Enterprise Software conform to the open Capgate wire specification
+and remain independently verifiable by any party using the open-source Capgate
+verifier without requiring access to the Enterprise Software or an EE License.
+
+4. Disclaimer of Warranty
+THE ENTERPRISE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, EXCEPT AS EXPRESSLY SET FORTH IN A SEPARATE WRITTEN
+COMMERCIAL AGREEMENT.

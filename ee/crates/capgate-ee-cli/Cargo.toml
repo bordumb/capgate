@@ -1,0 +1,21 @@
+[package]
+name = "capgate-ee-cli"
+version.workspace = true
+edition.workspace = true
+publish = false
+license-file = "../../LICENSE"
+
+[[bin]]
+name = "capgate-ee"
+path = "src/main.rs"
+
+[dependencies]
+capgate-crypto.workspace = true
+capgate-ee-broker = { path = "../capgate-ee-broker" }
+capgate-ee-postgres = { path = "../capgate-ee-postgres" }
+capgate-files.workspace = true
+capgate-protocol.workspace = true
+capgate-runtime.workspace = true
+capgate-sdk.workspace = true
+postgres.workspace = true
+serde_json.workspace = true

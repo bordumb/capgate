@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/capgate-ee-postgres",
+    "crates/capgate-ee-broker",
+    "crates/capgate-ee-cli",
+]
+
+[workspace.package]
+version = "0.1.1"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+capgate-protocol = { path = "../crates/capgate-protocol" }
+capgate-crypto = { path = "../crates/capgate-crypto" }
+capgate-files = { path = "../crates/capgate-files" }
+capgate-runtime = { path = "../crates/capgate-runtime" }
+capgate-sdk = { path = "../crates/capgate-sdk" }
+libc = "0.2"
+postgres = { version = "0.19.14", default-features = false }
+serde_json = "1.0"
+sha2 = "0.11"
+zeroize = "1.9"

@@ -42,6 +42,8 @@ class ReleaseAutomationTests(unittest.TestCase):
     def test_leak_scanner_rejects_private_docs_keys_and_tokens(self):
         cases = [
             ("pkg/docs/private/vision.md", b"confidential"),
+            ("pkg/ee/crates/capgate-ee-postgres/src/lib.rs", b"proprietary"),
+            ("ee/LICENSE", b"proprietary"),
             ("pkg/caller.key", b"raw-key-bytes"),
             ("pkg/state.db", b"sqlite"),
             ("pkg/README.md", b"token ghp_" + b"a" * 36),
@@ -56,6 +58,19 @@ class ReleaseAutomationTests(unittest.TestCase):
                     tf.addfile(info, io.BytesIO(payload))
                 with self.assertRaises(ValueError):
                     vrb.scan_archive_for_leaks(archive)
+        with self.assertRaises(ValueError):
+            vrb.build_cyclonedx_sbom(
+                {"version": "0.1.1", "binary_sha256": "0" * 64},
+                [
+                    {
+                        "name": "capgate-ee-postgres",
+                        "version": "0.1.1",
+                        "sha256": "1" * 64,
+                        "selected": "Proprietary",
+                    }
+                ],
+                {"version": "3.49.1", "sqlite3_c_sha256": "2" * 64},
+            )
 
     def test_leak_scanner_accepts_clean_regular_files_including_private_rs_module(self):
         with tempfile.TemporaryDirectory() as tmp:

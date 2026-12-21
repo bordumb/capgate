@@ -38,7 +38,7 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def check_license(archive, root):
+def check_license(archive, root, require_notice=False):
     # The manifest license field alone doesn't put a copy in a Cargo or npm archive.
     with tarfile.open(archive) as package:
         path = f"{root}/LICENSE"
@@ -47,6 +47,13 @@ def check_license(archive, root):
             raise ValueError(f"{archive.name} must contain one regular {path}")
         if package.extractfile(entries[0]).read() != (ROOT / "LICENSE").read_bytes():
             raise ValueError(f"incorrect project license in {archive.name}")
+        if require_notice and (ROOT / "NOTICE").is_file():
+            npath = f"{root}/NOTICE"
+            nentries = [entry for entry in package if entry.name == npath]
+            if len(nentries) != 1 or not nentries[0].isfile():
+                raise ValueError(f"{archive.name} must contain one regular {npath}")
+            if package.extractfile(nentries[0]).read() != (ROOT / "NOTICE").read_bytes():
+                raise ValueError(f"incorrect project NOTICE in {archive.name}")
 
 
 def sqlite_notice(crate, stem, folder):
@@ -162,6 +169,17 @@ def pack_npm_platform(work, out, bundle, target):
     (bin_dir / "capgate").chmod(0o755)
     for item in ("LICENSE", "README.md", "dependencies.csv", "build.json"):
         shutil.copy(bundle / item, pkg_dir / item)
+    pkg_files = [
+        "bin/capgate",
+        "LICENSE",
+        "README.md",
+        "dependencies.csv",
+        "build.json",
+        "notices",
+    ]
+    if (bundle / "NOTICE").is_file():
+        shutil.copy(bundle / "NOTICE", pkg_dir / "NOTICE")
+        pkg_files.insert(2, "NOTICE")
     shutil.copytree(bundle / "notices", pkg_dir / "notices")
     pkg_json = {
         "name": f"@capgate/cli-{npm_os}-{npm_cpu}",
@@ -178,14 +196,7 @@ def pack_npm_platform(work, out, bundle, target):
             "access": "public",
             "provenance": True,
         },
-        "files": [
-            "bin/capgate",
-            "LICENSE",
-            "README.md",
-            "dependencies.csv",
-            "build.json",
-            "notices",
-        ],
+        "files": pkg_files,
         "bin": {
             "capgate": "./bin/capgate",
         },
@@ -202,7 +213,7 @@ def pack_npm_platform(work, out, bundle, target):
         cwd=pkg_dir,
     )
     archive = out / filename
-    check_license(archive, "package")
+    check_license(archive, "package", require_notice=True)
     return archive
 
 
@@ -310,6 +321,8 @@ def package(work, target, native, channel, out_dir):
         for path in ("package.json", "src/cli.mjs"):
             shutil.copy(ROOT / "packages/mcp-proxy" / path, node / path)
         shutil.copy(ROOT / "LICENSE", node)
+        if (ROOT / "NOTICE").is_file():
+            shutil.copy(ROOT / "NOTICE", node)
         filename = output(
             "npm",
             "pack",
@@ -321,7 +334,7 @@ def package(work, target, native, channel, out_dir):
             cwd=node,
         )
         adapter = out / filename
-        check_license(adapter, "package")
+        check_license(adapter, "package", require_notice=True)
 
     build = ["cargo", "build", *LOCKED, "--release", "-p", "capgate-cli"]
     if not native:
@@ -334,6 +347,8 @@ def package(work, target, native, channel, out_dir):
     shutil.copy(binary, bundle / "capgate")
     (bundle / "capgate").chmod(0o755)
     shutil.copy(ROOT / "LICENSE", bundle)
+    if (ROOT / "NOTICE").is_file():
+        shutil.copy(ROOT / "NOTICE", bundle)
     revision = output("git", "rev-parse", "HEAD")
     guide = (ROOT / "docs/operations.md").read_text()
     (bundle / "README.md").write_text(
@@ -354,7 +369,7 @@ def package(work, target, native, channel, out_dir):
     tarball = out / (bundle.name + ".tar.gz")
     with tarfile.open(tarball, "w:gz") as archive:
         archive.add(bundle, arcname=bundle.name)
-    check_license(tarball, bundle.name)
+    check_license(tarball, bundle.name, require_notice=True)
     platform_pkg = pack_npm_platform(work, out, bundle, target)
     with tarfile.open(tarball) as archive:
         archive.extractall(work / "unpacked", filter="data")

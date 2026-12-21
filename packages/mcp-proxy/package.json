@@ -14,6 +14,8 @@
     "provenance": true
   },
   "files": [
+    "LICENSE",
+    "NOTICE",
     "src/cli.mjs"
   ],
   "bin": {

@@ -35,9 +35,9 @@ pub mod transport;
 
 pub use adapter::{
     ActionTxCommit, ActionTxPrep, AdapterExecOutcome, AdapterReconcileOutcome, AttemptTxCommit,
-    BackendAdmissionState, QuotaPoolCounts, ResourceAdapter, RevokePrep, RevokeStage, StateBackend,
-    StateWriteTx, StoredAttempt, StoredAttemptState, TrustSnapshot, TxCommitKind, TxHeadContext,
-    derive_idempotency_key,
+    BackendAdmissionState, LogRecordVisitor, QuotaPoolCounts, ResourceAdapter, RevokePrep,
+    RevokeStage, RevokeTxCommit, StateBackend, StateWriteTx, StoredAttempt, StoredAttemptState,
+    TrustSnapshot, TxCommitKind, TxHeadContext, derive_idempotency_key,
 };
 pub use classifier::*;
 pub use executor::*;
@@ -153,7 +153,7 @@ impl<S: StateBackend> Gateway<S> {
             ensure_outside_workspace_dir(db_path, executor.root_path())?;
         }
         let checkpoint_required_for_admission =
-            admission.checkpoint_required || admission.non_checkpoint_since_last > 0;
+            admission.reopen_checkpoint_required || admission.explicit_checkpoint_halt;
         Ok(Self {
             store,
             backend,
@@ -268,7 +268,7 @@ impl<S: StateBackend> Gateway<S> {
         if self.export_failed || admission.export_halted {
             return Err(RuntimeError::AuditHalted);
         }
-        if self.checkpoint_required_for_admission {
+        if self.checkpoint_required_for_admission || admission.explicit_checkpoint_halt {
             return Err(RuntimeError::CheckpointRequired);
         }
         if admission.has_incomplete_attempts {

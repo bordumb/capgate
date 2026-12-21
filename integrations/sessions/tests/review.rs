@@ -668,3 +668,39 @@ fn same_file_rename_is_a_checked_noop_and_directories_are_never_replaced() {
         Err(Error::Revoked)
     ));
 }
+
+#[test]
+fn preview_verifier_checks_object_bytes_escapes_metadata_and_line_boundaries() {
+    let fixture = Fixture::new();
+    let (id, mut editor) = fixture.start();
+    let inode = editor.lookup(editor.root(), "login").unwrap().inode;
+    let bytes = "new\t\n\r\u{1b}\u{7f}\\'\"é".as_bytes();
+    editor
+        .edit(inode, Edit::Write { offset: 0, bytes })
+        .unwrap();
+    let review = fixture.store().freeze(&id).unwrap();
+    let report = review.render();
+    review.check_rendered(&report).unwrap();
+    for (old, new) in [
+        ("    before", "    after!"),
+        ("    new", "    bad"),
+        ("file 0755", "file 0644"),
+        ("M src/login", "D src/login"),
+        ("\\x1b", "\u{1b}"),
+        ("\\x1b", "\\x1B"),
+        ("\\n", "\\x0a"),
+        ("\\xc3", "\\x00"),
+        ("    new", "    new\n    new"),
+        ("changed=1", "changed=0"),
+    ] {
+        assert!(report.contains(old));
+        assert!(matches!(
+            review.check_rendered(&report.replacen(old, new, 1)),
+            Err(Error::Changed)
+        ));
+    }
+    assert!(matches!(
+        review.check_rendered(report.trim_end()),
+        Err(Error::Changed)
+    ));
+}

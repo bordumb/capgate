@@ -1,5 +1,7 @@
 //! The reviewer sees escaped, complete before/after bytes from the same objects
 //! whose identities are bound into the review. No patch is applied to a checkout.
+mod verify;
+
 use super::snapshot::Snapshot;
 use super::*;
 use capgate_protocol::to_hex;
@@ -103,33 +105,6 @@ impl Review {
             self.changes.len()
         ));
         report
-    }
-    /// Compare every display block, in canonical manifest order, including its full escaped data.
-    pub fn check_rendered(&self, rendered: &str) -> Result<()> {
-        let mut rest = rendered.strip_prefix(&self.header).ok_or(Error::Changed)?;
-        for line in self.manifest.lines().skip(1) {
-            let name = line.split_ascii_whitespace().nth(1).ok_or(Error::Changed)?;
-            let ix = self
-                .changes
-                .binary_search_by(|c| c.name.as_str().cmp(name))
-                .map_err(|_| Error::Changed)?;
-            rest = rest
-                .strip_prefix(&self.changes[ix].render())
-                .ok_or(Error::Changed)?;
-        }
-        for run in &self.reports {
-            rest = rest.strip_prefix(&run.line()).ok_or(Error::Changed)?;
-        }
-        if rest
-            != format!(
-                "review={} changed={} agent_reports=unverified\n",
-                self.id,
-                self.changes.len()
-            )
-        {
-            return Err(Error::Changed);
-        }
-        Ok(())
     }
     pub fn bytes(&self, name: &str, after: bool) -> Option<&[u8]> {
         let change = self.changes.iter().find(|c| c.name == name)?;

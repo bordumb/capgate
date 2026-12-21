@@ -9,6 +9,7 @@ review remain open.
 [frozen test runner](../../integrations/sessions/README.md#operator-tests-on-a-frozen-review),
 [private mount offset tests](../../integrations/sessions/src/mount/private.rs),
 [bounded import tests](../../integrations/sessions/src/linux/operator.rs),
+[independent preview parser](../../integrations/sessions/src/review/publish/verify.rs),
 [transactional tests](../../integrations/sessions/tests/review.rs) and
 [local report](../../integrations/sessions/README.md#local-evidence) cover
 the operator-only preview. The existing v1 `write_file` tool still changes

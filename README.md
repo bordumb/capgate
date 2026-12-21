@@ -16,7 +16,7 @@ cargo build --locked -p capgate-cli
 In under five seconds, `capgate demo` mints real `ML-DSA-65 + Ed25519` and `2-of-2` `ThresholdV1` delegation chains, executes five capability workflows across three `ResourceAdapter` domains in SQLite `WAL`, deletes the gateway database, and replays the exported log from genesis:
 
 ```text
-[capgate demo] host=macos mode=cooperative (mediates gateway & staged-session calls; Linux enforced FUSE/openat2/seccomp_unotify closes direct-filesystem bypass)
+[capgate demo] host=macos mode=cooperative enforced_ready=false (in-process quickstart mediates gateway & staged-session calls; Linux enforced FUSE/openat2/seccomp_unotify closes direct-filesystem bypass)
 
 [1/5] Same-folder secret carve-out (namespace=1 FsPath, ML-DSA-65 + Ed25519)
   ALLOW  read_file src/checkout/tax.rs              outcome=Succeeded
@@ -44,8 +44,8 @@ In under five seconds, `capgate demo` mints real `ML-DSA-65 + Ed25519` and `2-of
 `capgate demo --keep /tmp/capgate-try` prints three copy-paste challenges pinned to your generated workspace ID:
 
 1. **Corrupt one byte in a copy of the signed log** (`/tmp/capgate-try/audit-tampered`) and watch `capgate verify-receipt --require-final-anchor` catch the exact tampered record while keeping `/tmp/capgate-try/audit` intact.
-2. **Reconstruct the incident & budget timeline offline** with `capgate audit explain /tmp/capgate-try/audit --trust /tmp/capgate-try/trust --unit-catalog /tmp/capgate-try/audit/unit-catalog.toml --require-final-anchor --show-paths`.
-3. **Run an isolated command inside the carved-out checkout view** with `capgate run` (confirming `tax.rs` is visible while `.env.production` is absent from the projected directory).
+2. **Reconstruct the incident, `usd_cent` budget & verified `rev2.snapshot` effect timeline offline** with `./target/debug/capgate audit explain '/tmp/capgate-try/audit' --trust '/tmp/capgate-try/trust' --unit-catalog '/tmp/capgate-try/audit/unit-catalog.toml' --effect-for <APPLY_RECEIPT> --effect '/tmp/capgate-try/audit/rev2.snapshot' --require-final-anchor --show-paths`.
+3. **Run an isolated command inside the carved-out checkout view** with `./target/debug/capgate run` (confirming `tax.rs` is visible while `.env.production` is absent from the projected directory).
 
 ### Split Unix-socket MCP demo & offline policy simulation
 

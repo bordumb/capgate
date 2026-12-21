@@ -11,11 +11,12 @@ use std::path::Path;
 pub(super) fn render_demo_report(
     rep: &DemoExecutionReport,
     keep_dir: Option<&Path>,
+    cli_exe: &str,
     machine: bool,
 ) -> CliResult<()> {
     let mut out = std::io::stdout().lock();
     if machine {
-        writeln!(out, "{}", format_demo_json(rep, keep_dir))?;
+        writeln!(out, "{}", format_demo_json(rep, keep_dir, cli_exe))?;
         return Ok(());
     }
     writeln!(out, "{}", format_containment_banner(rep))?;
@@ -23,22 +24,54 @@ pub(super) fn render_demo_report(
     write_beat_3_and_4(&mut out, rep)?;
     write_beat_5(&mut out, rep)?;
     if let Some(dir) = keep_dir {
-        write_followup_challenges(&mut out, rep, dir)?;
+        write_followup_challenges(&mut out, rep, dir, cli_exe)?;
     }
     Ok(())
 }
 
-fn format_containment_banner(rep: &DemoExecutionReport) -> String {
-    match rep.effective_mode {
-        EnforcementMode::Enforced => format!(
-            "[capgate demo] host={} mode=enforced (Linux FUSE/openat2/seccomp_unotify prerequisites active; kernel path confinement enabled)",
-            rep.host_os
-        ),
-        EnforcementMode::Cooperative => format!(
-            "[capgate demo] host={} mode=cooperative (mediates gateway & staged-session calls; Linux enforced FUSE/openat2/seccomp_unotify closes direct-filesystem bypass)",
-            rep.host_os
-        ),
+pub(super) fn resolve_invoking_cli_command() -> String {
+    let Ok(exe) = std::env::current_exe() else {
+        return "capgate".to_owned();
+    };
+    let rendered = match std::env::current_dir()
+        .ok()
+        .and_then(|cwd| exe.strip_prefix(&cwd).ok().map(Path::to_path_buf))
+    {
+        Some(rel) if !rel.as_os_str().is_empty() => format!("./{}", rel.to_string_lossy()),
+        _ => exe.to_string_lossy().into_owned(),
+    };
+    quote_shell_executable(&rendered)
+}
+
+fn quote_shell_executable(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
+    {
+        raw.to_owned()
+    } else {
+        shell_quote_posix(raw)
     }
+}
+
+pub(super) fn shell_quote_posix(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn quote_dir_child(dir: &Path, child: &str) -> String {
+    shell_quote_posix(&dir.join(child).to_string_lossy())
+}
+
+fn format_containment_banner(rep: &DemoExecutionReport) -> String {
+    let mode = match rep.effective_mode {
+        EnforcementMode::Enforced => "enforced",
+        EnforcementMode::Cooperative => "cooperative",
+    };
+    format!(
+        "[capgate demo] host={} mode={mode} enforced_ready={} (in-process quickstart mediates gateway & staged-session calls; Linux enforced FUSE/openat2/seccomp_unotify closes direct-filesystem bypass)",
+        rep.host_os, rep.host_enforced_ready
+    )
 }
 
 fn write_beat_1_and_2(out: &mut impl Write, rep: &DemoExecutionReport) -> CliResult<()> {
@@ -127,62 +160,93 @@ fn write_beat_5(out: &mut impl Write, rep: &DemoExecutionReport) -> CliResult<()
     Ok(())
 }
 
-pub(super) fn build_followup_commands(rep: &DemoExecutionReport, dir: &Path) -> [String; 3] {
-    let d = dir.display();
+pub(super) fn build_followup_commands(
+    rep: &DemoExecutionReport,
+    dir: &Path,
+    cli_exe: &str,
+) -> [String; 3] {
+    [
+        build_tamper_followup(rep, dir, cli_exe),
+        build_explain_followup(rep, dir, cli_exe),
+        build_isolated_run_followup(dir, cli_exe),
+    ]
+}
+
+fn build_tamper_followup(rep: &DemoExecutionReport, dir: &Path, cli_exe: &str) -> String {
     let aud = rep.deployment.audience.as_str();
     let ws = to_hex(rep.deployment.workspace.as_bytes());
-    let tamper_cmd = format!(
-        "cp -R \"{d}/audit\" \"{d}/audit-tampered\" && \
-         awk 'NR==2{{if(!sub(/0/,\"1\"))sub(/1/,\"0\")}}1' \"{d}/audit/records.jsonl\" > \"{d}/audit-tampered/records.jsonl\" && \
-         capgate verify-receipt --audience {aud} --workspace {ws} \
-         --jsonl \"{d}/audit-tampered/records.jsonl\" \
-         --sidecar \"{d}/audit-tampered/sidecar.bin\" \
-         --trusted-history \"{d}/trust/history.bin\" \
-         --effective-intervals \"{d}/trust/effective-intervals.txt\" \
-         --anchor \"{d}/trust/checkpoint.anchor\" \
-         --require-final-anchor"
-    );
-    let explain_cmd = format!(
-        "capgate audit explain \"{d}/audit\" --trust \"{d}/trust\" \
-         --unit-catalog \"{d}/audit/unit-catalog.toml\" --require-final-anchor --show-paths"
-    );
-    let run_cmd = format!(
-        "capgate session init-workspace --session-store \"{d}/try-sessions\" \
-         --source-dir \"{d}/workspace/payments-app\" --workspace-name payments-app \
-         --policy \"{d}/trust/cooperative-policy.bin\" && \
-         capgate run --workspace payments-app --session-store \"{d}/try-sessions\" \
-         --grant \"{d}/trust/checkout-readonly.cap\" \
-         --policy \"{d}/trust/cooperative-policy.bin\" \
-         --trust \"{d}/trust/cooperative-trust.bin\" \
+    let q_audit = quote_dir_child(dir, "audit");
+    let q_tampered = quote_dir_child(dir, "audit-tampered");
+    let q_records = quote_dir_child(dir, "audit/records.jsonl");
+    let q_tampered_records = quote_dir_child(dir, "audit-tampered/records.jsonl");
+    let q_tampered_sidecar = quote_dir_child(dir, "audit-tampered/sidecar.bin");
+    let q_history = quote_dir_child(dir, "trust/history.bin");
+    let q_intervals = quote_dir_child(dir, "trust/effective-intervals.txt");
+    let q_anchor = quote_dir_child(dir, "trust/checkpoint.anchor");
+    format!(
+        "rm -rf {q_tampered} && cp -R {q_audit} {q_tampered} && \
+         awk 'NR==2{{if(!sub(/0/,\"1\"))sub(/1/,\"0\")}}1' {q_records} > {q_tampered_records} && \
+         {cli_exe} verify-receipt --audience {aud} --workspace {ws} \
+         --jsonl {q_tampered_records} --sidecar {q_tampered_sidecar} \
+         --trusted-history {q_history} --effective-intervals {q_intervals} \
+         --anchor {q_anchor} --require-final-anchor"
+    )
+}
+
+fn build_explain_followup(rep: &DemoExecutionReport, dir: &Path, cli_exe: &str) -> String {
+    let q_audit = quote_dir_child(dir, "audit");
+    let q_trust = quote_dir_child(dir, "trust");
+    let q_catalog = quote_dir_child(dir, "audit/unit-catalog.toml");
+    let q_rev2 = quote_dir_child(dir, "audit/rev2.snapshot");
+    let apply_id = to_hex(rep.beat3.apply_receipt_id.as_bytes());
+    format!(
+        "{cli_exe} audit explain {q_audit} --trust {q_trust} \
+         --unit-catalog {q_catalog} --effect-for {apply_id} --effect {q_rev2} \
+         --require-final-anchor --show-paths"
+    )
+}
+
+fn build_isolated_run_followup(dir: &Path, cli_exe: &str) -> String {
+    let q_sessions = quote_dir_child(dir, "try-sessions");
+    let q_src = quote_dir_child(dir, "workspace/payments-app");
+    let q_policy = quote_dir_child(dir, "trust/policy-epoch-1.bin");
+    let q_trust_bin = quote_dir_child(dir, "trust/trust-epoch-1.bin");
+    let q_grant = quote_dir_child(dir, "trust/checkout-readonly.cap");
+    format!(
+        "(chmod -R u+w {q_sessions} 2>/dev/null || true) && rm -rf {q_sessions} && \
+         {cli_exe} session init-workspace --session-store {q_sessions} \
+         --source-dir {q_src} --workspace-name payments-app --policy {q_policy} && \
+         {cli_exe} run --workspace payments-app --session-store {q_sessions} \
+         --grant {q_grant} --policy {q_policy} --trust {q_trust_bin} \
          --mode cooperative --changes read-only -- /bin/ls -la src/checkout"
-    );
-    [tamper_cmd, explain_cmd, run_cmd]
+    )
 }
 
 fn write_followup_challenges(
     out: &mut impl Write,
     rep: &DemoExecutionReport,
     dir: &Path,
+    cli_exe: &str,
 ) -> CliResult<()> {
-    let [c1, c2, c3] = build_followup_commands(rep, dir);
+    let [c1, c2, c3] = build_followup_commands(rep, dir, cli_exe);
     writeln!(
         out,
         "\nArtifacts kept in {} — try these 3 challenges next:\n\n\
          1) Corrupt 1 byte in a copy of the signed log and watch offline replay catch it:\n   {c1}\n\n\
          2) Reconstruct the full incident timeline & usd_cent budget history offline:\n   {c2}\n\n\
          3) Run a live command inside the carved-out checkout view (.env.production hidden):\n   {c3}",
-        dir.display(),
+        shell_quote_posix(&dir.to_string_lossy()),
     )?;
     Ok(())
 }
 
-fn format_demo_json(rep: &DemoExecutionReport, keep_dir: Option<&Path>) -> Value {
+fn format_demo_json(rep: &DemoExecutionReport, keep_dir: Option<&Path>, cli_exe: &str) -> Value {
     let mode_str = match rep.effective_mode {
         EnforcementMode::Enforced => "enforced",
         EnforcementMode::Cooperative => "cooperative",
     };
     let followups = keep_dir.map(|d| {
-        let [c1, c2, c3] = build_followup_commands(rep, d);
+        let [c1, c2, c3] = build_followup_commands(rep, d, cli_exe);
         json!({ "tamper_verify": c1, "audit_explain": c2, "isolated_run": c3 })
     });
     json!({

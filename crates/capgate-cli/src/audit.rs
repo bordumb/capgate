@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -74,18 +74,15 @@ pub(super) fn load_with_release_manifest(
     let (history, sidecar) = (trust.join("history.bin"), dir.join("sidecar.bin"));
     verify_independent_history_file(&history, &sidecar)?;
     let deployment = load_deployment_from_custody(trust)?;
-    let anchor = trust.join("anchor");
-    let has_anchor = match anchor.symlink_metadata() {
-        Ok(_) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e.into()),
-    };
+    let jsonl = resolve_evidence_jsonl_path(dir)?;
+    let intervals = resolve_custody_intervals_path(trust)?;
+    let anchor = resolve_optional_anchor_path(trust)?;
     Ok(ReceiptBundle {
-        jsonl: &dir.join("audit.jsonl"),
+        jsonl: &jsonl,
         sidecar: &sidecar,
         trusted_history: &history,
-        effective_intervals: &trust.join("intervals.txt"),
-        anchor: has_anchor.then_some(anchor.as_path()),
+        effective_intervals: &intervals,
+        anchor: anchor.as_deref(),
     }
     .investigate_with_release_manifest(
         &deployment,
@@ -95,6 +92,76 @@ pub(super) fn load_with_release_manifest(
         supplied.inputs,
         supplied.effects,
     )?)
+}
+
+pub(super) fn resolve_evidence_jsonl_path(dir: &Path) -> CliResult<PathBuf> {
+    resolve_paired_file_path(
+        dir,
+        "audit.jsonl",
+        "records.jsonl",
+        "evidence directory contains conflicting audit.jsonl and records.jsonl",
+    )
+}
+
+pub(super) fn resolve_custody_intervals_path(trust: &Path) -> CliResult<PathBuf> {
+    resolve_paired_file_path(
+        trust,
+        "intervals.txt",
+        "effective-intervals.txt",
+        "custody directory contains conflicting intervals.txt and effective-intervals.txt",
+    )
+}
+
+pub(super) fn resolve_optional_anchor_path(trust: &Path) -> CliResult<Option<PathBuf>> {
+    let legacy = trust.join("anchor");
+    let canonical = trust.join("checkpoint.anchor");
+    match (
+        file_exists_checked(&legacy)?,
+        file_exists_checked(&canonical)?,
+    ) {
+        (true, true) => {
+            if read_input(&legacy)? != read_input(&canonical)? {
+                return Err(
+                    "custody directory contains conflicting anchor and checkpoint.anchor".into(),
+                );
+            }
+            Ok(Some(canonical))
+        }
+        (false, true) => Ok(Some(canonical)),
+        (true, false) => Ok(Some(legacy)),
+        (false, false) => Ok(None),
+    }
+}
+
+fn resolve_paired_file_path(
+    dir: &Path,
+    legacy_name: &str,
+    canonical_name: &str,
+    conflict_msg: &'static str,
+) -> CliResult<PathBuf> {
+    let legacy = dir.join(legacy_name);
+    let canonical = dir.join(canonical_name);
+    match (
+        file_exists_checked(&legacy)?,
+        file_exists_checked(&canonical)?,
+    ) {
+        (true, true) => {
+            if read_input(&legacy)? != read_input(&canonical)? {
+                return Err(conflict_msg.into());
+            }
+            Ok(canonical)
+        }
+        (false, true) => Ok(canonical),
+        _ => Ok(legacy),
+    }
+}
+
+fn file_exists_checked(path: &Path) -> CliResult<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub(super) fn verify_independent_history_file(history: &Path, sidecar: &Path) -> CliResult<()> {

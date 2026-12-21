@@ -18,5 +18,6 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
     let root_guard = DemoDirGuard::prepare(keep_opt.as_deref())?;
     let host_caps = HostContainmentCapabilities::probe();
     let report = execute_five_beats(root_guard.path(), &host_caps, started)?;
-    output::render_demo_report(&report, keep_opt.as_deref(), p.has("--json"))
+    let cli_exe = output::resolve_invoking_cli_command();
+    output::render_demo_report(&report, keep_opt.as_deref(), &cli_exe, p.has("--json"))
 }

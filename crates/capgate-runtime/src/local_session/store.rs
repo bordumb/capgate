@@ -352,6 +352,11 @@ impl LocalSessionStore {
         live_state: Option<&StateStore>,
         now: u64,
     ) -> Result<(LocalSessionView, PathBuf), RuntimeError> {
+        if epoch.policy().mode != EnforcementMode::Cooperative {
+            return Err(RuntimeError::Conflict(
+                "create_staged_review_session materializes an unmounted projected directory and requires Policy.mode == Cooperative",
+            ));
+        }
         let _guard = self.lock_exclusive()?;
         let (include, excludes) =
             verify_worker_chain_live(worker_chain_bytes, epoch, live_state, now, true)?;

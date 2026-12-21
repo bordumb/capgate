@@ -41,7 +41,7 @@ and `SuiteId::ThresholdV1` delegations, **real** `Gateway<StateStore>` SQLite
 |---|---|
 | A demo prints canned strings or bypasses signature/evaluator paths for speed. | Every step in `capgate demo` MUST mint real keys, verify real signed `ActionSubmission` and `RevokeSubmission` payloads through `Gateway<StateStore>`, persist real signed `Record` entries, shut down the gateway and run `ReceiptBundle::verify_with_cost_verifiers` from genesis. |
 | A denied read of `.env.production` passes only because the file was never created ([Spec 0000 §4](0000_design_philosophy.md#4-make-every-check-earn-our-trust)). | Write a real synthetic `.env.production` file inside the granted directory before starting the gateway, verify its existence via the trusted host handle, assert `DENY / ResourceDenied` through the carved-out grant, and verify zero secret bytes appear in stdout, stderr or exported evidence. |
-| Running the quickstart on macOS implies kernel-enforced syscall containment that macOS does not provide. | Print an explicit one-line host containment banner at the top of `capgate demo` (`mode=enforced` when Linux FUSE/`openat2`/`seccomp_unotify` prerequisites hold; `mode=cooperative` otherwise, stating clearly what is mediated and how Linux `enforced` closes direct-filesystem bypass). |
+| Running the quickstart on macOS (or in-process on Linux without mounting an isolated FUSE + `seccomp_unotify` child sandbox) implies kernel-enforced syscall containment that an unmounted in-process session does not provide. | Provision the in-process quickstart epoch with `Policy.mode = Cooperative` (`LocalSessionStore::create_staged_review_session` MUST reject `Enforced` epochs fail-closed), and print an explicit one-line host containment banner (`mode=cooperative enforced_ready=<bool>`) stating clearly what is mediated in-process and how Linux `enforced` (`capgate run --mode enforced`) closes direct-filesystem bypass. |
 | Challenge 1 ("tamper with the log") mutates `<DIR>/audit/records.jsonl` in place and breaks Challenge 2 (`capgate audit explain <DIR>/audit`). | Print Challenge 1 so it copies `<DIR>/audit` to `<DIR>/audit-tampered` before mutating one byte, keeping `<DIR>/audit` intact for immediate `audit explain` inspection. |
 | [README.md](../../README.md) instructions drift from actual CLI flags, or break the existing split-process Node MCP check ([demo.py](../../scripts/cli/demo.py)). | Place `## Try it in 30 seconds` at the top of [README.md](../../README.md), retain [demo.py](../../scripts/cli/demo.py) for split Unix-socket + Node `mcp-proxy` verification, and run an automated integration test executing the exact `capgate demo --keep` and tamper-detection commands. |
 
@@ -122,11 +122,15 @@ Add `capgate demo [--keep <DIR>] [--json]` to `capgate-cli`:
      `<DIR>/audit/rev2.snapshot`, printing `VERIFIED` with exact record count,
      `anchored=true`, `unanchored_suffix=0`, `5000/5000 usd_cent` settled and
      matched `rev2` `effect_digest`.
-   - When `--keep <DIR>` is set, prints three copy-paste follow-up commands:
-     (1) copy `<DIR>/audit` to `<DIR>/audit-tampered`, corrupt one byte and watch
-     `capgate verify-receipt` reject it; (2) run `capgate audit explain` with
-     `--unit-catalog` on `<DIR>/audit`; and (3) run `capgate run` on a local
-     directory.
+   - When `--keep <DIR>` is set, prints three idempotent, POSIX-quoted copy-paste
+     follow-up commands bound to the invoking `capgate` executable path:
+     (1) copy `<DIR>/audit` to `<DIR>/audit-tampered`, corrupt one byte in
+     `records.jsonl` and watch `verify-receipt --require-final-anchor` (and
+     `audit explain`) reject it; (2) run `audit explain` with `--unit-catalog`,
+     `--effect-for <APPLY_RECEIPT>` and `--effect <DIR>/audit/rev2.snapshot` on
+     `<DIR>/audit`; and (3) run `session init-workspace` + `run` on the local
+     carved-out directory using `<DIR>/trust/policy-epoch-1.bin` and
+     `<DIR>/trust/trust-epoch-1.bin`.
 
 ### 3.3 [README.md](../../README.md) front-door contract
 

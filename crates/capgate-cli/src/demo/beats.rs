@@ -119,7 +119,7 @@ pub(super) fn execute_five_beats(
     host_caps: &HostContainmentCapabilities,
     started: Instant,
 ) -> CliResult<DemoExecutionReport> {
-    let mut env = bootstrap_demo_gateway(root_dir, host_caps)?;
+    let mut env = bootstrap_demo_gateway(root_dir)?;
     let (beat1, mut checkout_stream, checkout_chain_bytes) = run_beat1_carve_out(&mut env)?;
     let (beat2, team_pool_tk) = run_beat2_subagent_budget(&mut env)?;
     let beat3 = run_beat3_staged_cas(&mut env)?;
@@ -140,7 +140,7 @@ pub(super) fn execute_five_beats(
     Ok(DemoExecutionReport {
         host_os: host_caps.os(),
         host_enforced_ready: host_caps.enforced_ready(),
-        effective_mode: effective_demo_mode(host_caps),
+        effective_mode: EnforcementMode::Cooperative,
         deployment: crate::audit::load_deployment_from_custody(&root_dir.join("trust"))?,
         elapsed_ms: started.elapsed().as_millis() as u64,
         state_removed_before_verify: state_removed,
@@ -156,28 +156,22 @@ pub(super) fn execute_five_beats(
     })
 }
 
-const fn effective_demo_mode(host_caps: &HostContainmentCapabilities) -> EnforcementMode {
-    if host_caps.enforced_ready() {
-        EnforcementMode::Enforced
-    } else {
-        EnforcementMode::Cooperative
-    }
-}
-
-fn bootstrap_demo_gateway(
-    root_dir: &Path,
-    host_caps: &HostContainmentCapabilities,
-) -> CliResult<DemoEnv> {
+fn bootstrap_demo_gateway(root_dir: &Path) -> CliResult<DemoEnv> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "system clock before UNIX epoch")?
         .as_secs();
     let (valid_from, valid_until) = (now.saturating_sub(120), now + 7_200);
-    let mode = effective_demo_mode(host_caps);
     let (ws_app_dir, session_store, state_dir) = prepare_demo_workspace_and_sessions(root_dir)?;
     let root_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65)?;
     let gw_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65)?;
-    let epoch = build_demo_epoch(&root_kp, &gw_kp, mode, valid_from, valid_until)?;
+    let epoch = build_demo_epoch(
+        &root_kp,
+        &gw_kp,
+        EnforcementMode::Cooperative,
+        valid_from,
+        valid_until,
+    )?;
     let gw = open_demo_gateway_instance(
         &state_dir,
         &ws_app_dir,
@@ -709,11 +703,9 @@ fn export_demo_audit_and_trust(
     let audit_dir = root_dir.join("audit");
     create_private_dir(&audit_dir, 0o700)?;
     let (cp_idx, cp_hash) = env.gw.append_checkpoint()?;
-    let jsonl_path = audit_dir.join("audit.jsonl");
     let records_path = audit_dir.join("records.jsonl");
     let sidecar_path = audit_dir.join("sidecar.bin");
-    env.gw.export_bundle(&jsonl_path, &sidecar_path)?;
-    write_private_file(&records_path, &read_input(&jsonl_path)?, 0o600)?;
+    env.gw.export_bundle(&records_path, &sidecar_path)?;
     let ws_name = CanonicalName::parse("payments-app")?;
     let rev2_snap = read_input(&env.session_store.revision_snapshot_path(&ws_name, 2))?;
     write_private_file(&audit_dir.join("rev2.snapshot"), &rev2_snap, 0o600)?;
@@ -805,29 +797,6 @@ fn write_independent_trust_dir(
 }
 
 fn write_followup_run_artifacts(trust_dir: &Path, env: &DemoEnv) -> CliResult<()> {
-    let coop_epoch = Provisioning {
-        deployment: env.epoch.policy().deployment.clone(),
-        profile: ProfileId::Default,
-        mode: EnforcementMode::Cooperative,
-        epoch: 1,
-        ttl_limit: 3_600,
-        skew: 30,
-        root: env.root_kp.public_key(),
-        gateway: env.gw.gateway_public_key(),
-        valid_from: env.valid_from,
-        valid_until: env.valid_until,
-    }
-    .build_with_schema(SCHEMA_VERSION_V2)?;
-    write_private_file(
-        &trust_dir.join("cooperative-policy.bin"),
-        coop_epoch.policy_bytes(),
-        0o600,
-    )?;
-    write_private_file(
-        &trust_dir.join("cooperative-trust.bin"),
-        coop_epoch.trust_bytes(),
-        0o600,
-    )?;
     let try_worker = KeyPair::generate(SuiteId::HybridEd25519MlDsa65)?;
     let try_grant = mint_checkout_grant(env, &try_worker.public_key(), false)?;
     write_private_file(&trust_dir.join("checkout-readonly.cap"), &try_grant, 0o600)

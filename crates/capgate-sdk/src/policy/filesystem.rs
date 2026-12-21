@@ -1,7 +1,7 @@
 //! V1 scope geometry and the optional operator-provided inventory.
 use crate::SdkError;
-use capgate_protocol::{MatchMode, ResourceScope};
-use std::collections::HashSet;
+use capgate_protocol::{CallOperation, MatchMode, ResourceScope};
+use std::collections::{BTreeSet, HashSet};
 
 pub(super) fn cover(distinct: &HashSet<ResourceScope>) -> Result<ResourceScope, SdkError> {
     let first = distinct
@@ -28,27 +28,58 @@ pub(super) fn cover(distinct: &HashSet<ResourceScope>) -> Result<ResourceScope, 
 }
 
 pub fn extras(
+    operation: CallOperation,
     scope: &ResourceScope,
     requested: &HashSet<ResourceScope>,
     inventory: &str,
 ) -> Result<Vec<String>, SdkError> {
     let mut previous = None;
-    let mut extra = Vec::new();
-    let mut found = 0;
-    for path in inventory.split_terminator('\n') {
+    let mut files = BTreeSet::new();
+    let mut dirs = BTreeSet::new();
+    for row in inventory.split_terminator('\n') {
+        let directory = row.strip_prefix("dir ");
+        let path = directory.unwrap_or(row);
         if previous.is_some_and(|p| p >= path) {
             return Err(SdkError::InvalidInput("expected sorted distinct inventory"));
         }
         previous = Some(path);
-        let object = ResourceScope::parse_fs(MatchMode::Exact, path)?;
-        if requested.contains(&object) {
-            found += 1;
-        } else if scope.contains(&object) {
-            extra.push(path.to_owned());
+        ResourceScope::parse_fs(MatchMode::Exact, path)?;
+        if directory.is_some() {
+            dirs.insert(path);
+        } else {
+            files.insert(path);
+        }
+        // Every listed object implies its parent directories. Stop on a
+        // previously visited parent whose ancestors are already accounted for.
+        let mut current = path;
+        while let Some((parent, _)) = current.rsplit_once('/') {
+            if files.contains(parent) {
+                return Err(SdkError::InvalidInput(
+                    "file cannot contain inventory entries",
+                ));
+            }
+            if !dirs.insert(parent) {
+                break;
+            }
+            current = parent;
         }
     }
-    if found != requested.len() {
+    let objects = match operation {
+        CallOperation::ListDirectory => dirs,
+        CallOperation::ReadFile => files,
+        CallOperation::WriteFile => {
+            return Err(SdkError::InvalidInput("unsupported inventory operation"));
+        }
+    };
+    if !requested.iter().all(|obj| objects.contains(obj.path_str())) {
         return Err(SdkError::InvalidInput("inventory missing observed objects"));
+    }
+    let mut extra = Vec::new();
+    for path in objects {
+        let object = ResourceScope::parse_fs(MatchMode::Exact, path)?;
+        if !requested.contains(&object) && scope.contains(&object) {
+            extra.push(path.to_owned());
+        }
     }
     Ok(extra)
 }

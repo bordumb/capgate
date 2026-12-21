@@ -34,6 +34,7 @@ fn suggest(set: &Dataset<'_>, p: &ParsedArgs, report: &mut Value) -> CliResult<(
         .as_ref()
         .map(|bytes| -> CliResult<_> {
             Ok(extras(
+                operation,
                 proposal.scope(),
                 &suggestion.distinct,
                 std::str::from_utf8(bytes)?,

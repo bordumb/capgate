@@ -114,7 +114,9 @@ can reveal names. The operation selects training demand. The explicit
 writes. Review the whole mask when widening a scope. Set it to `"1"` for
 read only, `"2"` for listing only, or `"3"` for both. The mask must include
 the selected operation and fit every issuer. An optional inventory is an authorized sorted distinct list of
-canonical paths, one per line. Missing inventory means unknown exposure.
+canonical paths, one per line, sorted by path. Bare paths denote files.
+Parent directories are inferred. Include empty directories explicitly with
+a `dir ` prefix. Exposure counts are specific to the selected operation. Missing inventory means unknown exposure.
 Its fingerprint labels the snapshot. Observed objects must be present.
 Keep the proposal and captured JSON private. Existing proposals are never
 overwritten.

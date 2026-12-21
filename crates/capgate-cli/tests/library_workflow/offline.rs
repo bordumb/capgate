@@ -359,7 +359,7 @@ fn held_out_recovery_matches_live_trial_and_does_not_change_the_source() {
     let originals = g.store().load_log_records().unwrap();
     let journal = fs::read(f.journal()).unwrap();
     let chain = fs::read(f.dir.join("chain")).unwrap();
-    let mut paths = String::from("src/auth/a\nsrc/auth/b\n");
+    let mut paths = String::from("dir src/auth\nsrc/auth/a\nsrc/auth/b\n");
     for n in 0..9 {
         paths.push_str(&format!("src/auth/c{n}\n"));
     }
@@ -517,6 +517,28 @@ fn simulated_scope_change_preserves_listing_unless_explicitly_removed() {
         edit(invalid);
         f.reject("simulate", SIMULATE);
     }
+}
+
+#[test]
+fn inventory_distinguishes_directories_from_files_and_infers_parents() {
+    let f = Fixture::scoped(MatchMode::PrefixSubtree, "src", 3);
+    let mut g = f.prepare();
+    g.submit_action(&f.other_call(1, CallOperation::ListDirectory, "src", &[]))
+        .unwrap();
+    g.submit_action(&f.action(2, "src/data")).unwrap();
+    f.capture(&mut g, true);
+    f.tasks(3, 6);
+    fs::write(f.dir.join("inventory"), "src/data\n").unwrap();
+    let args = [
+        SUGGEST,
+        &["--operation", "list_directory", "--inventory", "inventory"],
+    ]
+    .concat();
+    let result = f.report("suggest", &args);
+    assert_eq!(result["suggestion"]["additional_objects"], 0);
+    fs::remove_file(f.dir.join("proposal.toml")).unwrap();
+    fs::write(f.dir.join("inventory"), "src\nsrc/data\n").unwrap();
+    f.reject("suggest", &args);
 }
 
 #[test]

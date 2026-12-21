@@ -22,7 +22,7 @@ fn exact_read_never_replays_denial_or_expands_scope() {
     );
     assert_eq!(f.confirmed_count().unwrap(), 0);
     let unused = replay(&b);
-    assert_eq!(unused.reviews_at_log_end["r82"], ReviewStatus::Active);
+    assert_eq!(unused.reviews_at_log_end["s17:r82"], ReviewStatus::Active);
     assert!(
         !unused
             .timeline
@@ -71,7 +71,7 @@ fn exact_read_never_replays_denial_or_expands_scope() {
             ..
         }
     ));
-    assert_eq!(report.reviews_at_log_end["r82"], ReviewStatus::Expired);
+    assert_eq!(report.reviews_at_log_end["s17:r82"], ReviewStatus::Expired);
 }
 
 #[test]
@@ -99,7 +99,10 @@ fn revoked_origin_prevents_queued_and_new_reads_even_after_restart() {
         Status::Denied(Error::Revoked)
     );
     assert_eq!(f.confirmed_count().unwrap(), 1);
-    assert_eq!(replay(&b).reviews_at_log_end["r82"], ReviewStatus::Revoked);
+    assert_eq!(
+        replay(&b).reviews_at_log_end["s17:r82"],
+        ReviewStatus::Revoked
+    );
 }
 
 #[test]
@@ -108,7 +111,7 @@ fn supplemental_revocation_leaves_original_authority_unchanged() {
     let mut b = lab.open(true);
     let mut f = lab.service();
     let i = lab.approve(&mut b, "s17", "r82", &read(EXTRA));
-    b.revoke(lab.order(&b, Revocation::Approval("r82".into())))
+    b.revoke(lab.order(&b, Revocation::Approval("s17:r82".into())))
         .unwrap();
     assert_eq!(
         b.submit(lab.sign(&i, "after", 1, Some("r82")), &mut f)
@@ -129,7 +132,7 @@ fn pending_coalescing_vote_retries_and_cancellation_are_durable() {
     let again = intent
         .request("another", "Repeated click", lab.keys.key("alice"))
         .unwrap();
-    assert_eq!(b.request(again).unwrap(), "q");
+    assert_eq!(b.request(again).unwrap(), "s17:q");
     let deny = lab.vote(&b, "q", "owner", Decision::Deny);
     let allow = lab.vote(&b, "q", "owner", Decision::Approve);
     assert_eq!(b.decide(deny.clone()).unwrap(), ReviewStatus::Denied);
@@ -184,7 +187,7 @@ fn interrupted_activation_needs_distinct_issuer_and_preserves_each_phase() {
     drop(b);
     let b = lab.open(false);
     let report = replay(&b);
-    assert_eq!(report.reviews_at_log_end["q"], ReviewStatus::Active);
+    assert_eq!(report.reviews_at_log_end["s17:q"], ReviewStatus::Active);
     assert_eq!(
         report
             .timeline

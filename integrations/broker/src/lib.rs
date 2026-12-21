@@ -3,6 +3,7 @@ pub mod adapters;
 mod authority;
 mod journal;
 mod ledger;
+mod names;
 mod revocation;
 mod state;
 

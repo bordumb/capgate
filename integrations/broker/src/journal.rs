@@ -315,11 +315,16 @@ impl<C: Call> Broker<C> {
         Ok(id)
     }
     pub fn inspect(&self, id: &str) -> Result<&Request> {
+        let id = self.state.approval_names.resolve(id)?;
         Ok(&self.state.approvals.get(id).ok_or(Error::NotFound)?.request)
     }
     pub fn status(&self, id: &str) -> Result<ReviewStatus> {
         require(!self.poisoned, Error::Storage)?;
-        self.state.review_status(&self.policy, id, (self.clock)())
+        self.state.review_status(
+            &self.policy,
+            self.state.approval_names.resolve(id)?,
+            (self.clock)(),
+        )
     }
     pub fn decide(&mut self, vote: Vote) -> Result<ReviewStatus> {
         let id = vote.request.clone();
@@ -338,7 +343,7 @@ impl<C: Call> Broker<C> {
             other => return Ok(other),
         };
         self.append(Event::Advance {
-            request: id.to_owned(),
+            request: self.state.approval_names.resolve(id)?.to_owned(),
             phase,
         })?;
         Ok(phase)
@@ -348,6 +353,7 @@ impl<C: Call> Broker<C> {
         if phase != ReviewStatus::Issuing {
             return Ok(phase);
         }
+        let id = self.state.approval_names.resolve(id)?;
         let body = self.state.issue_body(&self.policy, id)?;
         let signature = issuer
             .sign_broker_record(ISSUE, &body)
@@ -367,11 +373,14 @@ impl<C: Call> Broker<C> {
         self.state.revoked.retry(&order)?.ok_or(Error::Evidence)
     }
     pub fn next_sequence(&self, session: &str, approval: Option<&str>) -> Result<u64> {
-        self.state.next_sequence(session, approval)
+        let qualified = approval.map(|id| names::qualify(session, id)).transpose()?;
+        self.state.next_sequence(session, qualified.as_deref())
     }
     pub fn reply(&self, id: &str) -> Result<Reply> {
         require(!self.poisoned, Error::Storage)?;
-        let a = self.state.operation(id)?;
+        let a = self
+            .state
+            .operation(self.state.operation_names.resolve(id)?)?;
         Ok(Reply {
             receipt: a.receipt.clone(),
             attempt: a.attempt.clone(),
@@ -413,6 +422,8 @@ impl<C: Call> Broker<C> {
     }
 
     pub fn dispatch(&mut self, id: &str, adapter: &mut impl Adapter<C>) -> Result<Reply> {
+        let qualified = self.state.operation_names.resolve(id)?.to_owned();
+        let id = qualified.as_str();
         let mut claimed = None;
         self.transact(|state, p, at| {
             let a = state.operation(id)?;
@@ -451,6 +462,8 @@ impl<C: Call> Broker<C> {
         self.reply(id)
     }
     pub fn reconcile(&mut self, id: &str, adapter: &impl Adapter<C>) -> Result<Reply> {
+        let qualified = self.state.operation_names.resolve(id)?.to_owned();
+        let id = qualified.as_str();
         let a = self.state.operation(id)?;
         if a.status == Status::Unknown {
             let call = a.sub.check::<C>(&self.policy)?;

@@ -100,7 +100,7 @@ fn unknown_holds_all_hops_until_reconciliation() {
         Status::Denied(Error::QuotaExceeded)
     );
     let report = replay(&b);
-    assert_eq!(report.unresolved, ["a"]);
+    assert_eq!(report.unresolved, ["analytics:a"]);
     let totals = report.totals.unwrap();
     for id in ["rows", "qa"] {
         assert_eq!(totals[id].unresolved(), 150);

@@ -365,11 +365,11 @@ impl Intent {
         &self.terms
     }
     pub fn request(self, id: &str, note: &str, caller: &KeyPair) -> Result<Request> {
-        name(id)?;
+        let id = names::qualify(&self.session, id)?;
         note_text(note)?;
-        let signature = sign(caller, REQUEST, &(id, &self, note))?;
+        let signature = sign(caller, REQUEST, &(&id, &self, note))?;
         Ok(Request {
-            id: id.to_owned(),
+            id,
             intent: self,
             note: note.to_owned(),
             signature,
@@ -382,13 +382,16 @@ impl Intent {
         approval: Option<&str>,
         caller: &KeyPair,
     ) -> Result<Submission> {
-        name(id)?;
-        let signature = sign(caller, ACTION, &(id, sequence, &self, approval))?;
+        let id = names::qualify(&self.session, id)?;
+        let approval = approval
+            .map(|a| names::qualify(&self.session, a))
+            .transpose()?;
+        let signature = sign(caller, ACTION, &(&id, sequence, &self, &approval))?;
         Ok(Submission {
-            id: id.to_owned(),
+            id,
             sequence,
             intent: self,
-            approval: approval.map(String::from),
+            approval,
             signature,
         })
     }
@@ -419,7 +422,7 @@ impl Request {
         digest(self)
     }
     pub(crate) fn check<C: Call>(&self, p: &Policy) -> Result<()> {
-        name(&self.id)?;
+        names::check_qualified(&self.intent.session, &self.id)?;
         note_text(&self.note)?;
         check(
             p.caller(&self.intent.session)?,
@@ -443,7 +446,10 @@ pub struct Submission {
 }
 impl Submission {
     pub(crate) fn check<C: Call>(&self, p: &Policy) -> Result<C> {
-        name(&self.id)?;
+        names::check_qualified(&self.intent.session, &self.id)?;
+        if let Some(id) = &self.approval {
+            names::check_qualified(&self.intent.session, id)?;
+        }
         check(
             p.caller(&self.intent.session)?,
             ACTION,

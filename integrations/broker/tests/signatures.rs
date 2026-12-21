@@ -32,7 +32,7 @@ fn hybrid_request_and_issuance_use_durable_roles_only() {
         .intent("s17", 1200, &read("src/payments/stripe.rs"))
         .unwrap();
     let alice = &actors["alice"];
-    let id = "req";
+    let id = "s17:req";
     let role = b"capgate/lab/broker/1/request";
     let body = serde_json::to_vec(&(id, &intent, "review")).unwrap();
     let request = intent.request(id, "review", alice).unwrap();

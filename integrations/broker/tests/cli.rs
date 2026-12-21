@@ -38,7 +38,7 @@ fn synthetic_demo_verifies_offline_without_operator_state() {
         true,
     );
     assert_eq!(report["totals"]["rows"]["unresolved"], 150);
-    assert_eq!(report["unresolved"][0], "unresolved");
+    assert_eq!(report["unresolved"][0], "analytics:unresolved");
     let unanchored = invoke(
         &t,
         &["audit", "lab/evidence.jsonl", "lab/policy.json"],
@@ -332,5 +332,5 @@ fn simultaneous_cancellation_and_approval_leave_no_installable_permission() {
         ],
         true,
     );
-    assert_eq!(replay["reviews_at_log_end"]["r82"], "Cancelled");
+    assert_eq!(replay["reviews_at_log_end"]["s17:r82"], "Cancelled");
 }

@@ -90,7 +90,7 @@ impl Lab {
             .clone()
             .request(id, "Review the exact operation", caller)
             .unwrap();
-        assert_eq!(b.request(r).unwrap(), id);
+        assert_eq!(b.request(r).unwrap(), format!("{session}:{id}"));
         i
     }
     pub fn vote(&self, b: &Pilot, id: &str, role: &str, d: Decision) -> Vote {

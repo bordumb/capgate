@@ -123,6 +123,8 @@ pub(crate) struct Attempt {
 pub(crate) struct State {
     pub approvals: BTreeMap<String, Approval>,
     pub operations: BTreeMap<String, Attempt>,
+    pub approval_names: names::LocalNames,
+    pub operation_names: names::LocalNames,
     // At most one pending record per identical intent and one reusable
     // route per session/operation/resource. Status is checked at lookup.
     pending: BTreeMap<String, String>,
@@ -143,6 +145,8 @@ impl State {
             ledger: Ledger::new(p),
             approvals: BTreeMap::new(),
             operations: BTreeMap::new(),
+            approval_names: Default::default(),
+            operation_names: Default::default(),
             pending: BTreeMap::new(),
             active: BTreeMap::new(),
             recent: BTreeMap::new(),
@@ -254,6 +258,7 @@ impl State {
         require(recent.len() < 8, Error::RateLimited)?;
         recent.push_back(at);
         self.pending.insert(fingerprint, r.id.clone());
+        self.approval_names.record(&r.id);
         self.approvals.insert(
             r.id.clone(),
             Approval {
@@ -472,6 +477,7 @@ impl State {
                 None
             }
         };
+        self.operation_names.record(&s.id);
         self.operations.insert(
             s.id.clone(),
             Attempt {

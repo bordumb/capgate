@@ -74,6 +74,8 @@ impl Store {
             session: id,
             digest: checked.snapshot_digest().to_owned(),
         };
+        // Sample under the write reservation immediately before external use.
+        tick(&tx)?;
         let value = f(&accepted);
         tx.commit()?;
         Ok(value)

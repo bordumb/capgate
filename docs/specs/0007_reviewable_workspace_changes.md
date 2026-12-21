@@ -10,7 +10,9 @@ review remain open.
 [transactional tests](../../integrations/sessions/tests/review.rs) and
 [local report](../../integrations/sessions/README.md#local-evidence) cover
 the operator-only preview. The existing v1 `write_file` tool still changes
-its target directly.
+its target directly. The [accepted-head check](../../integrations/sessions/src/review/accepted.rs)
+samples the workspace clock under its write reservation before the protected
+callback. A clock rollback prevents that callback from running.
 
 ## 1. Let me see the result before I accept it
 

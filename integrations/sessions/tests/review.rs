@@ -551,3 +551,30 @@ fn mutation_during_test_invalidates_pass_and_publication() {
     ));
     assert_eq!(store.head().unwrap(), 1);
 }
+
+#[test]
+fn accepted_head_refuses_clock_rollback_before_invoking_the_callback() {
+    let fixture = Fixture::new();
+    let (id, review) = fixture.frozen();
+    let mut store = fixture.store();
+    store.decide(&id, &review, "one", Decision::Apply).unwrap();
+    let db = fixture.db();
+    db.execute("UPDATE workspace SET clock=0", []).unwrap();
+    assert_eq!(
+        store
+            .with_accepted_head("one", |head| head.revision())
+            .unwrap(),
+        2
+    );
+    let watermark: i64 = db
+        .query_row("SELECT clock FROM workspace", [], |r| r.get(0))
+        .unwrap();
+    assert!(watermark > 0);
+    db.execute("UPDATE workspace SET clock=?", [i64::MAX])
+        .unwrap();
+    assert!(matches!(
+        store.with_accepted_head("one", |_| panic!("callback ran after rollback")),
+        Err(Error::Denied)
+    ));
+    assert_eq!(store.head().unwrap(), 2);
+}

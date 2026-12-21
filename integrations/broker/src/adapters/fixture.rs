@@ -1,9 +1,10 @@
 //! Independent local provider with durable idempotency and a synthetic
 //! service principal. No network, environment credential or ambient filesystem.
 use super::*;
+use capgate_session::review::{AcceptedHead, Store};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Transport {
@@ -24,8 +25,19 @@ pub struct Fixture {
 
 const SERVICE: &[u8] = b"capgate/lab/broker/1/fixture";
 impl Fixture {
-    pub fn provision(path: &Path, service: KeyPair, target: &Publication) -> Result<Self> {
+    pub fn provision(
+        path: &Path,
+        service: KeyPair,
+        target: &Publication,
+        workspace: &Path,
+    ) -> Result<Self> {
         target.destination()?;
+        let mut store = Store::open(workspace).map_err(|_| Error::Storage)?;
+        let workspace = workspace.canonicalize().map_err(|_| Error::Storage)?;
+        let matches = store
+            .with_accepted_head(target.origin.request(), |current| target.matches(current))
+            .map_err(|_| Error::ApprovalInvalid)?;
+        require(matches, Error::ApprovalInvalid)?;
         let path = private_db(path)?;
         std::fs::OpenOptions::new()
             .write(true)
@@ -37,7 +49,7 @@ impl Fixture {
         let tx = fixture
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch("CREATE TABLE publication(id INTEGER PRIMARY KEY CHECK(id=1), identity BLOB, mapping BLOB) STRICT;
+        tx.execute_batch("CREATE TABLE publication(id INTEGER PRIMARY KEY CHECK(id=1), identity BLOB, mapping BLOB, observed BLOB, workspace BLOB) STRICT;
           CREATE TABLE effects(id TEXT PRIMARY KEY, request BLOB, accepted INTEGER, output BLOB) STRICT;
           CREATE TABLE restarts(target TEXT PRIMARY KEY, count INTEGER) STRICT;
           CREATE TABLE snapshot(path TEXT PRIMARY KEY, body TEXT) STRICT;
@@ -46,8 +58,13 @@ impl Fixture {
           WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 250)
           INSERT INTO diagnostic SELECT i, printf('diagnostic-%d',i) FROM n;")?;
         tx.execute(
-            "INSERT INTO publication VALUES(1,?1,?2)",
-            params![fixture.service.public_key().to_bytes(), encode(target)?],
+            "INSERT INTO publication VALUES(1,?1,?2,?3,?4)",
+            params![
+                fixture.service.public_key().to_bytes(),
+                encode(target)?,
+                encode(&RemoteState::from(target))?,
+                workspace.as_os_str().as_bytes()
+            ],
         )?;
         tx.commit()?;
         Ok(fixture)
@@ -71,10 +88,10 @@ impl Fixture {
         })
     }
     /// Operator-only update. A previously reviewed payload must now fail.
-    pub fn change_mapping(&self, target: &Publication) -> Result<()> {
-        target.destination()?;
+    pub fn change_mapping(&self, target: &RemoteState) -> Result<()> {
+        target.validate()?;
         self.db.execute(
-            "UPDATE publication SET mapping=?1 WHERE id=1",
+            "UPDATE publication SET observed=?1 WHERE id=1",
             [encode(target)?],
         )?;
         Ok(())
@@ -128,16 +145,54 @@ impl Fixture {
             .transpose()
     }
     fn run(&mut self, call: &TypedCall, key: &str) -> Result<Outcome> {
+        let TypedCall::OpenDraft(d) = call else {
+            return self.run_transaction(call, key, None);
+        };
+        // This path is local operator configuration, never a field in a call.
+        let raw: Vec<u8> =
+            self.db
+                .query_row("SELECT workspace FROM publication WHERE id=1", [], |r| {
+                    r.get(0)
+                })?;
+        let mut store =
+            Store::open(Path::new(OsStr::from_bytes(&raw))).map_err(|_| Error::Storage)?;
+        let mut entered = false;
+        let result = store.with_accepted_head(d.target.origin.request(), |current| {
+            entered = true;
+            // Keep the managed revision pinned until after provider commit.
+            self.run_transaction(call, key, Some(current))
+        });
+        match result {
+            Ok(outcome) => outcome,
+            Err(_) if !entered => self.run_transaction(call, key, None),
+            // The provider may already have committed. A lost reply from
+            // the workspace transaction must never trigger a second action.
+            Err(_) => Err(Error::Storage),
+        }
+    }
+
+    fn run_transaction(
+        &mut self,
+        call: &TypedCall,
+        key: &str,
+        current: Option<&AcceptedHead>,
+    ) -> Result<Outcome> {
         let terms = call.meter()?;
         let request = encode(call)?;
         let proof = sign(&self.service, SERVICE, &(key, &request))?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (identity, mapping) = tx.query_row(
-            "SELECT identity,mapping FROM publication WHERE id=1",
+        let (identity, mapping, observed) = tx.query_row(
+            "SELECT identity,mapping,observed FROM publication WHERE id=1",
             [],
-            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            },
         )?;
         let pk = self.service.public_key();
         require(pk.to_bytes() == identity, Error::Identity)?;
@@ -146,7 +201,11 @@ impl Fixture {
             return Ok(prior);
         }
         let output = match call {
-            TypedCall::OpenDraft(d) if encode(&d.target)? == mapping => {
+            TypedCall::OpenDraft(d)
+                if current.is_some_and(|accepted| d.target.matches(accepted))
+                    && encode(&d.target)? == mapping
+                    && encode(&RemoteState::from(&d.target))? == observed =>
+            {
                 Some(encode(&("opened", &d.target.head))?)
             }
             TypedCall::Read { snapshot, path } if snapshot == "p42" => tx

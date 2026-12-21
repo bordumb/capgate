@@ -7,6 +7,12 @@ import tempfile
 ROOT = Path(__file__).resolve().parent
 CASES = [
     (
+        "managed",
+        "stale_accepted_revision_is_rejected_at_provider_commit",
+        "adapters/fixture.rs",
+        [("current.is_some_and(|accepted| d.target.matches(accepted))", "true", 1)],
+    ),
+    (
         "meter",
         "sibling_pool_does_not_multiply",
         "ledger.rs",
@@ -60,6 +66,7 @@ def main():
             shutil.copytree(ROOT / source, work / source)
         shutil.copyfile(ROOT / "Cargo.lock", work / "Cargo.lock")
         manifest = (ROOT / "Cargo.toml").read_text().replace("../../crates/", f"{ROOT.parents[1]}/crates/")
+        manifest = manifest.replace('"../sessions"', f'"{ROOT.parent}/sessions"')
         (work / "Cargo.toml").write_text(manifest)
         for suite, name, filename, changes in CASES:
             source = work / "src" / filename

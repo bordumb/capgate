@@ -1,11 +1,13 @@
 # Spec 0009 — Credential and network mediation
 
 **Status** In progress. A controlled local provider accepts one typed
-publication with signed disclosure approval. Human review, binding to the
-accepted workspace revision and independently enforced service isolation
-remain open. Existing v1 grants authorize no network effects.
+publication bound to a current accepted workspace revision and signed
+disclosure approval. Human review, production service isolation and native
+client qualification remain open. Existing v1 grants authorize no network effects.
 
-**Evidence** [Provider tests](../../integrations/broker/tests/provider.rs),
+**Evidence** [Managed revision binding](../../integrations/broker/README.md#bind-a-draft-to-an-accepted-edit),
+[stale and unaccepted revision tests](../../integrations/broker/tests/managed.rs),
+[provider tests](../../integrations/broker/tests/provider.rs),
 [terminal and provider byte checks](../../integrations/broker/tests/cli.rs)
 and [local measurements and mutation results](../../integrations/broker/README.md#local-acceptance)
 exercise the explicit pilot. No live forge or native client was used. The [Linux broker trial](../linux-broker-trial.md) covers a static caller and a controlled local service.

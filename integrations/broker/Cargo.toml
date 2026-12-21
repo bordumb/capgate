@@ -8,6 +8,7 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+capgate-session = { path = "../sessions" }
 capgate-crypto = { path = "../../crates/capgate-crypto" }
 capgate-protocol = { path = "../../crates/capgate-protocol" }
 capgate-sdk = { path = "../../crates/capgate-sdk" }

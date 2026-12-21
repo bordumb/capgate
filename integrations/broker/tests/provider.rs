@@ -1,6 +1,6 @@
 mod common;
 use capgate_broker_lab::{
-    adapters::{Fixture, Transport, TypedCall, Visibility},
+    adapters::{Fixture, RemoteState, Transport, TypedCall, Visibility},
     pilot::*,
     *,
 };
@@ -14,12 +14,12 @@ fn reviewed_text_and_destination_are_immutable() {
         let lab = Lab::new();
         let mut b = lab.open(true);
         let mut service = lab.service();
-        let i = lab.approve(&mut b, "draft", "q91", &draft());
-        let mut target = publication();
+        let i = lab.approve(&mut b, "draft", "q91", &lab.draft());
+        let mut target = RemoteState::from(&lab.target);
         let approved = lab.sign(&i, "post", 1, Some("q91"));
         let reply = match change {
             "body" => {
-                let TypedCall::OpenDraft(mut edited) = draft() else {
+                let TypedCall::OpenDraft(mut edited) = lab.draft() else {
                     unreachable!()
                 };
                 edited.body.push('!');
@@ -40,7 +40,7 @@ fn reviewed_text_and_destination_are_immutable() {
                 match change {
                     "visibility" => target.visibility = Visibility::Public,
                     "head" => target.head = "b".repeat(40),
-                    "revision" => target.expected_revision = "p44".into(),
+                    "revision" => target.revision += 1,
                     _ => unreachable!(),
                 }
                 service.change_mapping(&target).unwrap();
@@ -70,7 +70,7 @@ fn unavailable_or_wrong_service_identity_never_executes() {
         lab.keys.copy("owner").unwrap(),
     )
     .unwrap();
-    let i = lab.approve(&mut b, "draft", "q91", &draft());
+    let i = lab.approve(&mut b, "draft", "q91", &lab.draft());
     assert_eq!(
         b.submit(lab.sign(&i, "post", 1, Some("q91")), &mut foreign)
             .unwrap()
@@ -85,12 +85,12 @@ fn exactly_one_confirmed_draft_after_response_loss() {
     let lab = Lab::new();
     let mut b = lab.open(true);
     let mut service = lab.service();
-    let i = lab.approve(&mut b, "draft", "q91", &draft());
+    let i = lab.approve(&mut b, "draft", "q91", &lab.draft());
     let post = lab.sign(&i, "post", 1, Some("q91"));
     service.transport = Transport::DropReply;
     let reply = b.submit(post.clone(), &mut service).unwrap();
     assert_eq!(reply.status, Status::Unknown);
-    assert_eq!(service.confirmed().unwrap(), [draft()]);
+    assert_eq!(service.confirmed().unwrap(), [lab.draft()]);
     drop(b);
     drop(service);
     let mut b = lab.open(false);
@@ -102,7 +102,7 @@ fn exactly_one_confirmed_draft_after_response_loss() {
     assert_eq!(b.submit(post.clone(), &mut service).unwrap(), reply);
     let changed = lab.sign(&i, "post", 2, Some("q91"));
     assert_eq!(b.submit(changed, &mut service), Err(Error::Conflict));
-    let another = lab.approve(&mut b, "draft", "q92", &draft());
+    let another = lab.approve(&mut b, "draft", "q92", &lab.draft());
     let fresh = lab.sign(&another, "post2", 1, Some("q92"));
     assert_eq!(
         b.submit(fresh, &mut service).unwrap().status,
@@ -133,8 +133,8 @@ fn exactly_one_confirmed_draft_after_response_loss() {
             .count(),
         1
     );
-    assert_eq!(service.confirmed().unwrap(), [draft()]);
-    let TypedCall::OpenDraft(d) = draft() else {
+    assert_eq!(service.confirmed().unwrap(), [lab.draft()]);
+    let TypedCall::OpenDraft(d) = lab.draft() else {
         unreachable!()
     };
     assert!(!serde_json::to_string(&report).unwrap().contains(&d.body));
@@ -169,7 +169,7 @@ fn exactly_one_confirmed_draft_after_response_loss() {
 fn provider_deduplicates_the_same_idempotency_key() {
     let lab = Lab::new();
     let mut service = lab.service();
-    let op = draft();
+    let op = lab.draft();
     for _ in 0..2 {
         assert_eq!(service.execute(&op, "same-key"), Outcome::Succeeded);
     }
@@ -183,7 +183,7 @@ fn no_unreviewed_egress_or_ambient_endpoint() {
     let lab = Lab::new();
     let mut b = lab.open(true);
     let mut service = lab.service();
-    let unapproved = lab.direct(&b, "draft", "direct", 1, draft());
+    let unapproved = lab.direct(&b, "draft", "direct", 1, lab.draft());
     assert_eq!(
         b.submit(unapproved, &mut service).unwrap().status,
         Status::Denied(Error::Scope)
@@ -196,18 +196,16 @@ fn no_unreviewed_egress_or_ambient_endpoint() {
     ] {
         assert!(TypedCall::parse(raw.as_bytes()).is_err());
     }
-    let TypedCall::OpenDraft(mut d) = draft() else {
+    let TypedCall::OpenDraft(mut d) = lab.draft() else {
         unreachable!()
     };
     d.target.repository = "other".into();
-    let wrong = b
-        .policy()
-        .intent("draft", 1500, &TypedCall::OpenDraft(d.clone()))
-        .unwrap();
-    assert_eq!(
-        b.request(wrong.request("q", "", lab.keys.key("alice")).unwrap()),
-        Err(Error::Scope)
-    );
+    assert!(matches!(
+        b.policy()
+            .intent("draft", 1500, &TypedCall::OpenDraft(d.clone())),
+        Err(Error::Identity)
+    ));
+    d.target = lab.target.clone();
     d.draft = false;
     assert!(TypedCall::OpenDraft(d).meter().is_err());
     assert_eq!(service.confirmed_count().unwrap(), 0);
@@ -237,7 +235,7 @@ fn interrupted_before_and_after_acceptance_reconciles_by_key_only() {
         let lab = Lab::new();
         let mut b = lab.open(true);
         let mut service = lab.service();
-        let i = lab.approve(&mut b, "draft", "q91", &draft());
+        let i = lab.approve(&mut b, "draft", "q91", &lab.draft());
         let post = lab.sign(&i, "post", 1, Some("q91"));
         let panic = catch_unwind(AssertUnwindSafe(|| {
             b.submit(

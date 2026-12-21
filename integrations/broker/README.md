@@ -80,6 +80,46 @@ are independently durable. Retry installation after interruption. Status
 `Used` for a one-shot approval means consumed at authorization. Inspect
 the separate operation result before concluding that an effect happened.
 
+## Bind a draft to an accepted edit
+
+The pilot's [managed revision tests](tests/managed.rs) use the same
+[session review store](../sessions/src/review/accepted.rs) as the private
+editing pilot. Both `demo` and `init` start with a synthetic workspace in
+`managed/`, edit a file, freeze its review and apply an automated decision
+on the known fixture. The broker no longer starts from a revision label.
+
+To reference an existing, operator-owned test workspace instead, supply the
+decision request ID that **applied** its current revision and the controlled
+provider's 40-character lowercase commit ID. For example, after `demo`
+
+```sh
+"$pilot" init-managed "$work/bound" "$d/managed" accepted-login aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+"$pilot" request "$work/bound" draft q91 "$work/bound/draft.json" "Check the accepted revision"
+"$pilot" inspect "$work/bound" q91
+```
+
+The command accepts an existing applied decision only. It cannot apply
+a pending change. A dedicated publisher signs the editing workspace ID,
+session, decision request, review, accepted revision and full snapshot digest
+together with the service destination, visibility, branch and head. The
+policy pins the workspace and publisher key ID. Revoking that key blocks
+unclaimed publications. The disclosure reviewer sees the signed association
+and the entire outgoing text before deciding.
+
+At execution the provider checks the [signed mapping](src/adapters/publication.rs)
+against a fresh accepted head, including the reconstructed manifest and
+published bytes. The session store holds a write reservation until the
+provider has committed its own conditional effect. The provider checks its
+current visibility, revision and head in that second transaction. A later
+local edit cannot erase an already completed effect. Reconciliation uses
+the provider's stored result for the original key.
+
+The operator asserts which remote commit corresponds to the local revision.
+The fixture does no Git object conversion and contacts no remote repository.
+Offline replay checks the publisher's signature and signed evidence. Only
+the live controlled adapter checks both stores. Trust in the publisher's
+association and the host's account of execution remains necessary.
+
 ## Use separate signing terminals
 
 This walkthrough exercises the portable file protocol. In a deployment,
@@ -174,7 +214,7 @@ cargo build --offline --locked
 python3 measure_pilot.py
 ```
 
-On macOS arm64 the 32 integration tests passed. Five paired controls passed
+On macOS arm64 the 40 integration tests passed. Six paired controls passed
 on the intact source and failed as expected in isolated mutated copies.
 [The mutation runner](check_mutations.py) checks the named test result so a
 compile failure cannot pass as evidence.
@@ -183,18 +223,19 @@ compile failure cannot pass as evidence.
 |---|---|
 | [Requests and installation](tests/approval.rs) | Exact scoped reads, fresh use after denial, deadline, cancelled or rejected decisions, changed reviewer, restarts between phases, original and supplementary revocation. Removing the origin dependency breaks the queued-read test. |
 | [Budgets](tests/meter.rs) | Both domains use the same two-of-three engine. Removing ancestor debits breaks the 120 + 100 sibling test. Releasing unknown outcomes breaks the 150 + 100 recovery test. |
+| [Accepted changes](tests/managed.rs) | Frozen and discarded decisions, altered published bytes, publisher substitution or revocation, a concurrent publisher and recovery after a newer apply. Removing the live head check breaks the stale-revision test. |
 | [Remote fixture](tests/provider.rs) | Changed publication bytes, head or visibility, wrong key, endpoint rejection, separate provider counts and response loss. Replacing stable keys with per-invocation keys breaks both provider deduplication and recovery. |
 | [Persistence](tests/storage.rs) | Pinned policy, competing writer, changed authorization before claim, failed outcome transaction and conflicting installation. |
 | [Terminals](tests/cli.rs) | Separate signed files, independently checked provider bytes, fresh read, lost reply and offline review with the live stores removed. |
 
 [Five automated trials](measure_pilot.py) on that host with a debug build
-gave median wall times of 9.8 ms to request, 8.9 ms to inspect, 10.1 ms
-to sign and accept the vote, 12.4 ms to install, 18.3 ms to dispatch and
-lose the reply and 15.5 ms to reconcile. Each number includes process startup
+gave median wall times of 13.2 ms to request, 10.3 ms to inspect, 11.1 ms
+to sign and accept the vote, 13.2 ms to install, 22.7 ms to dispatch and
+lose the reply and 17.9 ms to reconcile. Each number includes process startup
 and journal replay. These timings exclude human waiting and live network
 latency. The pilot has no native client measurements.
 
 Open gates include review by unfamiliar people, mounted filesystem and
-held-descriptor behavior, independently enforced service isolation, binding
-to accepted workspace revisions and production v1 and Rattle qualification.
+held-descriptor behavior, production service isolation, independent Git
+mapping verification and production v1 and Rattle qualification.
 The v1 gateway continues to refuse these new operations.

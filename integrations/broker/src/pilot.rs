@@ -1,30 +1,67 @@
 //! Synthetic laboratory provisioning. Each role receives a distinct key.
 //! The test operator controls all role directories in this local demonstration.
 use super::*;
-use adapters::{Draft, Fixture, Publication, TypedCall, Visibility};
+use adapters::{Draft, Fixture, Publication, TypedCall};
 use capgate_protocol::SuiteId;
 use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt, path::Path};
 
-pub fn publication() -> Publication {
-    Publication {
-        provider: "fixture".into(),
-        tenant: "payments".into(),
-        repository: "api".into(),
-        principal: "payments-review".into(),
-        visibility: Visibility::Private,
-        expected_revision: "p43".into(),
-        head: "a".repeat(40),
-        base: "main".into(),
-    }
+pub const DEMO_APPLY: &str = "accepted-login";
+pub const DEMO_HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// Exercise the session store's edit, freeze, review and apply path. This is
+/// an automated decision on a known fixture, never a user's pending change.
+pub fn create_demo_workspace(directory: &Path) -> Result<()> {
+    use capgate_session::review::{Decision as ApplyDecision, Edit, Object, Rights, Store};
+    new_directory(directory)?;
+    let base = BTreeMap::from([
+        (
+            "src".to_owned(),
+            Object::directory(0o755).map_err(|_| Error::Invalid)?,
+        ),
+        (
+            "src/login.rs".to_owned(),
+            Object::file(0o644, b"pub fn login() {}".to_vec()).map_err(|_| Error::Invalid)?,
+        ),
+    ]);
+    let mut store = Store::create(directory, base).map_err(|_| Error::Storage)?;
+    let session = store
+        .start("src", Rights::EDIT, 600)
+        .map_err(|_| Error::Storage)?;
+    let mut editor = Store::open(directory)
+        .and_then(|s| s.editor(&session))
+        .map_err(|_| Error::Storage)?;
+    let file = editor
+        .lookup(editor.root(), "login.rs")
+        .map_err(|_| Error::Storage)?;
+    let fixed = b"pub fn login() { callback(); }";
+    editor
+        .edit(
+            file.inode,
+            Edit::Write {
+                offset: 0,
+                bytes: fixed,
+            },
+        )
+        .map_err(|_| Error::Storage)?;
+    drop(editor);
+    let review = store.freeze(&session).map_err(|_| Error::Storage)?;
+    require(
+        review.bytes("src/login.rs", true) == Some(fixed.as_slice()),
+        Error::Evidence,
+    )?;
+    store
+        .decide(&session, review.id(), DEMO_APPLY, ApplyDecision::Apply)
+        .map_err(|_| Error::Storage)?;
+    Ok(())
 }
 
-pub fn draft() -> TypedCall {
-    TypedCall::OpenDraft(Draft {
-        target: publication(),
+pub fn draft(target: &Publication) -> TypedCall {
+    TypedCall::OpenDraft(Box::new(Draft {
+        target: target.clone(),
         draft: true,
         title: "Fix login".into(),
         body: "Compare the callback with the login flow.".into(),
-    })
+    }))
 }
 
 pub fn read(path: &str) -> TypedCall {
@@ -54,7 +91,8 @@ pub fn meter(unit: &str, per: u64, total: u64) -> MeterBound {
     }
 }
 
-const ROLES: [&str; 11] = [
+const ROLES: [&str; 12] = [
+    "publisher",
     "host",
     "service",
     "alice",
@@ -86,7 +124,8 @@ impl Keys {
         KeyPair::from_secret_bytes(&self.key(role).to_secret_bytes()).map_err(|_| Error::Identity)
     }
 
-    pub fn config(&self, start: u64) -> Result<Config> {
+    pub fn config(&self, start: u64, target: &Publication) -> Result<Config> {
+        require(target.issued_by(self.key("publisher")), Error::Identity)?;
         let until = start.checked_add(86400).ok_or(Error::Clock)?;
         let mut cfg = Config {
             deployment: "pilot".into(),
@@ -132,7 +171,10 @@ impl Keys {
             read("src/payments/stripe.rs"),
             None,
         )?;
-        grant("publish", "issuer", None, draft(), None)?;
+        // Publisher revocation cuts off this issuing branch at both
+        // authorization and dispatch using ordinary ancestor semantics.
+        grant("mapped", "publisher", None, draft(target), None)?;
+        grant("publish", "issuer", Some("mapped"), draft(target), None)?;
         grant(
             "restart",
             "alice",
@@ -242,9 +284,37 @@ pub fn load_key(path: &Path, role: &str) -> Result<KeyPair> {
 }
 
 pub fn initialize(path: &Path, clock: impl Fn() -> u64 + 'static) -> Result<()> {
-    let keys = Keys::generate()?;
-    let policy = Policy::new(keys.config(clock())?)?;
     new_directory(path)?;
+    let workspace = path.join("managed");
+    create_demo_workspace(&workspace)?;
+    let keys = Keys::generate()?;
+    let target = Publication::bind(&workspace, DEMO_APPLY, DEMO_HEAD, keys.key("publisher"))?;
+    configure(path, clock, keys, target, &workspace)
+}
+
+/// The operator maps one independently accepted decision to a controlled
+/// provider head. This never starts, freezes or applies an editing session.
+pub fn initialize_managed(
+    path: &Path,
+    workspace: &Path,
+    request: &str,
+    head: &str,
+    clock: impl Fn() -> u64 + 'static,
+) -> Result<()> {
+    let keys = Keys::generate()?;
+    let target = Publication::bind(workspace, request, head, keys.key("publisher"))?;
+    new_directory(path)?;
+    configure(path, clock, keys, target, workspace)
+}
+
+fn configure(
+    path: &Path,
+    clock: impl Fn() -> u64 + 'static,
+    keys: Keys,
+    target: Publication,
+    workspace: &Path,
+) -> Result<()> {
+    let policy = Policy::new(keys.config(clock(), &target)?)?;
     let roles = path.join("roles");
     new_directory(&roles)?;
     for role in ROLES {
@@ -253,7 +323,7 @@ pub fn initialize(path: &Path, clock: impl Fn() -> u64 + 'static) -> Result<()> 
     }
     save(&path.join("policy.json"), &policy.encode()?)?;
     for (file, call) in [
-        ("draft.json", draft()),
+        ("draft.json", draft(&target)),
         ("login.json", read("src/auth/login.rs")),
         ("payments.json", read("src/payments/stripe.rs")),
         ("restart.json", restart(6)),
@@ -264,7 +334,8 @@ pub fn initialize(path: &Path, clock: impl Fn() -> u64 + 'static) -> Result<()> 
     Fixture::provision(
         &path.join("provider.db"),
         keys.copy("service")?,
-        &publication(),
+        &target,
+        workspace,
     )?;
     Broker::<TypedCall>::open(
         &path.join("broker.db"),

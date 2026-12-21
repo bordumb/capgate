@@ -101,7 +101,8 @@ fn demo(dir: &Path) -> Result<()> {
         return Err(Error::Evidence);
     }
     b.revoke(Revocation::Session("s17".into()))?;
-    let publication = b.policy().intent("draft", deadline, &draft())?;
+    let draft = TypedCall::parse(&load(&dir.join("draft.json"))?)?;
+    let publication = b.policy().intent("draft", deadline, &draft)?;
     b.request(
         publication
             .clone()
@@ -147,7 +148,7 @@ fn demo(dir: &Path) -> Result<()> {
     let pending = b.submit(query.submit("unresolved", 1, None, &caller)?, &mut service)?;
     if pending.status != Status::Unknown
         || service.confirmed_count()? != 4
-        || service.confirmed()?[1] != draft()
+        || service.confirmed()?[1] != draft
     {
         return Err(Error::Evidence);
     }
@@ -326,6 +327,12 @@ fn run(args: &[String]) -> Result<()> {
     };
     let path = Path::new(dir);
     match cmd.as_str() {
+        "init-managed" => match tail {
+            [workspace, request, head] => {
+                initialize_managed(path, Path::new(workspace), request, head, clock)
+            }
+            _ => Err(Error::Invalid),
+        },
         "demo" if tail.is_empty() => demo(path),
         "init" if tail.is_empty() => initialize(path, clock),
         "receive" | "request" | "inspect" | "vote" | "install" | "use" | "submit" | "revoke"

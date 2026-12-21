@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 use capgate_broker_lab::{
-    adapters::{Fixture, TypedCall},
+    adapters::{Fixture, Publication, TypedCall},
     pilot::*,
     *,
 };
@@ -25,19 +25,30 @@ impl Drop for Temp {
 
 pub struct Lab {
     pub keys: Keys,
+    pub target: Publication,
     pub root: Temp,
     pub at: Rc<Cell<u64>>,
 }
 impl Lab {
     pub fn new() -> Self {
+        let keys = Keys::generate().unwrap();
+        let root = Temp::new();
+        let managed = root.0.join("managed");
+        create_demo_workspace(&managed).unwrap();
+        let target =
+            Publication::bind(&managed, DEMO_APPLY, DEMO_HEAD, keys.key("publisher")).unwrap();
         Self {
-            keys: Keys::generate().unwrap(),
-            root: Temp::new(),
+            keys,
+            root,
+            target,
             at: Rc::new(Cell::new(1000)),
         }
     }
+    pub fn draft(&self) -> TypedCall {
+        draft(&self.target)
+    }
     pub fn config(&self) -> Config {
-        self.keys.config(1000).unwrap()
+        self.keys.config(1000, &self.target).unwrap()
     }
     pub fn open(&self, init: bool) -> Pilot {
         self.with(self.config(), init).unwrap()
@@ -56,7 +67,8 @@ impl Lab {
         Fixture::provision(
             &self.root.0.join("provider.db"),
             self.keys.copy("service").unwrap(),
-            &publication(),
+            &self.target,
+            &self.root.0.join("managed"),
         )
         .unwrap()
     }

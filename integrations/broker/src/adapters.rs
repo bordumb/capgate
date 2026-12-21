@@ -6,51 +6,8 @@ use capgate_protocol::{MatchMode, ResourceScope};
 mod fixture;
 pub use fixture::{Fixture, Transport};
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Publication {
-    pub provider: String,
-    pub tenant: String,
-    pub repository: String,
-    pub principal: String,
-    pub visibility: Visibility,
-    pub expected_revision: String,
-    pub head: String,
-    pub base: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum Visibility {
-    Private,
-    Public,
-}
-
-impl Publication {
-    pub fn destination(&self) -> Result<String> {
-        for s in [
-            &self.provider,
-            &self.tenant,
-            &self.repository,
-            &self.principal,
-            &self.expected_revision,
-            &self.base,
-        ] {
-            name(s)?;
-        }
-        require(
-            self.head.len() == 40
-                && self
-                    .head
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            Error::Invalid,
-        )?;
-        Ok(format!(
-            "forge/{}/{}/{}/{}",
-            self.provider, self.tenant, self.repository, self.principal
-        ))
-    }
-}
+mod publication;
+pub use publication::{Origin, Publication, RemoteState, Visibility};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,7 +21,7 @@ pub struct Draft {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum TypedCall {
-    OpenDraft(Draft),
+    OpenDraft(Box<Draft>),
     Read {
         snapshot: String,
         path: String,

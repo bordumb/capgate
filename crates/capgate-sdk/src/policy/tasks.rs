@@ -126,9 +126,9 @@ impl<'a> Dataset<'a> {
                 continue;
             };
             if action.leaf != t.leaf || !(t.from..t.until).contains(&action.recorded_at) {
-                return Err(SdkError::InvalidInput(
-                    "unmapped or retired principal in selected task",
-                ));
+                return Err(SdkError::UnmappedPrincipal {
+                    record: action.index,
+                });
             }
             seen.insert(t.first);
             if t.held_out == held_out {
@@ -141,7 +141,7 @@ impl<'a> Dataset<'a> {
             }
         }
         if seen.len() != tasks.len() || examples.is_empty() {
-            return Err(SdkError::InvalidInput("task selection lacks evidence"));
+            return Err(SdkError::NoTaskEvidence);
         }
         Ok(Self {
             subject,

@@ -78,11 +78,18 @@ fn parse_effective_intervals(
     Ok(intervals)
 }
 
-fn read_blob(reader: &mut impl Read, max_len: usize, label: &str) -> Result<Vec<u8>, SdkError> {
+fn read_blob(
+    reader: &mut impl Read,
+    max_len: usize,
+    label: &'static str,
+) -> Result<Vec<u8>, SdkError> {
     let mut len = [0; 4];
     reader
         .read_exact(&mut len)
-        .map_err(|e| SdkError::Evidence(format!("truncated {label} length: {e}")))?;
+        .map_err(|e| SdkError::EvidenceSource {
+            label: "blob length",
+            cause: Box::new(e.into()),
+        })?;
     let len = u32::from_le_bytes(len) as usize;
     if len > max_len {
         return Err(SdkError::Evidence(format!(
@@ -92,7 +99,10 @@ fn read_blob(reader: &mut impl Read, max_len: usize, label: &str) -> Result<Vec<
     let mut buf = vec![0; len];
     reader
         .read_exact(&mut buf)
-        .map_err(|e| SdkError::Evidence(format!("truncated {label}: {e}")))?;
+        .map_err(|e| SdkError::EvidenceSource {
+            label,
+            cause: Box::new(e.into()),
+        })?;
     Ok(buf)
 }
 
@@ -225,8 +235,11 @@ impl ReceiptBundle<'_> {
         let (trusted_hist, history) = read_source("history.bin", self.trusted_history, |file| {
             parse_sidecar(file)
         })?;
-        let windows = read_input(self.effective_intervals)
-            .map_err(|e| SdkError::Evidence(format!("intervals.txt: {e}")))?;
+        let windows =
+            read_input(self.effective_intervals).map_err(|cause| SdkError::EvidenceSource {
+                label: "intervals.txt",
+                cause: Box::new(cause),
+            })?;
         let intervals = parse_effective_intervals(&windows).map_err(SdkError::Evidence)?;
         // Ensure every sidecar epoch matches the independently pinned trusted history byte-for-byte.
         let sidecar_digests: BTreeSet<[u8; 64]> = sidecar_hist
@@ -253,9 +266,7 @@ impl ReceiptBundle<'_> {
             if sc_ep.policy_bytes() != tr_ep.policy_bytes()
                 || sc_ep.trust_bytes() != tr_ep.trust_bytes()
             {
-                return Err(SdkError::Evidence(format!(
-                    "sidecar epoch {ep_num} differs from independently trusted history"
-                )));
+                return Err(SdkError::HistoryMismatch { epoch: *ep_num });
             }
         }
 
@@ -323,7 +334,7 @@ pub(crate) struct VerifiedInputs {
 // Hash exactly the bytes consumed by the parser, including framing, on the
 // same open descriptor. Both parsers require EOF before returning success.
 fn read_source<T>(
-    label: &str,
+    label: &'static str,
     path: &Path,
     parse: impl FnOnce(&mut dyn Read) -> Result<T, SdkError>,
 ) -> Result<(T, [u8; 64]), SdkError> {
@@ -335,11 +346,12 @@ fn read_source<T>(
             Ok(n)
         }
     }
-    let mut source = Source(
-        open_regular(path)
-            .map_err(|e| SdkError::Evidence(format!("{label}: {}", SdkError::from(e))))?,
-        Sha512::new(),
-    );
-    let value = parse(&mut source).map_err(|e| SdkError::Evidence(format!("{label}: {e}")))?;
+    let failure = |cause| SdkError::EvidenceSource {
+        label,
+        cause: Box::new(cause),
+    };
+    let file = open_regular(path).map_err(|e| failure(e.into()))?;
+    let mut source = Source(file, Sha512::new());
+    let value = parse(&mut source).map_err(failure)?;
     Ok((value, source.1.finalize().into()))
 }

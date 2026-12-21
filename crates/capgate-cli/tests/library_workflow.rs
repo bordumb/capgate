@@ -268,7 +268,25 @@ fn public_workflow_and_independent_replay() {
     bundle.anchor = Some(&anchor);
     let absent = f.dir.join("absent");
     bundle.trusted_history = &absent;
-    assert!(bundle.verify(&config.deployment, requirements).is_err());
+    let err = bundle.verify(&config.deployment, requirements).unwrap_err();
+    use std::error::Error as _;
+    assert!(matches!(
+        &err,
+        capgate_sdk::SdkError::EvidenceSource {
+            label: "history.bin",
+            ..
+        }
+    ));
+    assert_eq!(
+        err.source()
+            .unwrap()
+            .source()
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
     bundle.trusted_history = &history;
     bundle.effective_intervals = &absent;
     assert!(bundle.verify(&config.deployment, requirements).is_err());
@@ -278,10 +296,10 @@ fn public_workflow_and_independent_replay() {
     let other_history = other.dir.join("history");
     bundle.trusted_history = &other_history;
     let err = bundle.verify(&config.deployment, requirements).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("differs from independently trusted history")
-    );
+    assert!(matches!(
+        err,
+        capgate_sdk::SdkError::HistoryMismatch { epoch: 1 }
+    ));
     bundle.trusted_history = &history;
     let audit = fs::read(&jsonl).unwrap();
     fs::write(&jsonl, &audit[..audit.len() - 1]).unwrap();

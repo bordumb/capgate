@@ -19,8 +19,25 @@ use std::path::Path;
 pub enum SdkError {
     Protocol(ProtocolError),
     Crypto(CryptoError),
-    Replay { record: u64, cause: CryptoError },
+    Replay {
+        record: u64,
+        cause: CryptoError,
+    },
     Evidence(String),
+    EvidenceSource {
+        label: &'static str,
+        cause: Box<SdkError>,
+    },
+    HistoryMismatch {
+        epoch: u64,
+    },
+    InvalidTimeRange,
+    ProposalExceedsAuthority,
+    BaselineChanged,
+    UnmappedPrincipal {
+        record: u64,
+    },
+    NoTaskEvidence,
     Io(std::io::Error),
     InvalidInput(&'static str),
 }
@@ -56,6 +73,19 @@ impl core::fmt::Display for SdkError {
             Self::Protocol(e) => write!(f, "{e}"),
             Self::Replay { record, cause } => write!(f, "audit.jsonl record {record}: {cause}"),
             Self::Crypto(e) => write!(f, "{e}"),
+            Self::EvidenceSource { label, cause } => write!(f, "{label}: {cause}"),
+            Self::HistoryMismatch { epoch } => write!(
+                f,
+                "sidecar epoch {epoch} differs from independently trusted history"
+            ),
+            Self::InvalidTimeRange => f.write_str("empty time range"),
+            Self::ProposalExceedsAuthority => f.write_str("proposal exceeds issuer authority"),
+            Self::BaselineChanged => f.write_str("baseline changed, repeat comparison"),
+            Self::UnmappedPrincipal { record } => write!(
+                f,
+                "record {record}: unmapped or retired principal in selected task"
+            ),
+            Self::NoTaskEvidence => f.write_str("task selection lacks evidence"),
             Self::Evidence(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::InvalidInput(m) => write!(f, "invalid input: {m}"),
@@ -68,6 +98,7 @@ impl std::error::Error for SdkError {
         match self {
             Self::Replay { cause, .. } | Self::Crypto(cause) => Some(cause),
             Self::Io(e) => Some(e),
+            Self::EvidenceSource { cause, .. } => Some(cause.as_ref()),
             Self::Protocol(e) => Some(e),
             _ => None,
         }

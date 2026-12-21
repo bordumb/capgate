@@ -163,7 +163,7 @@ impl Investigation {
 
     pub fn timeline(&self, query: &Query) -> Result<Vec<&Event>, SdkError> {
         if query.since.zip(query.until).is_some_and(|(a, b)| a >= b) {
-            return Err(SdkError::InvalidInput("empty time range"));
+            return Err(SdkError::InvalidTimeRange);
         }
         let in_range =
             |at| query.since.is_none_or(|t| at >= t) && query.until.is_none_or(|t| at < t);

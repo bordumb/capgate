@@ -175,7 +175,7 @@ fn hypothetical(a: &Action, p: &Proposal) -> Result<(bool, ReasonCode), SdkError
     // A single-hop chain has no authenticated wider issuer scope.
     for ancestor in 0..i.max(1) {
         if mask & !caps[ancestor] != 0 || !scopes[ancestor].unwrap().contains(&p.scope) {
-            return Err(SdkError::InvalidInput("proposal exceeds issuer authority"));
+            return Err(SdkError::ProposalExceedsAuthority);
         }
     }
     caps[i] = mask;
@@ -281,9 +281,7 @@ impl Dataset<'_> {
         for e in &self.examples {
             let a = e.action;
             if baseline(a) != p.baseline {
-                return Err(SdkError::InvalidInput(
-                    "baseline changed, repeat comparison",
-                ));
+                return Err(SdkError::BaselineChanged);
             }
             wider |=
                 !a.leaf_scope().contains(&p.scope) || p.mask & !a.request.hop_caps()[leaf(a)] != 0;

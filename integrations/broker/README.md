@@ -208,8 +208,11 @@ The provider commits its precondition check, exact outgoing bytes and
 idempotency result together. Repeating the same signed action returns
 only its existing receipt. `--drop-reply` on the operator's `use` or
 `submit` command simulates a lost provider reply. Expect a nonzero exit
-with code `-32006`. Use `reconcile` with the operation ID. Absence alone
-leaves the result unknown. Revocation cannot recall an accepted disclosure.
+with code `-32006` in the CLI JSON response. Use `reconcile` with the
+operation ID. Absence alone leaves the result unknown. A provider returning
+different request bytes for that key yields `ProviderConflict`. The broker
+keeps the reservation until an authoritative result matches the original
+call. Revocation cannot recall an accepted disclosure.
 
 To try the same flow with a metered operation, use session `cluster` and
 `restart.json` in a new lab, then obtain decisions from both `owner` and
@@ -276,8 +279,8 @@ cargo build --offline --locked
 python3 measure_pilot.py
 ```
 
-The signed-revocation revision passed 45 integration tests and a journal
-unit test on macOS ARM64. The prior 41 integration tests ran in the
+At `8d0fa3a`, 65 integration tests and 3 unit tests passed on macOS ARM64.
+The prior 41 integration tests ran in the
 Alpine Linux ARM64 guest at `2dce97b`. The [two-process decision race](tests/cli.rs) exercised concurrent
 cancellation and approval. Cancellation survived reopen and offline replay.
 Six paired controls passed
@@ -291,14 +294,15 @@ compile failure cannot pass as evidence.
 | [Revocations](tests/revocation.rs) | Issuer isolation, changed targets, freshness and retry across restart. A [journal test](src/journal.rs) independently re-signs an altered record with the valid receipt key and requires rejection. |
 | [Budgets](tests/meter.rs) | Constructors reject malformed meters. [Checked projections](src/ledger.rs) reject missing, overflowing or inconsistent balances before changing any ancestor. Both domains use the same two-of-three engine. Removing ancestor debits breaks the 120 + 100 sibling test. Releasing unknown outcomes breaks the 150 + 100 recovery test. |
 | [Accepted changes](tests/managed.rs) | Frozen and discarded decisions, altered published bytes, publisher substitution or revocation, a concurrent publisher and recovery after a newer apply. Removing the live head check breaks the stale-revision test. |
-| [Remote fixture](tests/provider.rs) | Changed publication bytes, head or visibility, wrong key, endpoint rejection, separate provider counts and response loss. Replacing stable keys with per-invocation keys breaks both provider deduplication and recovery. |
-| [Persistence](tests/storage.rs) | Pinned policy, competing writer, changed authorization before claim, failed outcome transaction and conflicting installation. |
-| [Terminals](tests/cli.rs) | Separate signed files, independently checked provider bytes, fresh read, lost reply and offline review with the live stores removed. |
+| [Independent adapters](tests/independent.rs) | Separate call types and providers exercise a SQL page and an in-memory scheduler. Both go through standing denial, approval, reservation, reply loss, exact retry, reconciliation and anchored replay. |
+| [Remote fixture](tests/provider.rs) | Changed publication bytes, head or visibility, wrong key, endpoint rejection, separate provider counts, provider conflicts and response loss. Replacing stable keys with per-invocation keys breaks both provider deduplication and recovery. |
+| [Persistence](tests/storage.rs) | Pinned policy, competing writer, one clock sample per review transition, changed authorization before claim, failed outcome transaction and conflicting installation. |
+| [Terminals](tests/cli.rs) | Separate signed files, matching caller and reviewer details, independently checked provider bytes, synthetic service key scans, fresh read, lost metered reply, sibling overdraft denial and offline review with the live stores removed. |
 
-[Five automated trials](measure_pilot.py) on macOS ARM64 with a debug build
-gave median wall times of 13.2 ms to request, 10.3 ms to inspect, 11.1 ms
-to sign and accept the vote, 13.2 ms to install, 22.7 ms to dispatch and
-lose the reply and 17.9 ms to reconcile. Each number includes process startup
+[Five automated trials](measure_pilot.py) on macOS ARM64 at `8d0fa3a`
+with a debug build gave median wall times of 13.5 ms to request, 10.3 ms
+to inspect, 11.9 ms to sign and accept the vote, 13.8 ms to install,
+23.4 ms to dispatch and lose the reply and 18.7 ms to reconcile. Each number includes process startup
 and journal replay. These timings exclude human waiting and live network
 latency. The pilot has no native client measurements.
 

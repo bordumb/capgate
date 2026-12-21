@@ -21,13 +21,14 @@ use capgate_crypto::{
     KeyPair, key_id, policy_digest, raw_sha512, verify_chain, verify_channel_auth,
 };
 use capgate_protocol::{
-    DecisionFrameV1, DecisionKind, DelegationChain, EncodedKey, ExecOutcome, ObjectId,
-    PolicyRecord, Reader, Writer,
+    ActionSubmission, DecisionFrameV1, DecisionKind, DelegationChain, EncodedKey, ExecOutcome,
+    ObjectId, PolicyRecord, Reader, RevokeSubmission, Writer, to_hex,
 };
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const IPC_MAGIC: &[u8; 4] = b"CGIP";
@@ -70,6 +71,7 @@ pub struct GatewayServer {
     socket_path: PathBuf,
     socket_id: (u64, u64),
     export: Option<ServerExportConfig>,
+    events_stream: Option<Mutex<std::fs::File>>,
 }
 
 impl Drop for GatewayServer {
@@ -172,6 +174,7 @@ impl GatewayServer {
             socket_path: std::path::absolute(socket_path).map_err(ipc_io)?,
             socket_id,
             export,
+            events_stream: None,
         };
         // Once created, the kernel can identify aliases on case-folding filesystems.
         gateway.validate_socket_path(socket_path)?;
@@ -191,6 +194,49 @@ impl GatewayServer {
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// Attach an append-only, owner-only (`0600`) JSONL live receipt event stream outside the
+    /// workspace and distinct from the socket, SQLite store, and export files. Emits metadata-only
+    /// action and revocation receipt lines (never file payloads) as decisions commit.
+    pub fn with_event_stream(
+        mut self,
+        gateway: &Gateway,
+        events_path: &Path,
+    ) -> Result<Self, RuntimeError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        gateway.validate_socket_path(events_path)?;
+        let norm_ev = crate::state::normalize_export_path_lossless(events_path)?;
+        let norm_sock = crate::state::normalize_export_path_lossless(&self.socket_path)?;
+        if norm_ev == norm_sock {
+            return Err(RuntimeError::State(
+                "events stream path must be distinct from socket path".into(),
+            ));
+        }
+        if let Some(ref exp) = self.export {
+            let norm_j = crate::state::normalize_export_path_lossless(&exp.jsonl_path)?;
+            let norm_s = crate::state::normalize_export_path_lossless(&exp.sidecar_path)?;
+            if norm_ev == norm_j || norm_ev == norm_s {
+                return Err(RuntimeError::State(
+                    "events stream path must be distinct from export destinations".into(),
+                ));
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(events_path)
+            .map_err(|e| RuntimeError::State(format!("open events stream: {e}")))?;
+        let meta = file.metadata().map_err(ipc_io)?;
+        if !meta.file_type().is_file() || meta.nlink() != 1 || (meta.mode() & 0o7777) != 0o600 {
+            return Err(RuntimeError::State(
+                "events stream must be a single-link 0600 regular file".into(),
+            ));
+        }
+        self.events_stream = Some(Mutex::new(file));
+        Ok(self)
     }
 
     /// Serve incoming authenticated client connections sequentially.
@@ -400,16 +446,22 @@ impl GatewayServer {
                     jsonl: &exp.jsonl_path,
                     sidecar: &exp.sidecar_path,
                 });
+                let is_action = matches!(
+                    method,
+                    METHOD_SUBMIT_ACTION | METHOD_ACTION_REPORT | METHOD_ACTION_REPORT_V1
+                );
                 let report = submit_and_publish(gateway, paths, |gw| {
-                    if matches!(
-                        method,
-                        METHOD_SUBMIT_ACTION | METHOD_ACTION_REPORT | METHOD_ACTION_REPORT_V1
-                    ) {
+                    if is_action {
                         gw.submit_action_as(peer_kid, payload)
                     } else {
                         gw.submit_revoke_as(peer_kid, payload)
                     }
                 });
+                if let (Some(stream_lock), Ok(published)) = (&self.events_stream, &report)
+                    && let Ok(mut guard) = stream_lock.lock()
+                {
+                    emit_live_receipt_event(&mut guard, is_action, payload, &published.receipt);
+                }
                 if matches!(method, METHOD_SUBMIT_ACTION | METHOD_SUBMIT_REVOKE) {
                     encode_legacy_reply(method, report)
                 } else {
@@ -419,6 +471,51 @@ impl GatewayServer {
             _ => Err(RuntimeError::State("unsupported IPC method".into())),
         }
     }
+}
+
+fn emit_live_receipt_event(
+    file: &mut std::fs::File,
+    is_action: bool,
+    payload: &[u8],
+    res: &ActionResult,
+) {
+    use crate::classifier::json_str;
+    let receipt_hex = to_hex(res.auth_receipt_id.as_bytes());
+    let line = if is_action {
+        let Ok(sub) = ActionSubmission::decode_exact(payload) else {
+            return;
+        };
+        let act = sub.action();
+        let outcome_json = res
+            .outcome
+            .map_or_else(|| "null".to_owned(), |o| json_str(&format!("{o:?}")));
+        format!(
+            "{{\"kind\":\"action\",\"receipt_id\":\"{receipt_hex}\",\"decision\":\"{:?}\",\"reason\":\"{:?}\",\"replayed\":{},\"outcome\":{outcome_json},\"operation\":{},\"path\":{},\"chain_id\":\"{}\",\"leaf_kid\":\"{}\",\"seq\":{}}}\n",
+            res.decision.decision,
+            res.decision.reason,
+            res.replayed,
+            json_str(act.call().operation().tool_name()),
+            json_str(act.call().resource().path_str()),
+            to_hex(act.chain_id().as_bytes()),
+            to_hex(act.leaf_kid()),
+            act.seq(),
+        )
+    } else {
+        let Ok(rev) = RevokeSubmission::decode_exact(payload) else {
+            return;
+        };
+        let ord = rev.order();
+        format!(
+            "{{\"kind\":\"revoke\",\"receipt_id\":\"{receipt_hex}\",\"decision\":\"{:?}\",\"reason\":\"{:?}\",\"replayed\":{},\"chain_id\":\"{}\",\"hop_index\":{},\"issuer_kid\":\"{}\"}}\n",
+            res.decision.decision,
+            res.decision.reason,
+            res.replayed,
+            to_hex(ord.chain_id.as_bytes()),
+            ord.index,
+            to_hex(&ord.issuer_kid),
+        )
+    };
+    let _ = file.write_all(line.as_bytes()).and_then(|()| file.flush());
 }
 
 // Fixed-size, versioned context shared by the three domain-separated signatures.

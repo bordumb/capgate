@@ -1,7 +1,7 @@
 use super::CliResult;
 use capgate_protocol::{
-    CanonicalName, Deployment, EnforcementMode, MatchMode, ObjectId, ProfileId, ResourceScope,
-    SuiteId, parse_lower_hex,
+    CallOperation, CanonicalName, Deployment, EnforcementMode, MatchMode, ObjectId, ProfileId,
+    ResourceScope, SuiteId, parse_lower_hex,
 };
 use capgate_runtime::{Artifact, ExportPaths, GatewayConfig, write_artifact};
 use capgate_sdk::GrantParams;
@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Strict CLI flag parser rejecting unknown flags, duplicate flags, missing values, and stray args.
 pub(super) struct ParsedArgs {
     values: BTreeMap<String, String>,
+    multi_values: BTreeMap<String, Vec<String>>,
     switches: BTreeSet<String>,
 }
 
@@ -21,12 +22,31 @@ impl ParsedArgs {
         value_flags: &[&str],
         bool_flags: &[&str],
     ) -> Result<Self, String> {
+        Self::parse_with_multi(args, value_flags, &[], bool_flags)
+    }
+
+    pub(super) fn parse_with_multi(
+        args: &[String],
+        value_flags: &[&str],
+        multi_flags: &[&str],
+        bool_flags: &[&str],
+    ) -> Result<Self, String> {
         let mut values = BTreeMap::new();
+        let mut multi_values: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut switches = BTreeSet::new();
         let mut i = 0;
         while i < args.len() {
             let flag = &args[i];
-            if value_flags.contains(&flag.as_str()) {
+            if multi_flags.contains(&flag.as_str()) {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                multi_values
+                    .entry(flag.clone())
+                    .or_default()
+                    .push(val.clone());
+                i += 2;
+            } else if value_flags.contains(&flag.as_str()) {
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| format!("missing value for {flag}"))?;
@@ -43,7 +63,18 @@ impl ParsedArgs {
                 return Err(format!("unknown or unexpected argument: {flag}"));
             }
         }
-        Ok(Self { values, switches })
+        Ok(Self {
+            values,
+            multi_values,
+            switches,
+        })
+    }
+
+    pub(super) fn multi(&self, flag: &str) -> &[String] {
+        self.multi_values
+            .get(flag)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub(super) fn req(&self, flag: &str) -> Result<&str, String> {
@@ -93,9 +124,18 @@ impl ParsedArgs {
 
     pub(super) fn grant(&self) -> CliResult<GrantParams> {
         let mode = parse_match_mode(self.req("--match")?)?;
+        let scope = ResourceScope::parse_fs_cli(mode, self.req("--scope")?)?;
+        let mask = match (self.opt("--mask"), self.opt("--ops")) {
+            (Some(_), Some(_)) => {
+                return Err("specify either --mask or --ops, not both".into());
+            }
+            (Some(raw), None) => parse_u64(raw, "--mask")?,
+            (None, Some(ops)) => CallOperation::parse_ops_mask(ops)?,
+            (None, None) => return Err("missing required flag --mask (or --ops)".into()),
+        };
         Ok(GrantParams {
-            scope: ResourceScope::parse_fs_cli(mode, self.req("--scope")?)?,
-            mask: self.number("--mask")?,
+            scope,
+            mask,
             can_delegate: self.has("--can-delegate"),
             not_before: self.number("--not-before")?,
             exp: self.number("--exp")?,

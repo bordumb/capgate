@@ -1,0 +1,98 @@
+use super::CliResult;
+use std::io::Write;
+
+pub(super) fn is_help(args: &[String]) -> bool {
+    matches!(args, [flag] if flag == "--help" || flag == "-h")
+}
+
+pub(super) fn print_help(usage: &str) -> CliResult<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{usage}")?;
+    out.flush()?;
+    Ok(())
+}
+
+pub(super) fn command_usage(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        "keygen" => Some(
+            "Usage: capgate keygen --suite <hybrid|cnsa2|ed25519> --out-key PATH --out-pub PATH",
+        ),
+        "provision" => Some(
+            "Usage: capgate provision --audience NAME --workspace ID --profile <default|cnsa2|ed25519> \
+--mode <enforced|cooperative> --epoch N --root-pub PATH --gateway-pub PATH \
+--valid-from SEC --valid-until SEC --state PATH --workspace-dir DIR \
+[--ttl-limit SEC] [--skew SEC] [--schema <1|2>] [--out-policy PATH] [--out-trust PATH]",
+        ),
+        "custody" => Some(
+            "Usage: capgate custody init --audience NAME --workspace ID --policy PATH --trust PATH \
+--valid-from SEC --valid-until SEC --out DIR [--anchor PATH]",
+        ),
+        "migrate-epoch-windows" => Some(
+            "Usage: capgate migrate-epoch-windows --audience NAME --workspace ID --state PATH --effective-intervals PATH",
+        ),
+        "grant" => Some(
+            "Usage: capgate grant --root-key PATH --child-pub PATH --audience NAME --workspace ID \
+--match <exact|prefix> --scope PATH (--mask MASK | --ops read_file,list_directory,write_file) \
+--not-before SEC --exp SEC --out PATH [--can-delegate]",
+        ),
+        "attenuate" => Some(
+            "Usage: capgate attenuate --parent-key PATH --parent-chain PATH --child-pub PATH \
+--match <exact|prefix> --scope PATH (--mask MASK | --ops read_file,list_directory,write_file) \
+--not-before SEC --exp SEC --out PATH [--can-delegate]",
+        ),
+        "revoke" => Some(
+            "Usage: capgate revoke --issuer-key PATH --target-chain PATH --index <0..7> --policy PATH \
+--out PATH [--issued-at SEC]",
+        ),
+        "serve" => Some(
+            "Usage: capgate serve --audience NAME --workspace ID --state PATH --gateway-key PATH \
+--workspace-dir DIR --socket PATH [--socket-mode <0600|0660>] \
+[--export-jsonl PATH --export-sidecar PATH] [--events-jsonl PATH] [--max-requests N]",
+        ),
+        "checkpoint" => Some(
+            "Usage: capgate checkpoint --audience NAME --workspace ID --state PATH --gateway-key PATH \
+--workspace-dir DIR [--export-jsonl PATH --export-sidecar PATH] [--out-anchor PATH]",
+        ),
+        "mcp-proxy" => Some(
+            "Usage:\n  \
+Split caller: capgate mcp-proxy --socket PATH --gateway-pub PATH (--chain PATH ... --leaf-key PATH [--start-seq N] [--exclude-exact PATH ...] [--exclude-prefix PATH ...] | --principal NAME=CHAIN:KEY ...)\n  \
+Cooperative:  capgate mcp-proxy --audience NAME --workspace ID --state PATH --gateway-key PATH \
+--workspace-dir DIR (--chain PATH ... --leaf-key PATH [--start-seq N] [--exclude-exact PATH ...] [--exclude-prefix PATH ...] | --principal NAME=CHAIN:KEY ...) [--export-jsonl PATH --export-sidecar PATH]",
+        ),
+        "sign-action" => Some(
+            "Usage: capgate sign-action --chain PATH --leaf-key PATH --policy PATH --seq N \
+--tool <read_file|list_directory|write_file> --path PATH --out PATH \
+[--content TEXT] [--offset BYTES --max-bytes BYTES] [--issued-at SEC]\n\
+Note: Only Allow increments stream seq; after a Deny receipt, reuse the same --seq on the next fresh action.",
+        ),
+        "submit" => Some(
+            "Usage:\n  \
+Split caller: capgate submit --socket PATH --gateway-pub PATH --leaf-key PATH --submission PATH [--allow-denied-receipt] [--json]\n  \
+Local store:  capgate submit --audience NAME --workspace ID --state PATH --gateway-key PATH \
+--workspace-dir DIR --submission PATH [--export-jsonl PATH --export-sidecar PATH] [--allow-denied-receipt] [--json]",
+        ),
+        "submit-revoke" => Some(
+            "Usage:\n  \
+Split caller: capgate submit-revoke --socket PATH --gateway-pub PATH --issuer-key PATH --revocation PATH [--json]\n  \
+Local store:  capgate submit-revoke --audience NAME --workspace ID --state PATH --gateway-key PATH \
+--workspace-dir DIR --revocation PATH [--export-jsonl PATH --export-sidecar PATH] [--json]",
+        ),
+        "verify-receipt" => Some(
+            "Usage: capgate verify-receipt --audience NAME --workspace ID --jsonl PATH --sidecar PATH \
+--trusted-history PATH --effective-intervals PATH [--anchor PATH] \
+[--require-anchor] [--require-final-anchor] [--strict-verdict] [--check-host-claim]",
+        ),
+        "audit" => Some(
+            "Usage: capgate audit explain INCIDENT --trust CUSTODY [--path PATH] [--operation TOOL] \
+[--receipt ID] [--operation-id ID] [--grant DIGEST] [--since SEC] [--until SEC] \
+[--output-for RECEIPT --output FILE] [--input-for RECEIPT --input FILE] \
+[--show-paths] [--require-final-anchor] [--json]",
+        ),
+        "policy" => Some(
+            "Usage:\n  \
+capgate policy suggest --evidence DIR --trust DIR --subject ROLE --out FILE [--inventory FILE] [--operation TOOL] [--include-writes] [--show-paths]\n  \
+capgate policy simulate --evidence DIR --trust DIR --candidate FILE [--include-writes] [--show-paths]",
+        ),
+        _ => None,
+    }
+}

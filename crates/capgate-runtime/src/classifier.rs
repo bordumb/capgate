@@ -4,7 +4,9 @@
 //! at every depth, nesting is strictly bounded to 16, and exact integer bounds (`<= 2^53 - 1`)
 //! are enforced before any allocation.
 
-use capgate_protocol::{CallOperation, MatchMode, ProtocolError, ResourceScope, TypedToolCall};
+use capgate_protocol::{
+    CallOperation, CanonicalName, MatchMode, ProtocolError, ResourceScope, TypedToolCall,
+};
 use std::collections::BTreeSet;
 
 pub const MAX_MCP_MESSAGE_BYTES: usize = 524_288;
@@ -402,6 +404,27 @@ pub enum McpMessage {
     IgnoredNotification,
 }
 
+/// Validated MCP JSON-RPC 2.0 request/notification variants for multi-principal multiplexed sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MultiplexedMcpMessage {
+    Initialize {
+        id: RpcId,
+    },
+    InitializedNotification,
+    Ping {
+        id: RpcId,
+    },
+    ToolsList {
+        id: RpcId,
+    },
+    ToolsCall {
+        id: RpcId,
+        principal: CanonicalName,
+        call: TypedToolCall,
+    },
+    IgnoredNotification,
+}
+
 fn parse_rpc_id(v: &JsonValue) -> Result<RpcId, JsonError> {
     match v {
         JsonValue::String(s) if !s.is_empty() && s.len() <= MAX_JSON_ID_BYTES => {
@@ -424,6 +447,28 @@ pub fn classify_mcp_message(raw: &[u8]) -> Result<McpMessage, JsonError> {
 /// Classify a single newline-delimited MCP JSON-RPC 2.0 message, preserving any valid request
 /// `id` on error so callers can emit standards-compliant JSON-RPC `-32600` / `-32601` replies.
 pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<RpcId>, JsonError)> {
+    match classify_mcp_inner(raw, false)? {
+        MultiplexedMcpMessage::Initialize { id } => Ok(McpMessage::Initialize { id }),
+        MultiplexedMcpMessage::InitializedNotification => Ok(McpMessage::InitializedNotification),
+        MultiplexedMcpMessage::Ping { id } => Ok(McpMessage::Ping { id }),
+        MultiplexedMcpMessage::ToolsList { id } => Ok(McpMessage::ToolsList { id }),
+        MultiplexedMcpMessage::ToolsCall { id, call, .. } => Ok(McpMessage::ToolsCall { id, call }),
+        MultiplexedMcpMessage::IgnoredNotification => Ok(McpMessage::IgnoredNotification),
+    }
+}
+
+/// Classify a newline-delimited MCP JSON-RPC 2.0 message for a multi-principal multiplexed
+/// session, requiring an explicit canonical `"principal"` routing field on `tools/call`.
+pub fn classify_multiplexed_mcp_message_with_id(
+    raw: &[u8],
+) -> Result<MultiplexedMcpMessage, (Option<RpcId>, JsonError)> {
+    classify_mcp_inner(raw, true)
+}
+
+fn classify_mcp_inner(
+    raw: &[u8],
+    multiplexed: bool,
+) -> Result<MultiplexedMcpMessage, (Option<RpcId>, JsonError)> {
     let val = parse_strict_json(raw).map_err(|e| (None, e))?;
     let obj = val.as_object().ok_or((
         None,
@@ -468,15 +513,15 @@ pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<Rp
                 // Per JSON-RPC 2.0 §4.1, drop malformed notifications silently without replying or advancing state.
                 if let Some(p) = params_opt {
                     let Some(po) = p.as_object() else {
-                        return Ok(McpMessage::IgnoredNotification);
+                        return Ok(MultiplexedMcpMessage::IgnoredNotification);
                     };
                     if !po.is_empty() {
-                        return Ok(McpMessage::IgnoredNotification);
+                        return Ok(MultiplexedMcpMessage::IgnoredNotification);
                     }
                 }
-                Ok(McpMessage::InitializedNotification)
+                Ok(MultiplexedMcpMessage::InitializedNotification)
             } else {
-                Ok(McpMessage::IgnoredNotification)
+                Ok(MultiplexedMcpMessage::IgnoredNotification)
             }
         }
         Some(id_val) => {
@@ -488,7 +533,7 @@ pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<Rp
                         JsonError::InvalidRequest("initialize requires params object"),
                     ))?;
                     validate_initialize_params(p).map_err(|e| (Some(id.clone()), e))?;
-                    Ok(McpMessage::Initialize { id })
+                    Ok(MultiplexedMcpMessage::Initialize { id })
                 }
                 "ping" => {
                     if let Some(p) = params_opt {
@@ -503,7 +548,7 @@ pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<Rp
                             ));
                         }
                     }
-                    Ok(McpMessage::Ping { id })
+                    Ok(MultiplexedMcpMessage::Ping { id })
                 }
                 "tools/list" => {
                     if let Some(p) = params_opt {
@@ -513,7 +558,7 @@ pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<Rp
                         ))?;
                         validate_tool_metadata(po, false).map_err(|e| (Some(id.clone()), e))?;
                     }
-                    Ok(McpMessage::ToolsList { id })
+                    Ok(MultiplexedMcpMessage::ToolsList { id })
                 }
                 "tools/call" => {
                     let params = params_opt.and_then(JsonValue::as_object).ok_or((
@@ -537,9 +582,24 @@ pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<Rp
                             Some(id.clone()),
                             JsonError::InvalidParams("missing arguments object".into()),
                         ))?;
-                    let call = classify_tool_args(op, args)
-                        .map_err(|e| (Some(id.clone()), JsonError::InvalidParams(e.to_string())))?;
-                    Ok(McpMessage::ToolsCall { id, call })
+                    let (principal, call) = if multiplexed {
+                        classify_multiplexed_tool_args(op, args).map_err(|e| {
+                            (Some(id.clone()), JsonError::InvalidParams(e.to_string()))
+                        })?
+                    } else {
+                        let call = classify_tool_args(op, args).map_err(|e| {
+                            (Some(id.clone()), JsonError::InvalidParams(e.to_string()))
+                        })?;
+                        (
+                            CanonicalName::parse("default").expect("static canonical name"),
+                            call,
+                        )
+                    };
+                    Ok(MultiplexedMcpMessage::ToolsCall {
+                        id,
+                        principal,
+                        call,
+                    })
                 }
                 other => Err((Some(id), JsonError::UnsupportedMethod(other.to_string()))),
             }
@@ -701,6 +761,25 @@ fn classify_tool_args(
             Ok(TypedToolCall::new(op, resource, Some(content.to_owned()))?)
         }
     }
+}
+
+fn classify_multiplexed_tool_args(
+    op: CallOperation,
+    args: &[(String, JsonValue)],
+) -> Result<(CanonicalName, TypedToolCall), JsonError> {
+    let raw_principal = find_field(args, "principal")
+        .and_then(JsonValue::as_str)
+        .ok_or(JsonError::InvalidRequest(
+            "multiplexed tools/call requires string principal",
+        ))?;
+    let principal = CanonicalName::parse(raw_principal)?;
+    let stripped: Vec<(String, JsonValue)> = args
+        .iter()
+        .filter(|(k, _)| k != "principal")
+        .cloned()
+        .collect();
+    let call = classify_tool_args(op, &stripped)?;
+    Ok((principal, call))
 }
 
 /// Reconstruct a canonical downstream JSON-RPC `tools/call` payload strictly from a validated

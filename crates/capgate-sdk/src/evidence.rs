@@ -6,7 +6,7 @@ use crate::{
 use capgate_crypto::{
     AuditVerificationReport, ValidatedEpoch, VerifyOptions, replay_with_location,
 };
-use capgate_protocol::{Deployment, PolicyRecord, TrustBundle, parse_lower_hex};
+use capgate_protocol::{Deployment, PolicyRecord, TrustBundle, Writer, parse_lower_hex, to_hex};
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
@@ -178,6 +178,143 @@ fn parse_canonical_jsonl(file: impl Read) -> Result<Vec<Vec<u8>>, SdkError> {
     Ok(records)
 }
 
+/// Single epoch input for assembling an independent offline verification custody bundle.
+pub struct CustodyEpochInput<'a> {
+    pub policy_bytes: &'a [u8],
+    pub trust_bytes: &'a [u8],
+    pub valid_from: u64,
+    pub valid_until: u64,
+}
+
+/// Validate one or more ordered epochs for `deployment` and return canonical `(history.bin, intervals.txt)`.
+pub fn pack_trusted_history(
+    deployment: &Deployment,
+    epochs: &[CustodyEpochInput<'_>],
+) -> Result<(Vec<u8>, String), SdkError> {
+    if epochs.is_empty() {
+        return Err(SdkError::InvalidInput(
+            "custody history requires at least one epoch",
+        ));
+    }
+    let mut writer = Writer::new();
+    let mut intervals_txt = String::new();
+    let mut prev_epoch: Option<u64> = None;
+    let mut prev_until: Option<u64> = None;
+    for ep in epochs {
+        if ep.valid_from >= ep.valid_until {
+            return Err(SdkError::InvalidInput(
+                "custody interval requires valid_from < valid_until",
+            ));
+        }
+        let policy = PolicyRecord::decode_exact(ep.policy_bytes)?;
+        if &policy.deployment != deployment {
+            return Err(SdkError::InvalidInput(
+                "policy deployment does not match custody deployment",
+            ));
+        }
+        let trust = TrustBundle::decode_exact(ep.trust_bytes)?;
+        let validated = ValidatedEpoch::validate(policy, trust)?;
+        let epoch_num = validated.policy().epoch;
+        if let Some(prev) = prev_epoch
+            && epoch_num <= prev
+        {
+            return Err(SdkError::InvalidInput(
+                "custody epochs must be strictly increasing",
+            ));
+        }
+        if let Some(pu) = prev_until
+            && ep.valid_from < pu
+        {
+            return Err(SdkError::InvalidInput(
+                "custody effective intervals must not overlap",
+            ));
+        }
+        prev_epoch = Some(epoch_num);
+        prev_until = Some(ep.valid_until);
+        writer.write_blob(validated.policy_bytes());
+        writer.write_blob(validated.trust_bytes());
+        intervals_txt.push_str(&format!(
+            "{epoch_num} {} {} {}\n",
+            to_hex(validated.policy_digest().as_bytes()),
+            ep.valid_from,
+            ep.valid_until
+        ));
+    }
+    parse_effective_intervals(intervals_txt.as_bytes()).map_err(SdkError::Evidence)?;
+    Ok((writer.into_bytes(), intervals_txt))
+}
+
+/// Create a fresh, private (`0700`) custody directory containing `deployment`, `history.bin`,
+/// `intervals.txt`, and an optional independently copied `anchor` (`nlink == 1`, `0600`) ready
+/// for `verify-receipt`, `audit explain --trust`, and `policy suggest/simulate --trust`.
+pub fn init_custody_dir(
+    deployment: &Deployment,
+    epochs: &[CustodyEpochInput<'_>],
+    anchor_path: Option<&Path>,
+    out_dir: &Path,
+) -> Result<(), SdkError> {
+    let (history_bytes, intervals_txt) = pack_trusted_history(deployment, epochs)?;
+    let anchor_canonical = match anchor_path {
+        Some(path) => {
+            let file = open_regular(path)?;
+            let raw = read_bounded(file, 256)?;
+            let (idx, hash) = capgate_protocol::parse_checkpoint_anchor(&raw)?;
+            Some(format!("{idx} {}\n", to_hex(&hash)).into_bytes())
+        }
+        None => None,
+    };
+    let deployment_txt = format!(
+        "{} {}\n",
+        deployment.audience.as_str(),
+        to_hex(deployment.workspace.as_bytes())
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(out_dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::DirBuilder::new().create(out_dir)?;
+    }
+
+    let write_all = || -> Result<(), SdkError> {
+        write_private_custody_file(&out_dir.join("deployment"), deployment_txt.as_bytes())?;
+        write_private_custody_file(&out_dir.join("history.bin"), &history_bytes)?;
+        write_private_custody_file(&out_dir.join("intervals.txt"), intervals_txt.as_bytes())?;
+        if let Some(ref anchor_bytes) = anchor_canonical {
+            write_private_custody_file(&out_dir.join("anchor"), anchor_bytes)?;
+        }
+        #[cfg(unix)]
+        if let Ok(dir_fd) = std::fs::File::open(out_dir) {
+            let _ = dir_fd.sync_all();
+        }
+        Ok(())
+    };
+
+    if let Err(err) = write_all() {
+        let _ = std::fs::remove_dir_all(out_dir);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn write_private_custody_file(path: &Path, bytes: &[u8]) -> Result<(), SdkError> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 /// Untrusted records and sidecar, paired with separately supplied trust inputs.
 pub struct ReceiptBundle<'a> {
     pub jsonl: &'a Path,
@@ -217,8 +354,24 @@ impl ReceiptBundle<'_> {
         requirements: VerificationRequirements,
         outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
     ) -> Result<Investigation, SdkError> {
-        let verified = self.verify_inputs(deployment, requirements, outputs)?;
-        Investigation::from_verified(deployment, verified)
+        self.investigate_with_inputs(deployment, requirements, outputs, BTreeMap::new())
+    }
+
+    /// Replay the complete log and additionally verify caller-signed `write_file` input payloads
+    /// against independently supplied candidate files (without claiming post-write disk storage).
+    pub fn investigate_with_inputs(
+        &self,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+        supplied_inputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+    ) -> Result<Investigation, SdkError> {
+        let mut verified = self.verify_inputs(deployment, requirements, outputs)?;
+        verified.fingerprints.inputs = supplied_inputs
+            .iter()
+            .map(|(&k, v)| (k, Sha512::digest(v).into()))
+            .collect();
+        Investigation::from_verified_with_inputs(deployment, verified, &supplied_inputs)
     }
 
     fn verify_inputs(
@@ -318,6 +471,7 @@ impl ReceiptBundle<'_> {
                 history,
                 anchor,
                 outputs,
+                inputs: BTreeMap::new(),
                 deployment: Sha512::digest(deployment.to_bytes()).into(),
                 windows: Sha512::digest(&windows).into(),
             },

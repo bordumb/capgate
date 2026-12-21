@@ -167,3 +167,515 @@ fn verification_rejects_noncanonical_records() {
     assert_eq!(crlf_out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&crlf_out.stderr).contains("CRLF"));
 }
+
+#[test]
+fn custody_init_packs_independent_bundle_for_verify_and_audit() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        dir,
+        pol,
+        jsonl,
+        sidecar,
+        anchor,
+        ..
+    } = audited();
+    let trust_bin = dir.join("trust.bin");
+    let custody_dir = temp_dir("custody-init").join("bundle");
+    let incident_dir = temp_dir("incident-init");
+    std::fs::copy(&jsonl, incident_dir.join("audit.jsonl")).unwrap();
+    std::fs::copy(&sidecar, incident_dir.join("sidecar.bin")).unwrap();
+
+    let valid_from = (now - 3600).to_string();
+    let valid_until = (now + 86_400).to_string();
+
+    let init_out = capgate()
+        .args([
+            "custody",
+            "init",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--policy",
+            pol.to_str().unwrap(),
+            "--trust",
+            trust_bin.to_str().unwrap(),
+            "--valid-from",
+            &valid_from,
+            "--valid-until",
+            &valid_until,
+            "--anchor",
+            anchor.to_str().unwrap(),
+            "--out",
+            custody_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "custody init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&init_out.stdout)
+            .contains("initialized custody directory epochs=1 anchored=true")
+    );
+
+    // Re-running into an existing directory must fail closed without overwriting.
+    assert_eq!(
+        capgate()
+            .args([
+                "custody",
+                "init",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--policy",
+                pol.to_str().unwrap(),
+                "--trust",
+                trust_bin.to_str().unwrap(),
+                "--valid-from",
+                &valid_from,
+                "--valid-until",
+                &valid_until,
+                "--out",
+                custody_dir.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+
+    // Produced custody directory works directly with `verify-receipt` and `audit explain`.
+    let verify_out = capgate()
+        .args([
+            "verify-receipt",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--jsonl",
+            incident_dir.join("audit.jsonl").to_str().unwrap(),
+            "--sidecar",
+            incident_dir.join("sidecar.bin").to_str().unwrap(),
+            "--trusted-history",
+            custody_dir.join("history.bin").to_str().unwrap(),
+            "--effective-intervals",
+            custody_dir.join("intervals.txt").to_str().unwrap(),
+            "--anchor",
+            custody_dir.join("anchor").to_str().unwrap(),
+            "--require-final-anchor",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+
+    let audit_out = capgate()
+        .args([
+            "audit",
+            "explain",
+            incident_dir.to_str().unwrap(),
+            "--trust",
+            custody_dir.to_str().unwrap(),
+            "--require-final-anchor",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        audit_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&audit_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&audit_out.stdout).contains("\"verified_from_genesis\":true"));
+}
+
+#[test]
+fn submit_allow_denied_receipt_distinguishes_committed_denial_from_errors() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        pol,
+        child,
+        ..
+    } = granted();
+    let denied_sub = dir.join("denied.sub");
+    assert!(
+        capgate()
+            .args([
+                "sign-action",
+                "--chain",
+                child.to_str().unwrap(),
+                "--leaf-key",
+                dir.join("leaf.key").to_str().unwrap(),
+                "--policy",
+                pol.to_str().unwrap(),
+                "--seq",
+                "1",
+                "--issued-at",
+                &now.to_string(),
+                "--tool",
+                "read_file",
+                "--path",
+                "src/payments/k.rs",
+                "--out",
+                denied_sub.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Default submit returns exit 2 on Deny.
+    let default_deny = capgate()
+        .args([
+            "submit",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--state",
+            db.to_str().unwrap(),
+            "--gateway-key",
+            dir.join("gw.key").to_str().unwrap(),
+            "--workspace-dir",
+            ws.to_str().unwrap(),
+            "--submission",
+            denied_sub.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(default_deny.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&default_deny.stdout).contains("decision=Deny"));
+
+    // With --allow-denied-receipt (and --json), exact retry of committed Deny exits 0 cleanly.
+    let opted_in = capgate()
+        .args([
+            "submit",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--state",
+            db.to_str().unwrap(),
+            "--gateway-key",
+            dir.join("gw.key").to_str().unwrap(),
+            "--workspace-dir",
+            ws.to_str().unwrap(),
+            "--submission",
+            denied_sub.to_str().unwrap(),
+            "--allow-denied-receipt",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        opted_in.status.success(),
+        "expected exit 0 with --allow-denied-receipt: {}",
+        String::from_utf8_lossy(&opted_in.stderr)
+    );
+    let out_json: serde_json::Value = serde_json::from_slice(&opted_in.stdout).unwrap();
+    assert_eq!(out_json["decision"], "Deny");
+    assert_eq!(out_json["reason"], "ResourceDenied");
+
+    // Transport / missing-file errors still exit 2 even when --allow-denied-receipt is set,
+    // and submit-revoke rejects --allow-denied-receipt fail-closed.
+    assert_eq!(
+        capgate()
+            .args([
+                "submit",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--submission",
+                dir.join("missing.sub").to_str().unwrap(),
+                "--allow-denied-receipt",
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        capgate()
+            .args(["submit-revoke", "--allow-denied-receipt"])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_events_jsonl_streams_live_metadata_without_leaking_write_payloads() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        pol,
+        ..
+    } = provisioned();
+    keypair(&dir, "ev_leaf");
+    let ev_chain = dir.join("ev.cap");
+    assert!(
+        capgate()
+            .args([
+                "grant",
+                "--root-key",
+                dir.join("root.key").to_str().unwrap(),
+                "--child-pub",
+                dir.join("ev_leaf.pub").to_str().unwrap(),
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--match",
+                "prefix",
+                "--scope",
+                "src/auth",
+                "--ops",
+                "read_file,write_file",
+                "--not-before",
+                &(now - 30).to_string(),
+                "--exp",
+                &(now + 300).to_string(),
+                "--out",
+                ev_chain.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let sock = dir.join("live.sock");
+    let events_path = dir.join("events.jsonl");
+
+    // Reject events stream inside workspace!
+    assert_eq!(
+        capgate()
+            .args([
+                "serve",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--socket",
+                sock.to_str().unwrap(),
+                "--events-jsonl",
+                ws.join("inside.jsonl").to_str().unwrap(),
+                "--max-requests",
+                "1",
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+
+    let mut srv = capgate()
+        .args([
+            "serve",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--state",
+            db.to_str().unwrap(),
+            "--gateway-key",
+            dir.join("gw.key").to_str().unwrap(),
+            "--workspace-dir",
+            ws.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+            "--events-jsonl",
+            events_path.to_str().unwrap(),
+            "--max-requests",
+            "3",
+        ])
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(sock.exists(), "expected live.sock");
+
+    let secret_payload = "TOP_SECRET_WRITE_CONTENT_9911";
+    let write_sub = dir.join("ev_write.sub");
+    let deny_sub = dir.join("ev_deny.sub");
+    let rev_file = dir.join("ev_rev.bin");
+    assert!(
+        capgate()
+            .args([
+                "sign-action",
+                "--chain",
+                ev_chain.to_str().unwrap(),
+                "--leaf-key",
+                dir.join("ev_leaf.key").to_str().unwrap(),
+                "--policy",
+                pol.to_str().unwrap(),
+                "--seq",
+                "1",
+                "--issued-at",
+                &now.to_string(),
+                "--tool",
+                "write_file",
+                "--path",
+                "src/auth/note.txt",
+                "--content",
+                secret_payload,
+                "--out",
+                write_sub.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "sign-action",
+                "--chain",
+                ev_chain.to_str().unwrap(),
+                "--leaf-key",
+                dir.join("ev_leaf.key").to_str().unwrap(),
+                "--policy",
+                pol.to_str().unwrap(),
+                "--seq",
+                "2",
+                "--issued-at",
+                &now.to_string(),
+                "--tool",
+                "read_file",
+                "--path",
+                "src/payments/k.rs",
+                "--out",
+                deny_sub.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "revoke",
+                "--issuer-key",
+                dir.join("root.key").to_str().unwrap(),
+                "--target-chain",
+                ev_chain.to_str().unwrap(),
+                "--index",
+                "0",
+                "--policy",
+                pol.to_str().unwrap(),
+                "--out",
+                rev_file.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    assert!(
+        capgate()
+            .args([
+                "submit",
+                "--socket",
+                sock.to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--leaf-key",
+                dir.join("ev_leaf.key").to_str().unwrap(),
+                "--submission",
+                write_sub.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "submit",
+                "--socket",
+                sock.to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--leaf-key",
+                dir.join("ev_leaf.key").to_str().unwrap(),
+                "--submission",
+                deny_sub.to_str().unwrap(),
+                "--allow-denied-receipt",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "submit-revoke",
+                "--socket",
+                sock.to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--issuer-key",
+                dir.join("root.key").to_str().unwrap(),
+                "--revocation",
+                rev_file.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(srv.wait().unwrap().success());
+
+    let raw_stream = std::fs::read_to_string(&events_path).unwrap();
+    assert!(
+        !raw_stream.contains(secret_payload),
+        "live stream leaked write payload!"
+    );
+    let events: Vec<serde_json::Value> = raw_stream
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["kind"], "action");
+    assert_eq!(events[0]["decision"], "Allow");
+    assert_eq!(events[0]["path"], "src/auth/note.txt");
+    assert_eq!(events[1]["decision"], "Deny");
+    assert_eq!(events[1]["reason"], "ResourceDenied");
+    assert_eq!(events[2]["kind"], "revoke");
+    assert_eq!(events[2]["decision"], "RevokedAck");
+}

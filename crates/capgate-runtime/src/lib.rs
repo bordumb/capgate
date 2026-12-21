@@ -33,7 +33,9 @@ pub mod transport;
 pub use classifier::*;
 pub use executor::*;
 pub use ipc::*;
-pub use mcp::McpSession;
+pub use mcp::{
+    MAX_MULTIPLEXED_PRINCIPALS, McpSession, MultiplexedMcpSession, MultiplexedPrincipal,
+};
 pub use operations::*;
 pub use state::*;
 #[cfg(unix)]

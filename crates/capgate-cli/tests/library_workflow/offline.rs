@@ -563,7 +563,15 @@ fn subject_selection_does_not_hide_overlapping_tasks_in_other_roles() {
     fs::write(&path, text).unwrap();
     let result = f.report("suggest", SUGGEST);
     assert_eq!(result["suggestion"]["successful_operations"], 1);
-    f.reject("simulate", SIMULATE);
+    assert_eq!(result["partition"]["selected"], "training");
+    assert_eq!(result["partition"]["training_tasks"], 1);
+    assert_eq!(result["partition"]["held_out_tasks"], 0);
+    let sim_missing = f.invoke("simulate", SIMULATE);
+    assert!(!sim_missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&sim_missing.stderr)
+            .contains("no held-out tasks mapped for subject (1 tasks in opposite partition)")
+    );
 }
 
 #[test]
@@ -800,4 +808,82 @@ fn simulation_matches_the_live_candidate_on_identical_inputs() {
     let mut after = inventory();
     assert!(after.remove(&f.dir.join("proposal.toml")).is_some());
     assert_eq!(before, after);
+}
+
+#[test]
+fn verified_write_inputs_and_opt_in_write_policy_review_preserve_redaction() {
+    let f = Fixture::scoped(MatchMode::PrefixSubtree, "src", 5);
+    let mut g = f.prepare();
+    fs::create_dir_all(f.workspace.join("src/sub")).unwrap();
+    let payload = b"SENSITIVE_PAYLOAD_WRITE_V1";
+    let w1 = g
+        .submit_action(&f.other_call(1, CallOperation::WriteFile, "src/sub/a.txt", payload))
+        .unwrap();
+    let _w2 = g
+        .submit_action(&f.other_call(2, CallOperation::WriteFile, "src/sub/b.txt", payload))
+        .unwrap();
+    // Held-out task writes outside `src/sub/*` (`src/root.txt`) to trigger a simulated new_deny!
+    let _w3 = g
+        .submit_action(&f.other_call(3, CallOperation::WriteFile, "src/root.txt", payload))
+        .unwrap();
+    f.capture(&mut g, true);
+
+    let receipt_hex = to_hex(w1.auth_receipt_id.as_bytes());
+    let candidate = f.dir.join("candidate_input.txt");
+    fs::write(&candidate, payload).unwrap();
+    let verified = f.report(
+        "audit",
+        &[
+            "--input-for",
+            &receipt_hex,
+            "--input",
+            "candidate_input.txt",
+        ],
+    );
+    assert_eq!(verified["coverage"]["inputs_verified"], 1);
+    assert_eq!(verified["coverage"]["outputs_verified"], 0);
+    assert_eq!(verified["timeline"][0]["verified_supplied_input"], true);
+    assert!(!verified.to_string().contains("SENSITIVE_PAYLOAD"));
+
+    // Mismatched input bytes must fail closed without leaking the secret payload!
+    fs::write(&candidate, b"WRONG_BYTES").unwrap();
+    f.reject(
+        "audit",
+        &[
+            "--input-for",
+            &receipt_hex,
+            "--input",
+            "candidate_input.txt",
+        ],
+    );
+
+    // Default policy suggest rejects write_file; --include-writes narrows `src` -> `src/sub`
+    // and simulates the held-out write divergence on `src/root.txt`.
+    f.tasks(6, 9);
+    f.reject(
+        "suggest",
+        &[SUGGEST, &["--operation", "write_file"]].concat(),
+    );
+    let sug = f.report(
+        "suggest",
+        &[
+            SUGGEST,
+            &[
+                "--operation",
+                "write_file",
+                "--include-writes",
+                "--show-paths",
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(sug["suggestion"]["write_effects_included"], true);
+    assert_eq!(sug["suggestion"]["candidate_scope"], "src/sub");
+    assert_eq!(sug["suggestion"]["candidate_leaf_mask"], 5);
+
+    // Simulating a write proposal without --include-writes fails closed.
+    f.reject("simulate", SIMULATE);
+    let sim = f.report("simulate", &[SIMULATE, &["--include-writes"]].concat());
+    assert_eq!(sim["simulation"]["write_effects_included"], true);
+    assert_eq!(sim["simulation"]["new_deny"], 1);
 }

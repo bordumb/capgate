@@ -2,16 +2,26 @@
 
 pub mod audit;
 mod evidence;
+#[cfg(unix)]
+pub mod ipc;
+pub mod keyring;
 pub mod policy;
 mod provisioning;
 
 pub use evidence::*;
+#[cfg(unix)]
+pub use ipc::{CallerActionResult, CallerClient, CallerPublicationReport, IpcClientError};
+pub use keyring::{
+    CapabilityKeyring, KeyringError, MAX_KEYRING_CHAINS, evaluate_chain_fit,
+    select_unambiguous_chain,
+};
 pub use provisioning::*;
 
 use capgate_crypto::{CryptoError, KeyPair, digest_slot, random_object_id};
 use capgate_protocol::{
-    ActionBody, DelegationChain, Deployment, DomainId, EncodedKey, HopBody, PolicyRecord,
-    ProtocolError, ResourceScope, RevokeOrderBody, ToolCallRecord, TypedToolCall, Writer,
+    ActionBody, DecisionFrameV1, DecisionKind, DelegationChain, Deployment, DomainId, EncodedKey,
+    HopBody, PolicyRecord, ProtocolError, ResourceScope, RevokeOrderBody, ToolCallRecord,
+    TypedToolCall, Writer,
 };
 use std::path::Path;
 
@@ -37,7 +47,13 @@ pub enum SdkError {
     UnmappedPrincipal {
         record: u64,
     },
+    EmptyTaskPartition {
+        partition: &'static str,
+        other_partition_tasks: usize,
+    },
     NoTaskEvidence,
+    #[cfg(unix)]
+    Ipc(IpcClientError),
     Io(std::io::Error),
     InvalidInput(&'static str),
 }
@@ -85,7 +101,16 @@ impl core::fmt::Display for SdkError {
                 f,
                 "record {record}: unmapped or retired principal in selected task"
             ),
+            Self::EmptyTaskPartition {
+                partition,
+                other_partition_tasks,
+            } => write!(
+                f,
+                "no {partition} tasks mapped for subject ({other_partition_tasks} tasks in opposite partition)"
+            ),
             Self::NoTaskEvidence => f.write_str("task selection lacks evidence"),
+            #[cfg(unix)]
+            Self::Ipc(e) => write!(f, "{e}"),
             Self::Evidence(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::InvalidInput(m) => write!(f, "invalid input: {m}"),
@@ -99,6 +124,8 @@ impl std::error::Error for SdkError {
             Self::Replay { cause, .. } | Self::Crypto(cause) => Some(cause),
             Self::Io(e) => Some(e),
             Self::EvidenceSource { cause, .. } => Some(cause.as_ref()),
+            #[cfg(unix)]
+            Self::Ipc(e) => Some(e),
             Self::Protocol(e) => Some(e),
             _ => None,
         }
@@ -373,6 +400,15 @@ pub fn attenuate_grant(
 }
 
 /// Sign an `ActionSubmission` with the caller's leaf key.
+///
+/// # Sequence progression (Spec 0001 §4.C.1, §4.D.2)
+/// - Fresh `(deployment, root_kid, chain_id, leaf_kid)` streams begin at gateway `state_seq = 0`,
+///   so the first call must use `seq = 1`.
+/// - **Only a committed `DecisionKind::Allow` advances `state_seq`** (to `decision.next_seq`, so
+///   the next call uses `decision.next_seq + 1`).
+/// - **A committed `DecisionKind::Deny` does NOT advance `state_seq`.** The next fresh action on
+///   that stream must reuse the **same `seq`** with a fresh `action_id` (generated automatically
+///   on each call). Use [`ActionStream`] to track `seq` automatically across `Allow` and `Deny`.
 pub fn sign_action_submission(
     chain_bytes: &[u8],
     leaf: &KeyPair,
@@ -386,6 +422,13 @@ pub fn sign_action_submission(
 }
 
 /// Sign for a long-lived caller session using its already parsed delegation.
+///
+/// # Sequence progression (Spec 0001 §4.C.1, §4.D.2)
+/// - Only `DecisionKind::Allow` increments the gateway stream sequence (`next_seq = seq`).
+/// - `DecisionKind::Deny` preserves `state_seq`, so the next fresh call after a `Deny` must pass
+///   the **same `seq`** again (never `seq + 1`, which would be rejected with `ReasonCode::Replay`).
+/// - Prefer [`ActionStream`] in multi-step callers so `Allow` vs `Deny` sequence progression is
+///   enforced automatically.
 pub fn sign_typed_action(
     chain: &DelegationChain,
     leaf: &KeyPair,
@@ -432,6 +475,77 @@ pub fn sign_typed_action(
     w.write_blob(&action_bytes);
     w.write_bytes(&sig);
     Ok(w.into_bytes())
+}
+
+/// Stateful per-stream Proof-of-Possession signer enforcing Spec 0001 sequence progression:
+/// `next_seq` advances **only** after observing `DecisionKind::Allow` and stays unchanged after
+/// `DecisionKind::Deny`.
+pub struct ActionStream<'a> {
+    chain: DelegationChain,
+    leaf: &'a KeyPair,
+    next_seq: Option<u64>,
+}
+
+impl<'a> ActionStream<'a> {
+    /// Construct a stream tracker starting at `initial_next_seq` (`1` for a fresh grant stream, or
+    /// the value returned by `next_seq` on resume).
+    pub fn new(
+        chain: DelegationChain,
+        leaf: &'a KeyPair,
+        initial_next_seq: u64,
+    ) -> Result<Self, SdkError> {
+        if initial_next_seq == 0 {
+            return Err(SdkError::InvalidInput(
+                "initial action sequence must be >= 1",
+            ));
+        }
+        let last = chain
+            .hops()
+            .last()
+            .ok_or(SdkError::InvalidInput("empty chain"))?;
+        if leaf.suite() != last.body().child.suite
+            || leaf.kid() != capgate_crypto::key_id(&last.body().child)
+        {
+            return Err(SdkError::InvalidInput(
+                "signing key does not match chain leaf",
+            ));
+        }
+        Ok(Self {
+            chain,
+            leaf,
+            next_seq: Some(initial_next_seq),
+        })
+    }
+
+    pub fn chain(&self) -> &DelegationChain {
+        &self.chain
+    }
+
+    pub fn next_seq(&self) -> Option<u64> {
+        self.next_seq
+    }
+
+    /// Sign `call` at the current `next_seq` without advancing the counter until the gateway's
+    /// committed decision is passed to [`Self::observe_decision`].
+    pub fn sign_next(
+        &self,
+        policy: &PolicyRecord,
+        issued_at: u64,
+        call: TypedToolCall,
+    ) -> Result<Vec<u8>, SdkError> {
+        let seq = self.next_seq.ok_or(SdkError::InvalidInput(
+            "stream sequence exhausted; use a fresh leaf key",
+        ))?;
+        sign_typed_action(&self.chain, self.leaf, policy, seq, issued_at, call)
+    }
+
+    /// Update `next_seq` from a committed gateway `DecisionFrameV1`: advances on `Allow` and
+    /// preserves the current `next_seq` on `Deny`.
+    pub fn observe_decision(&mut self, decision: &DecisionFrameV1) {
+        if decision.decision == DecisionKind::Allow {
+            self.next_seq = decision.next_seq.checked_add(1);
+        }
+    }
 }
 
 /// Sign a `RevokeSubmission` targeting hop `index` (using the immediate issuer or root key).

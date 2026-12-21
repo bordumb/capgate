@@ -26,7 +26,8 @@ fn save(path: &Path, bytes: &[u8]) -> CliResult<()> {
 fn suggest(set: &Dataset<'_>, p: &ParsedArgs, report: &mut Value) -> CliResult<()> {
     let operation = CallOperation::from_tool_name(p.opt("--operation").unwrap_or("read_file"))
         .ok_or("unsupported operation")?;
-    let suggestion = set.suggest(operation)?;
+    let include_writes = p.has("--include-writes");
+    let suggestion = set.suggest_with_options(operation, include_writes)?;
     let proposal = suggestion.proposal;
     let paths = p.has("--show-paths");
     let inventory = p.opt_path("--inventory").map(read_input).transpose()?;
@@ -49,7 +50,7 @@ fn suggest(set: &Dataset<'_>, p: &ParsedArgs, report: &mut Value) -> CliResult<(
         "no_exact_single_scope":suggestion.distinct.len()>1,"future_descendants":proposal.scope().match_mode()==MatchMode::PrefixSubtree,
         "additional_objects":extra.as_ref().map(Vec::len),"additional_paths":extra.filter(|_|paths),
         "inventory_sha512":inventory.map(|v|digest(&v)),"baseline":proposal.baseline(),"candidate_sha512":digest(bytes.as_bytes()),
-        "excluded_by_log_index":suggestion.excluded,"requires_separate_review_and_grant":true
+        "excluded_by_log_index":suggestion.excluded,"write_effects_included":include_writes,"requires_separate_review_and_grant":true
     });
     save(p.path("--out")?, bytes.as_bytes())
 }
@@ -60,7 +61,8 @@ fn simulate(
     proposal: &Proposal,
     report: &mut Value,
 ) -> CliResult<()> {
-    let sim = set.simulate(proposal)?;
+    let include_writes = p.has("--include-writes");
+    let sim = set.simulate_with_options(proposal, include_writes)?;
     let c = sim.comparison;
     let rows=sim.rows.iter().map(|row|{
         let a=row.action;
@@ -72,7 +74,7 @@ fn simulate(
     report["simulation"] = json!({
         "hypothetical":true,"candidate_leaf_mask":proposal.leaf_mask(),"first_divergence":c.first_divergence,"task_completion":"unknown",
         "same_allow":c.same_allow,"same_deny":c.same_deny,"new_allow":c.new_allow,"new_deny":c.new_deny,
-        "incomparable":c.incomparable,"expands_leaf_authority":sim.wider,
+        "incomparable":c.incomparable,"expands_leaf_authority":sim.wider,"write_effects_included":include_writes,
         "baseline":proposal.baseline(),"candidate_sha512":digest(proposal.encode().as_bytes()),"decisions":rows
     });
     Ok(())
@@ -82,16 +84,33 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
     let (cmd, flags) = rest
         .split_first()
         .ok_or("expected policy suggest or simulate")?;
+    if super::help::is_help(flags) {
+        return match cmd.as_str() {
+            "suggest" => super::help::print_help(
+                "Usage: capgate policy suggest --evidence DIR --trust DIR --subject ROLE --out FILE [--inventory FILE] [--operation TOOL] [--include-writes] [--show-paths]",
+            ),
+            "simulate" => super::help::print_help(
+                "Usage: capgate policy simulate --evidence DIR --trust DIR --candidate FILE [--include-writes] [--show-paths]",
+            ),
+            _ => Err("expected policy suggest or simulate".into()),
+        };
+    }
     let mut values = vec!["--evidence", "--trust"];
     match cmd.as_str() {
         "suggest" => values.extend(["--subject", "--out", "--inventory", "--operation"]),
         "simulate" => values.push("--candidate"),
         _ => return Err("expected policy suggest or simulate".into()),
     }
-    let p = ParsedArgs::parse(flags, &values, &["--show-paths"])?;
+    let p = ParsedArgs::parse(flags, &values, &["--show-paths", "--include-writes"])?;
+    let include_writes = p.has("--include-writes");
     let candidate = p
         .opt_path("--candidate")
-        .map(|f| -> CliResult<_> { Ok(Proposal::parse(std::str::from_utf8(&read_input(f)?)?)?) })
+        .map(|f| -> CliResult<_> {
+            Ok(Proposal::parse_with_options(
+                std::str::from_utf8(&read_input(f)?)?,
+                include_writes,
+            )?)
+        })
         .transpose()?;
     let role = match &candidate {
         Some(prop) => prop.subject().clone(),
@@ -108,8 +127,12 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
     )?;
     let tasks=set.tasks().map(|t|json!({"session":t.session.as_str(),"variant":t.variant.as_str(),"range_inclusive":[t.first,t.last],
         "role_window":[t.from,t.until],"independent_pass":t.completed})).collect::<Vec<_>>();
+    let part = set.partition();
     let mut report = json!({"format":"capgate-policy-1","version":env!("CARGO_PKG_VERSION"),"inputs_sha512":audit::fingerprints(&audit),
-        "subject_mapping_sha512":set.mapping_digest(),"selection":tasks,"outside_selection":set.outside(),"policy_changed":false,
+        "subject_mapping_sha512":set.mapping_digest(),"selection":tasks,"outside_selection":set.outside(),
+        "partition":{"selected":part.selected_label(),"training_tasks":part.training_tasks,"held_out_tasks":part.held_out_tasks,
+            "selected_actions":part.selected_actions,"other_partition_actions":part.other_partition_actions,"unmapped_actions":part.unmapped_actions},
+        "policy_changed":false,
         "limits":"Only selected recorded tasks. Missing variants and future behavior unknown. Recheck authority and policy before use."});
     match candidate {
         Some(proposal) => simulate(&set, &p, &proposal, &mut report)?,

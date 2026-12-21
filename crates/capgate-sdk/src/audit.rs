@@ -19,6 +19,7 @@ pub struct Fingerprints {
     pub windows: [u8; 64],
     pub anchor: Option<[u8; 64]>,
     pub outputs: BTreeMap<ObjectId, [u8; 64]>,
+    pub inputs: BTreeMap<ObjectId, [u8; 64]>,
 }
 
 /// Local lookup identifier. Match the permanent tombstone identity, not a
@@ -68,6 +69,11 @@ pub struct Action {
     pub progress: Progress,
     pub decision: DecisionKind,
     pub reason: ReasonCode,
+    pub input_verified: bool,
+    issued_at: u64,
+    pop_signature_len: usize,
+    submission_sha512: [u8; 64],
+    write_content_sha512: Option<[u8; 64]>,
     pub(crate) request: EvaluateActionRequestV1,
 }
 
@@ -77,6 +83,21 @@ impl Action {
     }
     pub fn prior_sequence(&self) -> u64 {
         self.request.state_seq()
+    }
+    pub fn action_seq(&self) -> u64 {
+        self.request.action_seq()
+    }
+    pub fn issued_at(&self) -> u64 {
+        self.issued_at
+    }
+    pub fn pop_signature_len(&self) -> usize {
+        self.pop_signature_len
+    }
+    pub fn submission_sha512(&self) -> &[u8; 64] {
+        &self.submission_sha512
+    }
+    pub fn write_content_sha512(&self) -> Option<&[u8; 64]> {
+        self.write_content_sha512.as_ref()
     }
     pub fn previously_revoked(&self) -> bool {
         self.request.state_revoked()
@@ -135,6 +156,8 @@ pub struct Investigation {
     inputs: Fingerprints,
     events: Vec<Event>,
     actions: BTreeMap<ObjectId, Action>,
+    verified_inputs: BTreeSet<ObjectId>,
+    raw_submissions: BTreeMap<ObjectId, Vec<u8>>,
 }
 
 impl Investigation {
@@ -143,6 +166,14 @@ impl Investigation {
     }
     pub fn report(&self) -> &AuditVerificationReport {
         &self.report
+    }
+    pub fn verified_input_ids(&self) -> &BTreeSet<ObjectId> {
+        &self.verified_inputs
+    }
+    /// Explicit opt-in accessor returning the verified raw `ActionSubmission` bytes for `receipt`
+    /// so authorized SDK investigators can inspect caller-signed originals without re-parsing JSONL.
+    pub fn verified_action_submission(&self, receipt: ObjectId) -> Option<&[u8]> {
+        self.raw_submissions.get(&receipt).map(Vec::as_slice)
     }
     pub fn latest_checkpoint(&self) -> Option<u64> {
         self.events
@@ -221,9 +252,10 @@ impl Investigation {
             .collect())
     }
 
-    pub(crate) fn from_verified(
+    pub(crate) fn from_verified_with_inputs(
         deployment: &Deployment,
         input: VerifiedInputs,
+        supplied_inputs: &BTreeMap<ObjectId, Vec<u8>>,
     ) -> Result<Self, SdkError> {
         let covered = input.report.record_count - input.report.unanchored_suffix_records;
         let mut audit = Self {
@@ -231,15 +263,19 @@ impl Investigation {
             inputs: input.fingerprints,
             actions: BTreeMap::new(),
             events: Vec::with_capacity(input.records.len()),
+            verified_inputs: BTreeSet::new(),
+            raw_submissions: BTreeMap::new(),
         };
         for raw in input.records {
             let (domain, body, _) = ParsedRecord::peek_header(&raw)?;
             let common = ParsedRecord::peek_common(&body)?;
             let index = common.log_index;
             let kind = match domain {
-                RecordDomain::Auth => {
-                    audit.authorization(deployment, AuthRecordBody::decode_exact(&body)?)?
-                }
+                RecordDomain::Auth => audit.authorization(
+                    deployment,
+                    AuthRecordBody::decode_exact(&body)?,
+                    supplied_inputs,
+                )?,
                 RecordDomain::Dispatch => {
                     let claim = DispatchRecordBody::decode_exact(&body)?;
                     let (receipt, attempt) = (claim.auth_receipt_id, claim.attempt_id);
@@ -277,6 +313,11 @@ impl Investigation {
                 record_sha512: Sha512::digest(&raw).into(),
             });
         }
+        if audit.verified_inputs.len() != supplied_inputs.len() {
+            return Err(SdkError::InvalidInput(
+                "supplied write input receipt missing from verified journal",
+            ));
+        }
         Ok(audit)
     }
 
@@ -292,9 +333,15 @@ impl Investigation {
         &mut self,
         deployment: &Deployment,
         auth: AuthRecordBody,
+        supplied_inputs: &BTreeMap<ObjectId, Vec<u8>>,
     ) -> Result<EventKind, SdkError> {
         let receipt = auth.receipt_id;
         if auth.request_kind == RequestKind::Revoke {
+            if supplied_inputs.contains_key(&receipt) {
+                return Err(SdkError::InvalidInput(
+                    "supplied write input targets a revocation receipt",
+                ));
+            }
             let rev = RevokeSubmission::decode_exact(&auth.evidence)?;
             let hops = rev.target_chain().hops();
             let grant = grant_id(
@@ -309,6 +356,26 @@ impl Investigation {
             });
         }
         let sub = ActionSubmission::decode_exact(&auth.evidence)?;
+        let submission_sha512: [u8; 64] = Sha512::digest(&auth.evidence).into();
+        let pop_signature_len = sub.signature().len();
+        let issued_at = sub.action().issued_at();
+        let write_content_sha512 = (sub.action().call().operation() == CallOperation::WriteFile)
+            .then(|| Sha512::digest(sub.action().call().content().as_bytes()).into());
+        let mut input_verified = false;
+        if let Some(candidate) = supplied_inputs.get(&receipt) {
+            if sub.action().call().operation() != CallOperation::WriteFile {
+                return Err(SdkError::InvalidInput(
+                    "--input-for applies only to write_file authorization receipts",
+                ));
+            }
+            if candidate.as_slice() != sub.action().call().content().as_bytes() {
+                return Err(SdkError::InvalidInput(
+                    "supplied write input bytes do not match signed submission",
+                ));
+            }
+            input_verified = true;
+            self.verified_inputs.insert(receipt);
+        }
         let hops = sub.chain().hops();
         let grants = hops
             .iter()
@@ -338,11 +405,17 @@ impl Investigation {
                 operation: sub.action().call().operation(),
                 grants,
                 progress,
+                input_verified,
+                issued_at,
+                pop_signature_len,
+                submission_sha512,
+                write_content_sha512,
                 request,
                 decision: decision.decision,
                 reason: decision.reason,
             },
         );
+        self.raw_submissions.insert(receipt, auth.evidence);
         Ok(EventKind::Authorization(receipt))
     }
 }

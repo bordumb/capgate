@@ -21,6 +21,65 @@ fn help_and_version_accept_no_extra_arguments() {
 }
 
 #[test]
+fn subcommand_help_prints_usage_and_rejects_extra_arguments() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["keygen", "--help"], "--suite"),
+        (&["keygen", "-h"], "--out-key"),
+        (&["custody", "--help"], "custody init"),
+        (&["custody", "init", "--help"], "--valid-from"),
+        (
+            &["provision", "--help"],
+            "--policy", /* substring not needed; check --epoch */
+        ),
+        (
+            &["migrate-epoch-windows", "--help"],
+            "--effective-intervals",
+        ),
+        (&["grant", "--help"], "--root-key"),
+        (&["attenuate", "--help"], "--parent-chain"),
+        (&["revoke", "--help"], "--target-chain"),
+        (&["serve", "--help"], "--socket"),
+        (&["checkpoint", "--help"], "--out-anchor"),
+        (&["mcp-proxy", "--help"], "--leaf-key"),
+        (&["sign-action", "--help"], "--tool"),
+        (&["submit", "--help"], "--submission"),
+        (&["submit-revoke", "--help"], "--revocation"),
+        (&["verify-receipt", "--help"], "--trusted-history"),
+        (&["audit", "--help"], "audit explain"),
+        (&["audit", "explain", "--help"], "--trust"),
+        (&["policy", "--help"], "policy suggest"),
+        (&["policy", "suggest", "--help"], "--subject"),
+        (&["policy", "simulate", "--help"], "--candidate"),
+    ];
+    for &(args, expected) in cases {
+        let expected = if args[0] == "provision" {
+            "--epoch"
+        } else {
+            expected
+        };
+        let out = capgate().args(args).output().unwrap();
+        assert!(out.status.success(), "failed for {args:?}: {:?}", out);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains(expected), "missing {expected} in {text}");
+        let mut with_extra = args.to_vec();
+        with_extra.push("--extra");
+        assert_eq!(
+            capgate().args(&with_extra).status().unwrap().code(),
+            Some(2),
+            "expected fail-closed on {with_extra:?}"
+        );
+    }
+    assert_eq!(
+        capgate()
+            .args(["unknown-cmd", "--help"])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+}
+
+#[test]
 fn cli_fails_closed_on_missing_or_invalid_inputs() {
     assert_eq!(capgate().status().unwrap().code(), Some(2));
     assert_eq!(
@@ -183,4 +242,145 @@ fn exports_require_a_pair() {
             "--export-jsonl and --export-sidecar must be supplied together",
         );
     }
+}
+
+#[test]
+fn symbolic_ops_flag_mints_identical_masks_and_rejects_conflicts_or_unknowns() {
+    assert_eq!(
+        capgate_protocol::CallOperation::parse_ops_mask("read_file,write_file").unwrap(),
+        5
+    );
+    assert_eq!(
+        capgate_protocol::CallOperation::parse_ops_mask("read_file,list_directory,write_file")
+            .unwrap(),
+        7
+    );
+    for bad in [
+        "",
+        "read",
+        "read_file,read_file",
+        "read_file,",
+        "read_file, write_file",
+    ] {
+        assert!(
+            capgate_protocol::CallOperation::parse_ops_mask(bad).is_err(),
+            "expected error for {bad:?}"
+        );
+    }
+
+    rejects_before_opening_inputs(
+        &[
+            "grant",
+            "--audience",
+            "cli-demo",
+            "--workspace",
+            "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            "--match",
+            "prefix",
+            "--scope",
+            "src",
+            "--mask",
+            "5",
+            "--ops",
+            "read_file,write_file",
+            "--not-before",
+            "10",
+            "--exp",
+            "20",
+            "--out",
+            "unused.cap",
+        ],
+        "specify either --mask or --ops, not both",
+    );
+    rejects_before_opening_inputs(
+        &[
+            "attenuate",
+            "--match",
+            "prefix",
+            "--scope",
+            "src",
+            "--ops",
+            "exec_shell",
+            "--not-before",
+            "10",
+            "--exp",
+            "20",
+            "--out",
+            "unused.cap",
+        ],
+        "unknown operation name",
+    );
+
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        dir,
+        ..
+    } = provisioned();
+    keypair(&dir, "ops_parent");
+    keypair(&dir, "ops_child");
+    let p_cap = dir.join("ops_parent.cap");
+    let c_cap = dir.join("ops_child.cap");
+    assert!(
+        capgate()
+            .args([
+                "grant",
+                "--root-key",
+                dir.join("root.key").to_str().unwrap(),
+                "--child-pub",
+                dir.join("ops_parent.pub").to_str().unwrap(),
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--match",
+                "prefix",
+                "--scope",
+                "src",
+                "--ops",
+                "read_file,list_directory,write_file",
+                "--can-delegate",
+                "--not-before",
+                &(now - 30).to_string(),
+                "--exp",
+                &(now + 300).to_string(),
+                "--out",
+                p_cap.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "attenuate",
+                "--parent-key",
+                dir.join("ops_parent.key").to_str().unwrap(),
+                "--parent-chain",
+                p_cap.to_str().unwrap(),
+                "--child-pub",
+                dir.join("ops_child.pub").to_str().unwrap(),
+                "--match",
+                "exact",
+                "--scope",
+                "src/auth/login.rs",
+                "--ops",
+                "read_file,write_file",
+                "--not-before",
+                &(now - 30).to_string(),
+                "--exp",
+                &(now + 120).to_string(),
+                "--out",
+                c_cap.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let decoded =
+        capgate_protocol::DelegationChain::decode_exact(&std::fs::read(&c_cap).unwrap()).unwrap();
+    assert_eq!(decoded.hops()[0].body().mask, 7);
+    assert_eq!(decoded.hops()[1].body().mask, 5);
 }

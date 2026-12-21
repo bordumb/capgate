@@ -1,9 +1,11 @@
 mod args;
 mod audit;
 mod caller;
+mod custody;
 mod delegate;
 mod evidence;
 mod gateway;
+mod help;
 mod policy;
 mod setup;
 
@@ -16,7 +18,7 @@ const HELP: &str = "Capgate — signed filesystem grants and offline receipt ver
 
 Usage: capgate <command> [flags]
 
-Setup      keygen, provision, migrate-epoch-windows
+Setup      keygen, provision, custody init, migrate-epoch-windows
 Delegate   grant, attenuate, revoke
 Gateway    serve, checkpoint
 Caller     mcp-proxy, sign-action, submit, submit-revoke
@@ -50,14 +52,20 @@ fn run(args: &[String]) -> CliResult<()> {
         }
     }
     let cmd = args.first().map(String::as_str).ok_or(
-        "usage: capgate <keygen|provision|migrate-epoch-windows|serve|grant|attenuate|revoke|sign-action|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt|audit|policy> [flags]",
+        "usage: capgate <keygen|provision|custody|migrate-epoch-windows|serve|grant|attenuate|revoke|sign-action|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt|audit|policy> [flags]",
     )?;
     let rest = &args[1..];
+    if help::is_help(rest)
+        && let Some(usage) = help::command_usage(cmd)
+    {
+        return help::print_help(usage);
+    }
 
     match cmd {
         "keygen" => setup::keygen(rest),
         "migrate-epoch-windows" => setup::migrate_windows(rest),
         "provision" => setup::provision(rest),
+        "custody" => custody::run(rest),
         "grant" => delegate::grant(rest),
         "attenuate" => delegate::attenuate(rest),
         "revoke" => delegate::revoke(rest),

@@ -1,0 +1,218 @@
+//! Multi-chain capability keyring and local path-exclusion selector for a single caller leaf key
+//! (Spec 0000 §5, Spec 0008 §4 unambiguous grant selection).
+
+use crate::{ActionStream, SdkError};
+use capgate_crypto::{KeyPair, key_id};
+use capgate_protocol::{
+    CallOperation, DecisionFrameV1, DelegationChain, Deployment, MatchMode, ObjectId, PolicyRecord,
+    ResourceScope, TypedToolCall,
+};
+use std::collections::BTreeSet;
+
+pub const MAX_KEYRING_CHAINS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyringError {
+    ExcludedByLocalPolicy,
+    NoMatchingChain,
+    AmbiguousChainSelection,
+}
+
+impl core::fmt::Display for KeyringError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::ExcludedByLocalPolicy => {
+                f.write_str("target path excluded by caller capability keyring")
+            }
+            Self::NoMatchingChain => {
+                f.write_str("no capability chain in keyring authorizes operation and path")
+            }
+            Self::AmbiguousChainSelection => f.write_str(
+                "ambiguous capability keyring: multiple chains match with equal specificity",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for KeyringError {}
+
+/// Compute `(effective_mask, all_hops_contain_target, leaf_specificity)` for `chain` against `target`.
+pub fn evaluate_chain_fit(
+    chain: &DelegationChain,
+    target: &ResourceScope,
+) -> (u64, bool, (bool, usize)) {
+    let mut mask = u64::MAX;
+    let mut all_contain = true;
+    for hop in chain.hops() {
+        mask &= hop.body().mask;
+        if !hop.body().scope.contains(target) {
+            all_contain = false;
+        }
+    }
+    let leaf_scope = &chain
+        .hops()
+        .last()
+        .expect("validated non-empty chain")
+        .body()
+        .scope;
+    let specificity = (
+        leaf_scope.match_mode() == MatchMode::Exact,
+        leaf_scope.path_str().len(),
+    );
+    (mask, all_contain, specificity)
+}
+
+/// Select the unique narrowest chain index from `chains` for `(op, target)`, enforcing `exclusions`
+/// first. When `chains.len() == 1` and `target` is not excluded, returns `Ok(0)` so single-chain
+/// sessions continue submitting out-of-scope calls for gateway `Deny` receipt recording.
+pub fn select_unambiguous_chain(
+    chains: &[DelegationChain],
+    exclusions: &[ResourceScope],
+    op: CallOperation,
+    target: &ResourceScope,
+) -> Result<usize, KeyringError> {
+    if exclusions.iter().any(|ex| ex.contains(target)) {
+        return Err(KeyringError::ExcludedByLocalPolicy);
+    }
+    if chains.len() == 1 {
+        return Ok(0);
+    }
+    let req_bit = op.required_mask();
+    let mut best: Option<(usize, (bool, usize))> = None;
+    let mut tied = false;
+    for (idx, chain) in chains.iter().enumerate() {
+        let (mask, contains, spec) = evaluate_chain_fit(chain, target);
+        if !contains || (mask & req_bit) == 0 {
+            continue;
+        }
+        match best {
+            None => {
+                best = Some((idx, spec));
+                tied = false;
+            }
+            Some((_, best_spec)) if spec > best_spec => {
+                best = Some((idx, spec));
+                tied = false;
+            }
+            Some((_, best_spec)) if spec == best_spec => {
+                tied = true;
+            }
+            Some(_) => {}
+        }
+    }
+    match best {
+        None => Err(KeyringError::NoMatchingChain),
+        Some(_) if tied => Err(KeyringError::AmbiguousChainSelection),
+        Some((idx, _)) => Ok(idx),
+    }
+}
+
+/// Caller-side keyring managing multiple disjoint capability chains (`1..=64`) bound to a single
+/// leaf keypair, with independent per-chain sequence tracking and optional local path exclusions.
+pub struct CapabilityKeyring<'a> {
+    deployment: Deployment,
+    streams: Vec<ActionStream<'a>>,
+    chains_snapshot: Vec<DelegationChain>,
+    exclusions: Vec<ResourceScope>,
+}
+
+impl<'a> CapabilityKeyring<'a> {
+    pub fn new(
+        leaf: &'a KeyPair,
+        chains_with_seq: Vec<(DelegationChain, u64)>,
+        exclusions: Vec<ResourceScope>,
+    ) -> Result<Self, SdkError> {
+        if chains_with_seq.is_empty() || chains_with_seq.len() > MAX_KEYRING_CHAINS {
+            return Err(SdkError::InvalidInput(
+                "capability keyring requires 1..=64 chains",
+            ));
+        }
+        let deployment = chains_with_seq[0].0.hops()[0].body().deployment.clone();
+        let mut seen_ids: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut streams = Vec::with_capacity(chains_with_seq.len());
+        let mut chains_snapshot = Vec::with_capacity(chains_with_seq.len());
+        for (chain, start_seq) in chains_with_seq {
+            let root_body = chain.hops()[0].body();
+            let leaf_body = chain
+                .hops()
+                .last()
+                .ok_or(SdkError::InvalidInput("empty chain"))?
+                .body();
+            if root_body.deployment != deployment {
+                return Err(SdkError::InvalidInput(
+                    "all chains in keyring must share one deployment",
+                ));
+            }
+            if key_id(&leaf_body.child) != leaf.kid() || leaf_body.child.suite != leaf.suite() {
+                return Err(SdkError::InvalidInput(
+                    "signing key does not match chain leaf in keyring",
+                ));
+            }
+            if !seen_ids.insert(leaf_body.chain_id) {
+                return Err(SdkError::InvalidInput(
+                    "duplicate chain_id in capability keyring",
+                ));
+            }
+            chains_snapshot.push(chain.clone());
+            streams.push(ActionStream::new(chain, leaf, start_seq)?);
+        }
+        Ok(Self {
+            deployment,
+            streams,
+            chains_snapshot,
+            exclusions,
+        })
+    }
+
+    pub fn deployment(&self) -> &Deployment {
+        &self.deployment
+    }
+
+    pub fn len(&self) -> usize {
+        self.streams.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.streams.is_empty()
+    }
+
+    pub fn stream(&self, index: usize) -> Option<&ActionStream<'a>> {
+        self.streams.get(index)
+    }
+
+    /// Select the unique narrowest matching chain for `call` and sign at that chain's current
+    /// sequence number. Returns `(chain_index, signed_submission_bytes)`.
+    pub fn sign_call(
+        &self,
+        policy: &PolicyRecord,
+        issued_at: u64,
+        call: TypedToolCall,
+    ) -> Result<(usize, Vec<u8>), SdkError> {
+        let idx = select_unambiguous_chain(
+            &self.chains_snapshot,
+            &self.exclusions,
+            call.operation(),
+            call.resource(),
+        )
+        .map_err(|e| match e {
+            KeyringError::ExcludedByLocalPolicy => {
+                SdkError::InvalidInput("target path excluded by caller capability keyring")
+            }
+            KeyringError::NoMatchingChain => SdkError::InvalidInput(
+                "no capability chain in keyring authorizes operation and path",
+            ),
+            KeyringError::AmbiguousChainSelection => SdkError::InvalidInput(
+                "ambiguous capability keyring: multiple chains match with equal specificity",
+            ),
+        })?;
+        let signed = self.streams[idx].sign_next(policy, issued_at, call)?;
+        Ok((idx, signed))
+    }
+
+    /// Observe the committed gateway decision for `chain_index`, advancing only on `Allow`.
+    pub fn observe_decision(&mut self, chain_index: usize, decision: &DecisionFrameV1) {
+        if let Some(stream) = self.streams.get_mut(chain_index) {
+            stream.observe_decision(decision);
+        }
+    }
+}

@@ -105,6 +105,9 @@ fn absence_truncation_and_conflict_are_different() {
         report["coverage"]["successful_reads_or_lists_without_output"],
         1
     );
+    assert!(report["timeline"][0]["path"].is_null());
+    let visible = f.report("audit", &["--show-paths"]);
+    assert_eq!(visible["timeline"][0]["path"], "src/data");
     let again = f.report("audit", &["--receipt", &id]);
     assert_eq!(report["inputs_sha512"], again["inputs_sha512"]);
     assert_eq!(

@@ -110,7 +110,7 @@ fn event_row(a: &Investigation, e: &Event, paths: bool) -> Value {
             );
             json!({"kind":"authorization","summary":summary,"receipt":id(receipt),"operation_id":id(x.operation_id),
                 "operation":op,"decision":format!("{:?}",x.decision),"reason":format!("{:?}",x.reason),
-                "status":status,"path":paths.then_some(location),"grants":x.grants.iter().map(|g|to_hex(g)).collect::<Vec<_>>(),
+                "status":status,"path":paths.then(|| x.resource().path_str()),"grants":x.grants.iter().map(|g|to_hex(g)).collect::<Vec<_>>(),
                 "policy":to_hex(&x.policy),"prior_sequence":x.prior_sequence(),"previously_revoked":x.previously_revoked()})
         }
         EventKind::Dispatch { receipt, attempt } => {

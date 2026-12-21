@@ -168,3 +168,51 @@ jobs:
           cargo build --locked -p capgate-cli
           python3 scripts/cli/test_client_session.py
           python3 scripts/cli/client_acceptance.py codex claude
+
+  ee-fleet-and-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, rust-docs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Ensure PostgreSQL server binaries are available
+        run: |
+          if ! ls /usr/lib/postgresql/*/bin/initdb >/dev/null 2>&1 && ! command -v initdb >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql
+          fi
+      - name: Verify EE manifest hygiene, non-copyleft compliance, and multi-replica PostgreSQL fleet suite
+        if: hashFiles('ee/Cargo.toml') != ''
+        run: |
+          cargo fetch --locked --manifest-path ee/Cargo.toml
+          python3 ee/compliance/test_ee_compliance.py
+          python3 ee/compliance/check_ee_compliance.py --offline
+          cargo fmt --manifest-path ee/Cargo.toml --all -- --check
+          cargo clippy --manifest-path ee/Cargo.toml --locked --workspace --all-targets -- -D warnings
+          cargo test --manifest-path ee/Cargo.toml --locked --workspace
+      - name: Verify pure Apache-2.0 workspace after deleting ee/
+        run: |
+          rm -rf ee
+          git add -A && git -c user.name="ci" -c user.email="ci@example.invalid" commit --allow-empty -m "test: pure oss deletion gate"
+          python3 scripts/verification/check_spec_status.py
+          cargo fetch --locked
+          python3 scripts/compliance/check_licenses.py --offline
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo test --locked -p capgate-protocol -p capgate-sdk
+          python3 scripts/release/package_preview.py
+          preview_dir=$(ls -d target/preview/*)
+          python3 scripts/release/verify_release_bundle.py \
+            --preview-dir "$preview_dir" \
+            --require-clean \
+            --expected-revision "$(git rev-parse HEAD)" \
+            --out-dossier target/pure-oss-dossier.json \
+            --out-sbom target/pure-oss-sbom.cdx.json

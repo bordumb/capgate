@@ -1,0 +1,13 @@
+[package]
+name = "capgate-ee-postgres"
+version.workspace = true
+edition.workspace = true
+publish = false
+license-file = "../../LICENSE"
+
+[dependencies]
+capgate-crypto.workspace = true
+capgate-files.workspace = true
+capgate-protocol.workspace = true
+capgate-runtime.workspace = true
+postgres.workspace = true

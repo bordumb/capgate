@@ -35,9 +35,9 @@ pub mod transport;
 
 pub use adapter::{
     ActionTxCommit, ActionTxPrep, AdapterExecOutcome, AdapterReconcileOutcome, AttemptTxCommit,
-    BackendAdmissionState, QuotaPoolCounts, ResourceAdapter, RevokePrep, RevokeStage, StateBackend,
-    StateWriteTx, StoredAttempt, StoredAttemptState, TrustSnapshot, TxCommitKind, TxHeadContext,
-    derive_idempotency_key,
+    BackendAdmissionState, LogRecordVisitor, QuotaPoolCounts, ResourceAdapter, RevokePrep,
+    RevokeStage, RevokeTxCommit, StateBackend, StateWriteTx, StoredAttempt, StoredAttemptState,
+    TrustSnapshot, TxCommitKind, TxHeadContext, derive_idempotency_key,
 };
 pub use classifier::*;
 pub use executor::*;
@@ -152,8 +152,7 @@ impl<S: StateBackend> Gateway<S> {
         if let Some(db_path) = store.local_db_path() {
             ensure_outside_workspace_dir(db_path, executor.root_path())?;
         }
-        let checkpoint_required_for_admission =
-            admission.checkpoint_required || admission.non_checkpoint_since_last > 0;
+        let checkpoint_required_for_admission = admission.checkpoint_required;
         Ok(Self {
             store,
             backend,

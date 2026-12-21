@@ -21,6 +21,7 @@ FORBIDDEN_PATH_PARTS = {
     ".env",
     ".git",
     "credentials",
+    "ee",
     "private",
     "witness",
 }
@@ -219,6 +220,10 @@ def verify_cli_tarball(
 
         sqlite_info: dict[str, str] = {}
         for row in bundled_deps:
+            if row["name"].startswith("capgate-ee"):
+                raise ValueError(
+                    f"{tarball.name}: forbidden Enterprise Edition crate {row['name']!r} in Apache-2.0 bundle"
+                )
             key = (row["name"], row["version"])
             if approved_inventory.get(key) != row:
                 raise ValueError(
@@ -267,6 +272,10 @@ def build_cyclonedx_sbom(
         }
     ]
     for row in bundled_deps:
+        if row["name"].startswith("capgate-ee"):
+            raise ValueError(
+                f"forbidden Enterprise Edition component {row['name']!r} in Apache-2.0 SBOM"
+            )
         components.append(
             {
                 "type": "library",

@@ -310,11 +310,12 @@ impl StateBackend for StateStore {
     }
 
     fn admission_state(&self) -> Result<BackendAdmissionState, RuntimeError> {
+        let non_cp = self.non_checkpoint_since_last()?;
         Ok(BackendAdmissionState {
             workspace_binding: self.workspace_binding()?,
             export_halted: self.is_export_halted()?,
-            checkpoint_required: self.is_checkpoint_required()?,
-            non_checkpoint_since_last: self.non_checkpoint_since_last()?,
+            checkpoint_required: self.is_checkpoint_required()? || non_cp > 0,
+            non_checkpoint_since_last: non_cp,
             has_incomplete_attempts: self.has_incomplete_attempts()?,
         })
     }

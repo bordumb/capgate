@@ -1,0 +1,284 @@
+//! Enterprise Edition fleet gateway daemon & PostgreSQL management CLI (`capgate-ee`).
+
+use capgate_crypto::ValidatedEpoch;
+use capgate_ee_broker::{RowMeteredSqlAdapter, SecretlessHttpBrokerAdapter, SecretlessVault};
+use capgate_ee_postgres::PostgresStateBackend;
+use capgate_protocol::{
+    CanonicalName, Deployment, ObjectId, PolicyRecord, TrustBundle, parse_lower_hex, to_hex,
+};
+use capgate_runtime::{AnchoredClock, EvaluatorBackend, Gateway, StateBackend, WorkspaceExecutor};
+use capgate_sdk::{load_secret_key, read_input};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+type EeCliResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(err) = dispatch(&args) {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn dispatch(args: &[String]) -> EeCliResult<()> {
+    let Some((cmd, rest)) = args.split_first() else {
+        return Err(usage().into());
+    };
+    match cmd.as_str() {
+        "--version" | "-V" if rest.is_empty() => {
+            println!("capgate-ee {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "provision-postgres" => cmd_provision_postgres(rest),
+        "checkpoint" => cmd_checkpoint(rest),
+        "reconcile" => cmd_reconcile(rest),
+        "export-bundle" => cmd_export_bundle(rest),
+        #[cfg(unix)]
+        "serve-replica" => cmd_serve_replica(rest),
+        _ => Err(format!("unknown or unsupported subcommand: {cmd}\n{}", usage()).into()),
+    }
+}
+
+fn usage() -> &'static str {
+    "usage: capgate-ee <provision-postgres|serve-replica|checkpoint|reconcile|export-bundle> [flags]"
+}
+
+struct Flags<'a> {
+    values: BTreeMap<&'a str, &'a str>,
+}
+
+impl<'a> Flags<'a> {
+    fn parse(args: &'a [String], allowed: &[&str]) -> EeCliResult<Self> {
+        let mut values = BTreeMap::new();
+        let mut i = 0usize;
+        while i < args.len() {
+            let flag = args[i].as_str();
+            if !allowed.contains(&flag) {
+                return Err(format!("unknown or unexpected argument: {flag}").into());
+            }
+            if i + 1 >= args.len() {
+                return Err(format!("missing value for {flag}").into());
+            }
+            if values.insert(flag, args[i + 1].as_str()).is_some() {
+                return Err(format!("duplicate flag {flag}").into());
+            }
+            i += 2;
+        }
+        Ok(Self { values })
+    }
+
+    fn req(&self, name: &str) -> EeCliResult<&'a str> {
+        self.values
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("missing required flag {name}").into())
+    }
+
+    fn opt(&self, name: &str) -> Option<&'a str> {
+        self.values.get(name).copied()
+    }
+
+    fn u64(&self, name: &str) -> EeCliResult<u64> {
+        let raw = self.req(name)?;
+        Ok(raw.parse::<u64>()?)
+    }
+
+    fn deployment(&self) -> EeCliResult<Deployment> {
+        let audience = CanonicalName::parse(self.req("--audience")?)?;
+        let workspace = parse_object_id(self.req("--workspace")?)?;
+        Ok(Deployment {
+            audience,
+            workspace,
+        })
+    }
+}
+
+fn parse_object_id(hex_str: &str) -> EeCliResult<ObjectId> {
+    let raw = parse_lower_hex(hex_str)?;
+    let arr: [u8; 16] = raw
+        .try_into()
+        .map_err(|_| "object id must be 32 lowercase hex chars")?;
+    Ok(ObjectId::from_bytes(arr)?)
+}
+
+fn cmd_provision_postgres(rest: &[String]) -> EeCliResult<()> {
+    let f = Flags::parse(
+        rest,
+        &[
+            "--pg-url",
+            "--policy",
+            "--trust",
+            "--valid-from",
+            "--valid-until",
+        ],
+    )?;
+    let policy = PolicyRecord::decode_exact(&read_input(Path::new(f.req("--policy")?))?)?;
+    let trust = TrustBundle::decode_exact(&read_input(Path::new(f.req("--trust")?))?)?;
+    let epoch = ValidatedEpoch::validate(policy, trust)?;
+    let _backend = PostgresStateBackend::provision(
+        f.req("--pg-url")?,
+        &epoch,
+        f.u64("--valid-from")?,
+        f.u64("--valid-until")?,
+    )?;
+    println!(
+        "provisioned postgres deployment epoch={} policy_digest={}",
+        epoch.policy().epoch,
+        to_hex(epoch.policy_digest().as_bytes())
+    );
+    Ok(())
+}
+
+fn open_replica_gateway(
+    pg_url: &str,
+    deployment: Deployment,
+    gw_key_path: &Path,
+    ws_dir: &Path,
+) -> EeCliResult<Gateway<PostgresStateBackend>> {
+    let backend = PostgresStateBackend::connect_replica(pg_url, deployment)?;
+    let epoch = backend.current_epoch()?;
+    let hwm = backend.clock_high_water()?;
+    let clock = AnchoredClock::from_system_checked(hwm)?;
+    let gw_key = load_secret_key(gw_key_path)?;
+    let executor = WorkspaceExecutor::open(ws_dir, epoch.policy().mode, "ee-workspace-fs")?;
+    let mut gw = Gateway::with_backend(
+        backend,
+        EvaluatorBackend::ReferenceRust,
+        gw_key,
+        executor,
+        clock,
+    )?;
+    gw.register_adapter(Arc::new(SecretlessHttpBrokerAdapter::new(
+        Arc::new(SecretlessVault::new()),
+        Duration::from_secs(5),
+    )))?;
+    gw.register_adapter(Arc::new(RowMeteredSqlAdapter::initialize(pg_url)?))?;
+    Ok(gw)
+}
+
+fn cmd_checkpoint(rest: &[String]) -> EeCliResult<()> {
+    let f = Flags::parse(
+        rest,
+        &[
+            "--pg-url",
+            "--audience",
+            "--workspace",
+            "--gateway-key",
+            "--workspace-dir",
+            "--out-anchor",
+        ],
+    )?;
+    let mut gw = open_replica_gateway(
+        f.req("--pg-url")?,
+        f.deployment()?,
+        Path::new(f.req("--gateway-key")?),
+        Path::new(f.req("--workspace-dir")?),
+    )?;
+    let (idx, hash) = gw.append_checkpoint()?;
+    let line = format!("{idx} {}\n", to_hex(&hash));
+    if let Some(out_path) = f.opt("--out-anchor") {
+        write_exclusive_anchor(Path::new(out_path), line.as_bytes())?;
+    }
+    print!("{line}");
+    Ok(())
+}
+
+fn cmd_reconcile(rest: &[String]) -> EeCliResult<()> {
+    let f = Flags::parse(
+        rest,
+        &[
+            "--pg-url",
+            "--audience",
+            "--workspace",
+            "--gateway-key",
+            "--workspace-dir",
+            "--receipt",
+        ],
+    )?;
+    let mut gw = open_replica_gateway(
+        f.req("--pg-url")?,
+        f.deployment()?,
+        Path::new(f.req("--gateway-key")?),
+        Path::new(f.req("--workspace-dir")?),
+    )?;
+    let receipt_id = parse_object_id(f.req("--receipt")?)?;
+    let outcome = gw.reconcile_attempt(receipt_id)?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "receipt_id": to_hex(receipt_id.as_bytes()),
+            "reconcile_outcome": format!("{outcome:?}"),
+        })
+    );
+    Ok(())
+}
+
+fn cmd_export_bundle(rest: &[String]) -> EeCliResult<()> {
+    let f = Flags::parse(
+        rest,
+        &[
+            "--pg-url",
+            "--audience",
+            "--workspace",
+            "--out-jsonl",
+            "--out-sidecar",
+        ],
+    )?;
+    let backend = PostgresStateBackend::connect_replica(f.req("--pg-url")?, f.deployment()?)?;
+    let count = backend.export_bundle(
+        Path::new(f.req("--out-jsonl")?),
+        Path::new(f.req("--out-sidecar")?),
+    )?;
+    println!(
+        "{}",
+        serde_json::json!({"exported_records": count, "verified_from_genesis": true})
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn cmd_serve_replica(rest: &[String]) -> EeCliResult<()> {
+    let f = Flags::parse(
+        rest,
+        &[
+            "--pg-url",
+            "--audience",
+            "--workspace",
+            "--gateway-key",
+            "--workspace-dir",
+            "--socket",
+            "--events-jsonl",
+        ],
+    )?;
+    let mut gw = open_replica_gateway(
+        f.req("--pg-url")?,
+        f.deployment()?,
+        Path::new(f.req("--gateway-key")?),
+        Path::new(f.req("--workspace-dir")?),
+    )?;
+    let mut server =
+        capgate_runtime::GatewayServer::bind_backend(&gw, Path::new(f.req("--socket")?), 0o600)?;
+    if let Some(ev_path) = f.opt("--events-jsonl") {
+        server = server.with_event_stream_backend(&gw, Path::new(ev_path))?;
+    }
+    server.serve_backend(&mut gw, None)?;
+    Ok(())
+}
+
+fn write_exclusive_anchor(path: &Path, bytes: &[u8]) -> EeCliResult<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}

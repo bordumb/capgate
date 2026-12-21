@@ -1,0 +1,46 @@
+# Capgate Enterprise Edition architectural and dependency boundary policy (EE Spec 0001).
+
+[review]
+unsafe_allowed_modules = []
+
+[[crate_policies]]
+name = "capgate-ee-postgres fleet StateBackend allowlist"
+packages = ["capgate-ee-postgres"]
+allowed = [
+    "capgate-crypto",
+    "capgate-files",
+    "capgate-protocol",
+    "capgate-runtime",
+    "postgres",
+]
+
+[[crate_policies]]
+name = "capgate-ee-broker secretless vault, connectors, and approval coordinator allowlist"
+packages = ["capgate-ee-broker"]
+allowed = [
+    "capgate-crypto",
+    "capgate-ee-postgres",
+    "capgate-files",
+    "capgate-protocol",
+    "capgate-runtime",
+    "capgate-sdk",
+    "postgres",
+    "serde_json",
+    "sha2",
+    "zeroize",
+]
+
+[[crate_policies]]
+name = "capgate-ee-cli enterprise daemon binary allowlist"
+packages = ["capgate-ee-cli"]
+allowed = [
+    "capgate-crypto",
+    "capgate-ee-broker",
+    "capgate-ee-postgres",
+    "capgate-files",
+    "capgate-protocol",
+    "capgate-runtime",
+    "capgate-sdk",
+    "postgres",
+    "serde_json",
+]

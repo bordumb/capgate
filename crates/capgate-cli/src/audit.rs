@@ -225,17 +225,21 @@ fn print_report(report: Value, machine: bool) -> CliResult<()> {
         return Ok(());
     }
     let c = &report["coverage"];
+    let checkpoint = |value: &Value| {
+        value
+            .as_u64()
+            .map_or_else(|| "absent".to_owned(), |index| format!("#{index}"))
+    };
     writeln!(
         out,
         "Derived report · verified from genesis through #{} · latest local checkpoint {}",
-        c["records"], c["local_checkpoint"]
+        c["records"],
+        checkpoint(&c["local_checkpoint"])
     )?;
     writeln!(
         out,
         "Independent checkpoint {} · {} later records without truncation coverage",
-        c["independent_checkpoint"]
-            .as_u64()
-            .map_or("absent".into(), |v| format!("#{v}")),
+        checkpoint(&c["independent_checkpoint"]),
         c["unanchored_suffix"]
     )?;
     for row in report["timeline"].as_array().unwrap() {

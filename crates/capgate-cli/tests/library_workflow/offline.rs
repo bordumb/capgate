@@ -114,6 +114,25 @@ fn custody_requires_disjoint_directories_and_independent_anchor() {
 }
 
 #[test]
+fn human_checkpoint_status_distinguishes_absence_from_a_signed_index() {
+    let f = Fixture::new();
+    let mut g = f.prepare();
+    g.submit_action(&f.action(1, "src/data")).unwrap();
+    for (anchor, status) in [(false, "absent"), (true, "#4")] {
+        f.capture(&mut g, anchor);
+        let output = launch_cli(
+            Command::new(env!("CARGO_BIN_EXE_capgate"))
+                .current_dir(&f.dir)
+                .args(["audit", "explain", "incident", "--trust", "custody"]),
+        );
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains(&format!("latest local checkpoint {status}")));
+        assert!(text.contains(&format!("Independent checkpoint {status}")));
+    }
+}
+
+#[test]
 fn only_canonical_checkpoint_text_is_accepted() {
     let f = Fixture::new();
     let mut g = f.prepare();

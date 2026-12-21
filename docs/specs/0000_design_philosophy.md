@@ -111,6 +111,17 @@ responsibility for the details that make its operations safe. A filesystem
 write and a remote API update have different failure and recovery semantics.
 Preserve those differences behind small, explicit interfaces.
 
+Start from one concrete user scene (§1) to uncover real failure modes, then
+strip the first example's provider, command and unit nouns out of the core
+mechanism before freezing the contract. If a payment rail, Git forge or
+cluster tool appears inside core grant fields, evaluator rules, state tables
+or audit schemas, the boundary is in the wrong place. Keep core attenuation,
+state linearization, cross-branch dependency and replay domain-blind; let thin
+adapters translate typed calls, enforce domain preconditions and reconcile
+target state. Separate mechanisms that change for different reasons—such as
+secretless outbound disclosure and standing quantitative quotas—so adapters
+can compose one without inheriting the other.
+
 Measure the cost we move out of the user's way. A transparent read that
 makes a repository search unusably slow still fails the original goal.
 Measure the whole search, including authorization, I/O and evidence, before
@@ -118,10 +129,17 @@ choosing an optimization.
 
 ## 6. Come back to the user
 
-End a design review by returning to the opening scene. Give someone who
-didn't build the feature a clean environment and the original task. Let
-them choose their usual tools. Watch where they hesitate, ask for help,
-grant more access than intended or lose track of what happened.
+End a design review with two checks:
+
+1. **Return to the opening scene.** Give someone who didn't build the feature
+   a clean environment and the original task. Let them choose their usual
+   tools. Watch where they hesitate, ask for help, grant more access than
+   intended or lose track of what happened.
+2. **Try a second, unrelated domain.** Pair the finished mechanism with a
+   different resource adapter or workflow. If supporting that second case
+   requires renaming core types, adding provider branches to the evaluator or
+   state store, or carrying unused domain fields in grants and evidence,
+   refactor the boundary before shipping.
 
 Write down what surprised us. Feed it back into the product, the spec and
 the tests. The best outcome is that the user can do something they once

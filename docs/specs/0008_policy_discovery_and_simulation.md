@@ -91,6 +91,14 @@ chain unambiguously. Otherwise show the excess access of the common prefix
 or return **no exact representation**. Never silently substitute a wider
 prefix, invent an exclusion rule or combine permissions from different leaves.
 
+Keep the replay, operation-ID demand deduplication and first-divergence
+simulation engine independent of filesystem paths so the same offline workflow
+can evaluate new `ResourceScope` kinds and
+[metered capability ceilings](0016_bounded_service_budgets.md) as they ship.
+Isolate snapshot-specific object inventories (such as counting extra files
+exposed under a prefix on snapshot `p42`) inside the filesystem adapter's
+blast-radius reporter.
+
 Record the baseline and candidate digests, tool version, selected evidence
 range, subject mapping, inventory revision and exclusions alongside the
 report. Make the result reproducible offline. Keep paths and identities

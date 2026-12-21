@@ -83,25 +83,33 @@ authorized branch, a hop limit would be exceeded or the snapshot changed.
 The session adapter needs an explicit extension to route an exact resource
 to the supplemental leaf. Each request uses one complete chain, key and
 sequence stream. Never combine bits from different chains. Reject ambiguous
-routes. Publish only the additional synthetic ancestors needed for traversal.
-Remove the route on expiry, cancellation, session closure or revocation.
-Never expose the private key to the client.
+routes. For filesystem mounts, publish only the additional synthetic directory
+ancestors needed for traversal; non-filesystem adapters route by their own
+canonical resource identity without synthetic hierarchy nodes. Remove the
+route on expiry, cancellation, session closure or revocation. Never expose the
+private key to the client.
 
 An independent issuer branch will not automatically inherit revocations
 from Alice's original branch. Before enabling this feature, require a
 durable dependency between the supplemental grant and the original session
 authority. Check both at authorization and dispatch under the same ordering
 as revocation. Bind the dependency into versioned, replayable evidence.
-Refuse the feature where that dependency cannot be enforced. A background
-job that eventually revokes related leaves cannot provide this guarantee.
+Keep this cross-branch dependency rule resource-agnostic so
+[brokered service disclosures](0009_credential_and_network_mediation.md) and
+[threshold-approved metered calls](0016_bounded_service_budgets.md) reuse the
+same mechanism rather than inventing parallel approval engines. Refuse the
+feature where that dependency cannot be enforced. A background job that
+eventually revokes related leaves cannot provide this guarantee.
 
 ## 4. Make the decision recoverable
 
-Bind a request ID to the deployment, immutable snapshot, requester, session,
-original authority, exact resource, operation, latest permissible deadline,
-policy revision and intended recipient key. Keep the note out of the
-authority calculation. Record who decided, when, which request revision
-they saw and the final deadline. A changed request needs a fresh decision.
+Bind a request ID to the deployment, requester, session, original authority,
+exact canonical resource, operation, adapter-specific state preconditions
+(such as immutable snapshot `p42` for the first filesystem release), latest
+permissible deadline, policy revision and intended recipient key. Keep the
+note out of the authority calculation. Record who decided, when, which request
+revision they saw and the final deadline. A changed request needs a fresh
+decision.
 
 ```text
 pending → denied | cancelled | expired | approved

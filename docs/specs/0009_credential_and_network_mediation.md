@@ -60,35 +60,43 @@ transparent compatibility on the strength of a command alias.
 ## 3. Work backwards from what leaves the machine
 
 **The outgoing content is part of the effect.** An agent with permission
-to read a private file may still lack permission to share it with a remote
-repository. Service credentials alone cannot settle that question.
+to read a private file may still lack permission to share it with an external
+service. Service credentials alone cannot settle that question.
 
-- Bind the session to a configured provider, tenant, stable repository
-  identity, permitted visibility, service principal and operation. Resolve
-  the trusted publication mapping independently. Display names are hints.
-- Prepare a canonical intent with the deployment, session, originating
-  grant, provider identities, destination, expected revision and commit,
-  base, draft flag, exact title and body, operation ID and expiry.
-  Reject extra fields, unsupported content and unexpected encoding.
-- Present the exact outbound text in a safe plain-text review. Show any
-  transformation before approval. Require a reviewer with disclosure
-  authority for that destination. Any changed byte, destination or head
-  requires a new decision. A prior workspace review covers local changes only.
-- Recheck the grant, reviewer authority, expiry, destination and visibility
-  before dispatch. Bind any promised commit or visibility condition at the
-  provider's point of execution. A check followed by a mutable branch lookup
-  cannot guarantee the reviewed commit. Require a provider-enforced condition
-  or immutable reference. Refuse unsupported combinations.
-- Keep the capability to create a draft separate from pushing a branch,
-  modifying the draft, merging and changing repository settings. The first
-  implementation supports one preconfigured destination and a controlled
-  service fixture. A live integration must demonstrate the same contract.
+Following [Spec 0000 §5](0000_design_philosophy.md#5-put-complexity-where-it-can-be-solved-once),
+separate the reusable brokered-effect contract from the first Git-forge
+adapter:
 
-Define a new versioned resource, signed intent, operation-specific limits,
-attenuation rules and replay evidence. Delegate only subsets of destinations
-and operations with equal or shorter lifetimes. Preserve the
+- **Reusable brokered-effect contract.** Bind the session to a configured
+  provider, tenant, canonical destination identity, service principal and
+  typed operation; display names are hints. Prepare a canonical intent binding
+  the deployment, session, originating grant, destination, operation ID,
+  expiry and validated adapter payload, rejecting extra fields or unexpected
+  encodings. Whenever local read authority does not imply external disclosure
+  authority for that destination, present the exact outbound payload (after
+  any adapter transformation) to a reviewer with disclosure authority; any
+  changed byte, destination or precondition requires a fresh decision. Recheck
+  grant, reviewer authority, expiry and destination before dispatch, and
+  enforce mutable remote preconditions atomically at the provider's point of
+  execution rather than through check-then-act lookups.
+- **First adapter (`git-forge.open-draft`).** Scope the initial release to one
+  preconfigured repository destination, a controlled service fixture and a
+  single `open-draft` operation. Its adapter payload binds the trusted
+  publication mapping (`expected_revision` and immutable `head` commit),
+  permitted repository visibility, `base`, `draft = true` and exact plain-text
+  `title` and `body`. Keep creating a draft distinct from pushing a branch,
+  editing an existing draft, merging or changing repository settings. A live
+  forge integration must satisfy the exact same adapter contract.
+
+Define a new versioned service resource, signed intent, attenuation rules and
+replay evidence. Delegate only subsets of destinations and operations with
+equal or shorter lifetimes. Preserve the
 [separation of authorization and execution](0001_initial_spec.md#d2-state-and-dispatch).
 Do not encode URLs as filesystem paths or reinterpret an existing write bit.
+When a brokered operation allows standing repeatable calls under a quantitative
+ceiling rather than per-call human disclosure review, compose
+[metered capabilities](0016_bounded_service_budgets.md) instead of adding
+provider-specific counters to the broker.
 
 ## 4. Draw the trust boundary around the effect
 

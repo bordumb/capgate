@@ -1,5 +1,7 @@
 # Working in `capgate`
 
+Read [0000](docs/specs/0000_design_philosophy.md) **before and after** writing or revising specs and answering design questions: start from a concrete user scene and the smallest honest promise, then verify afterward that the opening example's provider or tool vocabulary did not leak into core authority, state or evidence contracts, that mechanisms changing for different reasons stay separate, and that a second unrelated resource adapter can compose the design unchanged.
+
 Read [0001](docs/specs/0001_initial_spec.md), [0002](docs/specs/0002_rattle_migration.md) and [the fixtures](docs/vectors/README.md) before changing a contract. Keep wire sizes, domain numbers, reason precedence, fixture bytes and tests in sync. Keep unsupported CLI operations fail-closed. Run the split gateway demo after changing IPC or the MCP adapter.
 
 ## Pull request descriptions

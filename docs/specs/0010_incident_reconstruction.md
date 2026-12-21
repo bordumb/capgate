@@ -90,19 +90,24 @@ before attributing a record to that session.
 As new operations ship, require independently checkable links to their
 authority and results. Show an [approval](0006_dynamic_access_requests.md)
 separately from its use, a [review](0007_reviewable_workspace_changes.md)
-separately from publication and a [remote dispatch](0009_credential_and_network_mediation.md)
-separately from provider confirmation. A [simulation](0008_policy_discovery_and_simulation.md)
+separately from publication, a [remote dispatch](0009_credential_and_network_mediation.md)
+separately from provider confirmation and a
+[metered reservation](0016_bounded_service_budgets.md) separately from
+settlement or reconciliation. A [simulation](0008_policy_discovery_and_simulation.md)
 belongs in a clearly marked hypothetical report. An unsupported event
 version blocks a complete verdict. Never skip it to finish a timeline.
 
-## 5. Share a conclusion without sharing the repository
+## 5. Share a conclusion without sharing sensitive payloads
 
-Raw submissions can include full write contents. Restrict access to originals,
-indexes and temporary files. Default to a minimal local report with sensitive
-fields withheld. Require a deliberate choice to export paths, identities or
-file contents. Keep a manifest of omissions. Label redacted summaries as
-derived reports. Anyone requiring independent replay needs authorized access
-to the original evidence and their own trusted inputs.
+Raw submissions can include full file writes,
+[outbound service disclosures](0009_credential_and_network_mediation.md) or
+[metered call arguments](0016_bounded_service_budgets.md). Restrict access to
+originals, indexes and temporary files. Default to a minimal local report with
+sensitive fields withheld. Require a deliberate choice to export paths,
+destinations, identities or payload contents. Keep a manifest of omissions.
+Label redacted summaries as derived reports. Anyone requiring independent
+replay needs authorized access to the original evidence and their own trusted
+inputs.
 
 ## 6. Acceptance with an unfamiliar responder
 

@@ -78,6 +78,13 @@ Bound file size, file count, total private bytes and review size up front.
 On a limit error preserve the last consistent private state and explain how
 to recover or discard it.
 
+The [local store](../../integrations/sessions/src/review/mod.rs) caps one
+generation at 4,096 committed editing events, including repeated single-byte
+writes. The event reservation and edit commit together. At exhaustion the
+mount reports `ENOSPC` for further edits. Freeze and decide the existing
+candidate, or abandon an unreviewable generation. Operator-created sessions
+and retained published revisions still need a deployment storage budget.
+
 A writable session needs its own operation contract. Creating a file,
 removing a directory entry and replacing an existing object carry distinct
 authority. The v1 write bit alone cannot confer delete, rename or publication

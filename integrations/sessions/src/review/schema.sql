@@ -6,7 +6,8 @@ CREATE TABLE published(
 CREATE TABLE session(
     id TEXT PRIMARY KEY, base INTEGER NOT NULL, scope TEXT NOT NULL,
     rights INTEGER NOT NULL, expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0,
-    review TEXT, manifest TEXT, terminal TEXT, result INTEGER
+    review TEXT, manifest TEXT, terminal TEXT, result INTEGER,
+    edit_count INTEGER NOT NULL DEFAULT 0 CHECK(edit_count >= 0)
 );
 CREATE TABLE private_entry(
     inode INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL REFERENCES session(id),
@@ -17,6 +18,7 @@ CREATE TABLE history(
     id INTEGER PRIMARY KEY, session TEXT NOT NULL REFERENCES session(id), stamp INTEGER NOT NULL,
     actor INTEGER NOT NULL, event TEXT NOT NULL, target TEXT NOT NULL
 );
+CREATE INDEX history_by_session ON history(session);
 CREATE TABLE decision(
     request TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES session(id), actor INTEGER NOT NULL,
     review TEXT NOT NULL, operation TEXT NOT NULL, result INTEGER NOT NULL

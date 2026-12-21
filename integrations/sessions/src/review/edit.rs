@@ -168,7 +168,7 @@ impl Editor {
             )?;
             let inode = tx.last_insert_rowid();
             check_bounds(tx, s)?;
-            s.record(tx, now, EDITOR, "create", &target)?;
+            s.record_edit(tx, now, "create", &target)?;
             get(tx, s, inode)
         })
     }
@@ -212,7 +212,7 @@ impl Editor {
                 params![data, inode],
             )?;
             check_bounds(tx, s)?;
-            s.record(tx, now, EDITOR, event, &entry.name)?;
+            s.record_edit(tx, now, event, &entry.name)?;
             get(tx, s, inode)
         })
     }
@@ -224,7 +224,7 @@ impl Editor {
             if entry.directory!=directory{return Err(Error::Invalid);}
             if directory && tx.query_row("SELECT EXISTS(SELECT 1 FROM private_entry WHERE session=? AND instr(path,?||'/')=1)",params![s.id,target],|r|r.get::<_,bool>(0))?{return Err(Error::NonEmpty);}
             tx.execute("DELETE FROM private_entry WHERE inode=?",[entry.inode])?;
-            s.record(tx,now,EDITOR,"remove",&target)
+            s.record_edit(tx,now,"remove",&target)
         })
     }
     pub fn rename(&mut self, parent: i64, from: &str, to: &str, exclusive: bool) -> Result<()> {
@@ -254,7 +254,7 @@ impl Editor {
                 "UPDATE private_entry SET path=?,mode=? WHERE inode=?",
                 params![target, mode, original.inode],
             )?;
-            s.record(tx, now, EDITOR, "rename", &format!("{source} -> {target}"))
+            s.record_edit(tx, now, "rename", &format!("{source} -> {target}"))
         })
     }
 }

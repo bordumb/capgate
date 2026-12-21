@@ -4,6 +4,34 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{fs, path::Path};
 
+fn has_edit_counter(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session') WHERE name='edit_count')",
+        [],
+        |r| r.get(0),
+    )
+}
+
+// Upgrade only older local preview stores. Recheck under the writer lock in
+// case a concurrent opener migrated first. Never reset an existing budget.
+fn migrate_edit_budget(db: &mut Connection) -> Result<()> {
+    if !has_edit_counter(db)? {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !has_edit_counter(&tx)? {
+            tx.execute_batch(
+                "ALTER TABLE session ADD COLUMN edit_count INTEGER NOT NULL DEFAULT 0 CHECK(edit_count >= 0);
+                 CREATE INDEX IF NOT EXISTS history_by_session ON history(session);
+                 UPDATE session SET edit_count=(
+                    SELECT count(*) FROM history WHERE history.session=session.id
+                    AND event IN ('write','truncate','create','remove','rename')
+                 );",
+            )?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 pub struct Store {
     pub(super) db: Connection,
     pub(super) owner: u32,
@@ -88,13 +116,14 @@ impl Store {
         Ok(store)
     }
     pub fn open(directory: &Path) -> Result<Self> {
-        let store = Self::connect(directory, false)?;
+        let mut store = Self::connect(directory, false)?;
         let owner: u32 = store
             .db
             .query_row("SELECT owner FROM workspace", [], |r| r.get(0))?;
         if store.owner != owner {
             return Err(Error::UnsafeStore);
         }
+        migrate_edit_budget(&mut store.db)?;
         Ok(store)
     }
     pub fn head(&self) -> Result<i64> {

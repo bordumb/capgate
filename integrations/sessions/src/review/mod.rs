@@ -20,6 +20,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const MAX_ENTRIES: usize = 1024;
 pub const MAX_FILE: usize = 1 << 20;
 pub const MAX_TOTAL: usize = 8 << 20;
+/// Includes same-size rewrites and truncations. Cleanup and decisions stay available.
+pub const MAX_EDIT_EVENTS: i64 = 4096;
 
 #[derive(Debug)]
 pub enum Error {
@@ -175,6 +177,18 @@ impl Session {
             return Err(Error::Expired);
         }
         Ok(())
+    }
+    fn record_edit(&self, tx: &Connection, now: i64, event: &str, target: &str) -> Result<()> {
+        // Reserve and log in the editor's transaction so a failed reservation
+        // rolls back every private entry change, including replacement deletes.
+        if tx.execute(
+            "UPDATE session SET edit_count=edit_count+1 WHERE id=?1 AND edit_count<?2",
+            params![self.id, MAX_EDIT_EVENTS],
+        )? != 1
+        {
+            return Err(Error::Limit);
+        }
+        self.record(tx, now, EDITOR, event, target)
     }
     fn record(
         &self,

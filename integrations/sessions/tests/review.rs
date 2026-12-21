@@ -578,3 +578,62 @@ fn accepted_head_refuses_clock_rollback_before_invoking_the_callback() {
     ));
     assert_eq!(store.head().unwrap(), 2);
 }
+
+#[test]
+fn private_edit_history_survives_reopen_and_limits_same_size_rewrites() {
+    use capgate_session::review::MAX_EDIT_EVENTS;
+    let fixture = Fixture::new();
+    let (id, mut editor) = fixture.start();
+    let file = editor.lookup(editor.root(), "login").unwrap();
+    let byte = |value| Edit::Write {
+        offset: 0,
+        bytes: value,
+    };
+    editor.edit(file.inode, byte(b"x")).unwrap();
+    drop(editor);
+    // Simulate an older store without an edit counter. Fill its audit log
+    // in one transaction instead of issuing thousands of synchronous writes.
+    let db = fixture.db();
+    db.execute_batch("ALTER TABLE session DROP COLUMN edit_count; DROP INDEX history_by_session;")
+        .unwrap();
+    db.execute(
+        "WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<?2)
+         INSERT INTO history(session,stamp,actor,event,target)
+         SELECT ?1,1,24001,'write','src/login' FROM rows",
+        rusqlite::params![id, MAX_EDIT_EVENTS - 2],
+    )
+    .unwrap();
+    let mut editor = fixture.store().editor(&id).unwrap();
+    editor.edit(file.inode, byte(b"y")).unwrap();
+    drop(editor);
+    let mut editor = fixture.store().editor(&id).unwrap();
+    assert!(matches!(
+        editor.edit(file.inode, byte(b"z")),
+        Err(Error::Limit)
+    ));
+    assert!(matches!(
+        editor.remove(editor.root(), "login", false),
+        Err(Error::Limit)
+    ));
+    assert!(matches!(
+        editor.create(editor.root(), "extra", false),
+        Err(Error::Limit)
+    ));
+    assert!(matches!(
+        editor.rename(editor.root(), "login", "drop", false),
+        Err(Error::Limit)
+    ));
+    assert_eq!(editor.read(file.inode).unwrap(), b"yefore");
+    assert_eq!(editor.lookup(editor.root(), "drop").unwrap().size, 0);
+    assert_eq!(
+        fixture.store().history(&id).unwrap().len() as i64,
+        1 + MAX_EDIT_EVENTS
+    );
+    let frozen = fixture.store().freeze(&id).unwrap();
+    fixture
+        .store()
+        .decide(&id, frozen.id(), "discard", Decision::Discard)
+        .unwrap();
+    let (_, mut other) = fixture.start();
+    other.create(other.root(), "fresh", false).unwrap();
+}

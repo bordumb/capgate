@@ -7,8 +7,8 @@ use crate::manifest::{
     validate_workspace_tree,
 };
 use crate::supervisor::{
-    LoadedSessionRow, SessionMode, SessionStatus, authenticate_live_session_owner,
-    verify_chain_allows_fs_path,
+    LoadedSessionRow, SessionMode, SessionStatus, StagedEditRights,
+    authenticate_live_session_owner, verify_chain_allows_fs_path,
 };
 use capgate_crypto::{KeyPair, compute_effect_digest};
 use capgate_protocol::{
@@ -297,15 +297,16 @@ impl StagedWorkspaceStore {
         )?;
         let dep = deployment.to_bytes();
         let mut merged = build_merged_candidate_tree(&mut tx, &dep, &sess)?;
-        let mode = match merged.get(path) {
+        let (mode, required_right) = match merged.get(path) {
             Some(existing) if existing.is_directory() => {
                 return Err(RuntimeError::Conflict(
                     "cannot overwrite directory with file",
                 ));
             }
-            Some(existing) => existing.mode(),
-            None => 0o644,
+            Some(existing) => (existing.mode(), StagedEditRights::MODIFY_FILE),
+            None => (0o644, StagedEditRights::CREATE_FILE),
         };
+        require_staged_right(&sess, required_right)?;
         let obj = WorkspaceObject::text_file(mode, content_vec)?;
         merged.insert(path.to_owned(), obj.clone());
         validate_workspace_tree(&merged)?;
@@ -313,6 +314,46 @@ impl StagedWorkspaceStore {
         upsert_staged_row(&mut tx, session_id, path, false, &obj)?;
         tx.commit()
             .map_err(|e| RuntimeError::State(format!("commit staged write: {e}")))
+    }
+
+    /// Create a new subdirectory (`0o755`) inside `session_id`'s private staged overlay,
+    /// requiring explicit `StagedEditRights::CREATE_DIR` (`Spec 0007 §3`).
+    pub fn stage_create_dir(
+        &self,
+        deployment: &Deployment,
+        session_id: ObjectId,
+        caller_key: &KeyPair,
+        path: &str,
+        now: u64,
+    ) -> Result<(), RuntimeError> {
+        let mut client = self.connect()?;
+        let mut tx = client
+            .transaction()
+            .map_err(|e| RuntimeError::State(format!("stage mkdir tx: {e}")))?;
+        let sess = authenticate_writable_session(
+            &self.conn_str,
+            &mut tx,
+            deployment,
+            session_id,
+            caller_key,
+            path,
+            now,
+        )?;
+        require_staged_right(&sess, StagedEditRights::CREATE_DIR)?;
+        let dep = deployment.to_bytes();
+        let mut merged = build_merged_candidate_tree(&mut tx, &dep, &sess)?;
+        if merged.contains_key(path) {
+            return Err(RuntimeError::Conflict(
+                "workspace entry already exists at target directory path",
+            ));
+        }
+        let dir_obj = WorkspaceObject::directory(0o755)?;
+        merged.insert(path.to_owned(), dir_obj.clone());
+        validate_workspace_tree(&merged)?;
+        reserve_edit_event(&mut tx, session_id)?;
+        upsert_staged_row(&mut tx, session_id, path, false, &dir_obj)?;
+        tx.commit()
+            .map_err(|e| RuntimeError::State(format!("commit staged mkdir: {e}")))
     }
 
     /// Remove a regular file or empty directory inside `session_id`'s private staged overlay.
@@ -339,11 +380,17 @@ impl StagedWorkspaceStore {
         )?;
         let dep = deployment.to_bytes();
         let mut merged = build_merged_candidate_tree(&mut tx, &dep, &sess)?;
-        if merged.remove(path).is_none() {
+        let Some(removed) = merged.remove(path) else {
             return Err(RuntimeError::Conflict(
                 "cannot remove missing workspace entry",
             ));
-        }
+        };
+        let req_right = if removed.is_directory() {
+            StagedEditRights::REMOVE_DIR
+        } else {
+            StagedEditRights::REMOVE_FILE
+        };
+        require_staged_right(&sess, req_right)?;
         let prefix = format!("{path}/");
         if merged.keys().any(|k| k.starts_with(&prefix)) {
             return Err(RuntimeError::Conflict("cannot remove non-empty directory"));
@@ -423,6 +470,21 @@ impl StagedWorkspaceStore {
         Client::connect(&self.conn_str, NoTls)
             .map_err(|e| RuntimeError::State(format!("workspace db connect: {e}")))
     }
+}
+
+fn require_staged_right(
+    sess: &LoadedSessionRow,
+    required: StagedEditRights,
+) -> Result<(), RuntimeError> {
+    let Some(rights) = sess.edit_rights else {
+        return Err(RuntimeError::Conflict("session lacks StagedEditRights"));
+    };
+    if !rights.contains(required) {
+        return Err(RuntimeError::Conflict(
+            "session StagedEditRights forbid requested filesystem mutation kind",
+        ));
+    }
+    Ok(())
 }
 
 fn authenticate_writable_session(

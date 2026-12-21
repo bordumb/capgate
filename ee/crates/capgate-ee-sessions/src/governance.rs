@@ -7,16 +7,18 @@ use crate::manifest::{
 use crate::supervisor::{LoadedSessionRow, SessionStatus, load_session_row_for_update};
 use crate::workspace::{build_merged_candidate_tree, insert_published_tree};
 use capgate_crypto::{AdapterCostVerifier, KeyPair, compute_effect_digest};
-use capgate_ee_broker::{
-    ApprovalState, NAMESPACE_HTTP_BROKER, SecretlessHttpBrokerAdapter, ThresholdApprovalCoordinator,
-};
+use capgate_ee_broker::{ApprovalState, SecretlessHttpBrokerAdapter, ThresholdApprovalCoordinator};
 use capgate_ee_postgres::PostgresStateBackend;
 use capgate_protocol::{
-    CanonicalName, DelegationChain, Deployment, EncodedKey, MatchMode, ObjectId, ProfileId,
-    ProtocolError, QuotaLimit, Reader, ResourceScope, TypedToolCall, Writer, to_hex,
+    ActionSubmission, AdapterCallV2, CanonicalName, DelegationChain, Deployment, EncodedKey,
+    MatchMode, ObjectId, ProfileId, ProtocolError, QuotaLimit, Reader, ResourceScope, SuiteId,
+    TypedToolCall, Writer, to_hex,
 };
-use capgate_runtime::{AdapterExecOutcome, AdapterReconcileOutcome, ResourceAdapter, RuntimeError};
-use capgate_sdk::GrantV2Params;
+use capgate_runtime::{
+    AdapterExecOutcome, AdapterReconcileOutcome, ResourceAdapter, RuntimeError,
+    derive_idempotency_key,
+};
+use capgate_sdk::{GrantV2Params, decode_threshold_attenuation_hop};
 use postgres::{Client, NoTls, Transaction};
 use sha2::{Digest, Sha512};
 use std::sync::Arc;
@@ -290,24 +292,57 @@ impl ThresholdChangeGovernor {
         Ok(())
     }
 
+    /// Record a detached `ThresholdV1` reviewer approval share **only after** verifying that the
+    /// stored `ThresholdIntent` in PostgreSQL matches the exact `(expected_review_digest, expected_op)`
+    /// inspected by the reviewer (never blindly signing untrusted DB `intent_bytes`).
     pub fn record_reviewer_approval(
         &self,
         request_id: ObjectId,
+        expected: (&[u8; 64], ReviewPublicationOp),
         reviewer_key: &KeyPair,
         now: u64,
     ) -> Result<ApprovalState, RuntimeError> {
+        self.verify_reviewer_intent_matches_expected(request_id, expected.0, expected.1)?;
         self.coordinator
             .record_approval(request_id, reviewer_key, now)
     }
 
+    /// Record an authenticated reviewer rejection **only after** verifying that the stored
+    /// `ThresholdIntent` matches the exact `(expected_review_digest, expected_op)` inspected.
     pub fn record_reviewer_rejection(
         &self,
         request_id: ObjectId,
+        expected: (&[u8; 64], ReviewPublicationOp),
         reviewer_key: &KeyPair,
         now: u64,
     ) -> Result<ApprovalState, RuntimeError> {
+        self.verify_reviewer_intent_matches_expected(request_id, expected.0, expected.1)?;
         self.coordinator
             .record_rejection(request_id, reviewer_key, now)
+    }
+
+    fn verify_reviewer_intent_matches_expected(
+        &self,
+        request_id: ObjectId,
+        expected_review_digest: &[u8; 64],
+        expected_op: ReviewPublicationOp,
+    ) -> Result<(), RuntimeError> {
+        let mut client = Client::connect(&self.conn_str, NoTls)
+            .map_err(|e| RuntimeError::State(format!("governor db connect: {e}")))?;
+        let rid = request_id.as_bytes().as_slice();
+        let row = client
+            .query_opt(
+                "SELECT re.deployment_bytes, re.workspace_name, re.session_id, re.review_digest, \
+                        re.publication_op, ar.intent_bytes, ar.justification_sha512, fr.changed_count \
+                 FROM ee_review_escalations re \
+                 JOIN ee_approval_requests ar ON ar.request_id = re.request_id \
+                 JOIN ee_frozen_reviews fr ON fr.session_id = re.session_id \
+                 WHERE re.request_id = $1",
+                &[&rid],
+            )
+            .map_err(|e| RuntimeError::State(format!("query review escalation intent: {e}")))?
+            .ok_or(RuntimeError::Conflict("unknown review escalation request_id"))?;
+        verify_decoded_review_intent(&row, expected_review_digest, expected_op)
     }
 
     fn load_verified_frozen_author_keys(
@@ -332,6 +367,7 @@ impl ThresholdChangeGovernor {
         let mut excluded: Vec<EncodedKey> = author_chain
             .hops()
             .iter()
+            .filter(|h| h.body().child.suite != SuiteId::ThresholdV1)
             .map(|h| h.body().child.clone())
             .collect();
         excluded.push(sess.leaf_pub);
@@ -339,6 +375,59 @@ impl ThresholdChangeGovernor {
             .map_err(|e| RuntimeError::State(format!("governor tx commit: {e}")))?;
         Ok(excluded)
     }
+}
+
+fn verify_decoded_review_intent(
+    row: &postgres::Row,
+    expected_review_digest: &[u8; 64],
+    expected_op: ReviewPublicationOp,
+) -> Result<(), RuntimeError> {
+    let dep_bytes: &[u8] = row.get(0);
+    let ws = CanonicalName::parse(row.get(1))?;
+    let sid_arr: [u8; 16] = row
+        .get::<_, &[u8]>(2)
+        .try_into()
+        .map_err(|_| RuntimeError::State("corrupt review session_id".into()))?;
+    let sid = ObjectId::from_bytes(sid_arr)?;
+    let rdig: &[u8] = row.get(3);
+    let op_raw = row.get::<_, i16>(4);
+    let intent_bytes: &[u8] = row.get(5);
+    let just_sha: &[u8] = row.get(6);
+    let changed = u64::try_from(row.get::<_, i64>(7))
+        .map_err(|_| RuntimeError::State("corrupt changed_count".into()))?;
+    if rdig != expected_review_digest.as_slice()
+        || just_sha != expected_review_digest.as_slice()
+        || op_raw != i16::from(expected_op.op_bit())
+    {
+        return Err(RuntimeError::Conflict(
+            "stored review escalation disagrees with reviewer-inspected digest or op",
+        ));
+    }
+    let (_, _, body, ext_opt) = decode_threshold_attenuation_hop(intent_bytes)
+        .map_err(|_| RuntimeError::Conflict("stored review intent failed decoding"))?;
+    let Some(ext) = ext_opt else {
+        return Err(RuntimeError::Conflict(
+            "stored review intent lacks HopV2Ext",
+        ));
+    };
+    let exp_scope = review_publication_resource(&ws, sid, expected_review_digest, expected_op)?;
+    let exp_quotas = [
+        QuotaLimit::new(0, 1, 1)?,
+        QuotaLimit::new(1, changed, changed)?,
+    ];
+    if body.deployment.to_bytes().as_slice() != dep_bytes
+        || ext.namespace_id() != NAMESPACE_REVIEWED_WORKSPACE
+        || !ext.excludes().is_empty()
+        || ext.quotas() != exp_quotas
+        || body.mask != expected_op.mask()
+        || body.can_delegate
+        || body.scope != exp_scope
+    {
+        return Err(RuntimeError::Conflict(
+            "stored review ThresholdIntent disagrees with inspected review parameters",
+        ));
+    }
+    Ok(())
 }
 
 /// Domain-blind `ResourceAdapter` (`namespace_id = 4`) executing reviewed workspace `Apply` and
@@ -560,7 +649,7 @@ fn apply_frozen_review_in_tx(
 ) -> Result<AdapterExecOutcome, RuntimeError> {
     let dep = deployment.to_bytes();
     let (cur_rev, cur_eff) = lock_workspace_head(tx, &dep, parsed.workspace_name.as_str())?;
-    let sess = load_verified_frozen_session(tx, deployment, parsed)?;
+    let sess = load_verified_frozen_session(tx, deployment, idem.0, parsed)?;
     // Recheck live originating authoring grant & lease BEFORE inspecting CAS or mutating head!
     if now >= sess.lease_expires_at {
         return Err(RuntimeError::Conflict(
@@ -568,7 +657,7 @@ fn apply_frozen_review_in_tx(
         ));
     }
     let author_chain = DelegationChain::decode_exact(&sess.chain_bytes)?;
-    PostgresStateBackend::verify_active_session_chain(conn_str, deployment, &author_chain, now)?;
+    PostgresStateBackend::verify_active_delegation_chain(conn_str, deployment, &author_chain, now)?;
 
     let expected_pre = idem
         .2
@@ -634,7 +723,7 @@ fn discard_frozen_review_in_tx(
     idem: (&[u8; 32], &[u8; 64]),
     parsed: &ReviewedWorkspaceCall,
 ) -> Result<AdapterExecOutcome, RuntimeError> {
-    let sess = load_verified_frozen_session(tx, deployment, parsed)?;
+    let sess = load_verified_frozen_session(tx, deployment, idem.0, parsed)?;
     finalize_session_publication(tx, sess.session_id, SessionStatus::Discarded)?;
     let mut out_bytes = serde_json::json!({
         "workspace": sess.workspace_name.as_str(),
@@ -676,6 +765,7 @@ fn lock_workspace_head(
 fn load_verified_frozen_session(
     tx: &mut Transaction<'_>,
     deployment: &Deployment,
+    idempotency_key: &[u8; 32],
     parsed: &ReviewedWorkspaceCall,
 ) -> Result<LoadedSessionRow, RuntimeError> {
     let sess = load_session_row_for_update(tx, deployment, parsed.session_id)?;
@@ -704,14 +794,48 @@ fn load_verified_frozen_session(
             "frozen review changed_count disagrees with ReviewedWorkspaceCall",
         ));
     }
-    verify_disjoint_quorum_approval(tx, deployment, parsed)?;
+    let claimed_chain = load_claimed_attempt_chain_bytes(tx, deployment, idempotency_key)?;
+    verify_disjoint_quorum_approval(tx, deployment, parsed, &claimed_chain)?;
     Ok(sess)
+}
+
+fn load_claimed_attempt_chain_bytes(
+    tx: &mut Transaction<'_>,
+    deployment: &Deployment,
+    idempotency_key: &[u8; 32],
+) -> Result<Vec<u8>, RuntimeError> {
+    let dep = deployment.to_bytes();
+    let rows = tx
+        .query(
+            "SELECT auth_receipt_id, attempt_id, submission_bytes \
+             FROM attempts WHERE deployment_bytes = $1 AND status = 'CLAIMED'",
+            &[&dep.as_slice()],
+        )
+        .map_err(|e| RuntimeError::State(format!("query claimed attempt: {e}")))?;
+    for r in rows {
+        let rid_arr: [u8; 16] = r
+            .get::<_, &[u8]>(0)
+            .try_into()
+            .map_err(|_| RuntimeError::State("corrupt auth_receipt_id".into()))?;
+        let aid_arr: [u8; 16] = r
+            .get::<_, &[u8]>(1)
+            .try_into()
+            .map_err(|_| RuntimeError::State("corrupt attempt_id".into()))?;
+        let rid = ObjectId::from_bytes(rid_arr)?;
+        let aid = ObjectId::from_bytes(aid_arr)?;
+        if &derive_idempotency_key(deployment, rid, aid) == idempotency_key {
+            let sub = ActionSubmission::decode_exact(r.get(2))?;
+            return Ok(sub.chain().raw().to_vec());
+        }
+    }
+    Err(RuntimeError::WrongPrincipal)
 }
 
 fn verify_disjoint_quorum_approval(
     tx: &mut Transaction<'_>,
     deployment: &Deployment,
     parsed: &ReviewedWorkspaceCall,
+    claimed_chain_bytes: &[u8],
 ) -> Result<(), RuntimeError> {
     let dep = deployment.to_bytes();
     let op_i16 = i16::from(parsed.op.op_bit());
@@ -721,13 +845,15 @@ fn verify_disjoint_quorum_approval(
              JOIN ee_approval_requests ar ON ar.request_id = re.request_id \
              WHERE re.deployment_bytes = $1 AND re.workspace_name = $2 \
                AND re.session_id = $3 AND re.review_digest = $4 \
-               AND re.publication_op = $5 AND ar.status = 'APPROVED' LIMIT 1",
+               AND re.publication_op = $5 AND ar.status = 'APPROVED' \
+               AND ar.assembled_chain = $6 LIMIT 1",
             &[
                 &dep.as_slice(),
                 &parsed.workspace_name.as_str(),
                 &parsed.session_id.as_bytes().as_slice(),
                 &parsed.review_digest.as_slice(),
                 &op_i16,
+                &claimed_chain_bytes,
             ],
         )
         .map_err(|e| RuntimeError::State(format!("verify disjoint review quorum: {e}")))?;
@@ -779,23 +905,48 @@ fn record_publication_idem(
     Ok(())
 }
 
-/// Composes [`SecretlessHttpBrokerAdapter`] (`namespace_id = 2`) with a live managed-workspace
-/// accepted-head CAS check (`Spec 0007` + `Spec 0009`, `EE Spec 0002 §2`): whenever an outbound
-/// HTTP release call specifies `expected_pre_state`, it must equal the pinned workspace's current
-/// committed `head_effect_digest` in PostgreSQL before any outbound HTTP bytes are sent!
-pub struct AcceptedHeadHttpGuardAdapter {
+fn lock_workspace_head_for_share(
+    tx: &mut Transaction<'_>,
+    dep: &[u8],
+    workspace_name: &str,
+) -> Result<(u64, [u8; 64]), RuntimeError> {
+    let row = tx
+        .query_opt(
+            "SELECT head_revision, head_effect_digest \
+             FROM ee_managed_workspaces \
+             WHERE deployment_bytes = $1 AND workspace_name = $2 FOR SHARE",
+            &[&dep, &workspace_name],
+        )
+        .map_err(|e| RuntimeError::State(format!("lock managed workspace for share: {e}")))?
+        .ok_or(RuntimeError::Conflict("unknown managed workspace"))?;
+    let rev = row.get::<_, i64>(0) as u64;
+    let eff: [u8; 64] = row
+        .get::<_, &[u8]>(1)
+        .try_into()
+        .map_err(|_| RuntimeError::State("corrupt head_effect_digest".into()))?;
+    Ok((rev, eff))
+}
+
+/// Composes any [`ResourceAdapter`] (`SecretlessHttpBrokerAdapter`, `RowMeteredSqlAdapter`, etc.)
+/// with a live managed-workspace accepted-head CAS check (`Spec 0000 §6`, `Spec 0007`, `EE Spec 0002 §2`),
+/// holding a PostgreSQL `FOR SHARE` row lock on `ee_managed_workspaces` across `inner.execute(...)`
+/// so concurrent workspace head transitions cannot race downstream dispatch!
+pub struct AcceptedHeadGuardAdapter<A: ResourceAdapter> {
     conn_str: String,
     deployment: Deployment,
     workspace_name: CanonicalName,
-    inner: SecretlessHttpBrokerAdapter,
+    inner: A,
 }
 
-impl AcceptedHeadHttpGuardAdapter {
+/// Type alias preserving convenience naming for HTTP release brokers (`namespace_id = 2`).
+pub type AcceptedHeadHttpGuardAdapter = AcceptedHeadGuardAdapter<SecretlessHttpBrokerAdapter>;
+
+impl<A: ResourceAdapter> AcceptedHeadGuardAdapter<A> {
     pub fn new(
         conn_str: &str,
         deployment: Deployment,
         workspace_name: CanonicalName,
-        inner: SecretlessHttpBrokerAdapter,
+        inner: A,
     ) -> Self {
         Self {
             conn_str: conn_str.to_owned(),
@@ -806,9 +957,27 @@ impl AcceptedHeadHttpGuardAdapter {
     }
 }
 
-impl ResourceAdapter for AcceptedHeadHttpGuardAdapter {
+fn strip_consumed_head_pre_state(call: &TypedToolCall) -> Result<TypedToolCall, RuntimeError> {
+    let Some(ad) = call.adapter_v2() else {
+        return Ok(call.clone());
+    };
+    if ad.expected_pre_state().is_none() {
+        return Ok(call.clone());
+    }
+    let stripped = AdapterCallV2::new(
+        ad.namespace_id(),
+        ad.op_bit(),
+        *ad.target(),
+        None,
+        *ad.args_digest(),
+        ad.adapter_body().to_vec(),
+    )?;
+    Ok(TypedToolCall::new_adapter_v2(stripped)?)
+}
+
+impl<A: ResourceAdapter> ResourceAdapter for AcceptedHeadGuardAdapter<A> {
     fn namespace_id(&self) -> u16 {
-        NAMESPACE_HTTP_BROKER
+        self.inner.namespace_id()
     }
 
     fn executor_id(&self) -> &str {
@@ -816,7 +985,8 @@ impl ResourceAdapter for AcceptedHeadHttpGuardAdapter {
     }
 
     fn derive_cost(&self, call: &TypedToolCall) -> Result<[u64; 2], RuntimeError> {
-        self.inner.derive_cost(call)
+        let inner_call = strip_consumed_head_pre_state(call)?;
+        self.inner.derive_cost(&inner_call)
     }
 
     fn execute(
@@ -825,30 +995,37 @@ impl ResourceAdapter for AcceptedHeadHttpGuardAdapter {
         call: &TypedToolCall,
         profile: ProfileId,
     ) -> AdapterExecOutcome {
-        if let Some(expected_head) = call.expected_pre_state() {
-            let Ok(mut client) = Client::connect(&self.conn_str, NoTls) else {
-                return AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::Executor(
-                    "head guard db connect failed".into(),
-                ));
+        let inner_call = match strip_consumed_head_pre_state(call) {
+            Ok(c) => c,
+            Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e),
+        };
+        let Some(expected_head) = call.expected_pre_state() else {
+            return self.inner.execute(idempotency_key, &inner_call, profile);
+        };
+        let Ok(mut client) = Client::connect(&self.conn_str, NoTls) else {
+            return AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::Executor(
+                "head guard db connect failed".into(),
+            ));
+        };
+        let Ok(mut tx) = client.transaction() else {
+            return AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::Executor(
+                "head guard tx failed".into(),
+            ));
+        };
+        let dep = self.deployment.to_bytes();
+        let (_, cur_eff) =
+            match lock_workspace_head_for_share(&mut tx, &dep, self.workspace_name.as_str()) {
+                Ok(v) => v,
+                Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e),
             };
-            let Ok(mut tx) = client.transaction() else {
-                return AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::Executor(
-                    "head guard tx failed".into(),
-                ));
+        if &cur_eff != expected_head {
+            return AdapterExecOutcome::PreconditionFailed {
+                observed_effect_digest: Some(cur_eff),
             };
-            let dep = self.deployment.to_bytes();
-            let (_, cur_eff) =
-                match lock_workspace_head(&mut tx, &dep, self.workspace_name.as_str()) {
-                    Ok(v) => v,
-                    Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e),
-                };
-            if &cur_eff != expected_head {
-                return AdapterExecOutcome::PreconditionFailed {
-                    observed_effect_digest: Some(cur_eff),
-                };
-            }
         }
-        self.inner.execute(idempotency_key, call, profile)
+        let outcome = self.inner.execute(idempotency_key, &inner_call, profile);
+        let _ = tx.commit();
+        outcome
     }
 
     fn reconcile(
@@ -857,6 +1034,7 @@ impl ResourceAdapter for AcceptedHeadHttpGuardAdapter {
         call: &TypedToolCall,
         profile: ProfileId,
     ) -> Result<AdapterReconcileOutcome, RuntimeError> {
-        self.inner.reconcile(idempotency_key, call, profile)
+        let inner_call = strip_consumed_head_pre_state(call)?;
+        self.inner.reconcile(idempotency_key, &inner_call, profile)
     }
 }

@@ -7,9 +7,9 @@ use capgate_crypto::{
     raw_sha512, sign_threshold_member_share,
 };
 use capgate_protocol::{
-    DelegationChain, Deployment, DomainId, EncodedKey, HopBody, MAX_CHAIN_BYTES, MAX_HOPS,
-    NAMESPACE_FILESYSTEM, PolicyRecord, ProtocolError, Reader, RevokeOrderBody, RevokeSubmission,
-    SuiteId, Writer,
+    DelegationChain, Deployment, DomainId, EncodedKey, HopBody, HopV2Ext, MAX_CHAIN_BYTES,
+    MAX_HOPS, NAMESPACE_FILESYSTEM, PolicyRecord, ProtocolError, Reader, RevokeOrderBody,
+    RevokeSubmission, SuiteId, Writer,
 };
 
 const INTENT_MAGIC: &[u8; 4] = b"CGTH";
@@ -97,6 +97,23 @@ impl ParsedThresholdIntent {
 /// Compute `kid(key)` via `capgate-crypto` for public library consumers (`capgate-cli`).
 pub fn public_key_id(key: &EncodedKey) -> [u8; 32] {
     key_id(key)
+}
+
+/// Decode and validate a prepared `ThresholdIntentKind::Attenuation` intent so a human or automated
+/// reviewer can inspect the exact `threshold_key`, `parent_chain`, `HopBody`, and optional
+/// `HopV2Ext` **before** signing a detached `ThresholdShare` (`Spec 0018`, `EE Spec 0002 §3.4`).
+pub fn decode_threshold_attenuation_hop(
+    intent_bytes: &[u8],
+) -> Result<(EncodedKey, DelegationChain, HopBody, Option<HopV2Ext>), SdkError> {
+    let parsed = ParsedThresholdIntent::decode_exact(intent_bytes)?;
+    if parsed.kind != ThresholdIntentKind::Attenuation {
+        return Err(SdkError::InvalidInput(
+            "expected ThresholdIntentKind::Attenuation intent",
+        ));
+    }
+    let parent_chain = DelegationChain::decode_exact(&parsed.context_bytes)?;
+    let (body, ext) = HopBody::decode_any_exact(&parsed.body_bytes)?;
+    Ok((parsed.threshold_key, parent_chain, body, ext))
 }
 
 /// Assemble a canonical `SuiteId::ThresholdV1` public key (`1 <= threshold <= members.len() <= 4`),

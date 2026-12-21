@@ -403,14 +403,18 @@ fn format_object_identity(obj: Option<&WorkspaceObject>) -> String {
     }
 }
 
-fn append_escaped_file_line(out: &mut String, label: &str, data: &[u8]) {
-    out.push_str(&format!("  {label} "));
+fn escape_ascii_bytes(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len());
     for &b in data {
         for esc in core::ascii::escape_default(b) {
             out.push(char::from(esc));
         }
     }
-    out.push('\n');
+    out
+}
+
+fn append_escaped_file_line(out: &mut String, label: &str, data: &[u8]) {
+    out.push_str(&format!("  {label} {}\n", escape_ascii_bytes(data)));
 }
 
 fn render_single_change(out: &mut String, ch: &CandidateChange) {
@@ -433,57 +437,120 @@ fn render_single_change(out: &mut String, ch: &CandidateChange) {
     }
 }
 
-/// Independently parse a rendered diff and verify 1-for-1 path, operation, and object-identity
-/// parity against `manifest` (`Spec 0007 §6`).
+/// Independently parse a rendered diff and verify 1-for-1 header metadata, path, operation,
+/// object-identity, and escaped `-`/`+` byte-content parity against `manifest` (`Spec 0007 §6`).
 pub fn verify_diff_completeness(
     diff_text: &str,
     manifest: &FrozenCandidateManifest,
 ) -> Result<(), RuntimeError> {
-    let mut seen: Vec<(char, String, String, String)> = Vec::new();
-    for line in diff_text.lines().skip(1) {
-        if line.starts_with("  ") {
-            continue;
-        }
-        let parts: Vec<&str> = line.split(' ').collect();
-        if parts.len() != 4 {
-            return Err(RuntimeError::Conflict("malformed diff summary line"));
-        }
-        let op_ch = parts[0]
-            .chars()
-            .next()
-            .ok_or(RuntimeError::Conflict("empty diff op"))?;
-        let before = parts[2]
-            .strip_prefix("before=")
-            .ok_or(RuntimeError::Conflict("missing before= in diff line"))?;
-        let after = parts[3]
-            .strip_prefix("after=")
-            .ok_or(RuntimeError::Conflict("missing after= in diff line"))?;
-        seen.push((
-            op_ch,
-            parts[1].to_owned(),
-            before.to_owned(),
-            after.to_owned(),
-        ));
-    }
-    if seen.len() != manifest.changes.len() {
+    let mut lines = diff_text.lines();
+    let expected_hdr = format!(
+        "capgate-ee-review/v1 workspace={} session={} base={} review={}",
+        manifest.workspace_name.as_str(),
+        to_hex(manifest.session_id.as_bytes()),
+        manifest.base_revision,
+        to_hex(&manifest.review_digest),
+    );
+    if lines.next() != Some(expected_hdr.as_str()) {
         return Err(RuntimeError::Conflict(
-            "rendered diff path count disagrees with frozen candidate manifest",
+            "rendered diff header disagrees with frozen candidate manifest",
         ));
     }
-    for (actual, exp) in seen.iter().zip(&manifest.changes) {
-        let exp_before = format_object_identity(exp.before.as_ref());
-        let exp_after = format_object_identity(exp.after.as_ref());
-        if actual.0 != exp.op.code()
-            || actual.1 != exp.path
-            || actual.2 != exp_before
-            || actual.3 != exp_after
-        {
-            return Err(RuntimeError::Conflict(
-                "rendered diff entry disagrees with frozen candidate manifest",
-            ));
-        }
+    for exp in &manifest.changes {
+        verify_diff_change_block(&mut lines, exp)?;
+    }
+    if lines.next().is_some() {
+        return Err(RuntimeError::Conflict(
+            "rendered diff contains trailing lines beyond frozen candidate manifest",
+        ));
     }
     Ok(())
+}
+
+fn verify_diff_change_block<'a>(
+    lines: &mut impl Iterator<Item = &'a str>,
+    exp: &CandidateChange,
+) -> Result<(), RuntimeError> {
+    let expected_summary = format!(
+        "{} {} before={} after={}",
+        exp.op.code(),
+        exp.path,
+        format_object_identity(exp.before.as_ref()),
+        format_object_identity(exp.after.as_ref()),
+    );
+    if lines.next() != Some(expected_summary.as_str()) {
+        return Err(RuntimeError::Conflict(
+            "rendered diff summary line disagrees with frozen candidate manifest",
+        ));
+    }
+    verify_optional_content_line(lines, "  - ", exp.before.as_ref())?;
+    verify_optional_content_line(lines, "  + ", exp.after.as_ref())
+}
+
+fn verify_optional_content_line<'a>(
+    lines: &mut impl Iterator<Item = &'a str>,
+    prefix: &str,
+    obj: Option<&WorkspaceObject>,
+) -> Result<(), RuntimeError> {
+    let Some(o) = obj.filter(|o| !o.directory) else {
+        return Ok(());
+    };
+    let line = lines
+        .next()
+        .ok_or(RuntimeError::Conflict("rendered diff missing content line"))?;
+    let payload = line.strip_prefix(prefix).ok_or(RuntimeError::Conflict(
+        "rendered diff missing expected -/+ prefix",
+    ))?;
+    if payload != escape_ascii_bytes(&o.data) || unescape_ascii_default(payload)? != o.data {
+        return Err(RuntimeError::Conflict(
+            "rendered diff content bytes disagree with frozen candidate manifest",
+        ));
+    }
+    Ok(())
+}
+
+fn unescape_ascii_default(escaped: &str) -> Result<Vec<u8>, RuntimeError> {
+    let bytes = escaped.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            if !(0x20..=0x7e).contains(&bytes[i]) {
+                return Err(RuntimeError::Conflict("unescaped control byte in diff"));
+            }
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        let (decoded, step) = decode_escape_seq(&bytes[i + 1..])?;
+        out.push(decoded);
+        i += 1 + step;
+    }
+    Ok(out)
+}
+
+fn decode_escape_seq(tail: &[u8]) -> Result<(u8, usize), RuntimeError> {
+    let Some(&tag) = tail.first() else {
+        return Err(RuntimeError::Conflict("truncated escape sequence in diff"));
+    };
+    match tag {
+        b't' => Ok((b'\t', 1)),
+        b'r' => Ok((b'\r', 1)),
+        b'n' => Ok((b'\n', 1)),
+        b'\\' => Ok((b'\\', 1)),
+        b'\'' => Ok((b'\'', 1)),
+        b'"' => Ok((b'"', 1)),
+        b'x' if tail.len() >= 3 => {
+            let hex = core::str::from_utf8(&tail[1..3])
+                .map_err(|_| RuntimeError::Conflict("invalid hex escape in diff"))?;
+            let val = u8::from_str_radix(hex, 16)
+                .map_err(|_| RuntimeError::Conflict("invalid hex escape in diff"))?;
+            Ok((val, 3))
+        }
+        _ => Err(RuntimeError::Conflict(
+            "unsupported escape sequence in diff",
+        )),
+    }
 }
 
 pub(crate) fn load_published_tree(

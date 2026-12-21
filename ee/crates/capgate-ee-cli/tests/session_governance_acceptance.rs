@@ -3,23 +3,26 @@
 //! CAS conflict detection, mid-review revocation blocking, accepted-head outbound HTTP release
 //! composition, and pure Apache-2.0 offline verification (`EE Spec 0002 §4`).
 
-use capgate_crypto::{KeyPair, random_object_id};
+use capgate_crypto::{KeyPair, digest_slot, random_object_id, verify_chain};
 use capgate_ee_broker::{
     ApprovalState, AuthInjectionScheme, HttpBrokerRequest, NAMESPACE_HTTP_BROKER,
-    PinnedServiceRoute, SecretValue, SecretlessHttpBrokerAdapter, SecretlessVault,
+    NAMESPACE_SQL_WAREHOUSE, PinnedServiceRoute, RowMeteredSqlAdapter, SecretValue,
+    SecretlessHttpBrokerAdapter, SecretlessVault, SqlColumn, SqlWarehouseRequest,
+    ThresholdApprovalCoordinator,
 };
 use capgate_ee_postgres::{EphemeralPostgresCluster, PostgresBackendOptions, PostgresStateBackend};
 use capgate_ee_sessions::{
-    AcceptedHeadHttpGuardAdapter, ChangeOp, FleetSessionSupervisor, FrozenCandidateManifest,
-    MAX_FILE_BYTES, NAMESPACE_REVIEWED_WORKSPACE, ReviewPublicationOp, ReviewedWorkspaceAdapter,
-    ReviewedWorkspaceCall, SessionMode, SessionRegisterParams, SessionStatus, StagedWorkspaceStore,
-    ThresholdChangeGovernor, WorkspaceObject, review_publication_resource,
-    verify_diff_completeness,
+    AcceptedHeadGuardAdapter, AcceptedHeadHttpGuardAdapter, ChangeOp, FleetSessionSupervisor,
+    FrozenCandidateManifest, MAX_FILE_BYTES, NAMESPACE_REVIEWED_WORKSPACE, ReviewPublicationOp,
+    ReviewedWorkspaceAdapter, ReviewedWorkspaceCall, SessionMode, SessionRegisterParams,
+    SessionStatus, StagedEditRights, StagedWorkspaceStore, ThresholdChangeGovernor,
+    WorkspaceObject, review_publication_resource, verify_diff_completeness,
 };
 use capgate_protocol::{
-    CallOperation, CanonicalName, DecisionKind, DelegationChain, Deployment, EncodedKey,
-    EnforcementMode, ExecOutcome, MatchMode, NAMESPACE_FILESYSTEM, ObjectId, PolicyRecord,
-    ProfileId, QuotaLimit, ReasonCode, ResourceScope, SCHEMA_VERSION_V2, SuiteId, to_hex,
+    CallOperation, CanonicalName, DecisionKind, DelegationChain, Deployment, DomainId, EncodedKey,
+    EnforcementMode, ExecOutcome, HopBody, HopV2Ext, MatchMode, NAMESPACE_FILESYSTEM, ObjectId,
+    PolicyRecord, ProfileId, QuotaLimit, ReasonCode, ResourceScope, SCHEMA_VERSION_V2, SuiteId,
+    Writer, to_hex,
 };
 use capgate_runtime::{
     AnchoredClock, EvaluatorBackend, Gateway, RuntimeError, StateBackend, WorkspaceExecutor,
@@ -622,11 +625,15 @@ fn stage_and_freeze_bob_candidate(
             .is_err()
     );
 
-    // Verified escaped diff passes; omitting one changed path fails `verify_diff_completeness`!
+    // Verified escaped diff passes; omitting one changed path, tampering header, or tampering `+` content fails!
     let diff = manifest.render_verified_diff().unwrap();
     assert!(diff.contains("\\ttrue\\n"));
     let tampered = manifest.render_diff_omitting_path_for_test("src/auth/obsolete.rs");
     assert!(verify_diff_completeness(&tampered, &manifest).is_err());
+    let tampered_hdr = diff.replacen("workspace=payments", "workspace=hijacked", 1);
+    assert!(verify_diff_completeness(&tampered_hdr, &manifest).is_err());
+    let tampered_content = diff.replacen("\\ttrue\\n", "\\tfalse\\n", 1);
+    assert!(verify_diff_completeness(&tampered_content, &manifest).is_err());
     manifest
 }
 
@@ -680,19 +687,36 @@ fn verify_quorum_anti_self_approval_and_bypass(
         )
         .unwrap();
     assert!(matches!(
-        gov.record_reviewer_rejection(rej_req, outsider, now),
+        gov.record_reviewer_rejection(
+            rej_req,
+            (manifest.review_digest(), ReviewPublicationOp::Discard),
+            outsider,
+            now,
+        ),
         Err(RuntimeError::WrongPrincipal)
     ));
     assert!(matches!(
-        gov.record_reviewer_rejection(rej_req, rev_2, now).unwrap(),
+        gov.record_reviewer_rejection(
+            rej_req,
+            (manifest.review_digest(), ReviewPublicationOp::Discard),
+            rev_2,
+            now,
+        )
+        .unwrap(),
         ApprovalState::Pending { rejections: 1, .. }
     ));
     assert_eq!(
-        gov.record_reviewer_rejection(rej_req, rev_3, now).unwrap(),
+        gov.record_reviewer_rejection(
+            rej_req,
+            (manifest.review_digest(), ReviewPublicationOp::Discard),
+            rev_3,
+            now,
+        )
+        .unwrap(),
         ApprovalState::FinalDenied { rejections: 2 }
     );
 
-    // 2. Anti-self-approval gate: Bob (author) CANNOT approve his own frozen review!
+    // 2. Anti-self-approval + non-blind reviewer verification gates:
     let app_req = gov
         .submit_review_escalation(
             dep,
@@ -703,8 +727,31 @@ fn verify_quorum_anti_self_approval_and_bypass(
             (now, now + 300),
         )
         .unwrap();
+    assert!(
+        gov.record_reviewer_approval(
+            app_req,
+            (&[0xfe; 64], ReviewPublicationOp::Apply),
+            rev_2,
+            now
+        )
+        .is_err()
+    );
+    assert!(
+        gov.record_reviewer_approval(
+            app_req,
+            (manifest.review_digest(), ReviewPublicationOp::Discard),
+            rev_2,
+            now,
+        )
+        .is_err()
+    );
     assert!(matches!(
-        gov.record_reviewer_approval(app_req, bob, now),
+        gov.record_reviewer_approval(
+            app_req,
+            (manifest.review_digest(), ReviewPublicationOp::Apply),
+            bob,
+            now,
+        ),
         Err(RuntimeError::WrongPrincipal)
     ));
 
@@ -726,12 +773,25 @@ fn verify_quorum_anti_self_approval_and_bypass(
     assert_eq!(r_bypass.outcome, Some(ExecOutcome::Failed));
 
     // 4. Disjoint quorum (`rev_2` + `rev_3`) succeeds and publishes `1 -> 2`!
+    let now_after = now_unix();
     assert!(matches!(
-        gov.record_reviewer_approval(app_req, rev_2, now).unwrap(),
+        gov.record_reviewer_approval(
+            app_req,
+            (manifest.review_digest(), ReviewPublicationOp::Apply),
+            rev_2,
+            now_after,
+        )
+        .unwrap(),
         ApprovalState::Pending { approvals: 1, .. }
     ));
-    let ApprovalState::Approved { chain_bytes } =
-        gov.record_reviewer_approval(app_req, rev_3, now).unwrap()
+    let ApprovalState::Approved { chain_bytes } = gov
+        .record_reviewer_approval(
+            app_req,
+            (manifest.review_digest(), ReviewPublicationOp::Apply),
+            rev_3,
+            now_after,
+        )
+        .unwrap()
     else {
         panic!("expected Approved state from disjoint 2-of-3 reviewers");
     };
@@ -742,7 +802,7 @@ fn verify_quorum_anti_self_approval_and_bypass(
         ReviewPublicationOp::Apply,
         Some(rev1_eff),
         policy,
-        (1, now),
+        (1, now_after),
     );
     let r_ok = gw.submit_action(&sub_ok).unwrap();
     assert_eq!(r_ok.outcome, Some(ExecOutcome::Succeeded));
@@ -918,6 +978,7 @@ fn mid_review_revocation_stale_base_cas_accepted_head_release_and_pure_oss_offli
     );
 
     // Gate B: Two competing reviews on rev 1 -> winner publishes rev 2, stale loser gets PreconditionFailed!
+    let now_b = now_unix();
     let win_apply_receipt = exercise_competing_reviews_cas_gate(
         (&sup, &store, &gov),
         (&mut gw1, &mut gw2),
@@ -936,7 +997,7 @@ fn mid_review_revocation_stale_base_cas_accepted_head_release_and_pure_oss_offli
             *rev1_head.manifest_digest(),
             *rev1_head.effect_digest(),
         ),
-        now,
+        now_b,
     );
 
     let rev2_head = store
@@ -945,6 +1006,7 @@ fn mid_review_revocation_stale_base_cas_accepted_head_release_and_pure_oss_offli
     assert_eq!(rev2_head.revision(), 2);
 
     // Gate C: Accepted-head HTTP release composition + 100% pure Apache-2.0 offline verification!
+    let now_c = now_unix();
     exercise_accepted_head_release_and_pure_oss_verify(
         (&mut gw1, &mut gw2),
         (&dep, &epoch),
@@ -952,7 +1014,7 @@ fn mid_review_revocation_stale_base_cas_accepted_head_release_and_pure_oss_offli
         (*rev1_head.effect_digest(), &rev2_head, win_apply_receipt),
         &upstream_hits,
         &dir,
-        now,
+        now_c,
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1073,10 +1135,10 @@ fn approve_review_decision(
         )
         .unwrap();
     let _ = gov
-        .record_reviewer_approval(req_id, approvers.0, now)
+        .record_reviewer_approval(req_id, (manifest.review_digest(), op), approvers.0, now)
         .unwrap();
     let ApprovalState::Approved { chain_bytes } = gov
-        .record_reviewer_approval(req_id, approvers.1, now)
+        .record_reviewer_approval(req_id, (manifest.review_digest(), op), approvers.1, now)
         .unwrap()
     else {
         panic!("expected Approved review escalation");
@@ -1203,7 +1265,7 @@ fn exercise_mid_review_revocation_gate(
     let res_discard = gw1.submit_action(&sub_discard).unwrap();
     assert_eq!(res_discard.outcome, Some(ExecOutcome::Succeeded));
     assert_eq!(
-        sup.inspect_session(dep, s_rev.session_id(), author, now)
+        sup.inspect_session(dep, s_rev.session_id(), author, now_unix())
             .unwrap()
             .status(),
         SessionStatus::Discarded
@@ -1660,4 +1722,853 @@ fn spawn_counting_release_service() -> (String, Arc<AtomicUsize>) {
         }
     });
     (addr, hits)
+}
+
+#[test]
+fn round_one_audit_negative_controls_and_second_adapter_composition() {
+    let cluster = EphemeralPostgresCluster::start().unwrap();
+    let dir = temp_test_dir("cg-ee-r1-audit");
+    let now = now_unix();
+    let root = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let gw_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let delegator = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let bob = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let rev_2 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let rev_3 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let ci_pub = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let rogue_pub = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let reviewers_q = build_threshold_public_key(
+        2,
+        vec![bob.public_key(), rev_2.public_key(), rev_3.public_key()],
+    )
+    .unwrap();
+    let dep = Deployment {
+        audience: CanonicalName::parse("ee.audit.round1").unwrap(),
+        workspace: ObjectId::from_bytes([0x91; 16]).unwrap(),
+    };
+    let epoch = Provisioning {
+        deployment: dep.clone(),
+        profile: ProfileId::Default,
+        mode: EnforcementMode::Cooperative,
+        epoch: 1,
+        ttl_limit: 86_400,
+        skew: 30,
+        root: root.public_key(),
+        gateway: gw_kp.public_key(),
+        valid_from: now - 300,
+        valid_until: now + 3600,
+    }
+    .build_with_schema(SCHEMA_VERSION_V2)
+    .unwrap();
+    let pg_url = cluster.connection_string();
+    let _ = PostgresStateBackend::provision(pg_url, &epoch, now - 300, now + 3600).unwrap();
+    let sup = FleetSessionSupervisor::initialize(pg_url).unwrap();
+    let store = StagedWorkspaceStore::initialize(pg_url).unwrap();
+    let gov = ThresholdChangeGovernor::initialize(pg_url).unwrap();
+    let ws_name = CanonicalName::parse("payments").unwrap();
+    let rev1 = store
+        .provision_workspace(&dep, &ws_name, &initial_payments_tree(), ProfileId::Default)
+        .unwrap();
+
+    verify_multihop_escalation_and_window_negative_controls(
+        pg_url,
+        &sup,
+        (&dep, &ws_name, &epoch),
+        (&root, &delegator, &bob, &reviewers_q),
+        (rev1.revision(), *rev1.manifest_digest()),
+        now,
+    );
+    verify_staged_edit_rights_and_create_dir(
+        (&sup, &store),
+        (&dep, &ws_name),
+        (&root, &bob),
+        (rev1.revision(), *rev1.manifest_digest()),
+        now,
+    );
+    verify_bound_assembled_chain_tampered_intent_and_sql_head_guard(
+        pg_url,
+        (&sup, &store, &gov),
+        (
+            &dep,
+            &ws_name,
+            epoch.policy(),
+            *rev1.effect_digest(),
+            rev1.manifest_digest(),
+        ),
+        (&root, &gw_kp, &delegator, &reviewers_q),
+        (&bob, &rev_2, &rev_3, &ci_pub, &rogue_pub),
+        &dir.join("ws"),
+        now_unix(),
+    );
+    verify_clock_rollback_and_expiry_poisoning_defenses(
+        pg_url,
+        (&sup, &store),
+        (&dep, &ws_name),
+        (&root, &gw_kp, &bob),
+        (rev1.revision(), *rev1.manifest_digest()),
+        &dir.join("ws"),
+        now_unix(),
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn forge_signed_v2_child_hop(
+    parent_chain_bytes: &[u8],
+    parent_key: &KeyPair,
+    child_pub: &EncodedKey,
+    params: GrantV2Params,
+) -> Vec<u8> {
+    let parent_chain = DelegationChain::decode_exact(parent_chain_bytes).unwrap();
+    let last = parent_chain.hops().last().unwrap();
+    let prev = digest_slot(
+        last.body().parent_suite,
+        DomainId::HopDigest,
+        last.raw_signed(),
+    )
+    .into_bytes();
+    let ext = HopV2Ext::new(
+        &params.scope,
+        params.namespace_id,
+        params.excludes,
+        params.quotas,
+    )
+    .unwrap();
+    let body = HopBody {
+        chain_id: last.body().chain_id,
+        index: last.body().index + 1,
+        revocation_id: random_object_id().unwrap(),
+        parent_kid: parent_key.kid(),
+        parent_suite: parent_key.suite(),
+        child: child_pub.clone(),
+        deployment: last.body().deployment.clone(),
+        scope: params.scope,
+        mask: params.mask,
+        can_delegate: params.can_delegate,
+        not_before: params.not_before,
+        exp: params.exp,
+        previous: prev,
+    };
+    let body_bytes = body.to_v2_bytes(&ext).unwrap();
+    let sig = parent_key
+        .sign_domain(DomainId::DelegationHop, &body_bytes)
+        .unwrap();
+    let mut w = Writer::new();
+    w.write_blob(&body_bytes);
+    w.write_bytes(&sig);
+    let mut raw_hops: Vec<Vec<u8>> = parent_chain
+        .hops()
+        .iter()
+        .map(|h| h.raw_signed().to_vec())
+        .collect();
+    raw_hops.push(w.into_bytes());
+    DelegationChain::encode_from_signed(&raw_hops).unwrap()
+}
+
+fn verify_multihop_escalation_and_window_negative_controls(
+    pg_url: &str,
+    sup: &FleetSessionSupervisor,
+    ctx: (&Deployment, &CanonicalName, &capgate_crypto::ValidatedEpoch),
+    keys: (&KeyPair, &KeyPair, &KeyPair, &EncodedKey),
+    base: (u64, [u8; 64]),
+    now: u64,
+) {
+    let (dep, ws_name, epoch) = ctx;
+    let (root, delegator, bob, reviewers_q) = keys;
+    let rw_mask = CallOperation::ReadFile.required_mask()
+        | CallOperation::ListDirectory.required_mask()
+        | CallOperation::WriteFile.required_mask();
+
+    // 1. Narrow delegating parent (`src/docs`, read-only) signs escalated child (`src`, RW)!
+    let narrow_hop0 = mint_root_grant_v2(
+        root,
+        &delegator.public_key(),
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/docs").unwrap(),
+            excludes: vec![],
+            quotas: vec![],
+            mask: CallOperation::ReadFile.required_mask(),
+            can_delegate: true,
+            not_before: now - 60,
+            exp: now + 600,
+        },
+    )
+    .unwrap();
+    let escalated = forge_signed_v2_child_hop(
+        &narrow_hop0,
+        delegator,
+        &bob.public_key(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src").unwrap(),
+            excludes: vec![],
+            quotas: vec![],
+            mask: rw_mask,
+            can_delegate: false,
+            not_before: now - 30,
+            exp: now + 500,
+        },
+    );
+    let parsed_esc = DelegationChain::decode_exact(&escalated).unwrap();
+    // Prove cryptographic signatures verify cleanly in `verify_chain`, so rejection is strictly monotonic narrowing!
+    assert!(verify_chain(&parsed_esc, epoch, now).is_ok());
+    let esc_reg = SessionRegisterParams::staged_review(
+        dep,
+        ws_name.clone(),
+        CanonicalName::parse("bob-esc").unwrap(),
+        &escalated,
+        ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap(),
+        base,
+        now + 300,
+    )
+    .unwrap();
+    assert!(sup.register_session(esc_reg, now).is_err());
+
+    // 2. Future-dated `not_before > now` and expired-ancestor `exp < now` chains MUST fail closed!
+    let future_leaf = mint_root_grant_v2(
+        root,
+        &bob.public_key(),
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap(),
+            excludes: vec![],
+            quotas: vec![],
+            mask: rw_mask,
+            can_delegate: false,
+            not_before: now + 600,
+            exp: now + 1200,
+        },
+    )
+    .unwrap();
+    let fut_reg = SessionRegisterParams::staged_review(
+        dep,
+        ws_name.clone(),
+        CanonicalName::parse("bob-fut").unwrap(),
+        &future_leaf,
+        ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap(),
+        base,
+        now + 900,
+    )
+    .unwrap();
+    assert!(sup.register_session(fut_reg, now).is_err());
+
+    let future_quorum_parent = mint_root_grant_v2(
+        root,
+        reviewers_q,
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_HTTP_BROKER,
+            scope: ResourceScope::parse_resource(MatchMode::PrefixSubtree, "services/rel").unwrap(),
+            excludes: vec![],
+            quotas: vec![QuotaLimit::new(0, 1, 5).unwrap()],
+            mask: 1,
+            can_delegate: true,
+            not_before: now + 600,
+            exp: now + 1200,
+        },
+    )
+    .unwrap();
+    let coord = ThresholdApprovalCoordinator::initialize(pg_url).unwrap();
+    assert!(
+        coord
+            .submit_escalation(
+                dep,
+                &future_quorum_parent,
+                &bob.public_key(),
+                GrantV2Params {
+                    namespace_id: NAMESPACE_HTTP_BROKER,
+                    scope: ResourceScope::parse_resource(MatchMode::Exact, "services/rel/a")
+                        .unwrap(),
+                    excludes: vec![],
+                    quotas: vec![QuotaLimit::new(0, 1, 1).unwrap()],
+                    mask: 1,
+                    can_delegate: false,
+                    not_before: now + 600,
+                    exp: now + 900,
+                },
+                [0x11; 64],
+                (now, now + 900),
+            )
+            .is_err()
+    );
+}
+
+fn verify_staged_edit_rights_and_create_dir(
+    svcs: (&FleetSessionSupervisor, &StagedWorkspaceStore),
+    ctx: (&Deployment, &CanonicalName),
+    keys: (&KeyPair, &KeyPair),
+    base: (u64, [u8; 64]),
+    now: u64,
+) {
+    let (sup, store) = svcs;
+    let (dep, ws_name) = ctx;
+    let (root, bob) = keys;
+    let rw_mask = CallOperation::ReadFile.required_mask()
+        | CallOperation::ListDirectory.required_mask()
+        | CallOperation::WriteFile.required_mask();
+    let bob_chain = mint_fs_leaf_v2(root, bob, dep, "src/auth", vec![], rw_mask, now);
+
+    // 1. Restricted `CREATE_FILE | MODIFY_FILE` session cannot delete files or create directories!
+    let create_modify = StagedEditRights::CREATE_FILE.union(StagedEditRights::MODIFY_FILE);
+    let s_lim = sup
+        .register_session(
+            SessionRegisterParams::staged_review_with_rights(
+                dep,
+                (ws_name.clone(), CanonicalName::parse("bob-lim").unwrap()),
+                &bob_chain,
+                (
+                    ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap(),
+                    create_modify,
+                ),
+                base,
+                now + 600,
+            )
+            .unwrap(),
+            now,
+        )
+        .unwrap();
+    store
+        .stage_write_file(
+            dep,
+            s_lim.session_id(),
+            bob,
+            "src/auth/login.rs",
+            b"pub fn login() -> bool { true }\n".to_vec(),
+            now,
+        )
+        .unwrap();
+    store
+        .stage_write_file(
+            dep,
+            s_lim.session_id(),
+            bob,
+            "src/auth/new_helper.rs",
+            b"pub fn helper() {}\n".to_vec(),
+            now,
+        )
+        .unwrap();
+    assert!(
+        store
+            .stage_remove_entry(dep, s_lim.session_id(), bob, "src/auth/obsolete.rs", now)
+            .is_err()
+    );
+    assert!(
+        store
+            .stage_create_dir(dep, s_lim.session_id(), bob, "src/auth/mfa", now)
+            .is_err()
+    );
+
+    // 2. Session with `CREATE_DIR` creates `src/auth/mfa` + `src/auth/mfa/totp.rs` and freezes!
+    let s_dir = sup
+        .register_session(
+            SessionRegisterParams::staged_review(
+                dep,
+                ws_name.clone(),
+                CanonicalName::parse("bob-dir").unwrap(),
+                &bob_chain,
+                ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap(),
+                base,
+                now + 600,
+            )
+            .unwrap(),
+            now,
+        )
+        .unwrap();
+    store
+        .stage_create_dir(dep, s_dir.session_id(), bob, "src/auth/mfa", now)
+        .unwrap();
+    store
+        .stage_write_file(
+            dep,
+            s_dir.session_id(),
+            bob,
+            "src/auth/mfa/totp.rs",
+            b"pub fn verify_totp() -> bool { true }\n".to_vec(),
+            now,
+        )
+        .unwrap();
+    let man = store
+        .freeze_candidate(dep, s_dir.session_id(), bob, now)
+        .unwrap();
+    assert!(man.render_verified_diff().is_ok());
+}
+
+fn verify_bound_assembled_chain_tampered_intent_and_sql_head_guard(
+    pg_url: &str,
+    svcs: (
+        &FleetSessionSupervisor,
+        &StagedWorkspaceStore,
+        &ThresholdChangeGovernor,
+    ),
+    ctx: (
+        &Deployment,
+        &CanonicalName,
+        &PolicyRecord,
+        [u8; 64],
+        &[u8; 64],
+    ),
+    infra: (&KeyPair, &KeyPair, &KeyPair, &EncodedKey),
+    actors: (&KeyPair, &KeyPair, &KeyPair, &KeyPair, &KeyPair),
+    ws_dir: &Path,
+    now: u64,
+) {
+    let (sup, store, gov) = svcs;
+    let (dep, ws_name, policy, rev1_eff, rev1_man) = ctx;
+    let (root, gw_kp, team_lead, reviewers_q) = infra;
+    let (bob, rev_2, rev_3, ci_pub, rogue_pub) = actors;
+    let rw_mask = CallOperation::ReadFile.required_mask()
+        | CallOperation::ListDirectory.required_mask()
+        | CallOperation::WriteFile.required_mask();
+
+    // Finding 3.3: Upstream `ThresholdV1` team quorum (`team_q = {team_lead, rev_2, rev_3}`) delegates
+    // authoring grant to Bob (`Root -> team_q -> Bob`) AND can still review Bob's frozen candidate!
+    let team_q = build_threshold_public_key(
+        2,
+        vec![
+            team_lead.public_key(),
+            rev_2.public_key(),
+            rev_3.public_key(),
+        ],
+    )
+    .unwrap();
+    let fs_quorum_parent = mint_root_grant_v2(
+        root,
+        &team_q,
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap(),
+            excludes: vec![],
+            quotas: vec![],
+            mask: rw_mask,
+            can_delegate: true,
+            not_before: now - 60,
+            exp: now + 900,
+        },
+    )
+    .unwrap();
+    let author_intent = prepare_threshold_attenuation_v2(
+        &team_q,
+        &fs_quorum_parent,
+        &bob.public_key(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap(),
+            excludes: vec![],
+            quotas: vec![],
+            mask: rw_mask,
+            can_delegate: false,
+            not_before: now - 30,
+            exp: now + 600,
+        },
+    )
+    .unwrap();
+    let as1 = sign_threshold_intent_share(&author_intent, team_lead).unwrap();
+    let as2 = sign_threshold_intent_share(&author_intent, rev_2).unwrap();
+    let bob_quorum_chain = assemble_threshold_intent(&author_intent, &[as1, as2]).unwrap();
+    let s_quorum = sup
+        .register_session(
+            SessionRegisterParams::staged_review(
+                dep,
+                ws_name.clone(),
+                CanonicalName::parse("bob-quorum-child").unwrap(),
+                &bob_quorum_chain,
+                ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap(),
+                (1, *rev1_man),
+                now + 500,
+            )
+            .unwrap(),
+            now,
+        )
+        .unwrap();
+    store
+        .stage_write_file(
+            dep,
+            s_quorum.session_id(),
+            bob,
+            "src/auth/login.rs",
+            b"pub fn login() -> bool { true }\n".to_vec(),
+            now,
+        )
+        .unwrap();
+    let man_quorum = store
+        .freeze_candidate(dep, s_quorum.session_id(), bob, now)
+        .unwrap();
+    let team_rev_parent = mint_root_grant_v2(
+        root,
+        &team_q,
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_REVIEWED_WORKSPACE,
+            scope: ResourceScope::parse_resource(
+                MatchMode::PrefixSubtree,
+                "workspaces/payments/revisions",
+            )
+            .unwrap(),
+            excludes: vec![],
+            quotas: vec![
+                QuotaLimit::new(0, 1, 5).unwrap(),
+                QuotaLimit::new(1, 50, 50).unwrap(),
+            ],
+            mask: ReviewPublicationOp::Discard.mask(),
+            can_delegate: true,
+            not_before: now - 60,
+            exp: now + 900,
+        },
+    )
+    .unwrap();
+    let _ = approve_review_decision(
+        (gov, dep),
+        &team_rev_parent,
+        ci_pub,
+        &man_quorum,
+        ReviewPublicationOp::Discard,
+        (rev_2, rev_3),
+        now,
+    );
+
+    // Finding 3.1 & 3.2: Bob holds 1-hop `Root -> Bob` while `reviewers_q = {Bob, rev_2, rev_3}`!
+    let bob_direct = mint_fs_leaf_v2(root, bob, dep, "src/auth", vec![], rw_mask, now);
+    let sess = sup
+        .register_session(
+            SessionRegisterParams::staged_review(
+                dep,
+                ws_name.clone(),
+                CanonicalName::parse("bob-direct").unwrap(),
+                &bob_direct,
+                ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap(),
+                (1, *rev1_man),
+                now + 500,
+            )
+            .unwrap(),
+            now,
+        )
+        .unwrap();
+    store
+        .stage_write_file(
+            dep,
+            sess.session_id(),
+            bob,
+            "src/auth/login.rs",
+            b"pub fn login() -> bool { true }\n".to_vec(),
+            now,
+        )
+        .unwrap();
+    let manifest = store
+        .freeze_candidate(dep, sess.session_id(), bob, now)
+        .unwrap();
+
+    exercise_tampered_intent_revoked_chain_swap_and_sql_guard(
+        (pg_url, store, gov),
+        (dep, ws_name, policy, rev1_eff),
+        (root, gw_kp, reviewers_q),
+        (bob, rev_2, rev_3, ci_pub, rogue_pub),
+        &manifest,
+        ws_dir,
+        now,
+    );
+}
+
+fn exercise_tampered_intent_revoked_chain_swap_and_sql_guard(
+    db: (&str, &StagedWorkspaceStore, &ThresholdChangeGovernor),
+    ctx: (&Deployment, &CanonicalName, &PolicyRecord, [u8; 64]),
+    infra: (&KeyPair, &KeyPair, &EncodedKey),
+    actors: (&KeyPair, &KeyPair, &KeyPair, &KeyPair, &KeyPair),
+    manifest: &FrozenCandidateManifest,
+    ws_dir: &Path,
+    now: u64,
+) {
+    let (pg_url, store, gov) = db;
+    let (dep, ws_name, policy, rev1_eff) = ctx;
+    let (root, gw_kp, reviewers_q) = infra;
+    let (bob, rev_2, rev_3, ci_pub, rogue_pub) = actors;
+    let rev_parent = mint_root_grant_v2(
+        root,
+        reviewers_q,
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_REVIEWED_WORKSPACE,
+            scope: ResourceScope::parse_resource(
+                MatchMode::PrefixSubtree,
+                "workspaces/payments/revisions",
+            )
+            .unwrap(),
+            excludes: vec![],
+            quotas: vec![
+                QuotaLimit::new(0, 1, 10).unwrap(),
+                QuotaLimit::new(1, 50, 100).unwrap(),
+            ],
+            mask: ReviewPublicationOp::Apply.mask() | ReviewPublicationOp::Discard.mask(),
+            can_delegate: true,
+            not_before: now - 60,
+            exp: now + 900,
+        },
+    )
+    .unwrap();
+
+    // 1. Tamper `ee_approval_requests.intent_bytes` in DB -> `record_reviewer_approval` aborts BEFORE signing!
+    let tampered_req = gov
+        .submit_review_escalation(
+            dep,
+            &rev_parent,
+            &ci_pub.public_key(),
+            manifest,
+            ReviewPublicationOp::Discard,
+            (now, now + 300),
+        )
+        .unwrap();
+    let mut pg_client = postgres::Client::connect(pg_url, postgres::NoTls).unwrap();
+    pg_client
+        .execute(
+            "UPDATE ee_approval_requests SET intent_bytes = $2 WHERE request_id = $1",
+            &[&tampered_req.as_bytes().as_slice(), &&b"tampered"[..]],
+        )
+        .unwrap();
+    assert!(
+        gov.record_reviewer_approval(
+            tampered_req,
+            (manifest.review_digest(), ReviewPublicationOp::Discard),
+            rev_2,
+            now,
+        )
+        .is_err()
+    );
+
+    // 2. Disjoint `rev_2 + rev_3` approve `chain_ci`, Security revokes `chain_ci`, and `{Bob, Rev2}` try
+    //    substituting a fresh offline chain `chain_rogue` -> MUST fail (`chain_rogue != ar.assembled_chain`)!
+    let chain_ci = approve_review_decision(
+        (gov, dep),
+        &rev_parent,
+        ci_pub,
+        manifest,
+        ReviewPublicationOp::Apply,
+        (rev_2, rev_3),
+        now,
+    );
+    let mut gw = open_pg_gateway(pg_url, dep.clone(), gw_kp, ws_dir);
+    gw.register_adapter(Arc::new(ReviewedWorkspaceAdapter::new(pg_url, dep.clone())))
+        .unwrap();
+    let sql_inner = RowMeteredSqlAdapter::initialize(pg_url).unwrap();
+    gw.register_adapter(Arc::new(AcceptedHeadGuardAdapter::new(
+        pg_url,
+        dep.clone(),
+        ws_name.clone(),
+        sql_inner,
+    )))
+    .unwrap();
+
+    let rev_ci_intent =
+        capgate_sdk::prepare_threshold_revocation(reviewers_q, chain_ci.raw(), 1, policy, now)
+            .unwrap();
+    let rcs1 = sign_threshold_intent_share(&rev_ci_intent, rev_2).unwrap();
+    let rcs2 = sign_threshold_intent_share(&rev_ci_intent, rev_3).unwrap();
+    let rev_ci_bytes = assemble_threshold_intent(&rev_ci_intent, &[rcs1, rcs2]).unwrap();
+    assert_eq!(
+        gw.submit_revoke(&rev_ci_bytes).unwrap().decision.decision,
+        DecisionKind::RevokedAck
+    );
+
+    let rogue_sub = craft_offline_self_approved_apply(
+        (reviewers_q, &rev_parent),
+        (bob, rev_2),
+        rogue_pub,
+        manifest,
+        policy,
+        rev1_eff,
+        now,
+    );
+    let r_rogue = gw.submit_action(&rogue_sub).unwrap();
+    assert_eq!(r_rogue.decision.decision, DecisionKind::Allow);
+    assert_eq!(r_rogue.outcome, Some(ExecOutcome::Failed));
+    assert_eq!(
+        store
+            .current_head(dep, ws_name, ProfileId::Default)
+            .unwrap()
+            .revision(),
+        1
+    );
+
+    // 3. Re-approve cleanly for `ci_pub`, publish `1 -> 2`, and compose second adapter (`RowMeteredSqlAdapter`)!
+    let now_post_rogue = now_unix();
+    let chain_ci2 = approve_review_decision(
+        (gov, dep),
+        &rev_parent,
+        ci_pub,
+        manifest,
+        ReviewPublicationOp::Apply,
+        (rev_2, rev_3),
+        now_post_rogue,
+    );
+    let sub_ci2 = build_publication_submission(
+        (&chain_ci2, ci_pub),
+        manifest,
+        ReviewPublicationOp::Apply,
+        Some(rev1_eff),
+        policy,
+        (1, now_post_rogue),
+    );
+    assert_eq!(
+        gw.submit_action(&sub_ci2).unwrap().outcome,
+        Some(ExecOutcome::Succeeded)
+    );
+    let rev2_eff = *store
+        .current_head(dep, ws_name, ProfileId::Default)
+        .unwrap()
+        .effect_digest();
+    verify_sql_adapter_composes_accepted_head_guard(
+        &mut gw,
+        root,
+        dep,
+        policy,
+        rev1_eff,
+        rev2_eff,
+        now_unix(),
+    );
+}
+
+fn verify_sql_adapter_composes_accepted_head_guard(
+    gw: &mut Gateway<PostgresStateBackend>,
+    root: &KeyPair,
+    dep: &Deployment,
+    policy: &PolicyRecord,
+    rev1_eff: [u8; 64],
+    rev2_eff: [u8; 64],
+    now: u64,
+) {
+    let sql_worker = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let sql_raw = mint_root_grant_v2(
+        root,
+        &sql_worker.public_key(),
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_SQL_WAREHOUSE,
+            scope: ResourceScope::parse_resource(MatchMode::PrefixSubtree, "warehouses/releases")
+                .unwrap(),
+            excludes: vec![],
+            quotas: vec![
+                QuotaLimit::new(0, 1, 5).unwrap(),
+                QuotaLimit::new(1, 20, 20).unwrap(),
+            ],
+            mask: 2,
+            can_delegate: false,
+            not_before: now - 30,
+            exp: now + 300,
+        },
+    )
+    .unwrap();
+    let sql_chain = DelegationChain::decode_exact(&sql_raw).unwrap();
+    let mk_sql = |seq: u64, pre_head: [u8; 64]| {
+        let req = SqlWarehouseRequest::UpsertRow {
+            row_key: "rel_v2".into(),
+            fields: vec![(SqlColumn::parse("revision").unwrap(), "2".into())],
+            metered_units: 20,
+        };
+        let call = build_adapter_call_v2(
+            sql_worker.suite(),
+            NAMESPACE_SQL_WAREHOUSE,
+            1,
+            ResourceScope::parse_resource(MatchMode::Exact, "warehouses/releases/ledger").unwrap(),
+            Some(pre_head),
+            req.encode().unwrap(),
+        )
+        .unwrap();
+        sign_typed_action(&sql_chain, &sql_worker, policy, seq, now, call).unwrap()
+    };
+    // Stale `rev1_eff` fails with `PreconditionFailed` and releases the 20-unit reservation!
+    assert_eq!(
+        gw.submit_action(&mk_sql(1, rev1_eff)).unwrap().outcome,
+        Some(ExecOutcome::PreconditionFailed)
+    );
+    // Accepted `rev2_eff` succeeds with all 20 units available!
+    assert_eq!(
+        gw.submit_action(&mk_sql(2, rev2_eff)).unwrap().outcome,
+        Some(ExecOutcome::Succeeded)
+    );
+}
+
+fn verify_clock_rollback_and_expiry_poisoning_defenses(
+    pg_url: &str,
+    svcs: (&FleetSessionSupervisor, &StagedWorkspaceStore),
+    ctx: (&Deployment, &CanonicalName),
+    keys: (&KeyPair, &KeyPair, &KeyPair),
+    base: (u64, [u8; 64]),
+    ws_dir: &Path,
+    now: u64,
+) {
+    let (sup, store) = svcs;
+    let (dep, ws_name) = ctx;
+    let (root, gw_kp, bob) = keys;
+    let rw_mask = CallOperation::ReadFile.required_mask()
+        | CallOperation::ListDirectory.required_mask()
+        | CallOperation::WriteFile.required_mask();
+    let bob_chain = mint_fs_leaf_v2(root, bob, dep, "src/auth", vec![], rw_mask, now);
+    let sess = sup
+        .register_session(
+            SessionRegisterParams::staged_review(
+                dep,
+                ws_name.clone(),
+                CanonicalName::parse("bob-clock").unwrap(),
+                &bob_chain,
+                ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap(),
+                base,
+                now + 10,
+            )
+            .unwrap(),
+            now,
+        )
+        .unwrap();
+
+    // 1. `u64::MAX` fails closed, and inspecting at `now + 15` while `clock_hwm < now + 10`
+    //    reports `Expired` WITHOUT poisoning `ee_fleet_sessions.status` in PostgreSQL!
+    assert!(
+        sup.inspect_session(dep, sess.session_id(), bob, u64::MAX)
+            .is_err()
+    );
+    assert_eq!(
+        sup.inspect_session(dep, sess.session_id(), bob, now + 15)
+            .unwrap()
+            .status(),
+        SessionStatus::Expired
+    );
+    assert_eq!(
+        sup.inspect_session(dep, sess.session_id(), bob, now)
+            .unwrap()
+            .status(),
+        SessionStatus::Active
+    );
+
+    // 2. Advance/observe `deployment_heads.clock_hwm` via a real gateway action, then prove any
+    //    backdated `hwm - 1` (`< clock_hwm`) fails closed with `RuntimeError::Clock`!
+    fs::create_dir_all(ws_dir.join("src/auth")).unwrap();
+    let mut gw = open_pg_gateway(pg_url, dep.clone(), gw_kp, ws_dir);
+    let parsed_bob = DelegationChain::decode_exact(&bob_chain).unwrap();
+    let probe_call = capgate_protocol::TypedToolCall::new_with_schema(
+        SCHEMA_VERSION_V2,
+        CallOperation::ListDirectory,
+        ResourceScope::parse_fs(MatchMode::Exact, "src/auth").unwrap(),
+        None,
+    )
+    .unwrap();
+    let probe_sub = sign_typed_action(
+        &parsed_bob,
+        bob,
+        gw.store().current_epoch().unwrap().policy(),
+        1,
+        now,
+        probe_call,
+    )
+    .unwrap();
+    let _ = gw.submit_action(&probe_sub).unwrap();
+    let hwm = PostgresStateBackend::read_deployment_clock_hwm(pg_url, dep).unwrap();
+    assert!(hwm >= now);
+    assert!(matches!(
+        store.read_staged(dep, sess.session_id(), bob, "src/auth/login.rs", hwm - 1),
+        Err(RuntimeError::Clock(_))
+    ));
+    assert!(matches!(
+        sup.inspect_session(dep, sess.session_id(), bob, hwm - 1),
+        Err(RuntimeError::Clock(_))
+    ));
 }

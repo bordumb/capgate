@@ -4,7 +4,9 @@ use capgate_crypto::ValidatedEpoch;
 use capgate_ee_broker::{RowMeteredSqlAdapter, SecretlessHttpBrokerAdapter, SecretlessVault};
 use capgate_ee_postgres::{PostgresBackendOptions, PostgresStateBackend};
 use capgate_ee_sessions::{FleetSessionSupervisor, ReviewedWorkspaceAdapter, StagedWorkspaceStore};
-use capgate_files::{check_single_link, open_regular, read_bounded};
+use capgate_files::{
+    check_single_link, is_char_device_no_follow, is_unprivileged_euid, open_regular, read_bounded,
+};
 use capgate_protocol::{
     CanonicalName, Deployment, EnforcementMode, ObjectId, PolicyRecord, TrustBundle,
     parse_lower_hex, to_hex,
@@ -335,21 +337,24 @@ fn write_exclusive_anchor(path: &Path, bytes: &[u8]) -> EeCliResult<()> {
     Ok(())
 }
 
-fn is_unprivileged_process() -> EeCliResult<bool> {
-    #[cfg(unix)]
-    {
-        let out = std::process::Command::new("/usr/bin/id")
-            .arg("-u")
-            .output()?;
-        if !out.status.success() {
-            return Err("failed to query effective uid via /usr/bin/id -u".into());
+fn resolve_operator_now(
+    pg_url: &str,
+    dep: &Deployment,
+    explicit_now: Option<&str>,
+) -> EeCliResult<u64> {
+    let hwm = PostgresStateBackend::read_deployment_clock_hwm(pg_url, dep)?;
+    match explicit_now {
+        Some(raw) => {
+            let parsed = raw.parse::<u64>()?;
+            if parsed < hwm {
+                return Err("clock rollback: --now is below deployment clock_hwm".into());
+            }
+            Ok(parsed)
         }
-        let uid = std::str::from_utf8(&out.stdout)?.trim().parse::<u32>()?;
-        Ok(uid != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(true)
+        None => {
+            let clock = AnchoredClock::from_system_checked(hwm)?;
+            Ok(clock.sample_checked(hwm, capgate_protocol::MAX_SKEW_S)?)
+        }
     }
 }
 
@@ -365,8 +370,8 @@ fn cmd_session_check(rest: &[String]) -> EeCliResult<()> {
     let verdict = FleetSessionSupervisor::check_host_mode_with_inputs(
         std::env::consts::OS,
         mode,
-        Path::new("/dev/fuse").exists(),
-        is_unprivileged_process()?,
+        is_char_device_no_follow(Path::new("/dev/fuse")),
+        is_unprivileged_euid(),
     )?;
     println!(
         "{}",
@@ -380,30 +385,14 @@ fn cmd_session_check(rest: &[String]) -> EeCliResult<()> {
 }
 
 fn cmd_session_inspect(rest: &[String]) -> EeCliResult<()> {
-    let f = Flags::parse(
-        rest,
-        &[
-            "--pg-url",
-            "--audience",
-            "--workspace",
-            "--session-id",
-            "--operator-key",
-            "--now",
-        ],
-    )?;
-    let sup = FleetSessionSupervisor::initialize(f.req("--pg-url")?)?;
-    let op_key = load_secret_key(Path::new(f.req("--operator-key")?))?;
-    let info = sup.inspect_session(
-        &f.deployment()?,
-        parse_object_id(f.req("--session-id")?)?,
-        &op_key,
-        f.u64("--now")?,
-    )?;
-    print_session_info(&info);
-    Ok(())
+    run_session_operator_cmd(rest, false)
 }
 
 fn cmd_session_teardown(rest: &[String]) -> EeCliResult<()> {
+    run_session_operator_cmd(rest, true)
+}
+
+fn run_session_operator_cmd(rest: &[String], teardown: bool) -> EeCliResult<()> {
     let f = Flags::parse(
         rest,
         &[
@@ -415,14 +404,17 @@ fn cmd_session_teardown(rest: &[String]) -> EeCliResult<()> {
             "--now",
         ],
     )?;
-    let sup = FleetSessionSupervisor::initialize(f.req("--pg-url")?)?;
+    let pg_url = f.req("--pg-url")?;
+    let dep = f.deployment()?;
+    let now = resolve_operator_now(pg_url, &dep, f.opt("--now"))?;
+    let sup = FleetSessionSupervisor::initialize(pg_url)?;
     let op_key = load_secret_key(Path::new(f.req("--operator-key")?))?;
-    let info = sup.teardown_session(
-        &f.deployment()?,
-        parse_object_id(f.req("--session-id")?)?,
-        &op_key,
-        f.u64("--now")?,
-    )?;
+    let sid = parse_object_id(f.req("--session-id")?)?;
+    let info = if teardown {
+        sup.teardown_session(&dep, sid, &op_key, now)?
+    } else {
+        sup.inspect_session(&dep, sid, &op_key, now)?
+    };
     print_session_info(&info);
     Ok(())
 }

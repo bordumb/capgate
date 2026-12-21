@@ -13,7 +13,7 @@ LINK = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 
 
 def link_error(spec: Path, link: str, forbid_ee_targets: bool) -> str | None:
-    if link.startswith("https://"):
+    if link.startswith(("https://", "http://", "mailto:")):
         return None  # Hosted evidence is reviewed at the linked revision.
     name, _, anchor = link.partition("#")
     target = (spec.parent / name).resolve() if name else spec
@@ -57,20 +57,21 @@ def check(spec: Path, forbid_ee_targets: bool) -> list[str]:
     # Earlier proposals already declare their draft status in the opening line.
     match = STATUS.match(status)
     legacy_draft = status.startswith(("**Draft.**", "**Draft for review.**", "Draft v0."))
+    all_link_errors = [
+        error
+        for link in LINK.findall(text)
+        if (error := link_error(spec, link, forbid_ee_targets))
+    ]
     if legacy_draft or (match and match[1] == "Draft"):
         if covered_by_report(spec):
             return ["acceptance report exists, update draft status and link the evidence"]
-        return []
+        return all_link_errors
     if not match:
         return ["add a **Status** paragraph below the title (see AGENTS.md)"]
     evidence = paragraphs[2] if len(paragraphs) > 2 else ""
     if not evidence.startswith("**Evidence** ") or not LINK.search(evidence):
         return ["link acceptance evidence in an **Evidence** paragraph below the status"]
-    return [
-        error
-        for link in LINK.findall(status + "\n" + evidence)
-        if (error := link_error(spec, link, forbid_ee_targets))
-    ]
+    return all_link_errors
 
 
 def check_oss_docs_have_no_ee_links() -> list[str]:

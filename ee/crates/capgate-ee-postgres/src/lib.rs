@@ -19,6 +19,7 @@ use capgate_crypto::{
 };
 use capgate_protocol::{
     CanonicalName, DelegationChain, Deployment, ExecOutcome, ObjectId, TrustRole,
+    carve_out_rule_contains,
 };
 use capgate_runtime::{
     AttemptError, AttemptPhase, BackendAdmissionState, EpochError, IncompleteAttempt,
@@ -217,10 +218,11 @@ impl PostgresStateBackend {
         )
     }
 
-    /// Cryptographically verify an active session or originating leaf `DelegationChain` against
-    /// the deployment's active PostgreSQL epoch, retroactive `historical_trust` cutoffs, RFC 10073
-    /// `component_owners`, and live `tombstones` inside a `REPEATABLE READ` snapshot.
-    pub fn verify_active_session_chain(
+    /// Cryptographically verify an active leaf `DelegationChain` against the deployment's active
+    /// PostgreSQL epoch, monotonic `clock_hwm`, full hop-by-hop attenuation, active `[not_before, exp)`
+    /// bounds, retroactive `historical_trust` cutoffs, RFC 10073 `component_owners`, and live
+    /// `tombstones` inside a `REPEATABLE READ` snapshot.
+    pub fn verify_active_delegation_chain(
         conn_str: &str,
         deployment: &Deployment,
         chain: &DelegationChain,
@@ -621,26 +623,99 @@ fn verify_escalation_parent_in_snapshot(
         .map_err(pg_err)?;
     let head = tx
         .query_opt(
-            "SELECT current_epoch FROM deployment_heads WHERE deployment_bytes = $1",
+            "SELECT current_epoch, clock_hwm FROM deployment_heads WHERE deployment_bytes = $1",
             &[&dep_slice],
         )
         .map_err(pg_err)?
         .ok_or_else(|| RuntimeError::State("unprovisioned deployment in postgres".into()))?;
     let ep_num = from_pg_i64(head.get(0), "current_epoch")?;
+    let hwm = decode_u64_le(head.get(1), "deployment_heads.clock_hwm")?;
+    if now < hwm {
+        return Err(RuntimeError::Clock(
+            "clock rollback below deployment clock_hwm",
+        ));
+    }
     let (epoch, window) = load_epoch_and_window(&mut tx, dep_slice, ep_num)?;
     if now < window.0 || now >= window.1 {
         return Err(RuntimeError::Epoch(EpochError::InactiveCurrent));
     }
-    if let Some((req_nb, req_exp)) = requested_window
-        && (req_exp <= req_nb || req_exp - req_nb > epoch.policy().ttl_limit)
-    {
-        return Err(RuntimeError::Conflict(
-            "requested escalation window exceeds policy ttl_limit",
-        ));
+    let (max_nb, min_exp) = verify_chain_narrowing_and_active_windows(parent_chain, now)?;
+    if let Some((req_nb, req_exp)) = requested_window {
+        if req_exp <= req_nb || req_exp - req_nb > epoch.policy().ttl_limit {
+            return Err(RuntimeError::Conflict(
+                "requested escalation window exceeds policy ttl_limit",
+            ));
+        }
+        if req_nb < max_nb || req_exp > min_exp || req_exp <= now {
+            return Err(RuntimeError::Conflict(
+                "requested escalation window exceeds parent chain active bounds",
+            ));
+        }
     }
     let verified = verify_chain(parent_chain, &epoch, now)?;
     verify_parent_trust_and_tombstones(&mut tx, dep_slice, &epoch, parent_chain, &verified, now)?;
     tx.commit().map_err(pg_err)
+}
+
+fn verify_chain_narrowing_and_active_windows(
+    chain: &DelegationChain,
+    now: u64,
+) -> Result<(u64, u64), RuntimeError> {
+    let hops = chain.hops();
+    let Some(first) = hops.first() else {
+        return Err(RuntimeError::Conflict("empty delegation chain"));
+    };
+    let root_ns = first.namespace_id();
+    let mut eff_caps = first.body().mask;
+    if eff_caps == 0 {
+        return Err(RuntimeError::Conflict("zero capability mask in chain"));
+    }
+    let mut max_nb = first.body().not_before;
+    let mut min_exp = first.body().exp;
+    let mut parent_inc = first.body().scope;
+    let mut parent_ex = first.excludes();
+    let mut parent_quotas = first.quotas();
+
+    for hop in &hops[1..] {
+        let b = hop.body();
+        if hop.namespace_id() != root_ns
+            || b.mask == 0
+            || (b.mask & !eff_caps) != 0
+            || b.not_before < max_nb
+            || b.exp > min_exp
+            || !carve_out_rule_contains(&parent_inc, parent_ex, &b.scope, hop.excludes())
+            || !quotas_narrow_parent(parent_quotas, hop.quotas())
+        {
+            return Err(RuntimeError::Conflict(
+                "delegation chain violates monotonic hop-by-hop attenuation",
+            ));
+        }
+        eff_caps &= b.mask;
+        max_nb = b.not_before;
+        min_exp = b.exp;
+        parent_inc = b.scope;
+        parent_ex = hop.excludes();
+        parent_quotas = hop.quotas();
+    }
+    if now < max_nb || now >= min_exp {
+        return Err(RuntimeError::Conflict(
+            "delegation chain is inactive or expired at current timestamp",
+        ));
+    }
+    Ok((max_nb, min_exp))
+}
+
+fn quotas_narrow_parent(
+    parent_quotas: &[capgate_protocol::QuotaLimit],
+    child_quotas: &[capgate_protocol::QuotaLimit],
+) -> bool {
+    parent_quotas.iter().all(|pq| {
+        child_quotas.iter().any(|cq| {
+            cq.slot_id() == pq.slot_id()
+                && cq.max_per_call() <= pq.max_per_call()
+                && cq.max_total() <= pq.max_total()
+        })
+    })
 }
 
 fn verify_parent_trust_and_tombstones(

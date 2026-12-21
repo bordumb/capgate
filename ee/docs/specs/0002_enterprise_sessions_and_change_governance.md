@@ -12,7 +12,7 @@ This specification defines multi-user fleet session lifecycle supervision and
 [reviewable workspace changes](../../../docs/specs/0007_reviewable_workspace_changes.md),
 [secretless outbound mediation](../../../docs/specs/0009_credential_and_network_mediation.md),
 [threshold quorum keys](../../../docs/specs/0018_threshold_quorum_keys.md) and
-[Policy.schema = 2 composable adapters](../../../docs/specs/0019_composable_schema_v2_and_resource_adapters.md).
+[Policy.schema = 2 composable adapters](../../../docs/specs/0019_schema_v2_composable_protocol.md).
 
 ## 1. Let twenty agents edit safely without trusting any one of them to publish
 
@@ -40,7 +40,7 @@ This specification defines multi-user fleet session lifecycle supervision and
 | The author of a staged patch supplies one of the `k` reviewer signatures to self-approve publication. | **Disjoint author and reviewer authority.** Record the authoring `DelegationChain` principals and RFC 10073 base components on freeze and reject any approval vote from an overlapping custodian key (`WrongPrincipal`). |
 | An operator revokes the authoring session's grant after `freeze` while reviewers are still voting. | **Live originating-grant recheck at commit.** Before advancing the managed workspace head on `Apply`, re-verify the originating session `DelegationChain` against the active PostgreSQL epoch, retroactive trust cutoffs, lease deadline and live `tombstones`. Block `Apply` on revocation while keeping `Discard` available for cleanup. |
 | Two frozen reviews against `p42` both receive quorum approval and race to publish. | **Strict `expected_pre_state` CAS without auto-merge ([Spec 0007 §2](../../../docs/specs/0007_reviewable_workspace_changes.md#2-work-backwards-from-a-review-someone-can-trust)).** Serialize workspace head updates with `SELECT ... FOR UPDATE`, require `expected_pre_state == Some(base_effect_digest)`, advance once to `p43`, and fail the second writer with `ExecOutcome::PreconditionFailed` carrying `observed_effect_digest = Some(p43_effect_digest)`. |
-| An outbound release broker publishes artifacts from an unreviewed or superseded workspace revision. | **Accepted-head CAS composition ([Spec 0007](../../../docs/specs/0007_reviewable_workspace_changes.md), [Spec 0009](../../../docs/specs/0009_credential_and_network_mediation.md)).** Downstream outbound brokers accept `expected_pre_state = Some(accepted_head_effect_digest)` so stale or unaccepted heads fail closed with `PreconditionFailed`. |
+| An outbound connector publishes artifacts or mutates external state from an unreviewed or superseded workspace revision. | **Generic accepted-head CAS composition ([Spec 0007](../../../docs/specs/0007_reviewable_workspace_changes.md), [Spec 0009](../../../docs/specs/0009_credential_and_network_mediation.md)).** Wrap any downstream `ResourceAdapter` in `AcceptedHeadGuardAdapter<A>` holding a PostgreSQL row lock on `ee_managed_workspaces` across execution so stale or unaccepted `expected_pre_state` heads fail closed with `PreconditionFailed`. |
 | Verifying enterprise change-governance logs requires `ee/` binaries or PostgreSQL access. | **Canonical open protocol evidence ([EE Spec 0001 §2](0001_enterprise_edition_and_fleet_state.md#2-work-backwards-from-how-open-core-and-fleet-splits-fail)).** Reviewer quorums assemble standard `SuiteId::ThresholdV1` `DelegationChain` hops and commit standard `Policy.schema = 2` `Auth`, `Dispatch`, `Exec` and `Reconcile` records verifiable offline by pure Apache-2.0 `capgate`. |
 
 ## 3. Architecture and contracts
@@ -66,8 +66,12 @@ Store fleet session state in `ee_fleet_sessions` (isolated from core
 
 1. **Cryptographic admission.** Registration requires a valid non-delegating
    leaf `DelegationChain` verified against the deployment's active PostgreSQL
-   epoch, `historical_trust` cutoffs, RFC 10073 `component_owners` and live
-   `tombstones`, with `lease_expires_at <= leaf_hop.exp`.
+   epoch, monotonic hop-by-hop attenuation, active `[not_before, exp)` bounds,
+   monotonic `clock_hwm`, `historical_trust` cutoffs, RFC 10073 `component_owners`
+   and live `tombstones`, with `lease_expires_at <= leaf_hop.exp`. `StagedReview`
+   sessions carry explicit versioned `StagedEditRights` (`CREATE_FILE`,
+   `MODIFY_FILE`, `REMOVE_FILE`, `CREATE_DIR`, `REMOVE_DIR`) distinct from
+   publication rights.
 2. **Honest mode check.** `FleetSessionSupervisor::check_host_mode` refuses
    `EnforcementMode::Enforced` unless Linux kernel containment prerequisites are
    satisfied, never downgrading to `Cooperative`.
@@ -89,8 +93,9 @@ Store fleet session state in `ee_fleet_sessions` (isolated from core
    from `ACTIVE` to `FROZEN` (all further staged mutations fail closed),
    computes `FrozenCandidateManifest` (`base_revision`, `base_manifest_digest`,
    `candidate_manifest_digest`, `review_digest`, sorted `Add`/`Modify`/`Delete`
-   entries), and renders an escaped diff verified 1-for-1 against the manifest
-   by `verify_diff_completeness`.
+   entries), and renders an escaped diff whose header metadata, change summary
+   and escaped `-`/`+` byte lines are verified 1-for-1 against the manifest by
+   `verify_diff_completeness`.
 
 ### 3.4 `ThresholdV1` multi-reviewer governance & `ReviewedWorkspaceAdapter` (`namespace_id = 4`)
 
@@ -103,11 +108,15 @@ Store fleet session state in `ee_fleet_sessions` (isolated from core
    full 512-bit `review_digest` in the signed `EERW` adapter call payload).
    The authoring `leaf_kid`, upstream non-quorum chain hops and all owned RFC
    10073 base components are added to `forbidden_principals` so authors cannot
-   self-approve.
-2. **Serialized CAS commit & live grant recheck.** `ReviewedWorkspaceAdapter`
-   executes canonical `EERW` calls under `Gateway<PostgresStateBackend>`:
-   - Locks `ee_managed_workspaces` and `ee_fleet_sessions` (`FOR UPDATE`) and
-     checks `ee_workspace_publications` by `idempotency_key` for crash-safe
+   self-approve, and reviewers verify the decoded `ThresholdIntent` against
+   their inspected `(review_digest, publication_op)` before signing any share.
+2. **Serialized CAS commit, exact quorum-chain binding & live grant recheck.**
+   `ReviewedWorkspaceAdapter` executes canonical `EERW` calls under
+   `Gateway<PostgresStateBackend>`:
+   - Locks `ee_managed_workspaces` and `ee_fleet_sessions` (`FOR UPDATE`),
+     matches the active `CLAIMED` attempt's `DelegationChain` byte-for-byte
+     against `ee_approval_requests.assembled_chain` in `ee_review_escalations`,
+     and checks `ee_workspace_publications` by `idempotency_key` for crash-safe
      idempotency and `reconcile()`.
    - On `Apply`, re-verifies the originating session `DelegationChain` live
      against `PostgresStateBackend` (blocking publication if the authoring grant

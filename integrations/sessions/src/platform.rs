@@ -3,6 +3,7 @@
 //! Never silently downgrades a requested `EnforcementMode::Enforced` session to `Cooperative`
 //! or MCP mode when Linux kernel mount/namespace/FUSE prerequisites are absent.
 
+use capgate_files::{is_char_device_no_follow, is_unprivileged_euid};
 use capgate_protocol::EnforcementMode;
 use std::path::Path;
 
@@ -23,7 +24,7 @@ impl SessionPlatformReport {
         Self::probe_with_inputs(
             std::env::consts::OS,
             requested_mode,
-            Path::new("/dev/fuse").exists(),
+            is_char_device_no_follow(Path::new("/dev/fuse")),
             is_unprivileged_euid(),
         )
     }
@@ -104,15 +105,3 @@ impl core::fmt::Display for PlatformPrerequisiteError {
 }
 
 impl std::error::Error for PlatformPrerequisiteError {}
-
-fn is_unprivileged_euid() -> bool {
-    #[cfg(unix)]
-    {
-        // SAFETY: `geteuid` has no preconditions and reads the calling process effective UID.
-        unsafe { libc::geteuid() != 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}

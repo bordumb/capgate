@@ -411,23 +411,25 @@ fn load_locked_request(
     let rid = request_id.as_bytes().as_slice();
     let row = tx
         .query_opt(
-            "SELECT threshold_pub_bytes, intent_bytes, forbidden_principals, quorum_k, \
-                    member_count, expires_at, status, assembled_chain \
+            "SELECT deployment_bytes, threshold_pub_bytes, intent_bytes, forbidden_principals, \
+                    quorum_k, member_count, expires_at, status, assembled_chain \
              FROM ee_approval_requests WHERE request_id = $1 FOR UPDATE",
             &[&rid],
         )
         .map_err(|e| RuntimeError::State(format!("query approval request: {e}")))?
         .ok_or(RuntimeError::Conflict("unknown approval request_id"))?;
-    let mut r = Reader::new(row.get(0));
+    let dep_bytes: &[u8] = row.get(0);
+    verify_approval_clock_hwm(tx, dep_bytes, now)?;
+    let mut r = Reader::new(row.get(1));
     let threshold_pub = EncodedKey::decode(&mut r)?;
     r.finish()?;
-    let intent_bytes: Vec<u8> = row.get(1);
-    let forbidden_principals = decode_forbidden_principals(row.get(2))?;
-    let k = row.get::<_, i16>(3) as u8;
-    let n = row.get::<_, i16>(4) as u8;
-    let exp = row.get::<_, i64>(5) as u64;
-    let status: &str = row.get(6);
-    let chain_opt: Option<Vec<u8>> = row.get(7);
+    let intent_bytes: Vec<u8> = row.get(2);
+    let forbidden_principals = decode_forbidden_principals(row.get(3))?;
+    let k = row.get::<_, i16>(4) as u8;
+    let n = row.get::<_, i16>(5) as u8;
+    let exp = row.get::<_, i64>(6) as u64;
+    let status: &str = row.get(7);
+    let chain_opt: Option<Vec<u8>> = row.get(8);
     let terminal_state = resolve_terminal_state(tx, request_id, status, exp, now, chain_opt)?;
     Ok(LockedApprovalReq {
         threshold_pub,
@@ -437,6 +439,30 @@ fn load_locked_request(
         n,
         terminal_state,
     })
+}
+
+fn verify_approval_clock_hwm(
+    tx: &mut postgres::Transaction<'_>,
+    dep_bytes: &[u8],
+    now: u64,
+) -> Result<(), RuntimeError> {
+    let head = tx
+        .query_opt(
+            "SELECT clock_hwm FROM deployment_heads WHERE deployment_bytes = $1",
+            &[&dep_bytes],
+        )
+        .map_err(|e| RuntimeError::State(format!("query deployment clock_hwm: {e}")))?
+        .ok_or_else(|| RuntimeError::State("unprovisioned deployment in postgres".into()))?;
+    let raw: [u8; 8] = head
+        .get::<_, &[u8]>(0)
+        .try_into()
+        .map_err(|_| RuntimeError::State("corrupt deployment_heads.clock_hwm".into()))?;
+    if now < u64::from_le_bytes(raw) {
+        return Err(RuntimeError::Clock(
+            "clock rollback below deployment clock_hwm",
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_terminal_state(

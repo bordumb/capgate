@@ -7,8 +7,8 @@ mod supervisor;
 mod workspace;
 
 pub use governance::{
-    AcceptedHeadHttpGuardAdapter, NAMESPACE_REVIEWED_WORKSPACE, ReviewPublicationOp,
-    ReviewedWorkspaceAdapter, ReviewedWorkspaceCall, ThresholdChangeGovernor,
+    AcceptedHeadGuardAdapter, AcceptedHeadHttpGuardAdapter, NAMESPACE_REVIEWED_WORKSPACE,
+    ReviewPublicationOp, ReviewedWorkspaceAdapter, ReviewedWorkspaceCall, ThresholdChangeGovernor,
     review_publication_resource,
 };
 pub use manifest::{
@@ -18,6 +18,6 @@ pub use manifest::{
 };
 pub use supervisor::{
     FleetSessionSupervisor, HostModeVerdict, RegisteredSession, SessionInspection, SessionMode,
-    SessionRegisterParams, SessionStatus,
+    SessionRegisterParams, SessionStatus, StagedEditRights,
 };
 pub use workspace::{StagedWorkspaceStore, WorkspaceRevisionHead};

@@ -329,7 +329,9 @@ impl GatewayConfig<'_> {
             server = server.with_event_stream(&gw, ev)?;
         }
         let served = server.serve(&mut gw, max_requests);
-        finish_session(&mut gw, self.exports, served)
+        let result = finish_session(&mut gw, self.exports, served);
+        server.flush_pending_events(&gw);
+        result
     }
 
     pub fn checkpoint<E: Display>(

@@ -67,6 +67,7 @@ impl<'a> Projections<'a> {
                     deployment_bytes: deployment.to_bytes(),
                     root_kid: root.body().parent_kid,
                     chain_id: action.chain_id(),
+                    terminal_hop_digest: capgate_crypto::terminal_hop_digest(sub.chain()),
                     leaf_kid: *action.leaf_kid(),
                 });
                 if decision.decision == DecisionKind::Allow {

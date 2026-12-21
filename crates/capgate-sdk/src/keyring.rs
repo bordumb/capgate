@@ -2,9 +2,9 @@
 //! (Spec 0000 §5, Spec 0008 §4 unambiguous grant selection).
 
 use crate::{ActionStream, SdkError};
-use capgate_crypto::{KeyPair, key_id};
+use capgate_crypto::{KeyPair, key_id, terminal_hop_digest};
 use capgate_protocol::{
-    CallOperation, DecisionFrameV1, DelegationChain, Deployment, MatchMode, ObjectId, PolicyRecord,
+    CallOperation, DecisionFrameV1, DelegationChain, Deployment, MatchMode, PolicyRecord,
     ResourceScope, TypedToolCall,
 };
 use std::collections::BTreeSet;
@@ -128,7 +128,7 @@ impl<'a> CapabilityKeyring<'a> {
             ));
         }
         let deployment = chains_with_seq[0].0.hops()[0].body().deployment.clone();
-        let mut seen_ids: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut seen_hops: BTreeSet<[u8; 64]> = BTreeSet::new();
         let mut streams = Vec::with_capacity(chains_with_seq.len());
         let mut chains_snapshot = Vec::with_capacity(chains_with_seq.len());
         for (chain, start_seq) in chains_with_seq {
@@ -148,9 +148,9 @@ impl<'a> CapabilityKeyring<'a> {
                     "signing key does not match chain leaf in keyring",
                 ));
             }
-            if !seen_ids.insert(leaf_body.chain_id) {
+            if !seen_hops.insert(terminal_hop_digest(&chain)) {
                 return Err(SdkError::InvalidInput(
-                    "duplicate chain_id in capability keyring",
+                    "duplicate leaf grant in capability keyring",
                 ));
             }
             chains_snapshot.push(chain.clone());

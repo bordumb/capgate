@@ -21,8 +21,10 @@ use capgate_crypto::{
     KeyPair, key_id, policy_digest, raw_sha512, verify_chain, verify_channel_auth,
 };
 use capgate_protocol::{
-    ActionSubmission, DecisionFrameV1, DecisionKind, DelegationChain, EncodedKey, ExecOutcome,
-    ObjectId, PolicyRecord, Reader, RevokeSubmission, Writer, to_hex,
+    ActionSubmission, AuthRecordBody, CheckpointRecordBody, DecisionFrameV1, DecisionKind,
+    DelegationChain, DispatchRecordBody, EncodedKey, ExecOutcome, ExecRecordBody, ObjectId,
+    ParsedRecord, PolicyRecord, Reader, RecordDomain, RequestKind, RevokeSubmission, Writer,
+    decode_envelope, to_hex,
 };
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -71,7 +73,7 @@ pub struct GatewayServer {
     socket_path: PathBuf,
     socket_id: (u64, u64),
     export: Option<ServerExportConfig>,
-    events_stream: Option<Mutex<std::fs::File>>,
+    events_stream: Option<Mutex<(std::fs::File, u64)>>,
 }
 
 impl Drop for GatewayServer {
@@ -235,8 +237,39 @@ impl GatewayServer {
                 "events stream must be a single-link 0600 regular file".into(),
             ));
         }
-        self.events_stream = Some(Mutex::new(file));
+        let cursor = if meta.len() == 0 {
+            0
+        } else {
+            gateway.store().current_log_index()?
+        };
+        self.events_stream = Some(Mutex::new((file, cursor)));
+        self.flush_pending_events(gateway);
         Ok(self)
+    }
+
+    /// Flush any newly committed SQLite log records (`action`, `revoke`, `dispatch`, `exec`,
+    /// `checkpoint`) to the attached live `--events-jsonl` cursor stream in `log_index` order.
+    pub fn flush_pending_events(&self, gateway: &Gateway) {
+        let Some(stream_lock) = &self.events_stream else {
+            return;
+        };
+        let Ok(mut guard) = stream_lock.lock() else {
+            return;
+        };
+        let (ref mut file, ref mut cursor) = *guard;
+        let Ok(rows) = gateway.store().log_records_after(*cursor) else {
+            return;
+        };
+        for row in rows {
+            if let Some(line) =
+                format_committed_log_event(row.log_index, &row.record_bytes, &row.record_hash)
+                && file.write_all(line.as_bytes()).is_err()
+            {
+                return;
+            }
+            *cursor = row.log_index;
+        }
+        let _ = file.flush();
     }
 
     /// Serve incoming authenticated client connections sequentially.
@@ -457,10 +490,8 @@ impl GatewayServer {
                         gw.submit_revoke_as(peer_kid, payload)
                     }
                 });
-                if let (Some(stream_lock), Ok(published)) = (&self.events_stream, &report)
-                    && let Ok(mut guard) = stream_lock.lock()
-                {
-                    emit_live_receipt_event(&mut guard, is_action, payload, &published.receipt);
+                if report.is_ok() {
+                    self.flush_pending_events(gateway);
                 }
                 if matches!(method, METHOD_SUBMIT_ACTION | METHOD_SUBMIT_REVOKE) {
                     encode_legacy_reply(method, report)
@@ -473,49 +504,113 @@ impl GatewayServer {
     }
 }
 
-fn emit_live_receipt_event(
-    file: &mut std::fs::File,
-    is_action: bool,
-    payload: &[u8],
-    res: &ActionResult,
-) {
+fn format_committed_log_event(
+    expected_idx: u64,
+    raw: &[u8],
+    record_hash: &[u8; 64],
+) -> Option<String> {
     use crate::classifier::json_str;
-    let receipt_hex = to_hex(res.auth_receipt_id.as_bytes());
-    let line = if is_action {
-        let Ok(sub) = ActionSubmission::decode_exact(payload) else {
-            return;
-        };
-        let act = sub.action();
-        let outcome_json = res
-            .outcome
-            .map_or_else(|| "null".to_owned(), |o| json_str(&format!("{o:?}")));
-        format!(
-            "{{\"kind\":\"action\",\"receipt_id\":\"{receipt_hex}\",\"decision\":\"{:?}\",\"reason\":\"{:?}\",\"replayed\":{},\"outcome\":{outcome_json},\"operation\":{},\"path\":{},\"chain_id\":\"{}\",\"leaf_kid\":\"{}\",\"seq\":{}}}\n",
-            res.decision.decision,
-            res.decision.reason,
-            res.replayed,
-            json_str(act.call().operation().tool_name()),
-            json_str(act.call().resource().path_str()),
-            to_hex(act.chain_id().as_bytes()),
-            to_hex(act.leaf_kid()),
-            act.seq(),
-        )
-    } else {
-        let Ok(rev) = RevokeSubmission::decode_exact(payload) else {
-            return;
-        };
-        let ord = rev.order();
-        format!(
-            "{{\"kind\":\"revoke\",\"receipt_id\":\"{receipt_hex}\",\"decision\":\"{:?}\",\"reason\":\"{:?}\",\"replayed\":{},\"chain_id\":\"{}\",\"hop_index\":{},\"issuer_kid\":\"{}\"}}\n",
-            res.decision.decision,
-            res.decision.reason,
-            res.replayed,
-            to_hex(ord.chain_id.as_bytes()),
-            ord.index,
-            to_hex(&ord.issuer_kid),
-        )
-    };
-    let _ = file.write_all(line.as_bytes()).and_then(|()| file.flush());
+    let (domain, body, _) = ParsedRecord::peek_header(raw).ok()?;
+    let hash_hex = to_hex(record_hash);
+    match domain {
+        RecordDomain::Auth => {
+            let auth = AuthRecordBody::decode_exact(&body).ok()?;
+            let c = &auth.common;
+            if c.log_index != expected_idx {
+                return None;
+            }
+            let prev_hex = to_hex(&c.previous_record_hash);
+            let receipt_hex = to_hex(auth.receipt_id.as_bytes());
+            let (_, dec_payload) = decode_envelope(&auth.decision).ok()?;
+            let dec = DecisionFrameV1::decode_exact(dec_payload).ok()?;
+            match auth.request_kind {
+                RequestKind::Action => {
+                    let sub = ActionSubmission::decode_exact(&auth.evidence).ok()?;
+                    let act = sub.action();
+                    let term_hop = to_hex(&capgate_crypto::terminal_hop_digest(sub.chain()));
+                    Some(format!(
+                        "{{\"kind\":\"action\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"receipt_id\":\"{receipt_hex}\",\"decision\":\"{:?}\",\"reason\":\"{:?}\",\"operation\":{},\"path\":{},\"chain_id\":\"{}\",\"terminal_hop_digest\":\"{term_hop}\",\"leaf_kid\":\"{}\",\"seq\":{}}}\n",
+                        c.log_index,
+                        c.recorded_at,
+                        dec.decision,
+                        dec.reason,
+                        json_str(act.call().operation().tool_name()),
+                        json_str(act.call().resource().path_str()),
+                        to_hex(act.chain_id().as_bytes()),
+                        to_hex(act.leaf_kid()),
+                        act.seq(),
+                    ))
+                }
+                RequestKind::Revoke => {
+                    let rev = RevokeSubmission::decode_exact(&auth.evidence).ok()?;
+                    let ord = rev.order();
+                    Some(format!(
+                        "{{\"kind\":\"revoke\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"receipt_id\":\"{receipt_hex}\",\"decision\":\"{:?}\",\"reason\":\"{:?}\",\"chain_id\":\"{}\",\"hop_index\":{},\"issuer_kid\":\"{}\"}}\n",
+                        c.log_index,
+                        c.recorded_at,
+                        dec.decision,
+                        dec.reason,
+                        to_hex(ord.chain_id.as_bytes()),
+                        ord.index,
+                        to_hex(&ord.issuer_kid),
+                    ))
+                }
+            }
+        }
+        RecordDomain::Dispatch => {
+            let disp = DispatchRecordBody::decode_exact(&body).ok()?;
+            let c = &disp.common;
+            if c.log_index != expected_idx {
+                return None;
+            }
+            let prev_hex = to_hex(&c.previous_record_hash);
+            Some(format!(
+                "{{\"kind\":\"dispatch\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"auth_receipt_id\":\"{}\",\"attempt_id\":\"{}\",\"executor_id\":{}}}\n",
+                c.log_index,
+                c.recorded_at,
+                to_hex(disp.auth_receipt_id.as_bytes()),
+                to_hex(disp.attempt_id.as_bytes()),
+                json_str(disp.executor_id.as_str()),
+            ))
+        }
+        RecordDomain::Exec => {
+            let exec = ExecRecordBody::decode_exact(&body).ok()?;
+            let c = &exec.common;
+            if c.log_index != expected_idx {
+                return None;
+            }
+            let prev_hex = to_hex(&c.previous_record_hash);
+            Some(format!(
+                "{{\"kind\":\"exec\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"auth_receipt_id\":\"{}\",\"attempt_id\":\"{}\",\"executor_id\":{},\"started_at\":{},\"outcome\":\"{:?}\",\"output_digest\":\"{}\"}}\n",
+                c.log_index,
+                c.recorded_at,
+                to_hex(exec.auth_receipt_id.as_bytes()),
+                to_hex(exec.attempt_id.as_bytes()),
+                json_str(exec.executor_id.as_str()),
+                exec.started_at,
+                exec.outcome,
+                to_hex(&exec.output_digest),
+            ))
+        }
+        RecordDomain::Checkpoint => {
+            let cp = CheckpointRecordBody::decode_exact(&body).ok()?;
+            let c = &cp.common;
+            if c.log_index != expected_idx {
+                return None;
+            }
+            let prev_hex = to_hex(&c.previous_record_hash);
+            let head_hex = to_hex(&cp.head_record_hash);
+            let anchor_line = format!("{} {hash_hex}", c.log_index);
+            Some(format!(
+                "{{\"kind\":\"checkpoint\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"record_count\":{},\"head_record_hash\":\"{head_hex}\",\"anchor_line\":{},\"signed_record_hex\":\"{}\"}}\n",
+                c.log_index,
+                c.recorded_at,
+                cp.record_count,
+                json_str(&anchor_line),
+                to_hex(raw),
+            ))
+        }
+    }
 }
 
 // Fixed-size, versioned context shared by the three domain-separated signatures.

@@ -562,3 +562,233 @@ fn multi_chain_keyring_routes_disjoint_scopes_and_enforces_local_exclusions() {
     assert!(lines[3].contains("LocalKeyringPolicy") && lines[3].contains("excluded"));
     assert!(lines[4].contains("LocalKeyringPolicy") && lines[4].contains("no capability chain"));
 }
+
+#[test]
+fn intermediate_delegator_fans_out_multiple_leaf_grants_to_one_worker_key_and_cascade_revokes() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        pol,
+        ..
+    } = provisioned();
+    std::fs::create_dir_all(ws.join("src/docs")).unwrap();
+    std::fs::write(ws.join("src/docs/RELEASE_NOTES.md"), "v0.2\n").unwrap();
+
+    keypair(&dir, "team_lead");
+    keypair(&dir, "worker_one");
+
+    // 1. Root issues a single parent grant (`chain_id = C_0`) over `src` to `team_lead`.
+    let lead_cap = dir.join("lead.cap");
+    assert!(
+        capgate()
+            .args([
+                "grant",
+                "--root-key",
+                dir.join("root.key").to_str().unwrap(),
+                "--child-pub",
+                dir.join("team_lead.pub").to_str().unwrap(),
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--match",
+                "prefix",
+                "--scope",
+                "src",
+                "--ops",
+                "read_file,write_file",
+                "--can-delegate",
+                "--not-before",
+                &(now - 30).to_string(),
+                "--exp",
+                &(now + 300).to_string(),
+                "--out",
+                lead_cap.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 2. `team_lead` attenuates TWO disjoint sibling leaf grants (sharing `chain_id = C_0`!)
+    //    to the SAME `worker_one.pub` keypair.
+    let worker_auth_cap = dir.join("worker_auth.cap");
+    let worker_notes_cap = dir.join("worker_notes.cap");
+    for (match_mode, scope, ops, out) in [
+        ("prefix", "src/auth", "read_file", &worker_auth_cap),
+        (
+            "exact",
+            "src/docs/RELEASE_NOTES.md",
+            "read_file,write_file",
+            &worker_notes_cap,
+        ),
+    ] {
+        assert!(
+            capgate()
+                .args([
+                    "attenuate",
+                    "--parent-chain",
+                    lead_cap.to_str().unwrap(),
+                    "--parent-key",
+                    dir.join("team_lead.key").to_str().unwrap(),
+                    "--child-pub",
+                    dir.join("worker_one.pub").to_str().unwrap(),
+                    "--match",
+                    match_mode,
+                    "--scope",
+                    scope,
+                    "--ops",
+                    ops,
+                    "--not-before",
+                    &(now - 20).to_string(),
+                    "--exp",
+                    &(now + 240).to_string(),
+                    "--out",
+                    out.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    // Passing the EXACT SAME leaf grant twice must still fail closed.
+    let dup_out = capgate()
+        .args([
+            "mcp-proxy",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--state",
+            db.to_str().unwrap(),
+            "--gateway-key",
+            dir.join("gw.key").to_str().unwrap(),
+            "--workspace-dir",
+            ws.to_str().unwrap(),
+            "--chain",
+            worker_auth_cap.to_str().unwrap(),
+            "--chain",
+            worker_auth_cap.to_str().unwrap(),
+            "--leaf-key",
+            dir.join("worker_one.key").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!dup_out.status.success());
+
+    // 3. `mcp-proxy` runs both sibling leaf grants on independent `seq = 1, 2` streams!
+    let run_two_calls = || {
+        let mut child = capgate()
+            .args([
+                "mcp-proxy",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--chain",
+                worker_auth_cap.to_str().unwrap(),
+                "--chain",
+                worker_notes_cap.to_str().unwrap(),
+                "--leaf-key",
+                dir.join("worker_one.key").to_str().unwrap(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let s = child.stdin.as_mut().unwrap();
+            writeln!(s, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-03-26","capabilities":{{}},"clientInfo":{{"name":"fanout","version":"1"}}}}}}"#).unwrap();
+            writeln!(
+                s,
+                r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+            )
+            .unwrap();
+            writeln!(s, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"read_file","arguments":{{"path":"src/auth/login.rs"}}}}}}"#).unwrap();
+            writeln!(s, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"write_file","arguments":{{"path":"src/docs/RELEASE_NOTES.md","content":"v0.2.0-shipped"}}}}}}"#).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let first_stdout = run_two_calls();
+    let first_lines: Vec<&str> = first_stdout.lines().collect();
+    assert_eq!(first_lines.len(), 3, "got: {first_lines:?}");
+    assert!(first_lines[1].contains("\"text\":\"ok\""));
+    assert!(first_lines[2].contains("\"text\":\"ok\""));
+
+    // 4. Revoking the intermediate parent hop (`lead.cap` hop 0) atomically cascade-kills BOTH
+    //    fanned-out leaf streams!
+    let rev_lead = dir.join("rev_lead.bin");
+    assert!(
+        capgate()
+            .args([
+                "revoke",
+                "--issuer-key",
+                dir.join("root.key").to_str().unwrap(),
+                "--target-chain",
+                lead_cap.to_str().unwrap(),
+                "--index",
+                "0",
+                "--policy",
+                pol.to_str().unwrap(),
+                "--out",
+                rev_lead.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "submit-revoke",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--revocation",
+                rev_lead.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let after_revoke_stdout = run_two_calls();
+    let after_lines: Vec<&str> = after_revoke_stdout.lines().collect();
+    assert_eq!(after_lines.len(), 3);
+    assert!(
+        after_lines[1].contains("Revoked"),
+        "got: {}",
+        after_lines[1]
+    );
+    assert!(
+        after_lines[2].contains("Revoked"),
+        "got: {}",
+        after_lines[2]
+    );
+}

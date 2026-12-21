@@ -84,7 +84,7 @@ Distinguish an empty query result from proof that no activity occurred.
 ## 4. Keep the evidence useful as the product grows
 
 Start with one deployment and the [v1 records](0001_initial_spec.md#d3-canonical-evidence).
-Support lookup by receipt, grant, operation and canonical resource. A session
+Support lookup by receipt, grant, operation and canonical resource. Live out-of-band monitors may follow the hash-linked metadata cursor and signed checkpoint stream defined in [Spec 0017](0017_leaf_streams_and_verifiable_event_cursors.md#3-hash-linked-live-event-cursors-and-signed-checkpoint-frames) without exposing write payloads. A session
 name in a terminal transcript is a lead. Require an authenticated mapping
 before attributing a record to that session.
 

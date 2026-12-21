@@ -11,7 +11,7 @@ use RuntimeError::{Filesystem, Mcp};
 use capgate_crypto::{KeyPair, key_id};
 use capgate_protocol::{
     CallOperation, CanonicalName, DecisionKind, DelegationChain, EnforcementMode, ExecOutcome,
-    MatchMode, ObjectId, PolicyRecord, Reader, ResourceScope, TypedToolCall, to_hex,
+    MatchMode, PolicyRecord, Reader, ResourceScope, TypedToolCall, to_hex,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -192,7 +192,7 @@ impl<'a> McpSession<'a> {
             ));
         }
         let leaf = load_key(leaf_path).map_err(|e| Filesystem(e.to_string()))?;
-        let mut seen_ids: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut seen_hops: BTreeSet<[u8; 64]> = BTreeSet::new();
         let mut chains = Vec::with_capacity(chain_paths.len());
         for &cp in chain_paths {
             let chain = DelegationChain::decode_exact(
@@ -200,10 +200,10 @@ impl<'a> McpSession<'a> {
             )?;
             check_leaf(&chain, &leaf)?;
             check_deployment(&chain, epoch.policy())?;
-            let cid = chain.hops()[0].body().chain_id;
-            if !seen_ids.insert(cid) {
+            let hop_digest = capgate_crypto::terminal_hop_digest(&chain);
+            if !seen_hops.insert(hop_digest) {
                 return Err(RuntimeError::Conflict(
-                    "duplicate chain_id in mcp-proxy keyring",
+                    "duplicate leaf grant in mcp-proxy keyring",
                 ));
             }
             let seq = match start_seq {
@@ -261,14 +261,14 @@ impl<'a> McpSession<'a> {
             check_leaf(c, leaf)?;
         }
         let mut client = crate::GatewayClient::connect(socket, gateway, leaf)?;
-        let mut seen_ids: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut seen_hops: BTreeSet<[u8; 64]> = BTreeSet::new();
         let mut chains = Vec::with_capacity(raw_chains.len());
         for chain in raw_chains {
             check_deployment(&chain, client.policy())?;
-            let cid = chain.hops()[0].body().chain_id;
-            if !seen_ids.insert(cid) {
+            let hop_digest = capgate_crypto::terminal_hop_digest(&chain);
+            if !seen_hops.insert(hop_digest) {
                 return Err(RuntimeError::Conflict(
-                    "duplicate chain_id in mcp-proxy keyring",
+                    "duplicate leaf grant in mcp-proxy keyring",
                 ));
             }
             let seq = match start_seq {

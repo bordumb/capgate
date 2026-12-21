@@ -528,7 +528,11 @@ fn inventory_distinguishes_directories_from_files_and_infers_parents() {
     g.submit_action(&f.action(2, "src/data")).unwrap();
     f.capture(&mut g, true);
     f.tasks(3, 6);
-    fs::write(f.dir.join("inventory"), "src/data\n").unwrap();
+    fs::write(
+        f.dir.join("inventory"),
+        "dir src\nsrc/data\nsrc/subtree/a\nsrc/subtree/b\n",
+    )
+    .unwrap();
     let args = [
         SUGGEST,
         &["--operation", "list_directory", "--inventory", "inventory"],

@@ -33,6 +33,22 @@ pub fn extras(
     requested: &HashSet<ResourceScope>,
     inventory: &str,
 ) -> Result<Vec<String>, SdkError> {
+    let listing = match operation {
+        CallOperation::ListDirectory => true,
+        CallOperation::ReadFile => false,
+        CallOperation::WriteFile => {
+            return Err(SdkError::InvalidInput("unsupported inventory operation"));
+        }
+    };
+    let mut found = 0;
+    let mut extra = Vec::new();
+    let mut observe = |object: ResourceScope| {
+        if requested.contains(&object) {
+            found += 1;
+        } else if scope.contains(&object) {
+            extra.push(object.path_str().to_owned());
+        }
+    };
     let mut previous = None;
     let mut files = BTreeSet::new();
     let mut dirs = BTreeSet::new();
@@ -43,14 +59,17 @@ pub fn extras(
             return Err(SdkError::InvalidInput("expected sorted distinct inventory"));
         }
         previous = Some(path);
-        ResourceScope::parse_fs(MatchMode::Exact, path)?;
+        let object = ResourceScope::parse_fs(MatchMode::Exact, path)?;
         if directory.is_some() {
             dirs.insert(path);
         } else {
             files.insert(path);
         }
-        // Every listed object implies its parent directories. Stop on a
-        // previously visited parent whose ancestors are already accounted for.
+        if listing == directory.is_some() {
+            observe(object);
+        }
+        // Parents precede descendants in the canonical ordering. An explicit
+        // directory, or one implied by a sibling, has already been counted.
         let mut current = path;
         while let Some((parent, _)) = current.rsplit_once('/') {
             if files.contains(parent) {
@@ -61,25 +80,15 @@ pub fn extras(
             if !dirs.insert(parent) {
                 break;
             }
+            if listing {
+                observe(ResourceScope::parse_fs(MatchMode::Exact, parent)?);
+            }
             current = parent;
         }
     }
-    let objects = match operation {
-        CallOperation::ListDirectory => dirs,
-        CallOperation::ReadFile => files,
-        CallOperation::WriteFile => {
-            return Err(SdkError::InvalidInput("unsupported inventory operation"));
-        }
-    };
-    if !requested.iter().all(|obj| objects.contains(obj.path_str())) {
+    if found != requested.len() {
         return Err(SdkError::InvalidInput("inventory missing observed objects"));
     }
-    let mut extra = Vec::new();
-    for path in objects {
-        let object = ResourceScope::parse_fs(MatchMode::Exact, path)?;
-        if !requested.contains(&object) && scope.contains(&object) {
-            extra.push(path.to_owned());
-        }
-    }
+    extra.sort_unstable();
     Ok(extra)
 }

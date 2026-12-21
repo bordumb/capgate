@@ -8,9 +8,9 @@ description = "Capgate SDK for issuing grants and signing typed actions and revo
 
 [dependencies]
 sha2 = "0.11"
-capgate-files = { version = "0.1.0", path = "../capgate-files" }
-capgate-protocol = { version = "0.1.0", path = "../capgate-protocol" }
-capgate-crypto = { version = "0.1.0", path = "../capgate-crypto" }
+capgate-files = { version = "0.1.1", path = "../capgate-files" }
+capgate-protocol = { version = "0.1.1", path = "../capgate-protocol" }
+capgate-crypto = { version = "0.1.1", path = "../capgate-crypto" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

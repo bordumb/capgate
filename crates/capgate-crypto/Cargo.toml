@@ -8,7 +8,7 @@ exclude = ["tests/crypto_vectors.rs"]
 description = "Suite-versioned PQC-hybrid & CNSA 2.0 delegation chains and approval receipts for capgate"
 
 [dependencies]
-capgate-protocol = { version = "0.1.0", path = "../capgate-protocol" }
+capgate-protocol = { version = "0.1.1", path = "../capgate-protocol" }
 ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 getrandom = "0.4"
 ml-dsa = { version = "0.1.3", features = ["zeroize"] }

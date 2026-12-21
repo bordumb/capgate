@@ -12,9 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 serde_json = "1"
-capgate-protocol = { version = "0.1.0", path = "../capgate-protocol" }
-capgate-runtime = { version = "0.1.0", path = "../capgate-runtime" }
-capgate-sdk = { version = "0.1.0", path = "../capgate-sdk" }
+capgate-protocol = { version = "0.1.1", path = "../capgate-protocol" }
+capgate-runtime = { version = "0.1.1", path = "../capgate-runtime" }
+capgate-sdk = { version = "0.1.1", path = "../capgate-sdk" }
 
 [dev-dependencies]
-capgate-crypto = { version = "0.1.0", path = "../capgate-crypto" }
+capgate-crypto = { version = "0.1.1", path = "../capgate-crypto" }

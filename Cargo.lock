@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "capgate-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "capgate-crypto",
  "capgate-protocol",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "capgate-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "capgate-protocol",
  "ed25519-dalek",
@@ -56,21 +56,21 @@ dependencies = [
 
 [[package]]
 name = "capgate-files"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "capgate-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "capgate-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "capgate-crypto",
  "capgate-files",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "capgate-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "capgate-crypto",
  "capgate-files",

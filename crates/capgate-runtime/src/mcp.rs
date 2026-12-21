@@ -362,7 +362,11 @@ impl<'a> McpSession<'a> {
                 write_rpc_result(
                     out,
                     &id,
-                    "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"capgate\",\"version\":\"0.1.0\"}}",
+                    concat!(
+                        "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"capgate\",\"version\":\"",
+                        env!("CARGO_PKG_VERSION"),
+                        "\"}}"
+                    ),
                 )?;
             }
             McpMessage::Ping { id } => {
@@ -867,7 +871,11 @@ impl<'a> MultiplexedMcpSession<'a> {
                 write_rpc_result(
                     out,
                     &id,
-                    "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"capgate\",\"version\":\"0.1.0\"}}",
+                    concat!(
+                        "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"capgate\",\"version\":\"",
+                        env!("CARGO_PKG_VERSION"),
+                        "\"}}"
+                    ),
                 )?;
             }
             MultiplexedMcpMessage::Ping { id } => {

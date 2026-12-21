@@ -53,6 +53,12 @@ check uses upstream `Grammar.file` and `Grammar.body` on each original
 source, with the reference bootstrap's normalization budget. It checks
 syntax only. The proof checks keep the standard AnTT proof budget. The standalone report rejects assumptions, signature-only or unchecked declarations, holes, cached dependencies and unexpected native extensions. It reports maximum elaboration and kernel steps per module.
 
+The same script separately typechecks the [exchange adapter](specs/Adapter.antt)
+and [call-shape assertions](../../scripts/verification/rattle/AdapterCases.antt)
+against the pinned Rattle `Exchange`, `is_named` and signed integer definitions.
+That project needs native character and string operations for syscall names.
+The independent codec, policy and trace project keeps just native naturals.
+
 ## Pending descriptor proof
 
 The [entry point](src/main.rt) and independent [claim pin](proofs/Guarantee.antt)
@@ -67,6 +73,10 @@ at the locked Rattle commit.
   `calls_of`. In `rattle/logic/guarantees/src/Calls.antt` this projection
   keeps replies and discards pending requests. The monitor can reject a
   wrong fd at request time. The generated I/O clause sees completed calls.
+* `rattle/library/std/specs/System/Io.antt` leaves the read request's
+  `sent` field unconstrained in `Reads`. The adapter requires an empty list
+  of outbound buffers on reads. Establish that shape at the wrapper before
+  claiming that the generated trace satisfies the adapter.
 * `rattle/compiler/proving/statements/README.md` explains the callee
   allowance goal. To discharge it, strengthen the read wrapper or prove a
   local descriptor-specific wrapper. Keep the descriptor constraint and

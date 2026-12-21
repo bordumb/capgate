@@ -1,0 +1,39 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Exercise the actual denotation records used in the application trace.
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.capgate_core.specs.Adapter use intent, monitor
+from Rattle.capgate_core.specs.Model use Bytes
+from Rattle.capgate_core.specs.Trace use other, read, reading, write
+from RattleDenotation.Platform use Exchange
+from RattleIntegers.Integer use pos
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev call : String → List ℕ → List Bytes → Exchange
+call name args sent = record {
+  request = record { name = name; arguments = args; sent = sent };
+  received = [ [ 7, 8 ] ];
+  result = pos 1;
+}
+
+read_request : intent (call "read" [ 0, 12 ] []) ≡ read 0 12
+read_request = refl
+
+short_read : monitor (reading []) [ call "read" [ 0, 12 ] [] ] ≡ reading [ 7 ]
+short_read = refl
+
+write_request : intent (call "write" [ 1, 2 ] [ [ 4, 5 ] ]) ≡ write 1 2 [ 4, 5 ]
+write_request = refl
+
+extra_argument : intent (call "write" [ 1, 2, 0 ] [ [ 4, 5 ] ]) ≡ other
+extra_argument = refl
+
+wrong_name : intent (call "pread" [ 0, 12 ] []) ≡ other
+wrong_name = refl
+
+missing_buffer : intent (call "write" [ 1, 2 ] []) ≡ other
+missing_buffer = refl
+
+extra_buffer : intent (call "write" [ 1, 2 ] [ [ 4, 5 ], [] ]) ≡ other
+extra_buffer = refl

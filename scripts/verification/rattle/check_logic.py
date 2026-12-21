@@ -187,7 +187,35 @@ def negatives(antt, work):
             path.write_text(original)
 
 
-def inspect_report(antt, work):
+def check_adapter(antt, work):
+    # Keep the dependency on Rattle's actual Exchange and native strings
+    # separate from the smaller, nat-only model and its dual-kernel replay.
+    rattle = ROOT.parent / "rattle"
+    logic = rattle / "rattle/logic"
+    project = {
+        "name": "CpgeChecks",
+        "mounts": {
+            "Rattle.capgate_core.specs": ".",
+            "RattleDenotation": str(logic / "semantics/denotation"),
+            "RattleIntegers": str(logic / "semantics/integers"),
+            "RattleGuarantees": str(logic / "guarantees"),
+            "std": str(rattle / "antt/lib"),
+            "native": str(rattle / "antt/lib/native"),
+        },
+        "native-extensions": ["nat", "char", "string"],
+    }
+    src = work / "src"
+    src.mkdir(parents=True)
+    (work / "antt-project.json").write_text(json.dumps(project))
+    modules = ("Model", "Trace", "Adapter", "AdapterCases")
+    for name in modules:
+        source = Path(__file__).parent if name == "AdapterCases" else SPECS
+        shutil.copyfile(source / f"{name}.antt", src / f"{name}.antt")
+    (src / "Lib.antt").write_text("".join(f"pub mod {name}\n" for name in modules))
+    inspect_report(antt, work, modules, project["native-extensions"])
+
+
+def inspect_report(antt, work, modules, extensions):
     # This fresh run measures only the standalone mathematical project.
     result = subprocess.check_output([antt, "report", "--no-cache", "src"], cwd=work)
     report = json.loads(result)
@@ -198,11 +226,9 @@ def inspect_report(antt, work):
         or trust["on_trust_by_module"]
     ):
         raise RuntimeError("standalone theorem check failed or relied on an assumption")
-    if trust["native_extensions"] != ["nat"] or trust["cached_with_natives"]:
+    if trust["native_extensions"] != extensions or trust["cached_with_natives"]:
         raise RuntimeError("unexpected native extension or cached dependency")
-    required = {
-        "CpgeChecks." + name for name in ("Model", "Codec", "Trace", "Laws", "Cases")
-    }
+    required = {"CpgeChecks." + name for name in modules}
     for module in report["modules"]:
         counts = module["counts"]
         flags = (
@@ -227,7 +253,7 @@ def inspect_report(antt, work):
     if required:
         raise RuntimeError(f"missing standalone evidence for {sorted(required)}")
     print(
-        f"Standalone checks admitted {report['sums']['admitted']} declarations with native nat, step limit {report['limits']['steps']}"
+        f"Standalone checks admitted {report['sums']['admitted']} declarations with native {', '.join(extensions)}, step limit {report['limits']['steps']}"
     )
 
 
@@ -247,7 +273,13 @@ def main():
         work = Path(tmp)
         assemble(work)
         env = {**os.environ, "ANTT_CACHE_DIR": str(work / "empty-cache")}
-        inspect_report(args.antt, work)
+        check_adapter(args.antt, work / "adapter")
+        inspect_report(
+            antt=args.antt,
+            work=work,
+            modules=("Model", "Codec", "Trace", "Laws", "Cases"),
+            extensions=["nat"],
+        )
         if args.both:
             subprocess.run([args.antt, "check", "src"], cwd=work, env=env, check=True)
             subprocess.run(

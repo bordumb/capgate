@@ -159,10 +159,13 @@ pub(super) fn run(id: &OsString, review: &OsString, command: &[OsString]) -> Res
         Ok(exit)
     })();
     drop(worker.stdin.take());
-    if !worker.wait()?.success() {
+    // Reap the recorder even on failure. Closing its input without an exit
+    // code produces a secondary EOF, which must not mask the test failure.
+    let confirmation = worker.wait();
+    let exit = outcome?;
+    if !confirmation?.success() {
         return Err("test result unconfirmed".into());
     }
-    let exit = outcome?;
     println!("operator_test_exit={exit}");
     Ok(ExitCode::from(exit))
 }

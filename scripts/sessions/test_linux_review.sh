@@ -110,6 +110,11 @@ unmount_editor
 rc=0
 ./session test "$id" "$token" -- /bin/busybox sh -ec 'test ! -e /tmp/local-test; exit 17' || rc=$?
 test "$rc" = 17
+if ./session test "$id" "$token" -- /bin/busybox sleep 35 2>timeout.log; then
+    echo "unexpected successful timeout" >&2
+    exit 1
+fi
+grep -F "test deadline exceeded" timeout.log
 review diff "$id" >tested
 grep '^operator_test=.* passed exit=0' tested
 grep '^operator_test=.* failed exit=17' tested

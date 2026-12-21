@@ -13,11 +13,31 @@ fn request(p: &Policy, file: &str) -> Result<Request> {
     Request::decode::<TypedCall>(p, &load(Path::new(file))?)
 }
 
+pub(super) fn revocation(
+    policy: &Policy,
+    issuer: &KeyPair,
+    target: Revocation,
+) -> Result<RevokeOrder> {
+    let id = capgate_crypto::random_object_id().map_err(|_| Error::Unavailable)?;
+    RevokeOrder::sign(policy, issuer, target, id, clock())
+}
+
 pub fn offline_client(args: &[String]) -> Result<()> {
     let [cmd, args @ ..] = args else {
         return Err(Error::Invalid);
     };
     match (cmd.as_str(), args) {
+        ("sign-revoke", [policy, issuer, kind, id, out]) => {
+            let target = match kind.as_str() {
+                "session" => Revocation::Session(id.clone()),
+                "grant" => Revocation::Grant(id.clone()),
+                "key" => Revocation::Key(id.clone()),
+                "approval" => Revocation::Approval(id.clone()),
+                _ => return Err(Error::Invalid),
+            };
+            let order = revocation(&pinned(policy)?, &key(issuer)?, target)?;
+            save(Path::new(out), &order.encode()?)
+        }
         ("propose", [policy, session, caller, id, call, note, out]) => {
             let policy = pinned(policy)?;
             let typed = TypedCall::parse(&load(Path::new(call))?)?;

@@ -6,6 +6,7 @@ runtime and Rattle integration and qualification remain open. Capgate v1
 grants carry static operation masks only.
 
 **Evidence** [Meter and threshold tests](../../integrations/broker/tests/meter.rs),
+[issuer-signed revocation tests](../../integrations/broker/tests/revocation.rs),
 [storage recovery tests](../../integrations/broker/tests/storage.rs)
 and [local mutation results](../../integrations/broker/README.md#local-acceptance)
 verify the pilot's named, policy-pinned ancestor pools, signed journal

@@ -3,6 +3,7 @@ pub mod adapters;
 mod authority;
 mod journal;
 mod ledger;
+mod revocation;
 mod state;
 
 pub use authority::*;
@@ -10,8 +11,9 @@ use capgate_crypto::{KeyPair, key_id, raw_sha512, verify_channel_auth};
 use capgate_protocol::{CanonicalName, EncodedKey, to_hex};
 pub use journal::*;
 pub use ledger::*;
+pub use revocation::{Revocation, RevocationReceipt, RevokeOrder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-pub use state::{Decision, ReviewStatus, Revocation, Status, Vote};
+pub use state::{Decision, ReviewStatus, Status, Vote};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Result<T> = std::result::Result<T, Error>;

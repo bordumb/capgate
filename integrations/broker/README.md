@@ -80,6 +80,33 @@ are independently durable. Retry installation after interruption. Status
 `Used` for a one-shot approval means consumed at authorization. Inspect
 the separate operation result before concluding that an effect happened.
 
+## Withdraw authority from a separate terminal
+
+The policy pins a dedicated deployment-wide revocation issuer. Its key must
+be distinct from the receipt signer and every configured actor, including
+each component of a composite key. The operator shortcut `revoke` loads this
+issuer key. To keep it outside the lab host, move it to the issuing terminal
+and send only a signed order.
+
+```sh
+r="$work/withdrawal"
+"$pilot" init "$r"
+mv "$r/roles/revoker" "$work/revoker"
+"$pilot" client sign-revoke "$r/policy.json" "$work/revoker" session s17 "$work/order"
+"$pilot" receive "$r" revocation "$work/order"
+```
+
+The target is a session, grant, approval or key ID in the pinned policy
+and journal. The [order](src/revocation.rs) binds deployment, policy,
+issuer key ID, target kind and identifier, a nonzero random order ID and
+issuance time. A first submission must be within 30 seconds of the pilot
+clock. An identical retry returns the original record number even after
+restart or expiry. A reused order ID with changed bytes fails. A new order
+for an existing tombstone records an acknowledgement with
+`newly_revoked=false`. Startup and offline replay verify the issuer proof
+separately from the host receipt. Old pilot policies lacking this issuer
+and unsigned revocations fail closed. Recreate synthetic labs after upgrading.
+
 ## Bind a draft to an accepted edit
 
 The pilot's [managed revision tests](tests/managed.rs) use the same
@@ -214,8 +241,9 @@ cargo build --offline --locked
 python3 measure_pilot.py
 ```
 
-All 41 integration tests passed on macOS ARM64 and in the Alpine Linux ARM64
-guest. The [two-process decision race](tests/cli.rs) exercised concurrent
+The signed-revocation revision passed 45 integration tests and a journal
+unit test on macOS ARM64. The prior 41 integration tests ran in the
+Alpine Linux ARM64 guest at `2dce97b`. The [two-process decision race](tests/cli.rs) exercised concurrent
 cancellation and approval. Cancellation survived reopen and offline replay.
 Six paired controls passed
 on the intact source and failed as expected in isolated mutated copies.
@@ -225,6 +253,7 @@ compile failure cannot pass as evidence.
 | Test area | Observed coverage |
 |---|---|
 | [Requests and installation](tests/approval.rs) | Exact scoped reads, fresh use after denial, deadline, cancelled or rejected decisions, changed reviewer, restarts between phases, original and supplementary revocation. Removing the origin dependency breaks the queued-read test. |
+| [Revocations](tests/revocation.rs) | Issuer isolation, changed targets, freshness and retry across restart. A [journal test](src/journal.rs) independently re-signs an altered record with the valid receipt key and requires rejection. |
 | [Budgets](tests/meter.rs) | Both domains use the same two-of-three engine. Removing ancestor debits breaks the 120 + 100 sibling test. Releasing unknown outcomes breaks the 150 + 100 recovery test. |
 | [Accepted changes](tests/managed.rs) | Frozen and discarded decisions, altered published bytes, publisher substitution or revocation, a concurrent publisher and recovery after a newer apply. Removing the live head check breaks the stale-revision test. |
 | [Remote fixture](tests/provider.rs) | Changed publication bytes, head or visibility, wrong key, endpoint rejection, separate provider counts and response loss. Replacing stable keys with per-invocation keys breaks both provider deduplication and recovery. |

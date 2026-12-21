@@ -200,7 +200,7 @@ fn revoked_origin_reviewer_or_pool_releases_before_dispatch() {
             Status::Pending
         );
         assert_eq!(replay(&b).totals.unwrap()["emergency"].unresolved, 6);
-        b.revoke(revocation).unwrap();
+        b.revoke(lab.order(&b, revocation)).unwrap();
         assert_eq!(b.dispatch("a", &mut f).unwrap().status, Status::NotExecuted);
         assert_eq!(f.confirmed_count().unwrap(), 0);
         assert_eq!(replay(&b).totals.unwrap()["emergency"].released, 6);

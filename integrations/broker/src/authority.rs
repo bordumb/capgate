@@ -103,6 +103,7 @@ pub struct Config {
     pub deployment: String,
     pub revision: u64,
     pub signer: Vec<u8>,
+    pub revocation_issuer: Vec<u8>,
     pub keys: BTreeMap<String, Vec<u8>>,
     pub grants: BTreeMap<String, Grant>,
     pub sessions: BTreeMap<String, Session>,
@@ -111,6 +112,7 @@ pub struct Config {
 pub struct Policy {
     pub(crate) cfg: Config,
     pub(crate) signer: EncodedKey,
+    pub(crate) revocation_issuer: EncodedKey,
     pub(crate) keys: BTreeMap<String, EncodedKey>,
     pub(crate) digest: String,
 }
@@ -127,6 +129,11 @@ impl Policy {
         name(&cfg.deployment)?;
         let signer = parse_key(&cfg.signer)?;
         let mut owners: BTreeSet<Vec<u8>> = component_keys(&signer).into_iter().collect();
+        let revocation_issuer = parse_key(&cfg.revocation_issuer)?;
+        require(revocation_issuer.suite == signer.suite, Error::Identity)?;
+        for part in component_keys(&revocation_issuer) {
+            require(owners.insert(part), Error::Identity)?;
+        }
         let mut keys = BTreeMap::new();
         for (who, bytes) in &cfg.keys {
             name(who)?;
@@ -138,12 +145,13 @@ impl Policy {
             }
             keys.insert(who.clone(), k);
         }
-        let digest = digest(&("broker-policy/1", &cfg))?;
+        let digest = digest(&("broker-policy/2", &cfg))?;
         let policy = Self {
             cfg,
             keys,
             digest,
             signer,
+            revocation_issuer,
         };
         policy.validate()?;
         Ok(policy)

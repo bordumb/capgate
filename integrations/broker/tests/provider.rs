@@ -32,7 +32,8 @@ fn reviewed_text_and_destination_are_immutable() {
             }
             "revoke" => {
                 b.authorize(approved).unwrap();
-                b.revoke(Revocation::Session("draft".into())).unwrap();
+                b.revoke(lab.order(&b, Revocation::Session("draft".into())))
+                    .unwrap();
                 b.dispatch("post", &mut service).unwrap()
             }
             _ => {

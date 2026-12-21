@@ -6,6 +6,7 @@ mounted and held-descriptor behavior, competing human decisions and timed
 two-person acceptance remain open.
 
 **Evidence** [Local walkthrough and mutation results](../../integrations/broker/README.md#local-acceptance),
+[issuer-signed revocation tests](../../integrations/broker/tests/revocation.rs),
 [approval and revocation tests](../../integrations/broker/tests/approval.rs)
 and [separate terminal tests](../../integrations/broker/tests/cli.rs)
 cover the controlled fixture. The commands below remain the proposed

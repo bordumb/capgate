@@ -6,6 +6,7 @@ disclosure approval. Human review, production service isolation and native
 client qualification remain open. Existing v1 grants authorize no network effects.
 
 **Evidence** [Managed revision binding](../../integrations/broker/README.md#bind-a-draft-to-an-accepted-edit),
+[issuer-signed revocation tests](../../integrations/broker/tests/revocation.rs),
 [stale and unaccepted revision tests](../../integrations/broker/tests/managed.rs),
 [provider tests](../../integrations/broker/tests/provider.rs),
 [terminal and provider byte checks](../../integrations/broker/tests/cli.rs)

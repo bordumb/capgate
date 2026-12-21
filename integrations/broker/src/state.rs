@@ -1,14 +1,6 @@
 use super::*;
 use std::collections::VecDeque;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
-pub enum Revocation {
-    Grant(String),
-    Session(String),
-    Approval(String),
-    Key(String),
-}
-
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Decision {
     Approve,
@@ -92,7 +84,7 @@ pub(crate) enum Event {
         request: String,
         signature: Vec<u8>,
     },
-    Revoke(Revocation),
+    Revoke(RevokeOrder),
     Authorize {
         submission: Submission,
         decision: Status,
@@ -136,7 +128,7 @@ pub(crate) struct State {
     pending: BTreeMap<String, String>,
     active: BTreeMap<(String, String, String), String>,
     recent: BTreeMap<[u8; 32], VecDeque<u64>>,
-    revoked: BTreeSet<Revocation>,
+    pub(crate) revoked: revocation::Revocations,
     pub ledger: Ledger,
     sequences: BTreeMap<(String, Option<String>), u64>,
     unresolved: BTreeMap<String, String>,
@@ -154,7 +146,7 @@ impl State {
             pending: BTreeMap::new(),
             active: BTreeMap::new(),
             recent: BTreeMap::new(),
-            revoked: BTreeSet::new(),
+            revoked: Default::default(),
             sequences: BTreeMap::new(),
             unresolved: BTreeMap::new(),
             last_time: 0,
@@ -524,21 +516,7 @@ impl State {
             Event::Vote(v) => self.vote(p, v, at)?,
             Event::Issue { request, signature } => self.issue(p, &request, &signature, at)?,
             Event::Advance { request, phase } => self.advance(p, &request, phase, at)?,
-            Event::Revoke(r) => {
-                match &r {
-                    Revocation::Grant(id) => {
-                        p.grant(id)?;
-                    }
-                    Revocation::Session(id) => {
-                        p.session(id)?;
-                    }
-                    Revocation::Approval(id) => {
-                        require(self.approvals.contains_key(id), Error::NotFound)?
-                    }
-                    Revocation::Key(id) => require(p.keys.contains_key(id), Error::NotFound)?,
-                }
-                require(self.revoked.insert(r), Error::Conflict)?;
-            }
+            Event::Revoke(order) => self.apply_revocation(p, at, order)?,
             Event::Authorize {
                 submission,
                 decision,

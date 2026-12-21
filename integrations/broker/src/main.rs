@@ -64,6 +64,12 @@ fn activate(dir: &Path, b: &mut Pilot, id: &str) -> Result<()> {
     Err(Error::Interrupted)
 }
 
+fn revoke_session(dir: &Path, b: &mut Pilot, id: &str) -> Result<RevocationReceipt> {
+    let issuer = load_key(dir, "revoker")?;
+    let order = client::revocation(b.policy(), &issuer, Revocation::Session(id.into()))?;
+    b.revoke(order)
+}
+
 fn demo(dir: &Path) -> Result<()> {
     initialize(dir, clock)?;
     let mut b = open(dir)?;
@@ -100,7 +106,7 @@ fn demo(dir: &Path) -> Result<()> {
     {
         return Err(Error::Evidence);
     }
-    b.revoke(Revocation::Session("s17".into()))?;
+    revoke_session(dir, &mut b, "s17")?;
     let draft = TypedCall::parse(&load(&dir.join("draft.json"))?)?;
     let publication = b.policy().intent("draft", deadline, &draft)?;
     b.request(
@@ -268,6 +274,7 @@ fn operator(cmd: &str, dir: &Path, args: &[String]) -> Result<()> {
                     print_json(&b.request(Request::decode::<TypedCall>(b.policy(), &bytes)?)?)
                 }
                 "decision" => print_json(&b.decide(Vote::decode(&bytes)?)?),
+                "revocation" => print_json(&b.revoke(RevokeOrder::decode(&bytes)?)?),
                 "action" => {
                     let signed = Submission::decode::<TypedCall>(b.policy(), &bytes)?;
                     deliver(&mut b, signed, &mut provider(dir)?)
@@ -299,7 +306,7 @@ fn operator(cmd: &str, dir: &Path, args: &[String]) -> Result<()> {
                     .intent(session, b.policy().origin_deadline(session)?, &typed)?;
             send(dir, &mut b, intent, None, id, seq, flags)
         }
-        ("revoke", [id]) => b.revoke(Revocation::Session(id.clone())),
+        ("revoke", [id]) => print_json(&revoke_session(dir, &mut b, id)?),
         ("status", [id]) => print_json(&b.reply(id)?),
         ("reconcile", [id]) => print_json(&b.reconcile(id, &provider(dir)?)?),
         ("export", [destination]) => {

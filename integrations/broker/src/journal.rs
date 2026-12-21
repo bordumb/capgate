@@ -358,8 +358,13 @@ impl<C: Call> Broker<C> {
         })?;
         Ok(ReviewStatus::Issued)
     }
-    pub fn revoke(&mut self, r: Revocation) -> Result<()> {
-        self.append(Event::Revoke(r))
+    pub fn revoke(&mut self, order: RevokeOrder) -> Result<RevocationReceipt> {
+        require(!self.poisoned, Error::Storage)?;
+        if let Some(receipt) = self.state.revoked.retry(&order)? {
+            return Ok(receipt);
+        }
+        self.append(Event::Revoke(order.clone()))?;
+        self.state.revoked.retry(&order)?.ok_or(Error::Evidence)
     }
     pub fn next_sequence(&self, session: &str, approval: Option<&str>) -> Result<u64> {
         self.state.next_sequence(session, approval)
@@ -482,5 +487,87 @@ impl<C: Call> Broker<C> {
             Ok(())
         })?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adapters::TypedCall;
+    use pilot::*;
+
+    #[test]
+    fn valid_receipt_signature_cannot_replace_the_order_signature() {
+        let id = capgate_crypto::random_object_id().unwrap();
+        let dir = std::env::temp_dir().join(to_hex(id.as_bytes()));
+        initialize(&dir, || 1000).unwrap();
+        let policy = Policy::decode(&load(&dir.join("policy.json")).unwrap()).unwrap();
+        let host = load_key(&dir, "host").unwrap();
+        let b = Broker::<TypedCall>::open(
+            &dir.join("broker.db"),
+            policy,
+            load_key(&dir, "host").unwrap(),
+            || 1000,
+            false,
+        )
+        .unwrap();
+        let first = b.evidence().unwrap();
+        let policy = b.policy();
+        let order = RevokeOrder::sign(
+            policy,
+            &load_key(&dir, "revoker").unwrap(),
+            Revocation::Session("s17".into()),
+            id,
+            1000,
+        )
+        .unwrap();
+        let mut state = State::new(policy);
+        let mut journal = first.clone();
+        replay::<TypedCall>(policy, &mut state, &first[..first.len() - 1], |_| Ok(())).unwrap();
+        let append = |state: &State, order: RevokeOrder| {
+            let number = state.index + 1;
+            let event = Event::Revoke(order);
+            let at = 1000u64;
+            let signature = sign(&host, RECEIPT, &(number, at, &state.head, &event)).unwrap();
+            encode(&Record {
+                number,
+                at,
+                previous: state.head.clone(),
+                event,
+                signature,
+            })
+            .unwrap()
+        };
+        // Keep the entire outer record valid while substituting a target
+        // the pinned issuer never authorized.
+        let edited = String::from_utf8(order.encode().unwrap())
+            .unwrap()
+            .replace("s17", "s18");
+        let invalid = append(&state, RevokeOrder::decode(edited.as_bytes()).unwrap());
+        journal.extend_from_slice(&invalid);
+        journal.push(b'\n');
+        assert_eq!(
+            audit::<TypedCall>(policy, &journal, None, false).unwrap_err(),
+            Error::Identity
+        );
+        journal = first;
+        let valid = append(&state, order.clone());
+        replay::<TypedCall>(policy, &mut state, &valid, |_| Ok(())).unwrap();
+        journal.extend_from_slice(&valid);
+        journal.push(b'\n');
+        assert_eq!(
+            audit::<TypedCall>(policy, &journal, None, false)
+                .unwrap()
+                .records,
+            2
+        );
+        journal.extend_from_slice(&append(&state, order));
+        journal.push(b'\n');
+        assert_eq!(
+            audit::<TypedCall>(policy, &journal, None, false).unwrap_err(),
+            Error::Conflict
+        );
+        drop(b);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

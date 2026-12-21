@@ -259,7 +259,8 @@ fn publisher_revocation_blocks_queued_disclosure() {
             .status,
         Status::Pending
     );
-    b.revoke(Revocation::Key("publisher".into())).unwrap();
+    b.revoke(lab.order(&b, Revocation::Key("publisher".into())))
+        .unwrap();
     assert_eq!(
         b.dispatch("post", &mut service).unwrap().status,
         Status::NotExecuted

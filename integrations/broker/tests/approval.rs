@@ -84,7 +84,8 @@ fn revoked_origin_prevents_queued_and_new_reads_even_after_restart() {
     assert_eq!(b.submit(success, &mut f).unwrap().status, Status::Succeeded);
     let queued = lab.sign(&i, "queued", 2, Some("r82"));
     assert_eq!(b.authorize(queued).unwrap().status, Status::Pending);
-    b.revoke(Revocation::Grant("login".into())).unwrap();
+    b.revoke(lab.order(&b, Revocation::Grant("login".into())))
+        .unwrap();
     assert_eq!(
         b.dispatch("queued", &mut f).unwrap().status,
         Status::NotExecuted
@@ -107,7 +108,8 @@ fn supplemental_revocation_leaves_original_authority_unchanged() {
     let mut b = lab.open(true);
     let mut f = lab.service();
     let i = lab.approve(&mut b, "s17", "r82", &read(EXTRA));
-    b.revoke(Revocation::Approval("r82".into())).unwrap();
+    b.revoke(lab.order(&b, Revocation::Approval("r82".into())))
+        .unwrap();
     assert_eq!(
         b.submit(lab.sign(&i, "after", 1, Some("r82")), &mut f)
             .unwrap()
@@ -218,7 +220,8 @@ fn delayed_install_and_changed_reviewer_never_activate() {
         if expired {
             lab.at.set(1500)
         } else {
-            b.revoke(Revocation::Key("owner".into())).unwrap();
+            b.revoke(lab.order(&b, Revocation::Key("owner".into())))
+                .unwrap();
         }
         assert_eq!(
             b.advance("q").unwrap(),
@@ -286,7 +289,7 @@ fn bounded_requests_and_clock_rollback() {
     lab.at.set(999);
     assert_eq!(b.status("q0"), Err(Error::Clock));
     assert_eq!(
-        b.revoke(Revocation::Session("s17".into())),
+        b.revoke(lab.order(&b, Revocation::Session("s17".into()))),
         Err(Error::Clock)
     );
     lab.at.set(1060);

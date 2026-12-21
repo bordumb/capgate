@@ -91,7 +91,8 @@ pub fn meter(unit: &str, per: u64, total: u64) -> MeterBound {
     }
 }
 
-const ROLES: [&str; 12] = [
+const ROLES: [&str; 13] = [
+    "revoker",
     "publisher",
     "host",
     "service",
@@ -131,10 +132,11 @@ impl Keys {
             deployment: "pilot".into(),
             revision: 1,
             signer: self.key("host").public_key().to_bytes(),
+            revocation_issuer: self.key("revoker").public_key().to_bytes(),
             keys: self
                 .0
                 .iter()
-                .filter(|(role, _)| !matches!(role.as_str(), "host" | "service"))
+                .filter(|(role, _)| !matches!(role.as_str(), "host" | "service" | "revoker"))
                 .map(|(role, k)| (role.clone(), k.public_key().to_bytes()))
                 .collect(),
             grants: BTreeMap::new(),

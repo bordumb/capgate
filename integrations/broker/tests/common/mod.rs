@@ -47,6 +47,16 @@ impl Lab {
     pub fn draft(&self) -> TypedCall {
         draft(&self.target)
     }
+    pub fn order(&self, b: &Pilot, target: Revocation) -> RevokeOrder {
+        RevokeOrder::sign(
+            b.policy(),
+            self.keys.key("revoker"),
+            target,
+            random_object_id().unwrap(),
+            self.at.get(),
+        )
+        .unwrap()
+    }
     pub fn config(&self) -> Config {
         self.keys.config(1000, &self.target).unwrap()
     }

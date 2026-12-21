@@ -102,7 +102,8 @@ fn duplicate_active_routes_refused_until_cancelled_or_revoked() {
     drop(b);
     let mut b = lab.open(false);
     assert_eq!(b.status("second").unwrap(), ReviewStatus::Issued);
-    b.revoke(Revocation::Approval("first".into())).unwrap();
+    b.revoke(lab.order(&b, Revocation::Approval("first".into())))
+        .unwrap();
     assert_eq!(b.advance("second").unwrap(), ReviewStatus::Active);
     let report = replay(&b);
     assert_eq!(report.reviews_at_log_end["first"], ReviewStatus::Revoked);

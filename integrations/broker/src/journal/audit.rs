@@ -37,7 +37,11 @@ pub enum Fact {
         request: String,
         phase: ReviewStatus,
     },
-    Revoked(Revocation),
+    Revoked {
+        target: Revocation,
+        issuer_kid: String,
+        order_id: String,
+    },
     Authorization {
         operation: String,
         session: String,
@@ -86,7 +90,11 @@ impl Fact {
                 request: request.clone(),
                 phase: *phase,
             },
-            Event::Revoke(r) => Self::Revoked(r.clone()),
+            Event::Revoke(r) => Self::Revoked {
+                target: r.target().clone(),
+                issuer_kid: to_hex(&r.issuer_kid()),
+                order_id: to_hex(&r.id()),
+            },
             Event::Authorize {
                 submission: s,
                 decision,

@@ -38,6 +38,15 @@ impl Inspection {
         let request = &self.state.approvals.get(id).ok_or(Error::NotFound)?.request;
         Ok((request, status))
     }
+    pub fn effective_deadline(&self, id: &str) -> Result<u64> {
+        let id = self.state.approval_names.resolve(id)?;
+        Ok(self
+            .state
+            .approvals
+            .get(id)
+            .ok_or(Error::NotFound)?
+            .deadline())
+    }
     pub fn reply(&self, id: &str) -> Result<Reply> {
         self.state.reply(id)
     }

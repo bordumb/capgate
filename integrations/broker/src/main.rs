@@ -235,16 +235,25 @@ fn deliver(b: &mut Pilot, signed: Submission, service: &mut Fixture) -> Result<(
 fn decision(choice: &str) -> Result<Decision> {
     match choice {
         "approve" => Ok(Decision::Approve),
+        value if value.starts_with("approve-until=") => {
+            let raw = value.strip_prefix("approve-until=").ok_or(Error::Invalid)?;
+            let end = raw.parse::<u64>().map_err(|_| Error::Invalid)?;
+            if end == 0 || end.to_string() != raw {
+                return Err(Error::Invalid);
+            }
+            Ok(Decision::ApproveUntil(end))
+        }
         "deny" => Ok(Decision::Deny),
         "cancel" => Ok(Decision::Cancel),
         _ => Err(Error::Invalid),
     }
 }
 
-fn display(policy: &Policy, req: &Request, status: Option<ReviewStatus>) -> Result<()> {
+fn display(policy: &Policy, req: &Request, review: Option<(ReviewStatus, u64)>) -> Result<()> {
     let intent = req.intent();
     print_json(&serde_json::json!({
-        "status":status,
+        "status":review.map(|(status,_)|status),
+        "effective_deadline_unix_s":review.map(|(_,end)|end),
         "request_id":req.id(),
         "session":intent.session(),
         "requester":policy.requester(intent.session())?,
@@ -269,7 +278,11 @@ fn operator(cmd: &str, dir: &Path, args: &[String]) -> Result<()> {
             return print_json(&view.reply(id)?);
         }
         let (request, status) = view.inspect(id)?;
-        return display(view.policy(), request, Some(status));
+        return display(
+            view.policy(),
+            request,
+            Some((status, view.effective_deadline(id)?)),
+        );
     }
     let mut b = open(dir)?;
     match (cmd, args) {

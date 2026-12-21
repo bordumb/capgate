@@ -340,3 +340,99 @@ fn review_revocation_precedes_the_same_calls_expired_deadline() {
         ReviewStatus::Revoked
     );
 }
+
+#[test]
+fn signed_deadline_limits_delivery_and_dispatch_across_reopen() {
+    let lab = Lab::new();
+    let mut b = lab.open(true);
+    let intent = lab.request(&mut b, "s17", "short", &read(EXTRA));
+    assert!(matches!(
+        b.inspect("short").unwrap().decide(
+            "owner",
+            lab.keys.key("owner"),
+            Decision::ApproveUntil(1501)
+        ),
+        Err(Error::Invalid)
+    ));
+    let vote = lab.vote(&b, "short", "owner", Decision::ApproveUntil(1100));
+    let edited = String::from_utf8(vote.encode().unwrap())
+        .unwrap()
+        .replace("Until\":1100", "Until\":1150");
+    assert_eq!(
+        b.decide(Vote::decode(edited.as_bytes()).unwrap()),
+        Err(Error::Identity)
+    );
+    assert_eq!(b.decide(vote.clone()).unwrap(), ReviewStatus::Approved);
+    assert_eq!(b.decide(vote).unwrap(), ReviewStatus::Approved);
+    lab.install(&mut b, "short");
+    let mut service = lab.service();
+    assert_eq!(
+        b.submit(
+            lab.sign(&intent, "read-now", 1, Some("short")),
+            &mut service
+        )
+        .unwrap()
+        .status,
+        Status::Succeeded
+    );
+    drop(b);
+    let mut b = lab.open(false);
+    let queued = lab.sign(&intent, "queued", 2, Some("short"));
+    assert_eq!(b.authorize(queued).unwrap().status, Status::Pending);
+    lab.at.set(1100);
+    assert_eq!(
+        b.dispatch("queued", &mut service).unwrap().status,
+        Status::NotExecuted
+    );
+    assert_eq!(service.confirmed_count().unwrap(), 1);
+    assert_eq!(b.status("short").unwrap(), ReviewStatus::Expired);
+    assert_eq!(
+        replay(&b).reviews_at_log_end["s17:short"],
+        ReviewStatus::Expired
+    );
+    lab.request(&mut b, "s17", "late", &read(EXTRA));
+    let late = lab.vote(&b, "late", "owner", Decision::ApproveUntil(1200));
+    lab.at.set(1200);
+    assert_eq!(b.decide(late), Err(Error::Expired));
+    assert_eq!(b.status("late").unwrap(), ReviewStatus::Pending);
+}
+
+#[test]
+fn requested_and_approved_deadlines_remain_distinct_in_the_cli() {
+    let t = Temp::new();
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_capgate-broker-lab"))
+            .current_dir(&t.0)
+            .args(args)
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    run(&["init", "lab"]);
+    let raw = run(&[
+        "request",
+        "lab",
+        "s17",
+        "narrow",
+        "lab/payments.json",
+        "Review",
+    ]);
+    let request: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let requested = request["deadline_unix_s"].as_u64().unwrap();
+    let approved = requested - 180;
+    run(&[
+        "vote",
+        "lab",
+        "narrow",
+        "owner",
+        &format!("approve-until={approved}"),
+        request["review_digest"].as_str().unwrap(),
+    ]);
+    let after: serde_json::Value =
+        serde_json::from_slice(&run(&["inspect", "lab", "narrow"])).unwrap();
+    assert_eq!(after["deadline_unix_s"], requested);
+    assert_eq!(after["effective_deadline_unix_s"], approved);
+    assert_eq!(after["status"], "Approved");
+}

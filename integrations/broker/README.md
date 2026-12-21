@@ -76,6 +76,12 @@ read -r reviewed_digest
 "$pilot" use "$s" r82 again 2  # expected failure, Revoked
 ```
 
+To approve less time, replace `approve` in either voting interface with
+`approve-until=UNIX_SECONDS`. Choose an absolute time at or before the
+displayed request deadline. The earliest affirmative deadline wins. Inspect
+`effective_deadline_unix_s` after voting. The signed request keeps its original
+deadline. Delivery and installation consume time and never reset the clock.
+
 A signed request or operation ID includes its session, such as
 `s17:r82` or `s17:fresh`. The operator shortcuts accept bare names only
 when a single session owns that name. An ambiguous lookup fails. Revocation

@@ -10,7 +10,9 @@ two-person acceptance remain open.
 [approval and revocation tests](../../integrations/broker/tests/approval.rs)
 and [separate terminal tests](../../integrations/broker/tests/cli.rs)
 cover the controlled fixture. Requester and reviewer both see the exact
-operation and deadline. The pilot signs a separate route over its own
+operation and requested deadline. A signed approval can shorten the window.
+Inspection reports the earliest approved deadline. The tests cover delayed
+delivery, reopen, dispatch at expiry and replay. The pilot signs a separate route over its own
 pinned policy. It does not issue or install a v1 delegation chain.
 The commands below remain the proposed
 product interface. Existing grants and denials keep their v1 meaning.

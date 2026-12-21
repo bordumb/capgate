@@ -4,9 +4,23 @@ use std::collections::VecDeque;
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Decision {
     Approve,
+    ApproveUntil(u64),
     Deny,
     Cancel,
 }
+impl Decision {
+    fn approves(self) -> bool {
+        matches!(self, Self::Approve | Self::ApproveUntil(_))
+    }
+
+    fn check_limit(self, requested: u64) -> Result<()> {
+        if let Self::ApproveUntil(end) = self {
+            require(end != 0 && end <= requested, Error::Invalid)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub enum ReviewStatus {
     Pending,
@@ -61,6 +75,7 @@ impl Request {
     /// A decision signs the complete immutable request, including the displayed
     /// note. It cannot change the reviewed operation or extend the deadline.
     pub fn decide(&self, voter: &str, key: &KeyPair, decision: Decision) -> Result<Vote> {
+        decision.check_limit(self.intent.deadline)?;
         let signature = sign(key, DECISION, &(self, voter, decision))?;
         Ok(Vote {
             request: self.id.clone(),
@@ -111,6 +126,18 @@ pub(crate) struct Approval {
     state: ReviewStatus,
     votes: BTreeMap<String, Vote>,
 }
+impl Approval {
+    pub(crate) fn deadline(&self) -> u64 {
+        self.votes
+            .values()
+            .filter_map(|v| match v.decision {
+                Decision::ApproveUntil(end) => Some(end),
+                _ => None,
+            })
+            .fold(self.request.intent.deadline, u64::min)
+    }
+}
+
 pub(crate) struct Attempt {
     pub sub: Submission,
     pub status: Status,
@@ -209,10 +236,11 @@ impl State {
         Ok(())
     }
     fn review_authority(&self, p: &Policy, a: &Approval, now: u64) -> Result<()> {
-        for vote in a.votes.values().filter(|v| v.decision == Decision::Approve) {
+        for vote in a.votes.values().filter(|v| v.decision.approves()) {
             self.live(Revocation::Key(vote.voter.clone()))?;
         }
-        self.check_review(p, &a.request, now)
+        self.check_review(p, &a.request, now)?;
+        require(now < a.deadline(), Error::Expired)
     }
     pub fn review_status(&self, p: &Policy, id: &str, now: u64) -> Result<ReviewStatus> {
         require(now >= self.last_time, Error::Clock)?;
@@ -290,6 +318,10 @@ impl State {
             &(&a.request, &v.voter, v.decision),
             &v.signature,
         )?;
+        v.decision.check_limit(a.request.intent.deadline)?;
+        if let Decision::ApproveUntil(end) = v.decision {
+            require(at < end, Error::Expired)?;
+        }
         let next = match v.decision {
             Decision::Cancel => {
                 require(
@@ -312,12 +344,8 @@ impl State {
                     Error::Conflict,
                 )?;
                 require(route.reviewers.contains(&v.voter), Error::Identity)?;
-                let approvals = a
-                    .votes
-                    .values()
-                    .filter(|v| v.decision == Decision::Approve)
-                    .count()
-                    + usize::from(d == Decision::Approve);
+                let approvals = a.votes.values().filter(|v| v.decision.approves()).count()
+                    + usize::from(d.approves());
                 let available = route
                     .reviewers
                     .iter()
@@ -347,7 +375,7 @@ impl State {
         let session = &a.request.intent.session;
         let route = p.route(session)?;
         // The pinned policy fixes the origin, issuing branch, session and
-        // recipient. The request fixes the exact call and absolute deadline.
+        // recipient. The issuer binds every signed deadline to the exact call.
         encode(&(
             &p.digest,
             &p.session(session)?.origin,

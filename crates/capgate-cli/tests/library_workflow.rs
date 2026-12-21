@@ -684,3 +684,57 @@ fn schema_v2_range_reads_enforce_schema_match_and_verify_offline() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn action_stream_preserves_sequence_across_denials_and_advances_on_allows() {
+    let f = Fixture::new();
+    let reopen = reopening();
+    let config = GatewayConfig {
+        deployment: f.epoch.policy().deployment.clone(),
+        state: &f.state,
+        gateway_key: &f.dir.join("gateway"),
+        workspace: &f.workspace,
+        exports: None,
+    };
+    let mut gw = config.open(load_secret_key).unwrap();
+    let chain = capgate_protocol::DelegationChain::decode_exact(&f.chain).unwrap();
+    let mut stream = capgate_sdk::ActionStream::new(chain, &f.leaf, 1).unwrap();
+    assert_eq!(stream.next_seq(), Some(1));
+
+    // 1. Allowed read at seq=1 advances next_seq -> 2.
+    let ok_call = TypedToolCall::new(
+        CallOperation::ReadFile,
+        ResourceScope::parse_fs(MatchMode::Exact, "src/data").unwrap(),
+        None,
+    )
+    .unwrap();
+    let sub1 = stream
+        .sign_next(f.epoch.policy(), f.now, ok_call.clone())
+        .unwrap();
+    let res1 = gw.submit_action(&sub1).unwrap();
+    assert_eq!(res1.decision.decision, DecisionKind::Allow);
+    stream.observe_decision(&res1.decision);
+    assert_eq!(stream.next_seq(), Some(2));
+
+    // 2. Denied read at seq=2 keeps next_seq == 2.
+    let bad_call = TypedToolCall::new(
+        CallOperation::ReadFile,
+        ResourceScope::parse_fs(MatchMode::Exact, "src/other").unwrap(),
+        None,
+    )
+    .unwrap();
+    let sub2_deny = stream.sign_next(f.epoch.policy(), f.now, bad_call).unwrap();
+    let res2_deny = gw.submit_action(&sub2_deny).unwrap();
+    assert_eq!(res2_deny.decision.decision, DecisionKind::Deny);
+    assert_eq!(res2_deny.decision.reason, ReasonCode::ResourceDenied);
+    stream.observe_decision(&res2_deny.decision);
+    assert_eq!(stream.next_seq(), Some(2));
+
+    // 3. Subsequent allowed read automatically reuses seq=2 with a fresh action_id and succeeds!
+    let sub2_allow = stream.sign_next(f.epoch.policy(), f.now, ok_call).unwrap();
+    let res2_allow = gw.submit_action(&sub2_allow).unwrap();
+    assert_eq!(res2_allow.decision.decision, DecisionKind::Allow);
+    stream.observe_decision(&res2_allow.decision);
+    assert_eq!(stream.next_seq(), Some(3));
+    drop(reopen);
+}

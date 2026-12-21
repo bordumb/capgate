@@ -62,7 +62,8 @@ Cooperative:  capgate mcp-proxy --audience NAME --workspace ID --state PATH --ga
         "sign-action" => Some(
             "Usage: capgate sign-action --chain PATH --leaf-key PATH --policy PATH --seq N \
 --tool <read_file|list_directory|write_file> --path PATH --out PATH \
-[--content TEXT] [--offset BYTES --max-bytes BYTES] [--issued-at SEC]",
+[--content TEXT] [--offset BYTES --max-bytes BYTES] [--issued-at SEC]\n\
+Note: Only Allow increments stream seq; after a Deny receipt, reuse the same --seq on the next fresh action.",
         ),
         "submit" => Some(
             "Usage:\n  \

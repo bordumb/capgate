@@ -54,6 +54,12 @@ mount_editor() {
 }
 unmount_editor() { umount jail/workspace; wait "$adapter"; }
 review init
+if review start src/auth/login.rs 600 >unexpected 2>scope.log; then
+    echo "exact file was accepted as a workspace directory" >&2
+    exit 1
+fi
+test ! -s unexpected
+grep -F "Invalid" scope.log
 id=$(review start src/auth 600)
 other=$(review start src/auth 600)
 mount_editor "$id"

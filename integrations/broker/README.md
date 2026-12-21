@@ -79,7 +79,10 @@ when a single session owns that name. An ambiguous lookup fails. Revocation
 orders for an approval always require its full ID. [Isolation tests](tests/isolation.rs)
 reuse both IDs across sessions and replay their separate results.
 
-The first access has no side effect on the approval queue. A request has a
+The [read-only projection](src/journal/inspection.rs) backs `inspect` and
+`status`. It replays a consistent journal snapshot without loading a signing
+key or recovering pending or claimed attempts. A live result can change
+after that snapshot. The first access has no side effect on the approval queue. A request has a
 ten-minute deadline in this CLI. Delivery consumes that time. A reviewer
 can deny instead, and the requester can cancel. Issuance and installation
 are independently durable. Retry installation after interruption. Status

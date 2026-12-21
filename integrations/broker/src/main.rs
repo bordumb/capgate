@@ -257,6 +257,18 @@ fn display(policy: &Policy, req: &Request, status: Option<ReviewStatus>) -> Resu
 }
 
 fn operator(cmd: &str, dir: &Path, args: &[String]) -> Result<()> {
+    if matches!(cmd, "inspect" | "status") {
+        let [id] = args else {
+            return Err(Error::Invalid);
+        };
+        let policy = Policy::decode(&load(&dir.join("policy.json"))?)?;
+        let view = Inspection::open::<TypedCall>(&dir.join("broker.db"), policy, clock)?;
+        if cmd == "status" {
+            return print_json(&view.reply(id)?);
+        }
+        let (request, status) = view.inspect(id)?;
+        return display(view.policy(), request, Some(status));
+    }
     let mut b = open(dir)?;
     match (cmd, args) {
         ("request", [session, id, file, note]) => {
@@ -266,7 +278,7 @@ fn operator(cmd: &str, dir: &Path, args: &[String]) -> Result<()> {
             let id = b.request(intent.request(id, note, &caller)?)?;
             print_json(&id)
         }
-        ("inspect", [id]) => display(b.policy(), b.inspect(id)?, Some(b.status(id)?)),
+
         ("receive", [kind, path]) => {
             let bytes = load(Path::new(path))?;
             match kind.as_str() {
@@ -307,7 +319,7 @@ fn operator(cmd: &str, dir: &Path, args: &[String]) -> Result<()> {
             send(dir, &mut b, intent, None, id, seq, flags)
         }
         ("revoke", [id]) => print_json(&revoke_session(dir, &mut b, id)?),
-        ("status", [id]) => print_json(&b.reply(id)?),
+
         ("reconcile", [id]) => print_json(&b.reconcile(id, &provider(dir)?)?),
         ("export", [destination]) => {
             let path = Path::new(destination);

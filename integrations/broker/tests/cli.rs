@@ -334,3 +334,69 @@ fn simultaneous_cancellation_and_approval_leave_no_installable_permission() {
     );
     assert_eq!(replay["reviews_at_log_end"]["s17:r82"], "Cancelled");
 }
+
+#[test]
+fn inspection_and_status_never_recover_or_require_the_host_signing_key() {
+    use capgate_broker_lab::{adapters::TypedCall, pilot::*, *};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let t = Temp::new();
+    invoke(&t, &["init", "lab"], true);
+    let root = t.0.join("lab");
+    let open = || {
+        let policy = Policy::decode(&load(&root.join("policy.json")).unwrap()).unwrap();
+        Broker::<TypedCall>::open(
+            &root.join("broker.db"),
+            policy,
+            load_key(&root, "host").unwrap(),
+            || {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+            },
+            false,
+        )
+        .unwrap()
+    };
+    let mut b = open();
+    let alice = load_key(&root, "alice").unwrap();
+    let deadline = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    let req = b
+        .policy()
+        .intent("s17", deadline, &read("src/payments/stripe.rs"))
+        .unwrap()
+        .request("q", "", &alice)
+        .unwrap();
+    b.request(req).unwrap();
+    let call = b
+        .policy()
+        .intent("analytics", deadline, &query(10))
+        .unwrap()
+        .submit("pending", 1, None, &alice)
+        .unwrap();
+    assert_eq!(b.authorize(call).unwrap().status, Status::Pending);
+    let before = b.evidence().unwrap();
+    std::fs::rename(root.join("roles/host"), t.0.join("away")).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            invoke(&t, &["status", "lab", "pending"], true)["status"],
+            "Pending"
+        );
+        assert_eq!(
+            invoke(&t, &["inspect", "lab", "q"], true)["status"],
+            "Pending"
+        );
+        assert_eq!(b.evidence().unwrap(), before);
+    }
+    drop(b);
+    assert_eq!(
+        invoke(&t, &["status", "lab", "pending"], true)["status"],
+        "Pending"
+    );
+    std::fs::rename(t.0.join("away"), root.join("roles/host")).unwrap();
+    assert_eq!(open().reply("pending").unwrap().status, Status::NotExecuted);
+}

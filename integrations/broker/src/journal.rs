@@ -2,7 +2,9 @@
 //! Balances exist only in the journal projection rebuilt on open.
 use super::*;
 mod audit;
+mod inspection;
 pub use audit::*;
+pub use inspection::Inspection;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use state::{Event, State, ids};
 use std::os::unix::fs::OpenOptionsExt;
@@ -378,14 +380,7 @@ impl<C: Call> Broker<C> {
     }
     pub fn reply(&self, id: &str) -> Result<Reply> {
         require(!self.poisoned, Error::Storage)?;
-        let a = self
-            .state
-            .operation(self.state.operation_names.resolve(id)?)?;
-        Ok(Reply {
-            receipt: a.receipt.clone(),
-            attempt: a.attempt.clone(),
-            status: a.status,
-        })
+        self.state.reply(id)
     }
 
     pub fn authorize(&mut self, s: Submission) -> Result<Reply> {

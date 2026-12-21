@@ -51,8 +51,9 @@ The records below are packed concatenations in listed order. No implicit lengths
 | 2 | Cnsa2MlDsa87 | 2592 | 4627 | SHA-384 |
 | 3 | Ed25519Compat | 32 | 64 | SHA-512 |
 | 4 | SlhDsaShake256f | 64 | 49856 | Reserved, reject in v1 |
+| 5 | ThresholdV1 | 35–10,374 (self-delimiting `1 <= k <= n <= 4`) | 66–18,513 (self-delimiting bitmap) | SHA-512 ([Spec 0018](0018_threshold_quorum_keys.md)) |
 
-`profile:u8` selects an externally pinned policy. Default (1) allows suites 1 and 2 in all roles and edges (1,1), (2,2), (2,1). CNSA 2.0 algorithm-selection (2) permits only suite 2 and (2,2). Explicit compatibility (3) permits only suite 3 and (3,3). Check the anchor, each issuing key, final action key, gateway signer and every edge independently. Revocation follows the issuer rules in A.4. No fallback across profiles. A delegated key may issue a further grant only when its parent authorized delegation.
+`profile:u8` selects an externally pinned policy. Default (1) allows suites 1 and 2 in all roles and edges (1,1), (2,2), (2,1), plus `ThresholdV1` (5) over base members {1, 2} on `Root` and delegating intermediate hops whenever every `(parent_member, child_member)` base pair satisfies Default's edge table. CNSA 2.0 algorithm-selection (2) permits only suite 2 and (2,2). Explicit compatibility (3) permits suite 3 and (3,3), plus `ThresholdV1` (5) over suite-3 members on `Root` and delegating intermediate hops. `ReceiptSigner` and non-delegating leaf `ActionPoP` require a base suite (1, 2, or 3). Check the anchor, each issuing key, final action key, gateway signer and every edge independently. Revocation follows the issuer rules in A.4. No fallback across profiles. A delegated key may issue a further grant only when its parent authorized delegation.
 
 `T(s,d,P)` is the canonical transcript below. `C(d)` is exactly the ten ASCII bytes `capgate/v1` followed by one domain byte. It is also the application context where specified. No string terminator.
 
@@ -123,7 +124,7 @@ Encode target_chain as a Chain with count = index + 1 and the original signed ho
 
 Use `s=issuer_suite` for both revoke slots. Set `target_chain_digest=D(s,10,target_chain)` and `target_digest=D(s,16,signed_order)`. Key permanent tombstones by (deployment, root_kid, chain_id, Hop.parent_kid, Hop.previous, Hop.revocation_id). Use the target hop’s authenticated fields even for an order signed by the root. Reusing an ID under the same issuing prefix reuses that tombstone. A sibling issuer choosing the same ID cannot revoke a different issuer’s grant. Check every hop including the leaf. Revoking a branch leaves siblings with distinct IDs active.
 
-Record issuer, order ID and exact signed bytes. Identical accepted retries return the existing receipt without a new transition, even after freshness expires. Scope the order ID to (deployment, issuer_kid). Reject reuse with different bytes. A fresh authorized order for an already revoked target yields an idempotent ACK. Only look up exact retries through the authenticated original principal, with the original accepted bytes. No unrevocation in v1.
+Record issuer, order ID and exact signed bytes. Identical accepted retries return the existing receipt without a new transition, even after freshness expires. Scope the order ID to (deployment, issuer_kid). Reject reuse with different bytes. A fresh authorized order for an already revoked target yields an idempotent ACK. Only look up exact retries through the authenticated original principal (or an authenticated member key of a `ThresholdV1` quorum issuer per [Spec 0018](0018_threshold_quorum_keys.md)), with the original accepted bytes. No unrevocation in v1.
 
 ### B. Evaluator wire format
 

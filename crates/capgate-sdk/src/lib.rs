@@ -310,6 +310,11 @@ pub fn mint_root_grant(
     deployment: Deployment,
     params: GrantParams,
 ) -> Result<Vec<u8>, SdkError> {
+    if child.suite == capgate_protocol::SuiteId::ThresholdV1 && !params.can_delegate {
+        return Err(SdkError::InvalidInput(
+            "ThresholdV1 child hop requires --can-delegate (leaf ActionPoP requires a base suite)",
+        ));
+    }
     let chain_id = random_object_id()?;
     let revocation_id = random_object_id()?;
     let body = HopBody {
@@ -344,6 +349,11 @@ pub fn attenuate_grant(
     child: &EncodedKey,
     params: GrantParams,
 ) -> Result<Vec<u8>, SdkError> {
+    if child.suite == capgate_protocol::SuiteId::ThresholdV1 && !params.can_delegate {
+        return Err(SdkError::InvalidInput(
+            "ThresholdV1 child hop requires --can-delegate (leaf ActionPoP requires a base suite)",
+        ));
+    }
     let parent_chain = DelegationChain::decode_exact(parent_chain_bytes)?;
     let last = parent_chain
         .hops()

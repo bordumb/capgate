@@ -115,6 +115,9 @@ impl ValidatedEpoch {
         let mut keys_by_kid = BTreeMap::new();
         let mut seen_components = BTreeSet::new();
         for entry in &trust.entries {
+            if entry.role == TrustRole::ReceiptSigner && !entry.key.suite.is_base_suite() {
+                return Err(CryptoError::KeyRoleMismatch);
+            }
             validate_key_for_profile(&entry.key, policy.profile)?;
             let kid = key_id(&entry.key);
             let sort_key = (entry.role, kid);
@@ -309,6 +312,11 @@ pub fn verify_chain(
         }
         validate_key_for_profile(&h.child, epoch.policy.profile)?;
         validate_edge_for_profile(epoch.policy.profile, &prev_issuer, &h.child)?;
+        if h.child.suite == SuiteId::ThresholdV1 && !h.can_delegate {
+            return Err(CryptoError::InvalidDelegation(
+                "ThresholdV1 child hop must carry can_delegate (leaf ActionPoP requires a base suite)",
+            ));
+        }
         if i > 0 && !hops[i - 1].body().can_delegate {
             return Err(CryptoError::InvalidDelegation("parent lacks can_delegate"));
         }
@@ -462,6 +470,9 @@ pub fn verify_action_submission(
     now: u64,
 ) -> Result<VerifiedAction, CryptoError> {
     let chain = verify_chain(sub.chain(), epoch, now)?;
+    if !chain.leaf_key.suite.is_base_suite() {
+        return Err(CryptoError::KeyRoleMismatch);
+    }
     let a = sub.action();
     if a.deployment() != &epoch.policy.deployment {
         return Err(CryptoError::BindingMismatch("action deployment mismatch"));

@@ -132,6 +132,7 @@ and research requirements.
 - [Spec 0015 — Remaining runtime gaps](docs/specs/0015_remaining_runtime_gaps.md)
 - [Spec 0016 — Metered capabilities and threshold approvals](docs/specs/0016_bounded_service_budgets.md)
 - [Spec 0017 — Leaf-grant stream identity and verifiable event cursors](docs/specs/0017_leaf_streams_and_verifiable_event_cursors.md)
+- [Spec 0018 — Stateless threshold quorum public keys (`SuiteId::ThresholdV1`)](docs/specs/0018_threshold_quorum_keys.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)
 

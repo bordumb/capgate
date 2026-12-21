@@ -117,8 +117,8 @@ impl<'a> Reader<'a> {
     /// Read canonical signature bytes for `suite` (fixed-length for base suites `1..=3`,
     /// self-delimiting `bitmap:u8 | member_sig[popcount(bitmap)]` for `ThresholdV1`).
     pub fn read_signature_for_suite(&mut self, suite: SuiteId) -> Result<Vec<u8>, ProtocolError> {
-        if suite.is_base_suite() {
-            return Ok(self.read_exact(suite.signature_len())?.to_vec());
+        if let Some(fixed_len) = suite.fixed_signature_len() {
+            return Ok(self.read_exact(fixed_len)?.to_vec());
         }
         let start = self.pos;
         let bitmap = self.read_u8()?;
@@ -134,12 +134,12 @@ impl<'a> Reader<'a> {
                 field: "threshold.member_suite",
                 value: msuite_raw,
             })?;
-            if !msuite.is_base_suite() {
+            let Some(msig_len) = msuite.fixed_signature_len() else {
                 return Err(ProtocolError::InvalidPolicy(
                     "nested threshold signature suites are forbidden",
                 ));
-            }
-            let _ = self.read_exact(msuite.signature_len())?;
+            };
+            let _ = self.read_exact(msig_len)?;
         }
         Ok(self.bytes[start..self.pos].to_vec())
     }
@@ -504,12 +504,12 @@ impl ThresholdPublicKeyPayload {
                 field: "threshold.member_suite",
                 value: msuite_raw,
             })?;
-            if !msuite.is_base_suite() {
+            let Some(mpk_len) = msuite.fixed_public_key_len() else {
                 return Err(ProtocolError::InvalidPolicy(
                     "nested threshold public keys are forbidden",
                 ));
-            }
-            let mraw = r.read_exact(msuite.public_key_len())?.to_vec();
+            };
+            let mraw = r.read_exact(mpk_len)?.to_vec();
             members.push(EncodedKey {
                 suite: msuite,
                 raw: mraw,
@@ -566,12 +566,12 @@ impl ThresholdSignaturePayload {
                 field: "threshold.member_suite",
                 value: msuite_raw,
             })?;
-            if !msuite.is_base_suite() {
+            let Some(msig_len) = msuite.fixed_signature_len() else {
                 return Err(ProtocolError::InvalidPolicy(
                     "nested threshold signature suites are forbidden",
                 ));
-            }
-            let sig = r.read_exact(msuite.signature_len())?.to_vec();
+            };
+            let sig = r.read_exact(msig_len)?.to_vec();
             shares.push((msuite, sig));
         }
         r.finish()?;
@@ -590,7 +590,7 @@ impl ThresholdSignaturePayload {
         let mut w = Writer::new();
         w.write_u8(self.bitmap);
         for (suite, sig) in &self.shares {
-            if !suite.is_base_suite() || sig.len() != suite.signature_len() {
+            if suite.fixed_signature_len() != Some(sig.len()) {
                 return Err(ProtocolError::LengthOutOfBounds {
                     field: "threshold.member_signature",
                     len: sig.len(),
@@ -612,8 +612,8 @@ pub struct EncodedKey {
 
 impl EncodedKey {
     pub fn new(suite: SuiteId, raw: Vec<u8>) -> Result<Self, ProtocolError> {
-        if suite.is_base_suite() {
-            if raw.len() != suite.public_key_len() {
+        if let Some(fixed_len) = suite.fixed_public_key_len() {
+            if raw.len() != fixed_len {
                 return Err(ProtocolError::LengthOutOfBounds {
                     field: "public_key",
                     len: raw.len(),
@@ -631,8 +631,8 @@ impl EncodedKey {
             field: "suite",
             value: suite_raw,
         })?;
-        let raw = if suite.is_base_suite() {
-            r.read_exact(suite.public_key_len())?.to_vec()
+        let raw = if let Some(fixed_len) = suite.fixed_public_key_len() {
+            r.read_exact(fixed_len)?.to_vec()
         } else {
             let start = r.position();
             let _ = ThresholdPublicKeyPayload::decode(r)?;
@@ -1637,6 +1637,11 @@ impl ActionSubmission {
         let chain_bytes = r.read_blob(MAX_CHAIN_BYTES, "submission.chain")?;
         let chain = DelegationChain::decode_exact(chain_bytes)?;
         let leaf_suite = chain.leaf_suite();
+        if !leaf_suite.is_base_suite() {
+            return Err(ProtocolError::InvalidPolicy(
+                "ActionPoP leaf suite must be a base suite (ThresholdV1 is restricted to delegating authorities)",
+            ));
+        }
         let signed_start = r.position();
         let signed = SignedObject::decode_with_suite(
             &mut r,

@@ -197,25 +197,23 @@ impl SuiteId {
         }
     }
 
-    /// Fixed public key byte length for base suites (`1..=3`). For variable-length `ThresholdV1`,
-    /// returns `0` — callers MUST validate/decode via [`EncodedKey`].
-    pub const fn public_key_len(self) -> usize {
+    /// Fixed public key byte length for base suites (`1..=3`); `None` for variable-length `ThresholdV1`.
+    pub const fn fixed_public_key_len(self) -> Option<usize> {
         match self {
-            Self::HybridEd25519MlDsa65 => 1984,
-            Self::Cnsa2MlDsa87 => 2592,
-            Self::Ed25519Compat => 32,
-            Self::ThresholdV1 => 0,
+            Self::HybridEd25519MlDsa65 => Some(1984),
+            Self::Cnsa2MlDsa87 => Some(2592),
+            Self::Ed25519Compat => Some(32),
+            Self::ThresholdV1 => None,
         }
     }
 
-    /// Fixed signature byte length for base suites (`1..=3`). For self-delimiting `ThresholdV1`,
-    /// returns `0` — callers MUST validate/decode via `Reader::read_signature_for_suite`.
-    pub const fn signature_len(self) -> usize {
+    /// Fixed signature byte length for base suites (`1..=3`); `None` for self-delimiting `ThresholdV1`.
+    pub const fn fixed_signature_len(self) -> Option<usize> {
         match self {
-            Self::HybridEd25519MlDsa65 => 3373,
-            Self::Cnsa2MlDsa87 => 4627,
-            Self::Ed25519Compat => 64,
-            Self::ThresholdV1 => 0,
+            Self::HybridEd25519MlDsa65 => Some(3373),
+            Self::Cnsa2MlDsa87 => Some(4627),
+            Self::Ed25519Compat => Some(64),
+            Self::ThresholdV1 => None,
         }
     }
 

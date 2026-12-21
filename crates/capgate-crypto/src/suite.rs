@@ -327,7 +327,7 @@ fn verify_framed(
         }
         return Ok(());
     }
-    if signature.len() != key.suite.signature_len() {
+    if Some(signature.len()) != key.suite.fixed_signature_len() {
         return Err(CryptoError::InvalidSignatureEncoding(
             "suite signature length mismatch",
         ));
@@ -420,7 +420,7 @@ pub fn verify_domain(
         }
         return Ok(());
     }
-    if signature.len() != key.suite.signature_len() {
+    if Some(signature.len()) != key.suite.fixed_signature_len() {
         return Err(CryptoError::InvalidSignatureEncoding(
             "suite signature length mismatch",
         ));

@@ -114,6 +114,11 @@ pub fn prepare_threshold_root_grant(
     deployment: Deployment,
     params: GrantParams,
 ) -> Result<Vec<u8>, SdkError> {
+    if child.suite == SuiteId::ThresholdV1 && !params.can_delegate {
+        return Err(SdkError::InvalidInput(
+            "ThresholdV1 child hop requires --can-delegate (leaf ActionPoP requires a base suite)",
+        ));
+    }
     let _ = decode_canonical_threshold_key(threshold_root_pub)?;
     let body = HopBody {
         chain_id: random_object_id()?,
@@ -148,6 +153,11 @@ pub fn prepare_threshold_attenuation(
     child: &EncodedKey,
     params: GrantParams,
 ) -> Result<Vec<u8>, SdkError> {
+    if child.suite == SuiteId::ThresholdV1 && !params.can_delegate {
+        return Err(SdkError::InvalidInput(
+            "ThresholdV1 child hop requires --can-delegate (leaf ActionPoP requires a base suite)",
+        ));
+    }
     let _ = decode_canonical_threshold_key(threshold_parent_pub)?;
     let parent_chain = DelegationChain::decode_exact(parent_chain_bytes)?;
     let last = parent_chain

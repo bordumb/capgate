@@ -1,6 +1,6 @@
 # Spec 0018 — Stateless threshold quorum public keys (`SuiteId::ThresholdV1`)
 
-**Status** Complete. Bounded `k`-of-`n` (`1 <= k <= n <= 4`) composite threshold public keys verify across root trust anchors, intermediate delegation hops, revocations, actions and offline log replay without modifying CPGE v1 frames.
+**Status** Complete. Bounded `k`-of-`n` (`1 <= k <= n <= 4`) composite threshold public keys verify across root trust anchors, delegating intermediate hops, revocations and offline log replay without modifying CPGE v1 frames.
 
 **Evidence** [Threshold crypto, component-separation and anti-transplant tests](../../crates/capgate-crypto/tests/crypto_vectors.rs), [SDK detached co-signing and offline replay tests](../../crates/capgate-cli/tests/library_workflow.rs) and [CLI `threshold-key` and `cosign` break-glass workflow tests](../../crates/capgate-cli/tests/scaffold/flags.rs) verify positive quorum paths and malformed/sub-quorum rejections.
 
@@ -24,7 +24,9 @@ ThresholdPublicKey = k:u8 | n:u8 | member_key[n]
 - Every `member_key` is a canonical base-suite `EncodedKey` (`SuiteId` `1`, `2`, or `3`). Nested threshold keys are rejected at decode time.
 - Member keys MUST be strictly sorted in ascending lexicographical order of `kid(member_key)` with no duplicate `kid`.
 - All component public keys across all `n` members (splitting `HybridEd25519MlDsa65` into its ML-DSA-65 and Ed25519 components per RFC 10073 §9.3) MUST be pairwise disjoint internally, disjoint from every entry in the active `TrustBundle`, and disjoint from every other hop in a `DelegationChain`.
-- Profile enforcement inspects every member key: `ProfileId::Default` requires every member to be Suite `1` or `2` (and every `(parent_member, child_member)` pair across a delegation edge to satisfy `Default.allows_edge`); `ProfileId::Ed25519Compat` requires every member to be Suite `3`; `ProfileId::Cnsa2` remains restricted strictly to standalone Suite `2` (`Cnsa2MlDsa87`).
+- Profile and role enforcement inspects every member key:
+  - `TrustRole::ReceiptSigner` and non-delegating leaf `ActionPoP` (`can_delegate = false`) reject `SuiteId::ThresholdV1`: gateway receipt signing and live leaf action streams require a base suite (`1`, `2`, or `3`). `ThresholdV1` is permitted strictly on `TrustRole::Root` and `can_delegate = true` intermediate quorum authorities.
+  - `ProfileId::Default` requires every member to be Suite `1` or `2` (and every `(parent_member, child_member)` pair across a delegation edge to satisfy `Default.allows_edge`); `ProfileId::Ed25519Compat` requires every member to be Suite `3`; `ProfileId::Cnsa2` remains restricted strictly to standalone Suite `2` (`Cnsa2MlDsa87`).
 
 ### Self-delimiting quorum signature layout
 

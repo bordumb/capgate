@@ -160,7 +160,7 @@ fn all_three_suites_sign_verify_and_fail_both_branches() {
         let sig = kp
             .sign_domain(DomainId::ActionPoP, b"test-payload")
             .unwrap();
-        assert_eq!(sig.len(), suite.signature_len());
+        assert_eq!(Some(sig.len()), suite.fixed_signature_len());
         verify_domain(&kp.public_key(), DomainId::ActionPoP, b"test-payload", &sig).unwrap();
 
         // Wrong domain fails.
@@ -641,4 +641,113 @@ fn threshold_v1_quorum_enforces_k_of_n_anti_transplant_and_rfc10073_separation()
     )
     .unwrap();
     assert!(assemble_threshold_public_key(2, vec![m1.public_key(), reused_ed_pk]).is_err());
+
+    // Role-specific SuitePolicy: ThresholdV1 MUST be rejected on `TrustRole::ReceiptSigner`
+    // and on non-delegating leaf hops (`can_delegate = false`)!
+    let valid_root = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let mut bad_entries = vec![
+        capgate_protocol::TrustEntry {
+            role: TrustRole::Root,
+            key: valid_root.public_key(),
+            valid_from: 100,
+            valid_until: 5000,
+            revoked_at: 0,
+        },
+        capgate_protocol::TrustEntry {
+            role: TrustRole::ReceiptSigner,
+            key: q23.clone(),
+            valid_from: 100,
+            valid_until: 5000,
+            revoked_at: 0,
+        },
+    ];
+    bad_entries.sort_by_key(|e| (e.role, capgate_crypto::key_id(&e.key)));
+    let bad_trust = TrustBundle {
+        epoch: 1,
+        entries: bad_entries,
+    };
+    let dep = capgate_protocol::Deployment {
+        audience: capgate_protocol::CanonicalName::parse("role.guard").unwrap(),
+        workspace: capgate_protocol::ObjectId::from_bytes([0x71; 16]).unwrap(),
+    };
+    let bad_pol = PolicyRecord {
+        deployment: dep.clone(),
+        profile: ProfileId::Default,
+        mode: capgate_protocol::EnforcementMode::Cooperative,
+        epoch: 1,
+        ttl_limit: 3600,
+        skew: 30,
+        schema: capgate_protocol::SCHEMA_VERSION,
+        trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &bad_trust),
+    };
+    assert_eq!(
+        ValidatedEpoch::validate(bad_pol, bad_trust).unwrap_err(),
+        CryptoError::KeyRoleMismatch
+    );
+
+    let valid_gw = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let mut ok_entries = vec![
+        capgate_protocol::TrustEntry {
+            role: TrustRole::Root,
+            key: valid_root.public_key(),
+            valid_from: 100,
+            valid_until: 5000,
+            revoked_at: 0,
+        },
+        capgate_protocol::TrustEntry {
+            role: TrustRole::ReceiptSigner,
+            key: valid_gw.public_key(),
+            valid_from: 100,
+            valid_until: 5000,
+            revoked_at: 0,
+        },
+    ];
+    ok_entries.sort_by_key(|e| (e.role, capgate_crypto::key_id(&e.key)));
+    let ok_trust = TrustBundle {
+        epoch: 1,
+        entries: ok_entries,
+    };
+    let ok_pol = PolicyRecord {
+        deployment: dep.clone(),
+        profile: ProfileId::Default,
+        mode: capgate_protocol::EnforcementMode::Cooperative,
+        epoch: 1,
+        ttl_limit: 3600,
+        skew: 30,
+        schema: capgate_protocol::SCHEMA_VERSION,
+        trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &ok_trust),
+    };
+    let ok_epoch = ValidatedEpoch::validate(ok_pol, ok_trust).unwrap();
+
+    let non_delegating_hop = capgate_protocol::HopBody {
+        chain_id: capgate_protocol::ObjectId::from_bytes([0x82; 16]).unwrap(),
+        index: 0,
+        revocation_id: capgate_protocol::ObjectId::from_bytes([0x83; 16]).unwrap(),
+        parent_kid: valid_root.kid(),
+        parent_suite: valid_root.suite(),
+        child: q23,
+        deployment: dep,
+        scope: capgate_protocol::ResourceScope::parse_fs(
+            capgate_protocol::MatchMode::Exact,
+            "src/a",
+        )
+        .unwrap(),
+        mask: 1,
+        can_delegate: false,
+        not_before: 200,
+        exp: 600,
+        previous: [0u8; 64],
+    };
+    let hop_bytes = non_delegating_hop.to_bytes();
+    let hop_sig = valid_root
+        .sign_domain(DomainId::RootGrant, &hop_bytes)
+        .unwrap();
+    let mut hw = capgate_protocol::Writer::new();
+    hw.write_blob(&hop_bytes);
+    hw.write_bytes(&hop_sig);
+    let bad_chain = capgate_protocol::DelegationChain::decode_exact(
+        &capgate_protocol::DelegationChain::encode_from_signed(&[hw.into_bytes()]).unwrap(),
+    )
+    .unwrap();
+    assert!(capgate_crypto::verify_chain(&bad_chain, &ok_epoch, 300).is_err());
 }

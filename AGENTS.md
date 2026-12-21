@@ -42,6 +42,15 @@ Read [0001](docs/specs/0001_initial_spec.md), [0002](docs/specs/0002_rattle_migr
 - **Hot paths.** Check how work scales with input size and history. Avoid repeated scans and redundant serialization. Benchmark representative workloads before and after performance changes.
 - **Test isolation.** Give each behavior an independently runnable test. Share setup through fixtures and reserve end-to-end tests for interactions across components.
 
+## Reviewing Work
+
+- **Baseline static diffs (`deeplint-rs`).** Capture an NDJSON baseline before editing (`deeplint-rs check <workspace> --format ndjson`) and run `deeplint-rs compare <base> <head>` before review or push (plus `deeplint-rs check` directly when workspace membership changes). Require zero errors, zero diagnostics, and zero added production `unsafe`, `allow`, panic-surface, ambient-state, public-field invariant-bypass, wildcard-reexport, long-function, or deep-nesting regressions.
+- **Module cycle checks (`codegraph`).** Run `codegraph sync && codegraph cycles` after cross-file changes to confirm zero new circular module dependencies. Break potential cycles by moving shared helpers into lower-level leaf modules rather than adding back-edges.
+- **Negative controls & fault injection.** Pair positive acceptance tests with negative controls that deliberately violate the guarded invariant (dropping a lock, mutating persisted state, omitting a required item, or crafting an out-of-band input) and assert fail-closed rejection at the real boundary.
+- **Workspace, lockfile & clean-clone isolation.** Check every Cargo workspace independently with `--locked` (`fmt`, `clippy --all-targets -- -D warnings`, `test`), run offline license and spec-status checks, and verify optional directory boundaries in a clean temporary `git clone` with optional trees removed so hidden coupling, untracked files, or missing packaged notices fail early.
+- **Committed-`HEAD` benchmarks & fixture cleanup.** Run `HEAD`-targeted regression benchmarks (`--require-bounded`) after committing so benchmark harnesses measure the exact committed tree, and ensure ephemeral test services release OS resources (locks, sockets, shared memory, temp directories) in `Drop`.
+- **Actionable review findings.** Report defects with exact `file:line` and expected-versus-observed behavior, audit sibling call sites for the same class of bug before re-requesting review, and keep stacked branches DCO-signed (`git commit -s`).
+
 ## Architectural Rules
 
 1. **Parse, don't validate (Type-Driven Development)**

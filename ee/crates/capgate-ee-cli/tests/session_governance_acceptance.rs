@@ -840,7 +840,7 @@ fn craft_offline_self_approved_apply(
             ],
             mask: ReviewPublicationOp::Apply.mask(),
             can_delegate: false,
-            not_before: now - 10,
+            not_before: now,
             exp: now + 300,
         },
     )
@@ -2302,13 +2302,13 @@ fn exercise_tampered_intent_revoked_chain_swap_and_sql_guard(
             ],
             mask: ReviewPublicationOp::Apply.mask() | ReviewPublicationOp::Discard.mask(),
             can_delegate: true,
-            not_before: now - 60,
+            not_before: now,
             exp: now + 900,
         },
     )
     .unwrap();
 
-    // 1. Tamper `ee_approval_requests.intent_bytes` in DB -> `record_reviewer_approval` aborts BEFORE signing!
+    // 1. Tamper `intent_bytes` OR `canonical_manifest_bytes` in DB -> `record_reviewer_approval` aborts BEFORE signing!
     let tampered_req = gov
         .submit_review_escalation(
             dep,
@@ -2320,6 +2320,36 @@ fn exercise_tampered_intent_revoked_chain_swap_and_sql_guard(
         )
         .unwrap();
     let mut pg_client = postgres::Client::connect(pg_url, postgres::NoTls).unwrap();
+    let orig_man_bytes = manifest.canonical_bytes().to_vec();
+    let mut bad_man_bytes = orig_man_bytes.clone();
+    bad_man_bytes[0] ^= 0xff;
+    pg_client
+        .execute(
+            "UPDATE ee_frozen_reviews SET canonical_manifest_bytes = $2 WHERE session_id = $1",
+            &[
+                &manifest.session_id().as_bytes().as_slice(),
+                &bad_man_bytes.as_slice(),
+            ],
+        )
+        .unwrap();
+    assert!(
+        gov.record_reviewer_approval(
+            tampered_req,
+            (manifest.review_digest(), ReviewPublicationOp::Discard),
+            rev_2,
+            now,
+        )
+        .is_err()
+    );
+    pg_client
+        .execute(
+            "UPDATE ee_frozen_reviews SET canonical_manifest_bytes = $2 WHERE session_id = $1",
+            &[
+                &manifest.session_id().as_bytes().as_slice(),
+                &orig_man_bytes.as_slice(),
+            ],
+        )
+        .unwrap();
     pg_client
         .execute(
             "UPDATE ee_approval_requests SET intent_bytes = $2 WHERE request_id = $1",
@@ -2336,17 +2366,57 @@ fn exercise_tampered_intent_revoked_chain_swap_and_sql_guard(
         .is_err()
     );
 
-    // 2. Disjoint `rev_2 + rev_3` approve `chain_ci`, Security revokes `chain_ci`, and `{Bob, Rev2}` try
-    //    substituting a fresh offline chain `chain_rogue` -> MUST fail (`chain_rogue != ar.assembled_chain`)!
-    let chain_ci = approve_review_decision(
-        (gov, dep),
-        &rev_parent,
-        ci_pub,
-        manifest,
-        ReviewPublicationOp::Apply,
-        (rev_2, rev_3),
-        now,
+    // 2. Outsider expiry-poisoning negative control (`exp + 80` and `u64::MAX`) MUST NOT expire `apply_req_ci`!
+    let apply_req_ci = gov
+        .submit_review_escalation(
+            dep,
+            &rev_parent,
+            &ci_pub.public_key(),
+            manifest,
+            ReviewPublicationOp::Apply,
+            (now, now + 120),
+        )
+        .unwrap();
+    assert!(matches!(
+        gov.record_reviewer_approval(
+            apply_req_ci,
+            (manifest.review_digest(), ReviewPublicationOp::Apply),
+            rogue_pub,
+            now + 200,
+        ),
+        Err(RuntimeError::WrongPrincipal)
+    ));
+    assert!(
+        gov.record_reviewer_approval(
+            apply_req_ci,
+            (manifest.review_digest(), ReviewPublicationOp::Apply),
+            rogue_pub,
+            u64::MAX,
+        )
+        .is_err()
     );
+    let _ = gov
+        .record_reviewer_approval(
+            apply_req_ci,
+            (manifest.review_digest(), ReviewPublicationOp::Apply),
+            rev_2,
+            now,
+        )
+        .unwrap();
+    let ApprovalState::Approved {
+        chain_bytes: raw_ci,
+    } = gov
+        .record_reviewer_approval(
+            apply_req_ci,
+            (manifest.review_digest(), ReviewPublicationOp::Apply),
+            rev_3,
+            now,
+        )
+        .unwrap()
+    else {
+        panic!("expected Approved state after outsider expiry-poisoning attempt was blocked");
+    };
+    let chain_ci = DelegationChain::decode_exact(&raw_ci).unwrap();
     let mut gw = open_pg_gateway(pg_url, dep.clone(), gw_kp, ws_dir);
     gw.register_adapter(Arc::new(ReviewedWorkspaceAdapter::new(pg_url, dep.clone())))
         .unwrap();
@@ -2421,9 +2491,8 @@ fn exercise_tampered_intent_revoked_chain_swap_and_sql_guard(
         &mut gw,
         root,
         dep,
-        policy,
-        rev1_eff,
-        rev2_eff,
+        (rev1_eff, rev2_eff),
+        ws_dir,
         now_unix(),
     );
 }
@@ -2432,11 +2501,13 @@ fn verify_sql_adapter_composes_accepted_head_guard(
     gw: &mut Gateway<PostgresStateBackend>,
     root: &KeyPair,
     dep: &Deployment,
-    policy: &PolicyRecord,
-    rev1_eff: [u8; 64],
-    rev2_eff: [u8; 64],
+    heads: ([u8; 64], [u8; 64]),
+    ws_dir: &Path,
     now: u64,
 ) {
+    let (rev1_eff, rev2_eff) = heads;
+    let epoch = gw.store().current_epoch().unwrap();
+    let policy = epoch.policy();
     let sql_worker = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
     let sql_raw = mint_root_grant_v2(
         root,
@@ -2451,7 +2522,7 @@ fn verify_sql_adapter_composes_accepted_head_guard(
                 QuotaLimit::new(0, 1, 5).unwrap(),
                 QuotaLimit::new(1, 20, 20).unwrap(),
             ],
-            mask: 2,
+            mask: 3,
             can_delegate: false,
             not_before: now - 30,
             exp: now + 300,
@@ -2459,6 +2530,26 @@ fn verify_sql_adapter_composes_accepted_head_guard(
     )
     .unwrap();
     let sql_chain = DelegationChain::decode_exact(&sql_raw).unwrap();
+
+    // `SelectBounded` carrying `expected_pre_state` MUST fail online in `derive_cost`, matching offline `cost_verifier()`!
+    let bad_sel = SqlWarehouseRequest::SelectBounded {
+        columns: vec![SqlColumn::parse("revision").unwrap()],
+        filter_key_prefix: None,
+        max_rows: 5,
+    };
+    let bad_sel_call = build_adapter_call_v2(
+        sql_worker.suite(),
+        NAMESPACE_SQL_WAREHOUSE,
+        0,
+        ResourceScope::parse_resource(MatchMode::Exact, "warehouses/releases/ledger").unwrap(),
+        Some(rev2_eff),
+        bad_sel.encode().unwrap(),
+    )
+    .unwrap();
+    let bad_sel_sub =
+        sign_typed_action(&sql_chain, &sql_worker, policy, 1, now, bad_sel_call).unwrap();
+    assert!(gw.submit_action(&bad_sel_sub).is_err());
+
     let mk_sql = |seq: u64, pre_head: [u8; 64]| {
         let req = SqlWarehouseRequest::UpsertRow {
             row_key: "rel_v2".into(),
@@ -2486,6 +2577,59 @@ fn verify_sql_adapter_composes_accepted_head_guard(
         gw.submit_action(&mk_sql(2, rev2_eff)).unwrap().outcome,
         Some(ExecOutcome::Succeeded)
     );
+
+    // Offline `verify_with_cost_verifiers` replay across BOTH `ReviewedWorkspaceAdapter` and `RowMeteredSqlAdapter`!
+    let out_dir = ws_dir.parent().unwrap().join("sql_head_guard_audit");
+    fs::create_dir_all(&out_dir).unwrap();
+    let (cp_idx, cp_hash) = gw.append_checkpoint().unwrap();
+    let anchor = out_dir.join("anchor.txt");
+    fs::write(&anchor, format!("{cp_idx} {}\n", to_hex(&cp_hash))).unwrap();
+    let jsonl = out_dir.join("audit.jsonl");
+    let sidecar = out_dir.join("sidecar.bin");
+    gw.store().export_bundle(&jsonl, &sidecar).unwrap();
+    let custody = out_dir.join("custody");
+    let intervals = gw.store().epoch_intervals().unwrap();
+    init_custody_dir(
+        dep,
+        &[CustodyEpochInput {
+            policy_bytes: epoch.policy_bytes(),
+            trust_bytes: epoch.trust_bytes(),
+            valid_from: intervals[0].valid_from,
+            valid_until: intervals[0].valid_until,
+        }],
+        Some(&anchor),
+        &custody,
+    )
+    .unwrap();
+    let bundle = ReceiptBundle {
+        jsonl: &jsonl,
+        sidecar: &sidecar,
+        trusted_history: &custody.join("history.bin"),
+        effective_intervals: &custody.join("intervals.txt"),
+        anchor: Some(&custody.join("anchor")),
+    };
+    let rep = bundle
+        .verify_with_cost_verifiers(
+            dep,
+            VerificationRequirements {
+                require_anchor: true,
+                require_final_anchor: true,
+                ..Default::default()
+            },
+            BTreeMap::from([
+                (
+                    NAMESPACE_REVIEWED_WORKSPACE,
+                    ReviewedWorkspaceAdapter::cost_verifier(),
+                ),
+                (
+                    NAMESPACE_SQL_WAREHOUSE,
+                    RowMeteredSqlAdapter::cost_verifier(),
+                ),
+            ]),
+        )
+        .unwrap();
+    assert!(rep.anchored);
+    assert_eq!(rep.precondition_failed_count, 1);
 }
 
 fn verify_clock_rollback_and_expiry_poisoning_defenses(

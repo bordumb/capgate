@@ -2,7 +2,8 @@
 //! (`namespace_id = 4`), and accepted-head CAS guard for outbound releases (`EE Spec 0002 §3.4`).
 
 use crate::manifest::{
-    FrozenCandidateManifest, MAX_ENTRIES, encode_canonical_snapshot, snapshot_sha512,
+    FrozenCandidateManifest, MAX_ENTRIES, decode_verified_manifest_header,
+    encode_canonical_snapshot, snapshot_sha512,
 };
 use crate::supervisor::{LoadedSessionRow, SessionStatus, load_session_row_for_update};
 use crate::workspace::{build_merged_candidate_tree, insert_published_tree};
@@ -249,7 +250,7 @@ impl ThresholdChangeGovernor {
             ],
             mask: op.mask(),
             can_delegate: false,
-            not_before: now.saturating_sub(5),
+            not_before: now,
             exp: expires_at,
         };
         let req_id = self.coordinator.submit_escalation_with_excluded_keys(
@@ -333,7 +334,8 @@ impl ThresholdChangeGovernor {
         let row = client
             .query_opt(
                 "SELECT re.deployment_bytes, re.workspace_name, re.session_id, re.review_digest, \
-                        re.publication_op, ar.intent_bytes, ar.justification_sha512, fr.changed_count \
+                        re.publication_op, ar.intent_bytes, ar.justification_sha512, \
+                        fr.changed_count, fr.canonical_manifest_bytes \
                  FROM ee_review_escalations re \
                  JOIN ee_approval_requests ar ON ar.request_id = re.request_id \
                  JOIN ee_frozen_reviews fr ON fr.session_id = re.session_id \
@@ -341,7 +343,9 @@ impl ThresholdChangeGovernor {
                 &[&rid],
             )
             .map_err(|e| RuntimeError::State(format!("query review escalation intent: {e}")))?
-            .ok_or(RuntimeError::Conflict("unknown review escalation request_id"))?;
+            .ok_or(RuntimeError::Conflict(
+                "unknown review escalation request_id",
+            ))?;
         verify_decoded_review_intent(&row, expected_review_digest, expected_op)
     }
 
@@ -383,24 +387,28 @@ fn verify_decoded_review_intent(
     expected_op: ReviewPublicationOp,
 ) -> Result<(), RuntimeError> {
     let dep_bytes: &[u8] = row.get(0);
-    let ws = CanonicalName::parse(row.get(1))?;
-    let sid_arr: [u8; 16] = row
-        .get::<_, &[u8]>(2)
-        .try_into()
-        .map_err(|_| RuntimeError::State("corrupt review session_id".into()))?;
-    let sid = ObjectId::from_bytes(sid_arr)?;
+    let ws_col: &str = row.get(1);
+    let sid_col: &[u8] = row.get(2);
     let rdig: &[u8] = row.get(3);
     let op_raw = row.get::<_, i16>(4);
     let intent_bytes: &[u8] = row.get(5);
     let just_sha: &[u8] = row.get(6);
-    let changed = u64::try_from(row.get::<_, i64>(7))
+    let changed_col = u64::try_from(row.get::<_, i64>(7))
         .map_err(|_| RuntimeError::State("corrupt changed_count".into()))?;
-    if rdig != expected_review_digest.as_slice()
+    let canonical_manifest_bytes: &[u8] = row.get(8);
+    let (man_dep, man_ws, man_sid, man_changed) =
+        decode_verified_manifest_header(canonical_manifest_bytes, expected_review_digest)?;
+    let man_dep_bytes = man_dep.to_bytes();
+    if dep_bytes != man_dep_bytes.as_slice()
+        || ws_col != man_ws.as_str()
+        || sid_col != man_sid.as_bytes().as_slice()
+        || changed_col != man_changed
+        || rdig != expected_review_digest.as_slice()
         || just_sha != expected_review_digest.as_slice()
         || op_raw != i16::from(expected_op.op_bit())
     {
         return Err(RuntimeError::Conflict(
-            "stored review escalation disagrees with reviewer-inspected digest or op",
+            "stored review escalation disagrees with hash-verified manifest or expected op",
         ));
     }
     let (_, _, body, ext_opt) = decode_threshold_attenuation_hop(intent_bytes)
@@ -410,12 +418,13 @@ fn verify_decoded_review_intent(
             "stored review intent lacks HopV2Ext",
         ));
     };
-    let exp_scope = review_publication_resource(&ws, sid, expected_review_digest, expected_op)?;
+    let exp_scope =
+        review_publication_resource(&man_ws, man_sid, expected_review_digest, expected_op)?;
     let exp_quotas = [
         QuotaLimit::new(0, 1, 1)?,
-        QuotaLimit::new(1, changed, changed)?,
+        QuotaLimit::new(1, man_changed, man_changed)?,
     ];
-    if body.deployment.to_bytes().as_slice() != dep_bytes
+    if body.deployment != man_dep
         || ext.namespace_id() != NAMESPACE_REVIEWED_WORKSPACE
         || !ext.excludes().is_empty()
         || ext.quotas() != exp_quotas
@@ -424,7 +433,7 @@ fn verify_decoded_review_intent(
         || body.scope != exp_scope
     {
         return Err(RuntimeError::Conflict(
-            "stored review ThresholdIntent disagrees with inspected review parameters",
+            "stored review ThresholdIntent disagrees with hash-verified manifest parameters",
         ));
     }
     Ok(())
@@ -985,8 +994,7 @@ impl<A: ResourceAdapter> ResourceAdapter for AcceptedHeadGuardAdapter<A> {
     }
 
     fn derive_cost(&self, call: &TypedToolCall) -> Result<[u64; 2], RuntimeError> {
-        let inner_call = strip_consumed_head_pre_state(call)?;
-        self.inner.derive_cost(&inner_call)
+        self.inner.derive_cost(call)
     }
 
     fn execute(

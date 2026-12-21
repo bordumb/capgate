@@ -2,7 +2,7 @@
 //! diff rendering (`Spec 0007 §4`, `EE Spec 0002 §3.3`).
 
 use capgate_protocol::{
-    CanonicalName, Deployment, MatchMode, ObjectId, ResourceScope, Writer, to_hex,
+    CanonicalName, Deployment, MatchMode, ObjectId, Reader, ResourceScope, Writer, to_hex,
 };
 use capgate_runtime::RuntimeError;
 use postgres::Transaction;
@@ -374,6 +374,68 @@ fn encode_manifest_bytes(
         write_optional_obj(&mut w, ch.after.as_ref());
     }
     w.into_bytes()
+}
+
+/// Cryptographically verify `Sha512(canonical_bytes) == *expected_review_digest` and parse the
+/// canonical frozen-manifest identity `(deployment, workspace_name, session_id, changed_count)`
+/// directly from `canonical_bytes` (`EE Spec 0001 §4.3` Rule 2 zero-trust DB verification).
+pub(crate) fn decode_verified_manifest_header(
+    canonical_bytes: &[u8],
+    expected_review_digest: &[u8; 64],
+) -> Result<(Deployment, CanonicalName, ObjectId, u64), RuntimeError> {
+    let actual_digest: [u8; 64] = Sha512::digest(canonical_bytes).into();
+    if &actual_digest != expected_review_digest {
+        return Err(RuntimeError::Conflict(
+            "stored canonical_manifest_bytes SHA-512 disagrees with expected review_digest",
+        ));
+    }
+    let mut r = Reader::new(canonical_bytes);
+    let hdr = r
+        .read_exact(b"capgate/ee/frozen-manifest/v1\0".len())
+        .map_err(RuntimeError::from)?;
+    if hdr != b"capgate/ee/frozen-manifest/v1\0" {
+        return Err(RuntimeError::Conflict("invalid frozen-manifest magic"));
+    }
+    let mut dep_r = Reader::new(r.read_blob(512, "manifest.deployment")?);
+    let dep = Deployment::decode(&mut dep_r)?;
+    dep_r.finish()?;
+    let ws = CanonicalName::from_bytes(r.read_blob(32, "manifest.workspace")?)?;
+    let sid = ObjectId::from_bytes(r.read_array::<16>()?)?;
+    let _principal = CanonicalName::from_bytes(r.read_blob(128, "manifest.principal")?)?;
+    let _leaf_kid = r.read_array::<32>()?;
+    let _term_hop = r.read_array::<64>()?;
+    let _base_rev = r.read_u64()?;
+    let _base_dig = r.read_array::<64>()?;
+    let _cand_dig = r.read_array::<64>()?;
+    let count = r.read_u32()?;
+    if count == 0 || count as usize > MAX_ENTRIES {
+        return Err(RuntimeError::Conflict(
+            "manifest change count out of bounds",
+        ));
+    }
+    for _ in 0..count {
+        skip_encoded_manifest_change(&mut r)?;
+    }
+    r.finish()?;
+    Ok((dep, ws, sid, u64::from(count)))
+}
+
+fn skip_encoded_manifest_change(r: &mut Reader<'_>) -> Result<(), RuntimeError> {
+    if !matches!(r.read_u8()?, b'A' | b'M' | b'D') {
+        return Err(RuntimeError::Conflict("invalid manifest change op"));
+    }
+    let path_str = core::str::from_utf8(r.read_blob(128, "manifest.path")?)
+        .map_err(|_| RuntimeError::Conflict("non-utf8 manifest path"))?;
+    let _ = ResourceScope::parse_fs(MatchMode::PrefixSubtree, path_str)?;
+    for _ in 0..2 {
+        if r.read_bool()? {
+            let _is_dir = r.read_bool()?;
+            let _mode = r.read_u32()?;
+            let _len = r.read_u64()?;
+            let _dig = r.read_array::<64>()?;
+        }
+    }
+    Ok(())
 }
 
 fn write_optional_obj(w: &mut Writer, obj: Option<&WorkspaceObject>) {

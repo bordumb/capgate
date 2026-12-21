@@ -15,7 +15,7 @@ use capgate_ee_postgres::PostgresStateBackend;
 use capgate_protocol::{
     DelegationChain, Deployment, EncodedKey, ObjectId, Reader, SuiteId, Writer,
 };
-use capgate_runtime::{RuntimeError, random_object_id};
+use capgate_runtime::{EpochError, RuntimeError, random_object_id};
 use capgate_sdk::{
     GrantV2Params, assemble_threshold_intent, prepare_threshold_attenuation_v2,
     sign_threshold_intent_share,
@@ -196,15 +196,15 @@ impl ThresholdApprovalCoordinator {
             .transaction()
             .map_err(|e| RuntimeError::State(format!("approval tx: {e}")))?;
         let req = load_locked_request(&mut tx, request_id, now)?;
-        if let Some(terminal) = req.terminal_state {
-            tx.commit()
-                .map_err(|e| RuntimeError::State(format!("commit expired: {e}")))?;
-            return Ok(terminal);
-        }
         ensure_member_in_quorum(&req.threshold_pub, &member_key.kid())?;
         ensure_not_self_approver(&req.forbidden_principals, member_key)?;
         let share = sign_threshold_intent_share(&req.intent_bytes, member_key)
-            .map_err(|_| RuntimeError::Conflict("failed to sign threshold approval share"))?;
+            .map_err(|_| RuntimeError::WrongPrincipal)?;
+        if let Some(terminal) = resolve_terminal_state(&mut tx, request_id, &req, now)? {
+            tx.commit()
+                .map_err(|e| RuntimeError::State(format!("commit terminal approval: {e}")))?;
+            return Ok(terminal);
+        }
         insert_member_vote(
             &mut tx,
             request_id,
@@ -232,15 +232,14 @@ impl ThresholdApprovalCoordinator {
             .transaction()
             .map_err(|e| RuntimeError::State(format!("rejection tx: {e}")))?;
         let req = load_locked_request(&mut tx, request_id, now)?;
-        if let Some(terminal) = req.terminal_state {
-            tx.commit()
-                .map_err(|e| RuntimeError::State(format!("commit expired: {e}")))?;
-            return Ok(terminal);
-        }
         ensure_member_in_quorum(&req.threshold_pub, &member_key.kid())?;
-        // Exercise private-key possession against the quorum member entry before recording rejection.
         let _proof = sign_threshold_intent_share(&req.intent_bytes, member_key)
             .map_err(|_| RuntimeError::WrongPrincipal)?;
+        if let Some(terminal) = resolve_terminal_state(&mut tx, request_id, &req, now)? {
+            tx.commit()
+                .map_err(|e| RuntimeError::State(format!("commit terminal rejection: {e}")))?;
+            return Ok(terminal);
+        }
         insert_member_vote(&mut tx, request_id, &member_key.kid(), false, None, now)?;
         let state = evaluate_quorum_progress(&mut tx, request_id, &req)?;
         tx.commit()
@@ -400,7 +399,10 @@ struct LockedApprovalReq {
     forbidden_principals: ForbiddenPrincipals,
     k: u8,
     n: u8,
-    terminal_state: Option<ApprovalState>,
+    hwm: u64,
+    exp: u64,
+    status: String,
+    chain_opt: Option<Vec<u8>>,
 }
 
 fn load_locked_request(
@@ -419,7 +421,7 @@ fn load_locked_request(
         .map_err(|e| RuntimeError::State(format!("query approval request: {e}")))?
         .ok_or(RuntimeError::Conflict("unknown approval request_id"))?;
     let dep_bytes: &[u8] = row.get(0);
-    verify_approval_clock_hwm(tx, dep_bytes, now)?;
+    let hwm = verify_approval_clock_and_epoch_bounds(tx, dep_bytes, now)?;
     let mut r = Reader::new(row.get(1));
     let threshold_pub = EncodedKey::decode(&mut r)?;
     r.finish()?;
@@ -428,61 +430,71 @@ fn load_locked_request(
     let k = row.get::<_, i16>(4) as u8;
     let n = row.get::<_, i16>(5) as u8;
     let exp = row.get::<_, i64>(6) as u64;
-    let status: &str = row.get(7);
+    let status: String = row.get(7);
     let chain_opt: Option<Vec<u8>> = row.get(8);
-    let terminal_state = resolve_terminal_state(tx, request_id, status, exp, now, chain_opt)?;
     Ok(LockedApprovalReq {
         threshold_pub,
         intent_bytes,
         forbidden_principals,
         k,
         n,
-        terminal_state,
+        hwm,
+        exp,
+        status,
+        chain_opt,
     })
 }
 
-fn verify_approval_clock_hwm(
+fn verify_approval_clock_and_epoch_bounds(
     tx: &mut postgres::Transaction<'_>,
     dep_bytes: &[u8],
     now: u64,
-) -> Result<(), RuntimeError> {
-    let head = tx
+) -> Result<u64, RuntimeError> {
+    let row = tx
         .query_opt(
-            "SELECT clock_hwm FROM deployment_heads WHERE deployment_bytes = $1",
+            "SELECT dh.clock_hwm, ep.valid_from, ep.valid_until \
+             FROM deployment_heads dh \
+             JOIN epochs ep ON ep.deployment_bytes = dh.deployment_bytes AND ep.epoch = dh.current_epoch \
+             WHERE dh.deployment_bytes = $1",
             &[&dep_bytes],
         )
-        .map_err(|e| RuntimeError::State(format!("query deployment clock_hwm: {e}")))?
+        .map_err(|e| RuntimeError::State(format!("query deployment clock/epoch bounds: {e}")))?
         .ok_or_else(|| RuntimeError::State("unprovisioned deployment in postgres".into()))?;
-    let raw: [u8; 8] = head
-        .get::<_, &[u8]>(0)
-        .try_into()
-        .map_err(|_| RuntimeError::State("corrupt deployment_heads.clock_hwm".into()))?;
-    if now < u64::from_le_bytes(raw) {
+    let dec = |col: usize| -> Result<u64, RuntimeError> {
+        let raw: [u8; 8] = row
+            .get::<_, &[u8]>(col)
+            .try_into()
+            .map_err(|_| RuntimeError::State("corrupt u64 timestamp in postgres".into()))?;
+        Ok(u64::from_le_bytes(raw))
+    };
+    let hwm = dec(0)?;
+    if now < hwm {
         return Err(RuntimeError::Clock(
             "clock rollback below deployment clock_hwm",
         ));
     }
-    Ok(())
+    if now < dec(1)? || now >= dec(2)? {
+        return Err(RuntimeError::Epoch(EpochError::InactiveCurrent));
+    }
+    Ok(hwm)
 }
 
 fn resolve_terminal_state(
     tx: &mut postgres::Transaction<'_>,
     request_id: ObjectId,
-    status: &str,
-    exp: u64,
+    req: &LockedApprovalReq,
     now: u64,
-    chain_opt: Option<Vec<u8>>,
 ) -> Result<Option<ApprovalState>, RuntimeError> {
     let rid = request_id.as_bytes().as_slice();
-    match status {
+    match req.status.as_str() {
         "APPROVED" => Ok(Some(ApprovalState::Approved {
-            chain_bytes: chain_opt.unwrap_or_default(),
+            chain_bytes: req.chain_opt.clone().unwrap_or_default(),
         })),
         "DENIED" => Ok(Some(ApprovalState::FinalDenied {
             rejections: count_rejections(tx, request_id)?,
         })),
         "EXPIRED" => Ok(Some(ApprovalState::Expired)),
-        "PENDING" if now >= exp => {
+        "PENDING" if req.hwm >= req.exp => {
             tx.execute(
                 "UPDATE ee_approval_requests SET status = 'EXPIRED' WHERE request_id = $1",
                 &[&rid],
@@ -490,6 +502,7 @@ fn resolve_terminal_state(
             .map_err(|e| RuntimeError::State(format!("expire approval request: {e}")))?;
             Ok(Some(ApprovalState::Expired))
         }
+        "PENDING" if now >= req.exp => Ok(Some(ApprovalState::Expired)),
         _ => Ok(None),
     }
 }

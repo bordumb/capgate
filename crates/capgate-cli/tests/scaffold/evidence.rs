@@ -424,3 +424,258 @@ fn submit_allow_denied_receipt_distinguishes_committed_denial_from_errors() {
         Some(2)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn serve_events_jsonl_streams_live_metadata_without_leaking_write_payloads() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        pol,
+        ..
+    } = provisioned();
+    keypair(&dir, "ev_leaf");
+    let ev_chain = dir.join("ev.cap");
+    assert!(
+        capgate()
+            .args([
+                "grant",
+                "--root-key",
+                dir.join("root.key").to_str().unwrap(),
+                "--child-pub",
+                dir.join("ev_leaf.pub").to_str().unwrap(),
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--match",
+                "prefix",
+                "--scope",
+                "src/auth",
+                "--ops",
+                "read_file,write_file",
+                "--not-before",
+                &(now - 30).to_string(),
+                "--exp",
+                &(now + 300).to_string(),
+                "--out",
+                ev_chain.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let sock = dir.join("live.sock");
+    let events_path = dir.join("events.jsonl");
+
+    // Reject events stream inside workspace!
+    assert_eq!(
+        capgate()
+            .args([
+                "serve",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--state",
+                db.to_str().unwrap(),
+                "--gateway-key",
+                dir.join("gw.key").to_str().unwrap(),
+                "--workspace-dir",
+                ws.to_str().unwrap(),
+                "--socket",
+                sock.to_str().unwrap(),
+                "--events-jsonl",
+                ws.join("inside.jsonl").to_str().unwrap(),
+                "--max-requests",
+                "1",
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+
+    let mut srv = capgate()
+        .args([
+            "serve",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--state",
+            db.to_str().unwrap(),
+            "--gateway-key",
+            dir.join("gw.key").to_str().unwrap(),
+            "--workspace-dir",
+            ws.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+            "--events-jsonl",
+            events_path.to_str().unwrap(),
+            "--max-requests",
+            "3",
+        ])
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(sock.exists(), "expected live.sock");
+
+    let secret_payload = "TOP_SECRET_WRITE_CONTENT_9911";
+    let write_sub = dir.join("ev_write.sub");
+    let deny_sub = dir.join("ev_deny.sub");
+    let rev_file = dir.join("ev_rev.bin");
+    assert!(
+        capgate()
+            .args([
+                "sign-action",
+                "--chain",
+                ev_chain.to_str().unwrap(),
+                "--leaf-key",
+                dir.join("ev_leaf.key").to_str().unwrap(),
+                "--policy",
+                pol.to_str().unwrap(),
+                "--seq",
+                "1",
+                "--issued-at",
+                &now.to_string(),
+                "--tool",
+                "write_file",
+                "--path",
+                "src/auth/note.txt",
+                "--content",
+                secret_payload,
+                "--out",
+                write_sub.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "sign-action",
+                "--chain",
+                ev_chain.to_str().unwrap(),
+                "--leaf-key",
+                dir.join("ev_leaf.key").to_str().unwrap(),
+                "--policy",
+                pol.to_str().unwrap(),
+                "--seq",
+                "2",
+                "--issued-at",
+                &now.to_string(),
+                "--tool",
+                "read_file",
+                "--path",
+                "src/payments/k.rs",
+                "--out",
+                deny_sub.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "revoke",
+                "--issuer-key",
+                dir.join("root.key").to_str().unwrap(),
+                "--target-chain",
+                ev_chain.to_str().unwrap(),
+                "--index",
+                "0",
+                "--policy",
+                pol.to_str().unwrap(),
+                "--out",
+                rev_file.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    assert!(
+        capgate()
+            .args([
+                "submit",
+                "--socket",
+                sock.to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--leaf-key",
+                dir.join("ev_leaf.key").to_str().unwrap(),
+                "--submission",
+                write_sub.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "submit",
+                "--socket",
+                sock.to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--leaf-key",
+                dir.join("ev_leaf.key").to_str().unwrap(),
+                "--submission",
+                deny_sub.to_str().unwrap(),
+                "--allow-denied-receipt",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "submit-revoke",
+                "--socket",
+                sock.to_str().unwrap(),
+                "--gateway-pub",
+                dir.join("gw.pub").to_str().unwrap(),
+                "--issuer-key",
+                dir.join("root.key").to_str().unwrap(),
+                "--revocation",
+                rev_file.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(srv.wait().unwrap().success());
+
+    let raw_stream = std::fs::read_to_string(&events_path).unwrap();
+    assert!(
+        !raw_stream.contains(secret_payload),
+        "live stream leaked write payload!"
+    );
+    let events: Vec<serde_json::Value> = raw_stream
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["kind"], "action");
+    assert_eq!(events[0]["decision"], "Allow");
+    assert_eq!(events[0]["path"], "src/auth/note.txt");
+    assert_eq!(events[1]["decision"], "Deny");
+    assert_eq!(events[1]["reason"], "ResourceDenied");
+    assert_eq!(events[2]["kind"], "revoke");
+    assert_eq!(events[2]["decision"], "RevokedAck");
+}

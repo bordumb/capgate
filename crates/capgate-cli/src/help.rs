@@ -47,7 +47,7 @@ pub(super) fn command_usage(cmd: &str) -> Option<&'static str> {
         "serve" => Some(
             "Usage: capgate serve --audience NAME --workspace ID --state PATH --gateway-key PATH \
 --workspace-dir DIR --socket PATH [--socket-mode <0600|0660>] \
-[--export-jsonl PATH --export-sidecar PATH] [--max-requests N]",
+[--export-jsonl PATH --export-sidecar PATH] [--events-jsonl PATH] [--max-requests N]",
         ),
         "checkpoint" => Some(
             "Usage: capgate checkpoint --audience NAME --workspace ID --state PATH --gateway-key PATH \

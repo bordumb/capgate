@@ -23,6 +23,7 @@ pub(super) fn serve(rest: &[String]) -> CliResult<()> {
                 "--socket-mode",
                 "--export-jsonl",
                 "--export-sidecar",
+                "--events-jsonl",
                 "--max-requests",
             ],
             &[],
@@ -38,10 +39,11 @@ pub(super) fn serve(rest: &[String]) -> CliResult<()> {
             }
         };
 
-        p.gateway()?.serve(
+        p.gateway()?.serve_with_events(
             p.path("--socket")?,
             socket_mode,
             p.opt_number("--max-requests")?,
+            p.opt_path("--events-jsonl"),
             load_secret_key,
         )?;
         Ok(())

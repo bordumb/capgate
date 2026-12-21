@@ -300,14 +300,34 @@ impl GatewayConfig<'_> {
         max_requests: Option<u64>,
         load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
     ) -> Result<u64, RuntimeError> {
-        self.check_paths(&[("socket", socket)])?;
+        self.serve_with_events(socket, mode, max_requests, None, load_key)
+    }
+
+    #[cfg(unix)]
+    pub fn serve_with_events<E: Display>(
+        &self,
+        socket: &Path,
+        mode: u32,
+        max_requests: Option<u64>,
+        events_jsonl: Option<&Path>,
+        load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
+    ) -> Result<u64, RuntimeError> {
+        let mut checks = vec![("socket", socket)];
+        if let Some(ev) = events_jsonl {
+            ensure_outside_workspace("events jsonl", ev, self.workspace).map_err(Filesystem)?;
+            checks.push(("events jsonl", ev));
+        }
+        self.check_paths(&checks)?;
         ensure_outside_workspace("socket", socket, self.workspace).map_err(Filesystem)?;
         let mut gw = self.open_for_requests(load_key, Startup::Listener)?;
         let exports = self.exports.map(|p| crate::ServerExportConfig {
             jsonl_path: p.jsonl.to_owned(),
             sidecar_path: p.sidecar.to_owned(),
         });
-        let server = crate::GatewayServer::bind(&gw, socket, mode, exports)?;
+        let mut server = crate::GatewayServer::bind(&gw, socket, mode, exports)?;
+        if let Some(ev) = events_jsonl {
+            server = server.with_event_stream(&gw, ev)?;
+        }
         let served = server.serve(&mut gw, max_requests);
         finish_session(&mut gw, self.exports, served)
     }

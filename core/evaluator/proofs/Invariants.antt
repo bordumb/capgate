@@ -1,0 +1,87 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use Rattle.capgate_core.crate.given as given
+use Rattle.capgate_core.specs.Model as M
+use Rattle.capgate_core.specs.Trace as T
+from Rattle.capgate_core.specs use monitor
+from native.Bool use all_below
+from native.List use drop, length, take
+from std.Bool use true
+from std.List use []
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub wire-zeros {𝓁} : given.wire-zeros-given {𝓁, _}
+wire-zeros = record {
+  loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ now.end)
+    × (M.blank now.bytes.now now.start now.i ≡ true);
+  loop-i-measure = λ now. now.end - now.i;
+}
+
+abbrev pub wire-action {𝓁} : given.wire-action-given {𝓁, _}
+wire-action = record {
+  loop-i = λ now. (now.i ≤ now.count) × (all_below now.i (M.hop now.bytes.now) ≡ true);
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub wire-copy {𝓁} : given.wire-copy-given {𝓁, _}
+wire-copy = record {
+  loop-i = λ now. (now.i ≤ now.size) × (length now.reply.old ≡ 140)
+    × (now.reply.old ≡ M.overwrite now.args.reply.old now.dst now.bytes.now now.src now.i);
+  loop-i-measure = λ now. now.size - now.i;
+}
+
+-- A component state is its behavior on every continuation. In particular a run
+-- of three dots can no longer become either of the two forbidden components.
+abbrev Progress : M.Bytes → ℕ → ℕ → ℕ → ℕ → Type 0
+Progress xs at n i state =
+    let start = at + 4 in
+    let consumed = min n i in
+    (i ≤ 128) × (state ≤ 3)
+    × (M.blank xs (start + consumed) (start + i) ≡ true)
+    × (M.path 0 0 (M.slice xs start n)
+        ≡ M.path state (min 2 state) (M.slice xs (start + consumed) (n - consumed)))
+
+abbrev pub resource-valid {𝓁} : given.resource-valid-given {𝓁, _}
+resource-valid = record {
+  loop-i = λ now. Progress now.bytes.now now.at now.size now.i now.component;
+  loop-i-measure = λ now. 128 - now.i;
+}
+
+abbrev pub resource-contains {𝓁} : given.resource-contains-given {𝓁, _}
+resource-contains = record {
+  loop-i = λ now. (now.i ≤ now.n) × (now.n ≤ now.m) × (now.m ≤ 128)
+    × (M.equal_path now.bytes.now now.parent now.child now.i ≡ true);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub policy-reason {𝓁} : given.policy-reason-given {𝓁, _}
+policy-reason = record {
+  loop-i = λ now.
+    let xs = now.bytes.now in
+    let previous = now.i - 1 in
+    (0 < now.i) × (now.i ≤ now.count)
+    × (all_below previous (M.narrows xs) ≡ true)
+    × (now.mask ≡ M.caps xs previous)
+    × (now.start ≡ M.start xs previous)
+    × (now.end ≡ M.end xs previous)
+    × (now.scope ≡ M.slot previous);
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub main {𝓁} : given.main-given {𝓁, _}
+main = record {
+  intake = λ now.
+    let prefix = take now.used now.request in
+    (length now.request ≡ 1597) × (now.used ≤ now.target)
+    × ((now.target ≡ 12) ⊎ (now.target ≡ 172) ⊎ (now.target ≡ 1596))
+    × (now.target ≡ T.goal prefix) × ((now.target ≡ 12) → now.used < 12)
+    × (monitor (T.reading []) now.io.now ≡ T.reading prefix);
+  loop-sent = λ now.
+    let phase = monitor (T.reading []) now.io.now in
+    (length now.reply ≡ 140)
+    × (((now.sent < 140) × (phase ≡ T.writing (drop now.sent now.reply)))
+      ⊎ ((now.sent ≡ 140) × (phase ≡ T.success)));
+}

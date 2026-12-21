@@ -1,0 +1,196 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Canonical payload predicates and ordered decision relation for CPGE v1.
+-- Inputs represent lists of bytes. Every field uses a payload-relative offset.
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use all_below, eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+
+abbrev pub byte : Bytes → ℕ → ℕ
+byte xs i = get_or xs i 0
+
+abbrev pub slice : Bytes → ℕ → ℕ → Bytes
+slice xs start n = take n (drop start xs)
+
+abbrev pub overwrite : Bytes → ℕ → Bytes → ℕ → ℕ → Bytes
+overwrite xs dst ys src n = take dst xs ++ slice ys src n ++ drop (dst + n) xs
+
+abbrev pub zeros : ℕ → Bytes
+zeros zero = []
+zeros (suc n) = 0 ∷ zeros n
+
+abbrev pub blank : Bytes → ℕ → ℕ → Bool
+blank xs start end = all_below (end - start) λ i. eqb (byte xs (start + i)) 0
+
+abbrev pub le : Bytes → ℕ
+le [] = 0
+le (x ∷ xs) = x + 256 * le xs
+
+abbrev pub word : Bytes → ℕ → ℕ
+word xs i = le (slice xs i 8)
+
+abbrev pub prefix : Bytes → ℕ → Bool
+prefix xs tag =
+    eqb (byte xs 0) 67
+    && eqb (byte xs 1) 80
+    && eqb (byte xs 2) 71
+    && eqb (byte xs 3) tag
+    && eqb (byte xs 4) 1
+    && eqb (byte xs 5) 0
+
+abbrev pub size : Bytes → ℕ
+size h =
+    let n = le (slice h 8 4) in
+    cond (prefix h 69 && eqb (byte h 7) 0)
+      (cond (eqb (byte h 6) 1 && eqb n 1584) 1584 (cond (eqb (byte h 6) 2 && eqb n 160) 160 0)) 0
+
+abbrev pub ordinary : ℕ → Bool
+ordinary c =
+    (leb 65 c && leb c 90)
+    || (leb 97 c && leb c 122)
+    || (leb 48 c && leb c 57)
+    || eqb c 45
+    || eqb c 95
+
+-- Count dots only if the entire component consists of them. A longer run is legal.
+abbrev pub component : ℕ → ℕ → Bool
+component size dots = ltb 0 size && (ltb dots size || ltb 2 dots)
+
+abbrev pub path : ℕ → ℕ → Bytes → Bool
+path n dots [] = component n dots
+path n dots (c ∷ tail) =
+    cond (eqb c 47) (component n dots && path 0 0 tail)
+      ((ordinary c || eqb c 46) && path (suc n) (cond (eqb c 46) (suc dots) dots) tail)
+
+abbrev pub width : Bytes → ℕ → ℕ
+width xs i = le (slice xs (i + 2) 2)
+
+abbrev pub scope : Bytes → ℕ → Bool → Bool
+scope xs i exact =
+    let n = width xs i in
+    let mode = byte xs (i + 1) in
+    eqb (byte xs i) 1
+    && (eqb mode 1 || (not exact && eqb mode 2))
+    && ltb 0 n
+    && leb n 128
+    && path 0 0 (slice xs (i + 4) n)
+    && blank xs (i + 4 + n) (i + 132)
+
+abbrev pub equal_path : Bytes → ℕ → ℕ → ℕ → Bool
+equal_path xs p c n = all_below n λ j. eqb (byte xs (p + 4 + j)) (byte xs (c + 4 + j))
+
+abbrev pub contains : Bytes → ℕ → ℕ → Bool
+contains xs p c =
+    let n = width xs p in
+    let m = width xs c in
+    let tree = eqb (byte xs (p + 1)) 2 in
+    equal_path xs p c n
+    && ((eqb n m && (tree || eqb (byte xs (c + 1)) 1))
+        || (tree && ltb n m && eqb (byte xs (c + 4 + n)) 47))
+
+abbrev pub digests : Bytes → ℕ → ℕ → Bool
+digests xs alg i =
+    eqb alg 1 || (eqb alg 2 && blank xs (i + 48) (i + 64) && blank xs (i + 112) (i + 128))
+
+abbrev pub mask : ℕ → Bool
+mask n = ltb 0 n && leb n 7
+
+abbrev pub caps : Bytes → ℕ → ℕ
+caps xs i = word xs (180 + i * 8)
+
+abbrev pub start : Bytes → ℕ → ℕ
+start xs i = word xs (244 + i * 8)
+
+abbrev pub end : Bytes → ℕ → ℕ
+end xs i = word xs (308 + i * 8)
+
+abbrev pub slot : ℕ → ℕ
+slot i = 372 + 132 * i
+
+abbrev pub hop : Bytes → ℕ → Bool
+hop xs i = mask (caps xs i) && ltb (start xs i) (end xs i) && scope xs (slot i) false
+
+abbrev pub inactive : Bytes → ℕ → Bool
+inactive xs i =
+    eqb (caps xs i) 0 && eqb (start xs i) 0 && eqb (end xs i) 0 && blank xs (slot i) (slot (suc i))
+
+abbrev pub action : Bytes → Bool
+action xs =
+    let n = byte xs 6 in
+    prefix xs 65
+    && ltb 0 n
+    && leb n 8
+    && digests xs (byte xs 7) 1456
+    && leb (byte xs 24) 1
+    && blank xs 25 32
+    && blank xs 1428 1456
+    && mask (word xs 40)
+    && scope xs 48 true
+    && all_below 8 λ i. cond (ltb i n) (hop xs i) (inactive xs i)
+
+abbrev pub revoke : Bytes → Bool
+revoke xs =
+    prefix xs 82
+    && digests xs (byte xs 6) 32
+    && leb (byte xs 7) 1
+    && eqb (word xs 8) (byte xs 7)
+    && eqb (word xs 16) 1
+    && blank xs 24 32
+
+abbrev pub successor : ℕ → ℕ → Bool
+successor prior proposed = ltb prior 18446744073709551615 && eqb proposed (suc prior)
+
+abbrev pub subset : ℕ → ℕ → Bool
+subset requested granted = eqb (bit_and requested granted) requested
+
+abbrev pub narrows : Bytes → ℕ → Bool
+narrows xs i =
+    subset (caps xs (suc i)) (caps xs i)
+    && leb (start xs i) (start xs (suc i))
+    && leb (end xs (suc i)) (end xs i)
+    && contains xs (slot i) (slot (suc i))
+
+abbrev pub ordered : Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+ordered live fresh narrowed begun current granted enclosed =
+    cond live
+      (cond fresh
+        (cond narrowed (cond begun (cond current (cond granted (cond enclosed 0 7) 6) 5) 4) 8) 3)
+      2
+
+abbrev pub leaf : Bytes → ℕ
+leaf xs = byte xs 6 - 1
+
+abbrev pub reason : Bytes → ℕ
+reason xs =
+    let i = leaf xs in
+    ordered (eqb (byte xs 24) 0) (successor (word xs 16) (word xs 32)) (all_below i (narrows xs))
+      (leb (start xs i) (word xs 8)) (ltb (word xs 8) (end xs i)) (subset (word xs 40) (caps xs i))
+      (contains xs (slot i) 48)
+
+abbrev pub response : ℕ → ℕ → Bytes → Bytes → Bytes → Bytes
+response decision why state effective binding =
+    [ 67, 80, 71, 69, 1, 0, 3, 0, 128, 0, 0, 0, 67, 80, 71, 68, 1, 0, decision, why ]
+    ++ (state ++ (zeros 7 ++ (effective ++ (binding ++ zeros 32))))
+
+abbrev pub malformed : Bytes
+malformed = response 0 1 (zeros 9) (zeros 8) (zeros 64)
+
+abbrev pub acknowledged : Bytes → Bytes
+acknowledged xs = response 2 9 [ 1, 0, 0, 0, 0, 0, 0, 0, 1 ] (zeros 8) (slice xs 32 64)
+
+abbrev pub allowed : Bytes → Bytes
+allowed xs =
+    response 1 0 (slice xs 32 8 ++ [ 0 ]) (slice xs (180 + 8 * leaf xs) 8) (slice xs 1456 64)
+
+abbrev pub denied : Bytes → ℕ → Bytes
+denied xs why = response 0 why (slice xs 16 9) (zeros 8) (zeros 64)
+
+abbrev pub reply : Bytes → Bytes
+reply xs =
+    cond (eqb (length xs) 1584 && action xs)
+      (cond (eqb (reason xs) 0) (allowed xs) (denied xs (reason xs)))
+      (cond (eqb (length xs) 160 && revoke xs) (acknowledged xs) malformed)

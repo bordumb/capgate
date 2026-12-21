@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Policy runs only on a structurally accepted action. The first failing rule wins.
+
+use crate::resource;
+use crate::wire::word;
+
+#[total]
+fn successor(previous: u64, proposed: u64) -> bool
+    ensures { result ≡ specs.Model.successor previous proposed }
+{
+    previous != u64::MAX && proposed == previous + 1
+}
+
+#[total]
+fn subset(requested: u64, granted: u64) -> bool
+    ensures { result ≡ specs.Model.subset requested granted }
+{
+    requested & granted == requested
+}
+
+#[total]
+pub fn reason(bytes: &[u8]) -> u8
+    requires { length bytes.now ≡ 1584 × specs.Model.action bytes.now ≡ true }
+    ensures { result ≡ specs.Model.reason bytes.now }
+{
+    if bytes[24] != 0 {
+        return 2;
+    }
+    if !successor(word(bytes, 16), word(bytes, 32)) {
+        return 3;
+    }
+
+    let count = bytes[6] as usize;
+    let mut mask = word(bytes, 180);
+    let mut start = word(bytes, 244);
+    let mut end = word(bytes, 308);
+    let mut scope = 372;
+    let mut i = 1;
+    while i < count {
+        let caps = word(bytes, 180 + 8 * i);
+        let lower = word(bytes, 244 + 8 * i);
+        let upper = word(bytes, 308 + 8 * i);
+        if !subset(caps, mask) || lower < start || upper > end
+            || !resource::contains(bytes, scope, scope + 132)
+        {
+            return 8;
+        }
+        // A narrowing child is the intersection of all grants up to this point.
+        mask = caps;
+        start = lower;
+        end = upper;
+        scope += 132;
+        i += 1;
+    }
+
+    let now = word(bytes, 8);
+    if now < start {
+        return 4;
+    }
+    if now >= end {
+        return 5;
+    }
+    if !subset(word(bytes, 40), mask) {
+        return 6;
+    }
+    if !resource::contains(bytes, scope, 48) {
+        return 7;
+    }
+    0
+}

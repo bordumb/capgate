@@ -1,6 +1,8 @@
 # Spec 0002 — Rattle cutover and upstream feedback
 
-Draft v0.3. [0001](0001_initial_spec.md) defines the candidate v1 protocol. No stage has shipped or obtained a verdict.
+**Status** In progress. The Stage 1 CPGE candidate and independent AnTT model are under test. The executable proof, native and x86-run parity, release auditor and signed provenance remain open. Stages 2–4 remain research milestones. No cutover has shipped.
+
+**Evidence** The [Stage 1 acceptance record](../0002_acceptance.md) scopes each check to the artifact it exercised. The [build notes](../../core/evaluator/README.md) give the reproduction steps and pending descriptor constraint. [0001](0001_initial_spec.md) defines the candidate v1 protocol.
 
 ## 1. Staging
 

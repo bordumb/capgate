@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A zero from payload_size is a framing error. Only payload errors get a decision.
+
+use crate::policy;
+use crate::resource;
+
+#[total]
+fn prefix(bytes: &[u8], tag: u8) -> bool
+    requires { 6 ≤ length bytes.now }
+    ensures { result ≡ specs.Model.prefix bytes.now tag }
+{
+    bytes[0] == b'C' && bytes[1] == b'P' && bytes[2] == b'G'
+        && bytes[3] == tag && bytes[4] == 1 && bytes[5] == 0
+}
+
+#[total]
+pub fn payload_size(header: &[u8]) -> usize
+    requires { length header.now ≡ 12 }
+    ensures { result ≡ specs.Model.size header.now }
+{
+    if !prefix(header, b'E') || header[7] != 0 || header[10] != 0 || header[11] != 0 {
+        return 0;
+    }
+    if header[6] == 1 && header[8] == 48 && header[9] == 6 {
+        return 1584;
+    }
+    if header[6] == 2 && header[8] == 160 && header[9] == 0 {
+        return 160;
+    }
+    0
+}
+
+#[total]
+pub fn word(bytes: &[u8], at: usize) -> u64
+    requires { at + 8 ≤ length bytes.now }
+    ensures { result ≡ specs.Model.word bytes.now at }
+{
+    u64::from_le_bytes([
+        bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3],
+        bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7],
+    ])
+}
+
+#[total]
+fn zeros(bytes: &[u8], start: usize, end: usize) -> bool
+    requires { start ≤ end × end ≤ length bytes.now }
+    ensures { result ≡ specs.Model.blank bytes.now start end }
+{
+    let mut i = start;
+    while i < end {
+        if bytes[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn digests(bytes: &[u8], alg: u8, at: usize) -> bool
+    requires { at + 128 ≤ length bytes.now }
+    ensures { result ≡ specs.Model.digests bytes.now alg at }
+{
+    alg == 1 || (alg == 2 && zeros(bytes, at + 48, at + 64)
+        && zeros(bytes, at + 112, at + 128))
+}
+
+#[total]
+fn mask(value: u64) -> bool
+    ensures { result ≡ specs.Model.mask value }
+{
+    value > 0 && value <= 7
+}
+
+#[total]
+fn action(bytes: &[u8]) -> bool
+    requires { length bytes.now ≡ 1584 }
+    ensures { result ≡ specs.Model.action bytes.now }
+{
+    let count = bytes[6] as usize;
+    if !prefix(bytes, b'A') || count == 0 || count > 8
+        || bytes[24] > 1 || !zeros(bytes, 25, 32) || !mask(word(bytes, 40))
+        || !resource::valid(bytes, 48, true) || !zeros(bytes, 1428, 1456)
+        || !digests(bytes, bytes[7], 1456)
+    {
+        return false;
+    }
+    let mut i = 0;
+    while i < count {
+        if !mask(word(bytes, 180 + 8 * i))
+            || word(bytes, 244 + 8 * i) >= word(bytes, 308 + 8 * i)
+            || !resource::valid(bytes, 372 + 132 * i, false)
+        {
+            return false;
+        }
+        i += 1;
+    }
+    zeros(bytes, 180 + 8 * count, 244)
+        && zeros(bytes, 244 + 8 * count, 308)
+        && zeros(bytes, 308 + 8 * count, 372)
+        && zeros(bytes, 372 + 132 * count, 1428)
+}
+
+#[total]
+fn revoke(bytes: &[u8]) -> bool
+    requires { length bytes.now ≡ 160 }
+    ensures { result ≡ specs.Model.revoke bytes.now }
+{
+    prefix(bytes, b'R') && bytes[7] <= 1 && word(bytes, 8) == bytes[7] as u64
+        && word(bytes, 16) == 1 && zeros(bytes, 24, 32) && digests(bytes, bytes[6], 32)
+}
+
+#[total]
+fn copy(reply: &mut [u8; 140], dst: usize, bytes: &[u8], src: usize, size: usize)
+    requires { dst + size ≤ 140 × src + size ≤ length bytes.now }
+    ensures { reply.new ≡ specs.Model.overwrite reply.old dst bytes.now src size }
+{
+    let mut i = 0;
+    while i < size {
+        reply[dst + i] = bytes[src + i];
+        i += 1;
+    }
+}
+
+#[total]
+pub fn evaluate(bytes: &[u8]) -> [u8; 140]
+    requires { (length bytes.now ≡ 1584) ⊎ (length bytes.now ≡ 160) }
+    ensures { result ≡ specs.Model.reply bytes.now }
+{
+    let mut reply = [0u8; 140];
+    reply[0] = b'C';
+    reply[1] = b'P';
+    reply[2] = b'G';
+    reply[3] = b'E';
+    reply[4] = 1;
+    reply[6] = 3;
+    reply[8] = 128;
+    reply[12] = b'C';
+    reply[13] = b'P';
+    reply[14] = b'G';
+    reply[15] = b'D';
+    reply[16] = 1;
+    reply[19] = 1;
+    if bytes.len() == 1584 && action(bytes) {
+        let reason = policy::reason(bytes);
+        reply[19] = reason;
+        if reason == 0 {
+            reply[18] = 1;
+            copy(&mut reply, 20, bytes, 32, 8);
+            // The intersection is exactly the leaf mask after all edges narrow.
+            copy(&mut reply, 36, bytes, 180 + 8 * (bytes[6] as usize - 1), 8);
+            copy(&mut reply, 44, bytes, 1456, 64);
+        } else {
+            copy(&mut reply, 20, bytes, 16, 9);
+        }
+    } else if bytes.len() == 160 && revoke(bytes) {
+        reply[18] = 2;
+        reply[19] = 9;
+        reply[20] = 1;
+        reply[28] = 1;
+        copy(&mut reply, 44, bytes, 32, 64);
+    }
+    reply
+}

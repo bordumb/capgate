@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Check the standalone CPGE relation and its laws, never the executable theorem."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from cases import ROOT, SOURCE, fixed
+
+SPECS = SOURCE.parent / "specs"
+PROOFS = SOURCE.parent / "proofs"
+
+# Mutate terms only. The same positive proof must become a type error at the
+# named assertion. A parser, resource, import or tool failure is never a kill.
+MUTATIONS = (
+    ("Model", "decoder", "prefix xs 65", "prefix xs 66", "reply0"),
+    ("Model", "containment", "+ 4 + n)) 47", "+ 4 + n)) 46", "reply0"),
+    ("Model", "successor", "eqb proposed (suc prior)", "eqb proposed prior", "reply0"),
+    ("Model", "latch", "0, 0, 1 ] (zeros 8)", "0, 0, 0 ] (zeros 8)", "reply1"),
+    ("Model", "binding", "slice xs 1456 64", "slice xs 1520 64", "reply0"),
+    ("Trace", "trace", "eqb fd 1", "eqb fd 0", "pending_write"),
+)
+
+TRACE_CHECKS = """
+abbrev empty : Phase
+empty = reading []
+
+pending_read : pending empty (read 0 12) ≡ true
+pending_read = refl
+
+wrong_input : pending empty (read 1 12) ≡ false
+wrong_input = refl
+
+pending_write : pending (writing response0) (write 1 140 response0) ≡ true
+pending_write = refl
+
+wrong_output : pending (writing response0) (write 2 140 response0) ≡ false
+wrong_output = refl
+
+no_early_write : pending empty (write 1 140 response0) ≡ false
+no_early_write = refl
+
+abbrev header : Phase
+header = advance empty (read 0 12) (ok 12 (take 12 exchange1))
+
+abbrev short : Phase
+short = advance header (read 0 160) (ok 1 (take 1 request1))
+
+abbrev received : Phase
+received = advance short (read 0 159) (ok 159 (drop 1 request1))
+
+abbrev sending : Phase
+sending = advance received (read 0 1) (ok 0 [])
+
+abbrev sent : Phase
+sent = advance sending (write 1 140 response1) (ok 3 [])
+
+abbrev tail : Bytes
+tail = drop 3 response1
+
+retry : advance short (read 0 159) interrupted ≡ short
+retry = refl
+
+eof : sending ≡ writing response1
+eof = refl
+
+truncated : advance short (read 0 159) (ok 0 []) ≡ failed
+truncated = refl
+
+trailing : advance received (read 0 1) (ok 1 [ 0 ]) ≡ failed
+trailing = refl
+
+modified : pending sending (write 1 140 response0) ≡ false
+modified = refl
+
+transport_error : advance sent (write 1 137 tail) error ≡ failed
+transport_error = refl
+
+no_progress : advance sent (write 1 137 tail) (ok 0 []) ≡ failed
+no_progress = refl
+
+incomplete : exits 0 sent ≡ false
+incomplete = refl
+
+complete : exits 0 (advance sent (write 1 137 tail) (ok 137 [])) ≡ true
+complete = refl
+"""
+
+
+def literal(data):
+    return " ++\n    ".join(
+        "[ " + ", ".join(map(str, data[i : i + 100])) + " ]"
+        for i in range(0, len(data), 100)
+    )
+
+
+def witnesses():
+    yield """from Rattle.capgate_core.specs.Model use Bytes, reply
+from Rattle.capgate_core.specs.Trace use
+    Phase, advance, error, exits, failed, interrupted, ok, pending, read, reading, write, writing
+from native.List use drop, take
+from std.Bool use false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+"""
+    for i, case in enumerate(fixed()):
+        yield f"-- {case.name}"
+        yield f"abbrev exchange{i} : Bytes\nexchange{i} = {literal(case.request)}"
+        yield f"abbrev request{i} : Bytes\nrequest{i} = drop 12 exchange{i}"
+        yield f"abbrev response{i} : Bytes\nresponse{i} = {literal(case.expected)}"
+        yield f"reply{i} : reply request{i} ≡ response{i}\nreply{i} = refl"
+    yield TRACE_CHECKS
+
+
+def assemble(work):
+    # Disposable mount for the independent relation only. No Rattle-generated
+    # contracts, executable claim or dependency-closure attestation is implied.
+    shutil.copytree(ROOT.parent / "rattle/antt/lib", work / "std")
+    src = work / "src"
+    src.mkdir()
+    project = {
+        "name": "CpgeChecks",
+        "mounts": {
+            "Rattle.capgate_core.specs": ".",
+            "std": "std",
+            "native": "std/native",
+        },
+        "native-extensions": ["nat"],
+    }
+    (work / "antt-project.json").write_text(json.dumps(project))
+    for name in ("Model", "Trace"):
+        shutil.copyfile(SPECS / (name + ".antt"), src / (name + ".antt"))
+    shutil.copyfile(PROOFS / "Laws.antt", src / "Laws.antt")
+    (src / "Lib.antt").write_text(
+        "pub mod Model\npub mod Trace\npub mod Laws\npub mod Cases\n"
+    )
+    (src / "Cases.antt").write_text("\n".join(witnesses()))
+
+
+def negatives(antt, work):
+    for module, label, old, new, theorem in MUTATIONS:
+        path = work / f"src/{module}.antt"
+        original = path.read_text()
+        if original.count(old) != 1:
+            raise RuntimeError(f"{label} mutation target changed")
+        path.write_text(original.replace(old, new))
+        try:
+            result = subprocess.run(
+                [antt, "check", "--no-cache", "--no-advice", "src/Cases.antt"],
+                cwd=work,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            expected = rf"src/Cases\.antt:\d+:\d+: TypeMismatch: .*in `{theorem}`"
+            if result.returncode != 1 or not re.search(expected, result.stdout):
+                raise RuntimeError(
+                    f"no proof rejection for {label}, exit {result.returncode}\n{result.stdout[:800]}"
+                )
+            print(f"Rejected {label} mutation at {theorem}")
+        finally:
+            path.write_text(original)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--antt", default="antt")
+    parser.add_argument(
+        "--both",
+        metavar="ANTT_CORE",
+        help="also recheck the fresh Linux cache with both kernels",
+    )
+    args = parser.parse_args()
+    subprocess.run(
+        [sys.executable, ROOT / "scripts/verification/check_toolchain.py"], check=True
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        assemble(work)
+        env = {**os.environ, "ANTT_CACHE_DIR": str(work / "empty-cache")}
+        command = [args.antt, "check"]
+        if not args.both:
+            command.append("--no-cache")
+        subprocess.run([*command, "src"], cwd=work, env=env, check=True)
+        if args.both:
+            subprocess.run(
+                [
+                    args.both,
+                    "--kernel",
+                    "both",
+                    "--allow-native-ext",
+                    "nat",
+                    "--hashes",
+                    "--show",
+                    "CpgeChecks.Laws.allow_edge",
+                    "empty-cache",
+                ],
+                cwd=work,
+                env=env,
+                check=True,
+            )
+        negatives(args.antt, work)
+
+
+if __name__ == "__main__":
+    main()

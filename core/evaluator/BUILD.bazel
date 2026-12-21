@@ -1,6 +1,6 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
 
-# Planned Stage 1 binary. Both targets must share Rattle.capgate_core.*.
+# Candidate Stage 1 binary. Both targets must share Rattle.capgate_core.*.
 # Crate-level #![never_panics] on the I/O root, plus explicit main I/O
 # clauses and limit. Pure helpers are total under default-deny allowances.
 rattle_binary(

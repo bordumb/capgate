@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Fixed 132-byte FsPath slots. Length is one byte only after checking the high byte.
+
+#[total]
+fn ordinary(c: u8) -> bool
+    ensures { result ≡ specs.Model.ordinary c }
+{
+    (b'a' <= c && c <= b'z') || (b'A' <= c && c <= b'Z')
+        || (b'0' <= c && c <= b'9') || c == b'_' || c == b'-'
+}
+
+#[total]
+pub fn valid(bytes: &[u8], at: usize, exact: bool) -> bool
+    requires { at + 132 ≤ length bytes.now }
+    ensures { result ≡ specs.Model.scope bytes.now at exact }
+{
+    let size = bytes[at + 2] as usize;
+    let mode = bytes[at + 1];
+    if bytes[at] != 1 || (mode != 1 && (exact || mode != 2))
+        || bytes[at + 3] != 0 || size == 0 || size > 128
+    {
+        return false;
+    }
+    // 0, 1 and 2 are empty, "." and "..". 3 means a usable component.
+    let mut component: u8 = 0;
+    let mut i = 0;
+    while i < 128 {
+        let c = bytes[at + 4 + i];
+        if i >= size {
+            if c != 0 {
+                return false;
+            }
+        } else if c == b'/' {
+            if component != 3 {
+                return false;
+            }
+            component = 0;
+        } else if c == b'.' && component < 3 {
+            component += 1;
+        } else if c == b'.' || ordinary(c) {
+            component = 3;
+        } else {
+            return false;
+        }
+        i += 1;
+    }
+    component == 3
+}
+
+#[total]
+pub fn contains(bytes: &[u8], parent: usize, child: usize) -> bool
+    requires bounds { parent + 132 ≤ length bytes.now × child + 132 ≤ length bytes.now }
+    requires active { specs.Model.scope bytes.now parent false ≡ true × specs.Model.scope bytes.now child false ≡ true }
+    ensures { result ≡ specs.Model.contains bytes.now parent child }
+{
+    let n = bytes[parent + 2] as usize;
+    let m = bytes[child + 2] as usize;
+    if m < n {
+        return false;
+    }
+    if bytes[parent + 1] == 1 {
+        if n != m || bytes[child + 1] != 1 {
+            return false;
+        }
+    } else if n < m && bytes[child + 4 + n] != b'/' {
+        return false;
+    }
+    let mut i = 0;
+    while i < n {
+        if bytes[parent + 4 + i] != bytes[child + 4 + i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

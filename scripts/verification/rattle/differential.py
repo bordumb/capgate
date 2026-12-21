@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Compare one-shot CPGE implementations. The Rust projection confers no proof."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+from cases import ACTION, REVOKE, ROOT, SOURCE, Case, cases, edit, fixed, word
+
+HERE = Path(__file__).resolve().parent
+CLAUSE = re.compile(
+    r"^\s*(?:#\[total\]|#!\[.*\]|(?:always io|ensures(?: io)?|requires(?: [a-z_]+)?|spec) \{ .* \})$"
+)
+
+
+def rustc(*args):
+    subprocess.run(
+        ["rustc", "--edition=2024", "-Dwarnings", "-Coverflow-checks=yes", *args],
+        check=True,
+    )
+
+
+def build(work):
+    library = work / "libcapgate_protocol.rlib"
+    rustc(
+        "--crate-type=rlib",
+        "--crate-name=capgate_protocol",
+        ROOT / "crates/capgate-protocol/src/lib.rs",
+        "-o",
+        library,
+    )
+    rustc(
+        "--extern",
+        f"capgate_protocol={library}",
+        HERE / "oracle.rs",
+        "-o",
+        work / "oracle",
+    )
+
+    # Strip one-line non-executable contracts. Never substitute a Rust policy body.
+    for source in SOURCE.glob("*.rt"):
+        lines = [
+            line
+            for line in source.read_text().splitlines()
+            if not CLAUSE.fullmatch(line)
+        ]
+        if source.stem == "main":
+            for name in ("use std::io;", "use std::os::linux;"):
+                lines.remove(name)
+            lines[lines.index("fn main() -> u8")] = "fn exchange() -> u8"
+            lines.append((HERE / "io_projection.rs").read_text())
+        (work / (source.stem + ".rs")).write_text("\n".join(lines))
+    rustc(work / "main.rs", "-o", work / "projection")
+
+
+def run(command, case, schedule=""):
+    result = subprocess.run(
+        command,
+        input=case.request,
+        capture_output=True,
+        timeout=10,
+        env={**os.environ, "CPGE_SCHEDULE": schedule},
+    )
+    if result.returncode not in (0, 1) or (result.stderr and not schedule):
+        raise RuntimeError(
+            f"{case.name} {command} exit {result.returncode} {result.stderr[:500]!r}"
+        )
+    if not schedule and (result.returncode, len(result.stdout)) not in (
+        (1, 0),
+        (0, 140),
+    ):
+        raise RuntimeError(f"{case.name} {command} unexpected response shape")
+    return result
+
+
+def check(case, runners):
+    reference = run(runners["Rust"], case)
+    expected = reference.stdout
+    if isinstance(case.expected, int):
+        if not expected or expected[19] != case.expected:
+            raise ValueError(
+                f"{case.name} Rust disagrees with expected reason {case.expected}"
+            )
+    elif case.expected is not None and expected != case.expected:
+        raise ValueError(f"{case.name} Rust disagrees with fixed fixture")
+    for name, command in runners.items():
+        if name == "Rust":
+            continue
+        result = run(command, case)
+        if (result.returncode, result.stdout) != (reference.returncode, expected):
+            raise ValueError(f"{case.name} {name} differs from Rust")
+    return expected
+
+
+def history(runners):
+    # Feed the committed sequence and separate target latch into fresh processes.
+    seq = bytes(8)
+    revoked = 0
+    for order, reason in [(1, 0), (1, 3), (2, 0), (None, 9), (3, 2), (None, 9), (3, 2)]:
+        if order is None:
+            request = edit(REVOKE, (7, revoked), (8, revoked))
+            reply = check(Case("revoke", request, reason), runners)
+            revoked = reply[28]
+        else:
+            request = edit(ACTION, (16, seq), (24, revoked), (32, word(order)))
+            reply = check(Case(f"sequence-{order}", request, reason), runners)
+            seq = reply[20:28]
+    if seq != word(2) or revoked != 1:
+        raise ValueError("history end state")
+
+
+def traces(projection):
+    for case in list(fixed())[:2]:
+        for schedule in ("fragment", "read-error", "zero", "write-error"):
+            result = run(projection, case, schedule)
+            steps = []
+            if schedule == "fragment":
+                for count in (12, len(case.request) - 12):
+                    for i in range(count, 0, -1):
+                        if len(steps) in (0, 2):
+                            steps.append(f"read 0 {i} -4")
+                        steps.append(f"read 0 {i} 1")
+                steps.append("read 0 1 0")
+                for i in range(140, 0, -1):
+                    if i in (140, 139):
+                        steps.append(f"write 1 {i} -4")
+                    steps.append(f"write 1 {i} 1")
+                expected = (0, case.expected)
+            else:
+                n = len(case.request) - 12
+                steps = ["read 0 12 12"]
+                if schedule == "read-error":
+                    steps.append(f"read 0 {n} -5")
+                else:
+                    steps.extend([f"read 0 {n} {n}", "read 0 1 0"])
+                    steps.extend(
+                        ["write 1 140 0"]
+                        if schedule == "zero"
+                        else ["write 1 140 1", "write 1 139 -5"]
+                    )
+                expected = (1, case.expected[:1] if schedule == "write-error" else b"")
+            if (
+                result.returncode,
+                result.stdout,
+            ) != expected or result.stderr.decode().splitlines() != steps:
+                raise ValueError(f"{case.name} {schedule} unexpected transfer trace")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--o3", type=Path)
+    parser.add_argument(
+        "--model-runner",
+        type=Path,
+        help="adapter executable accepting the O3 ELF as argv[1] and CPGE on stdin",
+    )
+    args = parser.parse_args()
+    artifacts = [args.baseline, args.o3, args.model_runner]
+    if any(artifacts) and not all(artifacts):
+        parser.error("supply --baseline, --o3 and --model-runner together")
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        build(work)
+        runners = {"Rust": [work / "oracle"], "projection": [work / "projection"]}
+        if all(artifacts):
+            baseline, o3, adapter = [path.resolve(strict=True) for path in artifacts]
+            if (
+                len(
+                    {
+                        (p.stat().st_dev, p.stat().st_ino)
+                        for p in (baseline, o3, adapter)
+                    }
+                )
+                != 3
+            ):
+                parser.error("each runner needs its own artifact")
+            runners.update(baseline=[baseline], o3=[o3], model=[adapter, o3])
+        count = 0
+        for case in cases():
+            check(case, runners)
+            count += 1
+        history(runners)
+        traces(runners["projection"])
+        print(f"{', '.join(runners)} agree on {count} exchanges and 7 history steps.")
+        print("Eight scripted transfer traces passed on the Rust projection only.")
+
+
+if __name__ == "__main__":
+    main()

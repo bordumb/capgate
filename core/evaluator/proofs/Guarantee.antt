@@ -1,0 +1,24 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- This pin deliberately requires fd 0 even for a read that never completes.
+-- A read-name allowance cannot discharge it on the current compiler/library pair.
+from RattleGenerated.Prelude use ThisTarget
+mod Guarantee ⦃this_target : ThisTarget⦄ where
+from Rattle.capgate_core.contracts use main-guarantee
+use Rattle.capgate_core.specs as specs
+from Rattle.std.specs.Lemmas.Claims use AlwaysOfCalls, EndsOfCalls
+from RattleGenerated.Logic.Special use Both
+from RattleGenerated.Prelude.Allowed use call_on, ◌∪◌
+from std.Bool use false, true
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+its_claim {𝓁} : main-guarantee {𝓁} ≡ λ _. record {
+  always = AlwaysOfCalls specs.ExchangePrefix;
+  ensures = EndsOfCalls specs.ExchangePrefix λ status calls.
+    Both {𝓁, _, _} (Unit {0}) (specs.Exits status calls);
+  may_panic = false;
+  total = none;
+  detaches = true;
+  limit = some (call_on {0} "read" 0 ∪ call_on {0} "write" 1);
+}
+its_claim = refl

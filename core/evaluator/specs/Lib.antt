@@ -1,0 +1,39 @@
+-- SPDX-License-Identifier: Apache-2.0
+pub mod Allows
+pub mod Model
+pub mod Trace
+
+from Prim.Native.Nat use ℕ
+use Rattle.capgate_core.specs.Trace as T
+pub from Rattle.std.specs.System.Io use Own, all_calls
+from Rattle.std.specs.System.Io use Exchange, bytes_read
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use negsuc, pos
+from native.Bool use eqb
+from std.Bool use cond, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- Recognize the complete application call shape, including offered write bytes.
+abbrev intent : Exchange → T.Request
+intent call = elim (call.request.arguments, call.request.sent) [
+  | ([ fd, count ], []) ↦ cond (is_named "read" call.request.name) (T.read fd count) T.other
+  | ([ fd, count ], [ sent ]) ↦ cond (is_named "write" call.request.name) (T.write fd count sent) T.other
+  | _ ↦ T.other
+]
+
+abbrev answer : Exchange → T.Outcome
+answer call = elim call.result [
+  | negsuc e ↦ cond (eqb e 3) T.interrupted T.error
+  | pos n ↦ T.ok n (bytes_read call)
+]
+
+abbrev pub monitor : T.Phase → List Exchange → T.Phase
+monitor state [] = state
+monitor state (call ∷ tail) = monitor (T.advance state (intent call) (answer call)) tail
+
+abbrev pub ExchangePrefix : List Exchange → Type 0
+ExchangePrefix calls = T.valid (monitor (T.reading []) calls) ≡ true
+
+abbrev pub Exits : ℕ → List Exchange → Type 0
+Exits code calls = T.exits code (monitor (T.reading []) calls) ≡ true

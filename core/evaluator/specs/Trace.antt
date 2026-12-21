@@ -1,0 +1,74 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Protocol monitor. The next request can be checked even before the OS replies.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.capgate_core.specs.Model use Bytes, reply, size
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use [], ◌++◌, ◌∷◌
+
+pub data Phase : Type 0 where
+  reading : Bytes → Phase
+  writing : Bytes → Phase
+  failed : Phase
+  success : Phase
+  violation : Phase
+
+pub data Request : Type 0 where
+  read : (fd count : ℕ) → Request
+  write : (fd count : ℕ) → Bytes → Request
+  other : Request
+
+pub data Outcome : Type 0 where
+  interrupted : Outcome
+  error : Outcome
+  ok : (count : ℕ) → Bytes → Outcome
+
+abbrev same : Bytes → Bytes → Bool
+same [] [] = true
+same (x ∷ xs) (y ∷ ys) = eqb x y && same xs ys
+same _ _ = false
+
+abbrev pub goal : Bytes → ℕ
+goal xs = cond (ltb (length xs) 12) 12 (12 + size xs)
+
+-- Exactly one byte is requested to distinguish clean EOF from an extra request.
+abbrev pub room : Bytes → ℕ
+room xs = cond (eqb (length xs) (goal xs)) 1 (goal xs - length xs)
+
+abbrev pub pending : Phase → Request → Bool
+pending (reading xs) (read fd count) = eqb fd 0 && eqb count (room xs)
+pending (writing left) (write fd count sent) = eqb fd 1 && eqb count (length left) && same left sent
+pending _ _ = false
+
+abbrev more : Bytes → Phase
+more xs =
+    cond (ltb (length xs) 12) (reading xs)
+      (cond (ltb 0 (size xs) && leb (length xs) (goal xs)) (reading xs) failed)
+
+abbrev pub finish : Phase → Outcome → Phase
+finish (reading xs) interrupted = reading xs
+finish (reading xs) error = failed
+finish (reading xs) (ok zero _) =
+    cond (ltb 12 (length xs) && eqb (length xs) (goal xs)) (writing (reply (drop 12 xs))) failed
+finish (reading xs) (ok (suc n) chunk) =
+    cond (leb (suc n) (room xs) && eqb (length chunk) (suc n)) (more (xs ++ chunk)) violation
+finish (writing left) interrupted = writing left
+finish (writing left) error = failed
+finish (writing left) (ok zero _) = failed
+finish (writing left) (ok (suc n) []) =
+    cond (leb (suc n) (length left))
+      (cond (eqb (suc n) (length left)) success (writing (drop (suc n) left))) violation
+finish _ _ = violation
+
+abbrev pub advance : Phase → Request → Outcome → Phase
+advance state request outcome = cond (pending state request) (finish state outcome) violation
+
+abbrev pub valid : Phase → Bool
+valid violation = false
+valid _ = true
+
+abbrev pub exits : ℕ → Phase → Bool
+exits code success = eqb code 0
+exits code failed = eqb code 1
+exits _ _ = false

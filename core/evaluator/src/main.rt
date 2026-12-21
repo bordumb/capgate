@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One CPGE exchange. An external supervisor owns the absolute deadline.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod policy;
+mod resource;
+mod wire;
+
+use std::io;
+use std::os::linux;
+
+fn main() -> u8
+    spec { λ run. limited_to (λ _. call_on "read" 0 ∪ call_on "write" 1) this-clauses run }
+    always io { specs.Own specs.ExchangePrefix io.log }
+    ensures io { specs.Exits result (specs.all_calls io.log) }
+{
+    let mut request = [0u8; 1597];
+    let mut used = 0;
+    let mut target = 12;
+    'intake: loop {
+        // Read exactly the header, then exactly one body, then attempt one extra byte.
+        let limit = if used == target { target + 1 } else { target };
+        let room = request.split_at_mut(limit).0.split_at_mut(used).1;
+        let count = linux::read(0, room);
+        if count == -4 {
+            continue;
+        }
+        if count < 0 {
+            return 1;
+        }
+        if count == 0 {
+            if used != target || target == 12 {
+                return 1;
+            }
+            break 'intake;
+        }
+        used += count as usize;
+        if used > target {
+            return 1;
+        }
+        if used == 12 {
+            let size = wire::payload_size(request.split_at(12).0);
+            if size == 0 {
+                return 1;
+            }
+            target = 12 + size;
+        }
+    }
+    let reply = wire::evaluate(request.split_at(target).0.split_at(12).1);
+    let mut sent = 0;
+    while sent < 140 {
+        match io::write(1, reply.split_at(sent).1) {
+            Ok(0) => return 1,
+            Ok(count) => sent += count,
+            Err(error) => {
+                if error.0 != 4 {
+                    return 1;
+                }
+            }
+        }
+    }
+    0
+}

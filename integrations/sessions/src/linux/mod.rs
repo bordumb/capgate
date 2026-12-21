@@ -161,6 +161,34 @@ fn supervise(args: &[OsString]) -> Result<ExitCode> {
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
+// close_range starts at 3. Even stdin can be a directory or a live socket
+// when inherited from the operator. Allow only the fixture's I/O channels.
+fn check_stdio() -> Result<()> {
+    let null_device = fs::metadata("/dev/null")?.rdev();
+    for fd in 0..=2 {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: fstat initializes a complete stat on success. These calls
+        // only inspect the launcher's own open standard descriptors.
+        let (info, flags) = unsafe {
+            check(libc::fstat(fd, stat.as_mut_ptr()))?;
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            check(flags)?;
+            (stat.assume_init(), flags)
+        };
+        let allowed = match info.st_mode & libc::S_IFMT {
+            libc::S_IFIFO => true,
+            libc::S_IFREG => fd != 0 && flags & libc::O_ACCMODE == libc::O_WRONLY,
+            // SAFETY: isatty only queries the supplied descriptor.
+            libc::S_IFCHR => info.st_rdev == null_device || unsafe { libc::isatty(fd) == 1 },
+            _ => false,
+        };
+        if !allowed || flags & libc::O_PATH != 0 {
+            return Err(format!("unsupported standard descriptor {fd}").into());
+        }
+    }
+    Ok(())
+}
+
 fn launch(mode: &str, source: &str, command: &OsString, args: &[OsString]) -> Result<()> {
     // SAFETY: getpid reads the calling process's namespace-local PID.
     if unsafe { libc::getpid() } != 1 {
@@ -182,6 +210,7 @@ fn launch(mode: &str, source: &str, command: &OsString, args: &[OsString]) -> Re
     {
         return Err("expected session mount".into());
     }
+    check_stdio()?;
     // SAFETY: single-threaded launcher. Do not pass descriptors beyond stdio.
     unsafe {
         check(libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) as i32)?;

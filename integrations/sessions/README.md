@@ -83,7 +83,11 @@ leaf instead of automatically retrying uncertain work.
 
 The client starts unprivileged in a chroot with a fresh PID namespace
 and an empty environment except for its configured search, home and
-scratch paths. No procfs, gateway socket or backing path is mounted
+scratch paths. The launcher's standard descriptors must be terminals,
+pipes, the null device or write-only regular files for output. Directory
+descriptors on stdin, stdout and stderr and a readable regular file on
+stdin are rejected before exec in the Linux trial. No procfs, gateway
+socket or backing path is mounted
 there. A seccomp filter refuses file-backed mappings for the whole
 client process tree. This limitation excludes dynamic clients. The
 fixture allows only static executables placed by the operator. Exit
@@ -257,6 +261,6 @@ still read after the prefix reader lost access on both a held descriptor
 and a fresh open. A separate grant exercised a missing socket before
 submission and a real executor failure reading a mode 000 file. The same
 mount served a new signed read after each failure. Final replay verified
-723 records with 237 successes, one failure, four denials, four revocations
+744 records with 244 successes, one failure, four denials, four revocations
 and no pending or unknown outcomes. This run included the recovery checks
 and omitted the benchmark loop. Its counts differ from the timing run.

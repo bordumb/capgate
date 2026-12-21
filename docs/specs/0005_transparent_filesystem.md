@@ -219,7 +219,9 @@ which files a program may read.
    separate. The agent receives neither a signing key nor a gateway socket.
 3. **Check before exec.** Require the correct mount identity, intended UID,
    private namespace, working control, denied backing access and a healthy
-   authenticated gateway. Close inherited handles and remove host credential
+   authenticated gateway. Validate standard descriptors too. Reject inherited
+   directories, readable host files and sockets even in slots 0 through 2.
+   Close unrelated handles and remove host credential
    paths, privileged sockets and alternate mounts. Run probes under the
    actual session restrictions. Never preload protected bytes to prove access.
 4. **Launch.** Pass the argument vector after `--` directly. Preserve the

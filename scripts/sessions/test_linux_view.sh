@@ -180,6 +180,19 @@ session_start src/auth prefix 3
 trap 'test ! -f witness/trace || tail -12 witness/trace' EXIT
 test "$(./session client -- /bin/cat src/auth/login.rs)" = "pub fn login() {}"
 echo "mount_to_first_cat_us=$(($(./session clock)-started))"
+# No slot in stdio can smuggle a parent directory into the jailed client.
+exec 3<witness
+if ./session client -- /bin/echo launched <&3 >witness/leak 2>witness/error; then exit 1; fi
+grep 'unsupported standard descriptor 0' witness/error
+test ! -s witness/leak
+if ./session client -- /bin/sh -c 'exit 0' 1<&3 2>witness/error; then exit 1; fi
+grep 'unsupported standard descriptor 1' witness/error
+if ./session client -- /bin/echo launched 2<&3 >witness/leak; then exit 1; fi
+test ! -s witness/leak
+exec 3<&-
+if ./session client -- /bin/echo launched <witness/windows >witness/leak 2>witness/error; then exit 1; fi
+grep 'unsupported standard descriptor 0' witness/error
+test ! -s witness/leak
 if [ "${SESSION_BENCHMARK:-0}" = 1 ]; then
     ./session client -- /bin/check measure mount
 fi
@@ -269,6 +282,8 @@ retire prefix
 # Fail before sending an action, then after a confirmed execution. In both
 # cases the same mount must serve a new independent request at the right seq.
 session_start partial prefix 3
+# A mounted FUSE fd can exist before initial adapter authentication.
+test "$(./session client -- /bin/cat partial/readable)" = readable
 mv ipc/sock ipc/parked
 if ./session client -- /bin/cat partial/readable >witness/leak 2>witness/error; then exit 1; fi
 test ! -s witness/leak

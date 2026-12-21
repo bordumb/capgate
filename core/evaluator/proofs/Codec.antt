@@ -1,0 +1,205 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Complete frame layouts. Numeric columns are little-endian naturals.
+-- Opaque columns preserve exact bytes, including all inactive and reserved regions.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌, ◌<◌
+from Rattle.capgate_core.crate.proofs.Laws use capacity, encode, octets, read_back, write_back
+use Rattle.capgate_core.specs.Model as M
+from Rattle.capgate_core.specs.Model use Bytes
+from native.Bool use eqb, ltb
+from native.List use
+    drop, drop_left, length, length-append, length-drop, length-take_of_le, take, take-append-drop,
+    take_left
+from native.Nat use mod-lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub data Column : Type 0 where
+  integer : ℕ → Column
+  raw : ℕ → Column
+
+abbrev pub Layout : Type 0
+Layout = List Column
+
+abbrev pub total : Layout → ℕ
+total [] = 0
+total (integer n ∷ rest) = n + total rest
+total (raw n ∷ rest) = n + total rest
+
+abbrev pub Fields : Layout → Type 0
+Fields [] = Unit
+Fields (integer n ∷ rest) = ℕ × Fields rest
+Fields (raw n ∷ rest) = Bytes × Fields rest
+
+abbrev pub fits : (layout : Layout) → Fields layout → Type 0
+fits [] _ = Unit
+fits (integer n ∷ rest) (x, xs) = x < capacity n × fits rest xs
+fits (raw n ∷ rest) (x, xs) = (length x ≡ n) × octets x × fits rest xs
+
+abbrev pub pack : (layout : Layout) → Fields layout → Bytes
+pack [] _ = []
+pack (integer n ∷ rest) (x, xs) = encode n x ++ pack rest xs
+pack (raw n ∷ rest) (x, xs) = x ++ pack rest xs
+
+abbrev pub unpack : (layout : Layout) → Bytes → Fields layout
+unpack [] _ = tt
+unpack (integer n ∷ rest) xs = (M.le (take n xs), unpack rest (drop n xs))
+unpack (raw n ∷ rest) xs = (take n xs, unpack rest (drop n xs))
+
+pub encoded_width : (w x : ℕ) → length (encode w x) ≡ w
+encoded_width zero _ = refl
+encoded_width (suc w) x = ap suc (encoded_width w (x / 256))
+
+pub read_fields : (layout : Layout) (fields : Fields layout)
+    → fits layout fields
+    → unpack layout (pack layout fields) ≡ fields
+read_fields [] tt _ = refl
+read_fields (integer n ∷ rest) (x, xs) (small, valid) =
+    let width = encoded_width n x in
+    let prefix = encode n x in
+    let tail = pack rest xs in
+    let first = ap (λ k. take k (prefix ++ tail)) (sym width) ∙ take_left prefix tail in
+    let later = ap (λ k. drop k (prefix ++ tail)) (sym width) ∙ drop_left prefix tail in
+    ap₂ (λ h t. (h, t)) (ap M.le first ∙ read_back n x small)
+      (ap (unpack rest) later ∙ read_fields rest xs valid)
+read_fields (raw n ∷ rest) (x, xs) (width, _, valid) =
+    let tail = pack rest xs in
+    let first = ap (λ k. take k (x ++ tail)) (sym width) ∙ take_left x tail in
+    let later = ap (λ k. drop k (x ++ tail)) (sym width) ∙ drop_left x tail in
+    ap₂ (λ h t. (h, t)) first (ap (unpack rest) later ∙ read_fields rest xs valid)
+
+pub split_octets : (n : ℕ) (xs : Bytes) → octets xs → octets (take n xs) × octets (drop n xs)
+split_octets zero xs all = (tt, all)
+split_octets (suc n) [] _ = (tt, tt)
+split_octets (suc n) (x ∷ xs) (small, rest) =
+    let (prefix, suffix) = split_octets n xs rest in ((small, prefix), suffix)
+
+pub small_integer : (xs : Bytes) → octets xs → M.le xs < capacity (length xs)
+small_integer [] _ = omega
+small_integer (x ∷ xs) (small, rest) = let bounded = small_integer xs rest in omega
+
+pub read_octets : (layout : Layout) (xs : Bytes)
+    → octets xs
+    → length xs ≡ total layout
+    → fits layout (unpack layout xs) × (pack layout (unpack layout xs) ≡ xs)
+read_octets [] [] _ _ = (tt, refl)
+read_octets [] (x ∷ xs) _ h = absurd omega
+read_octets (integer n ∷ rest) xs all len =
+    let (prefix, tail) = split_octets n xs all in
+    let width = length-take_of_le n xs omega in
+    let residual = length-drop n xs in
+    let (fit, later) = read_octets rest (drop n xs) tail omega in
+    let small = small_integer (take n xs) prefix in
+    let bound = ap capacity width in
+    let first = ap (λ k. encode k (M.le (take n xs))) (sym width) ∙ write_back (take n xs) prefix in
+    ((omega, fit), ap₂ (λ h t. h ++ t) first later ∙ take-append-drop n xs)
+read_octets (raw n ∷ rest) xs all len =
+    let (prefix, tail) = split_octets n xs all in
+    let residual = length-drop n xs in
+    let (fit, later) = read_octets rest (drop n xs) tail omega in
+    ((length-take_of_le n xs omega, prefix, fit),
+      ap (λ t. take n xs ++ t) later ∙ take-append-drop n xs)
+
+-- CPGE header, payload prefix, and exactly the fields in 0001 §4.B.
+abbrev head : Layout
+head = [ raw 4, integer 2, integer 1, integer 1, integer 4, raw 4, integer 2, integer 1, integer 1 ]
+
+abbrev scope : Layout
+scope = [ integer 1, integer 1, integer 2, raw 128 ]
+
+abbrev eight : Layout → Layout
+eight xs = xs ++ xs ++ xs ++ xs ++ xs ++ xs ++ xs ++ xs
+
+pub data Kind : Type 0 where
+  action : Kind
+  revoke : Kind
+  decision_for : Bytes → Kind
+
+abbrev pub columns : Kind → Layout
+columns action =
+    let words = eight [ integer 8 ] in
+    head
+    ++ [ integer 8, integer 8, integer 1, raw 7, integer 8, integer 8 ]
+    ++ scope
+    ++ words
+    ++ words
+    ++ words
+    ++ eight scope
+    ++ [ raw 28, raw 64, raw 64 ]
+columns revoke = head ++ [ integer 8, integer 8, raw 8, raw 64, raw 64 ]
+columns (decision_for _) = head ++ [ integer 8, integer 1, raw 7, integer 8, raw 64, raw 32 ]
+
+pub sizes :
+    (total (columns action) ≡ 1596)
+    × (total (columns revoke) ≡ 172)
+    × ((request : Bytes) → total (columns (decision_for request)) ≡ 140)
+sizes = (refl, refl, λ _. refl)
+
+abbrev equal : Bytes → Bytes → Bool
+equal [] [] = true
+equal (x ∷ xs) (y ∷ ys) = eqb x y && equal xs ys
+equal _ _ = false
+
+-- Framing is a separate check. A malformed payload in a valid envelope
+-- still has a unique answer, so decision_for accepts that denial only.
+abbrev pub framed : Bytes → Bool
+framed xs = ltb 0 (M.size xs) && eqb (length xs) (12 + M.size xs)
+
+abbrev pub valid : Kind → Bytes → Bool
+valid action xs = eqb (M.size xs) 1584 && M.action (drop 12 xs)
+valid revoke xs = eqb (M.size xs) 160 && M.revoke (drop 12 xs)
+valid (decision_for request) xs = framed request && equal xs (M.reply (drop 12 request))
+
+abbrev pub canonical : Kind → Bytes → Bool
+canonical k xs = eqb (length xs) (total (columns k)) && valid k xs
+
+abbrev pub decode : (k : Kind) → Bytes → Option (Fields (columns k))
+decode k xs = cond (canonical k xs) (some (unpack (columns k) xs)) none
+
+pub reject : (k : Kind) (xs : Bytes) → canonical k xs ≡ false → decode k xs ≡ none
+reject k xs h = ap (λ b. cond b (some (unpack (columns k) xs)) none) h
+
+pub accept :
+    (k : Kind) (xs : Bytes) → canonical k xs ≡ true → decode k xs ≡ some (unpack (columns k) xs)
+accept k xs h = ap (λ b. cond b (some (unpack (columns k) xs)) none) h
+
+pub frame_round_trip : (k : Kind) (xs : Bytes)
+    → octets xs
+    → canonical k xs ≡ true
+    → (fields : Fields (columns k)) × fits (columns k) fields
+      × (decode k xs ≡ some fields)
+      × (pack (columns k) fields ≡ xs)
+frame_round_trip k xs all valid_frame =
+    let len : length xs ≡ total (columns k) = grind_qf in
+    let (fit, back) = read_octets (columns k) xs all len in
+    (unpack (columns k) xs, fit, accept k xs valid_frame, back)
+
+abbrev join : (xs ys : Bytes) → octets xs → octets ys → octets (xs ++ ys)
+join [] _ _ right = right
+join (x ∷ xs) ys (small, rest) right = (small, join xs ys rest right)
+
+pub encoded_octets : (n x : ℕ) → octets (encode n x)
+encoded_octets zero _ = tt
+encoded_octets (suc n) x = (mod-lt x {m = 256} omega, encoded_octets n (x / 256))
+
+pub packed : (layout : Layout) (fields : Fields layout)
+    → fits layout fields
+    → octets (pack layout fields) × (length (pack layout fields) ≡ total layout)
+packed [] tt _ = (tt, refl)
+packed (integer n ∷ rest) (x, xs) (_, valid_rest) =
+    let (tail, size) = packed rest xs valid_rest in
+    (join (encode n x) (pack rest xs) (encoded_octets n x) tail,
+      length-append (encode n x) (pack rest xs) ∙ ap₂ (λ a b. a + b) (encoded_width n x) size)
+packed (raw n ∷ rest) (x, xs) (width, all, valid_rest) =
+    let (tail, size) = packed rest xs valid_rest in
+    (join x (pack rest xs) all tail, length-append x (pack rest xs) ∙ ap₂ (λ a b. a + b) width size)
+
+pub fields_round_trip : (k : Kind) (fields : Fields (columns k))
+    → fits (columns k) fields
+    → valid k (pack (columns k) fields) ≡ true
+    → octets (pack (columns k) fields) × (decode k (pack (columns k) fields) ≡ some fields)
+fields_round_trip k fields fit valid_content =
+    let (all, len) = packed (columns k) fields fit in
+    (all,
+      accept k (pack (columns k) fields) grind_qf ∙ ap some (read_fields (columns k) fields fit))

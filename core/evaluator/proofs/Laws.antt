@@ -7,12 +7,13 @@ from Rattle.capgate_core.specs.Model use
 from native.Bool use all_below, eqb, leb, ltb, of_all_below
 from native.List use
     drop, drop-drop, drop_left, length, length-append, length-drop, length-take_of_le, take,
-    take_left
+    take-take, take_left
 from native.Nat use
-    add-mul-div_left, add-mul-mod_self_left, div-eq_of_lt, div-lt_iff_lt-mul, mod-add-div,
-    mod-eq_of_lt, zero-add
-from std.Bool use Bool, false, true
+    add-mul-div_left, add-mul-mod_self_left, add-zero, div-eq_of_lt, div-lt_iff_lt-mul,
+    eq-zero-or-pos, mod-add-div, mod-eq_of_lt, zero-add
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
 from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
 
 -- The two directions of the unaligned little-endian integer codec at any width.
@@ -188,3 +189,63 @@ allow_state_and_binding xs n active =
       ap (take 8) (sym (drop-drop 7 9 (state ++ rest_of_state)) ∙ ap (drop 7) after_state)
         ∙ first mask tail 8 mask_size,
       ap (take 64) after_mask ∙ first binding (zeros 32) 64 (slice_length xs 1456 64 omega))
+
+-- Sequence histories project one leaf stream. Unlike the per-target latch,
+-- the sequence is advanced only by an ALLOW and is read from the actual reply.
+abbrev pub changes : Bytes → ℕ
+changes xs = cond (eqb (reason xs) 0) 1 0
+
+denial_change : (why : ℕ) → 0 < why → cond (eqb why 0) (suc zero) zero ≡ 0
+denial_change why positive = grind_qf
+
+pub sequence_update : (xs : Bytes)
+    → length xs ≡ 1584
+    → action xs ≡ true
+    → word (reply xs) 20 ≡ word xs 16 + changes xs
+sequence_update xs size valid = elim (eq-zero-or-pos (reason xs)) [
+  | inl ok ↦
+      let (_, _, successor, _, _, _, _) = allow_leaf xs ok in
+      let active : leaf xs < 8 = grind_qf in
+      let (state, _, _) = allow_state_and_binding xs size active in
+      let bytes = slice xs 32 8 in
+      let count = slice_length xs 32 8 omega in
+      let take_state =
+        sym (take-take 8 9 (drop 20 (allowed xs)))
+        ∙ ap (take 8) state
+        ∙ first bytes [ 0 ] 8 count in
+      let committed =
+        ap (λ frame. word frame 20) (allow_reply xs size valid ok) ∙ ap le take_state in
+      let delta : changes xs ≡ 1 = ap (λ n. cond (eqb n 0) (suc zero) zero) ok in omega
+  | inr rejected ↦
+      let frame = denied xs (reason xs) in
+      let state = (denial_preserves xs (reason xs) size).0 in
+      let unchanged =
+        sym (take-take 8 9 (drop 20 frame)) ∙ ap (take 8) state ∙ take-take 8 9 (drop 16 xs) in
+      let committed =
+        ap (λ result. word result 20) (canonical_denial xs size valid rejected) ∙ ap le unchanged in
+      let delta : changes xs ≡ 0 = denial_change (reason xs) rejected in omega
+]
+
+abbrev pub continuous : ℕ → List Bytes → Type 0
+continuous _ [] = Unit
+continuous prior (xs ∷ tail) =
+    (length xs ≡ 1584)
+    × (action xs ≡ true)
+    × (word xs 16 ≡ prior)
+    × continuous (word (reply xs) 20) tail
+
+abbrev pub last_seq : ℕ → List Bytes → ℕ
+last_seq prior [] = prior
+last_seq _ (xs ∷ tail) = last_seq (word (reply xs) 20) tail
+
+abbrev pub admissions : List Bytes → ℕ
+admissions [] = 0
+admissions (xs ∷ tail) = changes xs + admissions tail
+
+pub sequence_history : (prior : ℕ) (steps : List Bytes)
+    → continuous prior steps
+    → last_seq prior steps ≡ prior + admissions steps
+sequence_history prior [] _ = sym (add-zero prior)
+sequence_history prior (xs ∷ tail) (size, valid, latest, later) =
+    let next = sequence_update xs size valid in
+    let rest = sequence_history (word (reply xs) 20) tail later in omega

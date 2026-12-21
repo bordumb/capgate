@@ -2,7 +2,7 @@
 
 **Status** In progress. The Stage 1 CPGE candidate and independent AnTT model are under test. The executable proof, native and x86-run parity, release auditor and signed provenance remain open. Stages 2–4 remain research milestones. No cutover has shipped.
 
-**Evidence** The [Stage 1 acceptance record](../0002_acceptance.md) scopes each check to the artifact it exercised. The [build notes](../../core/evaluator/README.md) give the reproduction steps and pending descriptor constraint. [0001](0001_initial_spec.md) defines the candidate v1 protocol.
+**Evidence** The [Stage 1 acceptance record](../0002_acceptance.md) covers the independent [canonical codec proofs](../../core/evaluator/proofs/Codec.antt) and [transition and history laws](../../core/evaluator/proofs/Laws.antt). The [build notes](../../core/evaluator/README.md) give the reproduction steps and pending descriptor constraint. [0001](0001_initial_spec.md) defines the candidate v1 protocol.
 
 ## 1. Staging
 

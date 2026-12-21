@@ -101,7 +101,8 @@ def literal(data):
 
 
 def witnesses():
-    yield """from Rattle.capgate_core.specs.Model use Bytes, reply
+    yield """use Rattle.capgate_core.crate.proofs.Codec as C
+from Rattle.capgate_core.specs.Model use Bytes, reply
 from Rattle.capgate_core.specs.Trace use
     Phase, advance, error, exits, failed, interrupted, ok, pending, read, reading, write, writing
 from native.List use drop, take
@@ -115,6 +116,22 @@ from std.Path use refl, ◌≡◌
         yield f"abbrev request{i} : Bytes\nrequest{i} = drop 12 exchange{i}"
         yield f"abbrev response{i} : Bytes\nresponse{i} = {literal(case.expected)}"
         yield f"reply{i} : reply request{i} ≡ response{i}\nreply{i} = refl"
+        yield f"bound{i} : C.canonical (C.decision_for exchange{i}) response{i} ≡ true\nbound{i} = refl"
+    yield """action_frame : C.canonical C.action exchange0 ≡ true
+action_frame = refl
+
+revoke_frame : C.canonical C.revoke exchange1 ≡ true
+revoke_frame = refl
+
+bad_reserved : C.canonical C.action exchange2 ≡ false
+bad_reserved = refl
+
+wrong_origin : C.canonical (C.decision_for exchange1) response0 ≡ false
+wrong_origin = refl
+
+no_trailing : C.canonical C.revoke (exchange1 ++ [ 0 ]) ≡ false
+no_trailing = refl
+"""
     yield TRACE_CHECKS
 
 
@@ -128,6 +145,7 @@ def assemble(work):
         "name": "CpgeChecks",
         "mounts": {
             "Rattle.capgate_core.specs": ".",
+            "Rattle.capgate_core.crate.proofs": ".",
             "std": "std",
             "native": "std/native",
         },
@@ -136,9 +154,10 @@ def assemble(work):
     (work / "antt-project.json").write_text(json.dumps(project))
     for name in ("Model", "Trace"):
         shutil.copyfile(SPECS / (name + ".antt"), src / (name + ".antt"))
-    shutil.copyfile(PROOFS / "Laws.antt", src / "Laws.antt")
+    for name in ("Laws", "Codec"):
+        shutil.copyfile(PROOFS / (name + ".antt"), src / (name + ".antt"))
     (src / "Lib.antt").write_text(
-        "pub mod Model\npub mod Trace\npub mod Laws\npub mod Cases\n"
+        "pub mod Model\npub mod Trace\npub mod Laws\npub mod Codec\npub mod Cases\n"
     )
     (src / "Cases.antt").write_text("\n".join(witnesses()))
 
@@ -168,6 +187,50 @@ def negatives(antt, work):
             path.write_text(original)
 
 
+def inspect_report(antt, work):
+    # This fresh run measures only the standalone mathematical project.
+    result = subprocess.check_output([antt, "report", "--no-cache", "src"], cwd=work)
+    report = json.loads(result)
+    trust = report["trust"]
+    if (
+        report["verdict"] != "accepted"
+        or trust["assumed"]
+        or trust["on_trust_by_module"]
+    ):
+        raise RuntimeError("standalone theorem check failed or relied on an assumption")
+    if trust["native_extensions"] != ["nat"] or trust["cached_with_natives"]:
+        raise RuntimeError("unexpected native extension or cached dependency")
+    required = {
+        "CpgeChecks." + name for name in ("Model", "Codec", "Trace", "Laws", "Cases")
+    }
+    for module in report["modules"]:
+        counts = module["counts"]
+        flags = (
+            "axioms",
+            "with_holes",
+            "admitted_by_signature",
+            "rejected",
+            "undetermined",
+        )
+        if (
+            not module["kernel_checked"]
+            or not module["elaborated_this_run"]
+            or any(counts[key] for key in flags)
+        ):
+            raise RuntimeError(f"unqualified standalone module {module['name']}")
+        if module["name"] in required and counts["admitted"] > 0:
+            required.remove(module["name"])
+            largest = module["steps"]["largest_task"]
+            print(
+                f"{module['name']} maximum steps, elaboration {largest['elaboration']}, kernel {largest['kernel']}"
+            )
+    if required:
+        raise RuntimeError(f"missing standalone evidence for {sorted(required)}")
+    print(
+        f"Standalone checks admitted {report['sums']['admitted']} declarations with native nat, step limit {report['limits']['steps']}"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--antt", default="antt")
@@ -184,11 +247,9 @@ def main():
         work = Path(tmp)
         assemble(work)
         env = {**os.environ, "ANTT_CACHE_DIR": str(work / "empty-cache")}
-        command = [args.antt, "check"]
-        if not args.both:
-            command.append("--no-cache")
-        subprocess.run([*command, "src"], cwd=work, env=env, check=True)
+        inspect_report(args.antt, work)
         if args.both:
+            subprocess.run([args.antt, "check", "src"], cwd=work, env=env, check=True)
             subprocess.run(
                 [
                     args.both,
@@ -199,6 +260,12 @@ def main():
                     "--hashes",
                     "--show",
                     "CpgeChecks.Laws.allow_edge",
+                    "--show",
+                    "CpgeChecks.Codec.frame_round_trip",
+                    "--show",
+                    "CpgeChecks.Codec.fields_round_trip",
+                    "--show",
+                    "CpgeChecks.Laws.sequence_history",
                     "empty-cache",
                 ],
                 cwd=work,

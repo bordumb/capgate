@@ -149,6 +149,54 @@ def traces(projection):
                 raise ValueError(f"{case.name} {schedule} unexpected transfer trace")
 
 
+def implementation_controls(work):
+    # Each edit must compile and change an observed response at the expected
+    # field. A panic or parse error is a broken test, never a successful control.
+    allow, ack = list(fixed())[:2]
+    controls = (
+        ("wire", "prefix(bytes, b'A')", "prefix(bytes, b'B')", allow, 19, 1),
+        ("resource", "!= b'/'", "!= b'.'", allow, 19, 8),
+        ("policy", "proposed == previous + 1", "proposed == previous", allow, 19, 3),
+        ("wire", "reply[28] = 1", "reply[28] = 0", ack, 28, 0),
+        (
+            "wire",
+            "44, bytes, 1456, 64",
+            "44, bytes, 1520, 64",
+            allow,
+            44,
+            ACTION[12 + 1520],
+        ),
+        ("main", "if count == -4", "if count == -5", allow, None, None),
+    )
+    for module, old, new, case, offset, value in controls:
+        path = work / (module + ".rs")
+        original = path.read_text()
+        if original.count(old) != 1:
+            raise RuntimeError(f"{module} mutation target changed")
+        path.write_text(original.replace(old, new))
+        try:
+            rustc(work / "main.rs", "-o", work / "mutated")
+            if offset is None:
+                result = run([work / "mutated"], case, "fragment")
+                detected = (
+                    result.returncode,
+                    result.stdout,
+                    result.stderr.splitlines(),
+                ) == (1, b"", [b"read 0 12 -4"])
+            else:
+                result = run([work / "mutated"], case)
+                detected = (
+                    result.returncode == 0
+                    and result.stdout[offset] == value != case.expected[offset]
+                )
+            if not detected:
+                raise ValueError(
+                    f"expected behavioral difference for {module} mutation {new}"
+                )
+        finally:
+            path.write_text(original)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path)
@@ -179,6 +227,10 @@ def main():
             ):
                 parser.error("each runner needs its own artifact")
             runners.update(baseline=[baseline], o3=[o3], model=[adapter, o3])
+        implementation_controls(work)
+        print(
+            "Six compiled projection mutations detected at their expected boundaries."
+        )
         count = 0
         for case in cases():
             check(case, runners)

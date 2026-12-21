@@ -46,12 +46,12 @@ python3 scripts/verification/check_toolchain.py
 ```
 
 The temporary project mounts [Model](specs/Model.antt), [Trace](specs/Trace.antt),
-[Laws](proofs/Laws.antt) and generated fixture checks. It excludes all
+[Codec](proofs/Codec.antt), [Laws](proofs/Laws.antt) and generated fixture checks. It excludes all
 Rattle-generated declarations. The model's bytes are mathematical lists of
 natural numbers supplied as octets, as in a Rattle byte slice. The grammar
 check uses upstream `Grammar.file` and `Grammar.body` on each original
 source, with the reference bootstrap's normalization budget. It checks
-syntax only. The proof checks keep the standard AnTT proof budget.
+syntax only. The proof checks keep the standard AnTT proof budget. The standalone report rejects assumptions, signature-only or unchecked declarations, holes, cached dependencies and unexpected native extensions. It reports maximum elaboration and kernel steps per module.
 
 ## Pending descriptor proof
 

@@ -2,4 +2,5 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 mod Guarantee
-mod Laws
+pub mod Laws
+mod Codec

@@ -101,7 +101,8 @@ Local store:  capgate submit-revoke --audience NAME --workspace ID --state PATH 
             "Usage: capgate audit explain INCIDENT --trust CUSTODY [--path PATH] [--operation TOOL] \
 [--receipt ID] [--operation-id ID] [--grant DIGEST] [--since SEC] [--until SEC] \
 [--output-for RECEIPT --output FILE] [--input-for RECEIPT --input FILE] \
-[--effect-for RECEIPT --effect FILE] [--show-paths] [--require-final-anchor] [--json]",
+[--effect-for RECEIPT --effect FILE] [--show-paths] [--require-final-anchor] \
+[--strict-verdict --release-manifest PATH --publisher-key PATH] [--json]",
         ),
         "policy" => Some(
             "Usage:\n  \

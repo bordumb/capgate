@@ -261,6 +261,8 @@ fn init_hop_lineage_state(
     epoch_opt: Option<&ValidatedEpoch>,
 ) -> HopLineageState {
     let anchor_kid = key_id(anchor);
+    let mut seen_kids: BTreeSet<[u8; 32]> = expand_key_kids(anchor).into_iter().collect();
+    seen_kids.insert(anchor_kid);
     let seen_components: BTreeSet<Vec<u8>> = match epoch_opt {
         Some(ep) => ep
             .entries()
@@ -273,7 +275,7 @@ fn init_hop_lineage_state(
         prev_issuer: anchor.clone(),
         prev_kid: anchor_kid,
         prev_digest: [0u8; 64],
-        seen_kids: BTreeSet::from([anchor_kid]),
+        seen_kids,
         seen_rev_ids: BTreeSet::new(),
         seen_components,
     }
@@ -400,20 +402,19 @@ fn validate_stage2_hop_windows_and_keys(
             "grant exceeds policy ttl_limit",
         ));
     }
-    if let Some(ep) = epoch_opt {
-        for ekid in expand_key_kids(&h.child) {
-            if ep.is_trusted_kid(&ekid) {
-                return Err(CryptoError::InvalidDelegation(
-                    "cannot delegate to a root or receipt key",
-                ));
-            }
+    for ekid in expand_key_kids(&h.child) {
+        if let Some(ep) = epoch_opt
+            && ep.is_trusted_kid(&ekid)
+        {
+            return Err(CryptoError::InvalidDelegation(
+                "cannot delegate to a root or receipt key",
+            ));
         }
-    }
-    let child_kid = key_id(&h.child);
-    if !st.seen_kids.insert(child_kid) {
-        return Err(CryptoError::InvalidDelegation(
-            "repeated key in delegation chain",
-        ));
+        if !st.seen_kids.insert(ekid) {
+            return Err(CryptoError::InvalidDelegation(
+                "repeated key in delegation chain",
+            ));
+        }
     }
     for comp in component_keys(&h.child) {
         if !st.seen_components.insert(comp) {

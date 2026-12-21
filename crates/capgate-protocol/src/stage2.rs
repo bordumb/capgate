@@ -584,6 +584,7 @@ fn validate_obligation_sequence(
     obligations: &[SignatureObligation],
     hop_count: u8,
 ) -> Result<(), ProtocolError> {
+    const CANONICAL_FIRST_HOP_BODY_OFFSET: u32 = 11;
     let expected_len = usize::from(hop_count) + 1;
     if !(2..=MAX_HOPS + 1).contains(&obligations.len()) || obligations.len() != expected_len {
         return Err(ProtocolError::LengthOutOfBounds {
@@ -591,7 +592,11 @@ fn validate_obligation_sequence(
             len: obligations.len(),
         });
     }
-    let mut prev_end: u32 = 0;
+    if obligations[0].body_offset() != CANONICAL_FIRST_HOP_BODY_OFFSET {
+        return Err(ProtocolError::InvalidEnvelope(
+            "obligation[0].body_offset must equal canonical Submission first-hop offset (11)",
+        ));
+    }
     for (pos, ob) in obligations.iter().enumerate() {
         let expected_idx = if pos + 1 == expected_len {
             u8::MAX
@@ -603,12 +608,48 @@ fn validate_obligation_sequence(
                 "obligations must list hop indices 0..hop_count-1 followed by ActionPoP at 255",
             ));
         }
-        if ob.body_offset() <= prev_end {
+        if let Some(next) = obligations.get(pos + 1) {
+            validate_adjacent_obligation_span(ob, next)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_adjacent_obligation_span(
+    curr: &SignatureObligation,
+    next: &SignatureObligation,
+) -> Result<(), ProtocolError> {
+    const SIGNED_LEN_PREFIX: u32 = 4;
+    const MIN_THRESHOLD_SIG_LEN: u32 = 66;
+    const MAX_THRESHOLD_SIG_LEN: u32 = 18_513;
+
+    if let Some(sig_len) = curr.suite().fixed_signature_len() {
+        let expected_next = curr
+            .signature_offset()
+            .checked_add(sig_len as u32)
+            .and_then(|end| end.checked_add(SIGNED_LEN_PREFIX))
+            .ok_or(ProtocolError::LengthOverflow)?;
+        if next.body_offset() != expected_next {
             return Err(ProtocolError::InvalidEnvelope(
-                "obligation spans must be strictly increasing and non-overlapping",
+                "obligation spans must cover fixed-suite signature and u32 prefix with zero gap or overlap",
             ));
         }
-        prev_end = ob.signature_offset();
+        return Ok(());
+    }
+    let min_next = curr
+        .signature_offset()
+        .checked_add(MIN_THRESHOLD_SIG_LEN)
+        .and_then(|end| end.checked_add(SIGNED_LEN_PREFIX))
+        .ok_or(ProtocolError::LengthOverflow)?;
+    let max_next = curr
+        .signature_offset()
+        .checked_add(MAX_THRESHOLD_SIG_LEN)
+        .and_then(|end| end.checked_add(SIGNED_LEN_PREFIX))
+        .ok_or(ProtocolError::LengthOverflow)?;
+    if !(min_next..=max_next).contains(&next.body_offset()) {
+        return Err(ProtocolError::InvalidEnvelope(
+            "ThresholdV1 obligation next body_offset falls outside canonical signature bounds",
+        ));
     }
     Ok(())
 }

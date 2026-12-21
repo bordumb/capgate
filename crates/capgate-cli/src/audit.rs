@@ -20,6 +20,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub(super) struct SuppliedAuditMaps {
+    pub outputs: BTreeMap<ObjectId, Vec<u8>>,
+    pub inputs: BTreeMap<ObjectId, Vec<u8>>,
+    pub effects: BTreeMap<ObjectId, Vec<u8>>,
+}
+
 pub(super) fn load(
     dir: &Path,
     trust: &Path,
@@ -36,53 +42,39 @@ pub(super) fn load_with_inputs(
     outputs: BTreeMap<ObjectId, Vec<u8>>,
     inputs: BTreeMap<ObjectId, Vec<u8>>,
 ) -> CliResult<Investigation> {
-    load_with_effects(dir, trust, strict, outputs, inputs, BTreeMap::new())
+    load_with_release_manifest(
+        dir,
+        trust,
+        VerificationRequirements {
+            require_final_anchor: strict,
+            ..Default::default()
+        },
+        None,
+        SuppliedAuditMaps {
+            outputs,
+            inputs,
+            effects: BTreeMap::new(),
+        },
+    )
 }
 
-pub(super) fn load_with_effects(
+pub(super) fn load_with_release_manifest(
     dir: &Path,
     trust: &Path,
-    strict: bool,
-    outputs: BTreeMap<ObjectId, Vec<u8>>,
-    inputs: BTreeMap<ObjectId, Vec<u8>>,
-    effects: BTreeMap<ObjectId, Vec<u8>>,
+    required: VerificationRequirements,
+    release_manifest: Option<(&Path, &Path)>,
+    supplied: SuppliedAuditMaps,
 ) -> CliResult<Investigation> {
     let evidence_root = dir.canonicalize()?;
     let custody_root = trust.canonicalize()?;
     if evidence_root.starts_with(&custody_root) || custody_root.starts_with(&evidence_root) {
         return Err("supply disjoint independent custody inputs".into());
     }
-    let dir = evidence_root.as_path();
-    let trust = custody_root.as_path();
-    let history = trust.join("history.bin");
-    let sidecar = dir.join("sidecar.bin");
-    if std::fs::symlink_metadata(&history)?.is_symlink() {
-        return Err("history.bin must be an independently retained regular file".into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let h = history.symlink_metadata()?;
-        let s = sidecar.symlink_metadata()?;
-        if (h.dev(), h.ino()) == (s.dev(), s.ino()) {
-            return Err("history.bin must be retained independently of sidecar.bin".into());
-        }
-    }
-    let deployment =
-        read_input(&trust.join("deployment")).map_err(|e| format!("deployment: {e}"))?;
-    let (audience, workspace) = std::str::from_utf8(&deployment)?
-        .strip_suffix('\n')
-        .and_then(|v| v.split_once(' '))
-        .ok_or("expected deployment line with audience and workspace ID")?;
-    let deployment = Deployment {
-        audience: CanonicalName::parse(audience)?,
-        workspace: parse_id(workspace)?,
-    };
+    let (dir, trust) = (evidence_root.as_path(), custody_root.as_path());
+    let (history, sidecar) = (trust.join("history.bin"), dir.join("sidecar.bin"));
+    verify_independent_history_file(&history, &sidecar)?;
+    let deployment = load_deployment_from_custody(trust)?;
     let anchor = trust.join("anchor");
-    let required = VerificationRequirements {
-        require_final_anchor: strict,
-        ..Default::default()
-    };
     let has_anchor = match anchor.symlink_metadata() {
         Ok(_) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -95,7 +87,43 @@ pub(super) fn load_with_effects(
         effective_intervals: &trust.join("intervals.txt"),
         anchor: has_anchor.then_some(anchor.as_path()),
     }
-    .investigate_with_effects(&deployment, required, outputs, inputs, effects)?)
+    .investigate_with_release_manifest(
+        &deployment,
+        required,
+        release_manifest,
+        supplied.outputs,
+        supplied.inputs,
+        supplied.effects,
+    )?)
+}
+
+fn verify_independent_history_file(history: &Path, sidecar: &Path) -> CliResult<()> {
+    if std::fs::symlink_metadata(history)?.is_symlink() {
+        return Err("history.bin must be an independently retained regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let h = history.symlink_metadata()?;
+        let s = sidecar.symlink_metadata()?;
+        if (h.dev(), h.ino()) == (s.dev(), s.ino()) {
+            return Err("history.bin must be retained independently of sidecar.bin".into());
+        }
+    }
+    Ok(())
+}
+
+fn load_deployment_from_custody(trust: &Path) -> CliResult<Deployment> {
+    let deployment =
+        read_input(&trust.join("deployment")).map_err(|e| format!("deployment: {e}"))?;
+    let (audience, workspace) = std::str::from_utf8(&deployment)?
+        .strip_suffix('\n')
+        .and_then(|v| v.split_once(' '))
+        .ok_or("expected deployment line with audience and workspace ID")?;
+    Ok(Deployment {
+        audience: CanonicalName::parse(audience)?,
+        workspace: parse_id(workspace)?,
+    })
 }
 
 fn id(x: ObjectId) -> String {
@@ -107,6 +135,12 @@ pub(super) fn fingerprints(a: &Investigation) -> Value {
     let mut val = json!({"deployment_canonical":to_hex(&f.deployment),"audit.jsonl":to_hex(&f.journal),
     "sidecar.bin":to_hex(&f.sidecar),"history.bin":to_hex(&f.history),"intervals.txt":to_hex(&f.windows),
     "anchor":f.anchor.map(|v|to_hex(&v)), "supplied_outputs":f.outputs.iter().map(|(k,v)| (id(*k),to_hex(v))).collect::<BTreeMap<_,_>>()});
+    if let Some(rm) = f.release_manifest {
+        val["release_manifest"] = json!(to_hex(&rm));
+    }
+    if let Some(pk) = f.publisher_key {
+        val["publisher_key"] = json!(to_hex(&pk));
+    }
     if !f.inputs.is_empty() {
         val["supplied_inputs"] = json!(
             f.inputs
@@ -334,10 +368,10 @@ fn explain(a: &Investigation, q: &Query, paths: bool, strict: bool) -> CliResult
         "reviewed_at":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),"inputs_sha512":fingerprints(a),
         "options":{"path_filter":q.resource.is_some(),"path":q.resource.as_ref().filter(|_|paths).map(|s|s.path_str()),
             "operation_id":q.operation_id.map(id),"operation":q.operation.map(|o|o.tool_name()),"receipt":q.receipt.map(id),"grant":q.grant.map(|g|to_hex(&g)),
-            "since":q.since,"until":q.until,"require_final_anchor":strict,"show_paths":paths},
+            "since":q.since,"until":q.until,"require_final_anchor":strict,"strict_verdict":a.executable_verified(),"show_paths":paths},
         "omissions":omissions,"coverage":{"verified_from_genesis":true,"records":r.record_count,
         "head":to_hex(&r.head_hash),"local_checkpoint":local,"independent_checkpoint":r.anchored.then_some(r.record_count-r.unanchored_suffix_records),
-        "unanchored_suffix":r.unanchored_suffix_records,"signed_backend_ids":r.backends_seen,"host_verified":false,"executable_verified":false,
+        "unanchored_suffix":r.unanchored_suffix_records,"signed_backend_ids":r.backends_seen,"host_verified":false,"executable_verified":a.executable_verified(),
         "pending":a.actions().filter(|x|x.progress==Progress::Pending).count(),
         "claimed_without_outcome":a.actions().filter(|x|matches!(x.progress,Progress::Claimed{..})).count(),
         "unknown":r.unknown_count,"reconciled":r.reconciled_count,"precondition_failed":r.precondition_failed_count,"timed_out":a.actions().filter(|x|matches!(x.progress,Progress::Reported{outcome:ExecOutcome::TimedOut,..})).count(),"outputs_verified":r.verified_output_ids.len(),"inputs_verified":a.verified_input_ids().len(),"effects_verified":a.verified_effect_ids().len(),
@@ -424,8 +458,15 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
             "--input",
             "--effect-for",
             "--effect",
+            "--release-manifest",
+            "--publisher-key",
         ],
-        &["--json", "--show-paths", "--require-final-anchor"],
+        &[
+            "--json",
+            "--show-paths",
+            "--require-final-anchor",
+            "--strict-verdict",
+        ],
     )?;
     let query = Query {
         resource: p
@@ -468,13 +509,32 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
         _ => return Err("supply --effect-for RECEIPT and --effect FILE together".into()),
     };
     let strict = p.has("--require-final-anchor");
-    let a = load_with_effects(
+    let strict_verdict = p.has("--strict-verdict");
+    let release_manifest = match (
+        p.opt_path("--release-manifest"),
+        p.opt_path("--publisher-key"),
+    ) {
+        (Some(m), Some(k)) => Some((m, k)),
+        (None, None) => None,
+        _ => return Err("supply --release-manifest and --publisher-key together".into()),
+    };
+    if !strict_verdict && release_manifest.is_some() {
+        return Err("--release-manifest and --publisher-key require --strict-verdict".into());
+    }
+    let a = load_with_release_manifest(
         Path::new(dir),
         p.path("--trust")?,
-        strict,
-        outputs,
-        inputs,
-        effects,
+        VerificationRequirements {
+            strict_verdict,
+            require_final_anchor: strict,
+            ..Default::default()
+        },
+        release_manifest,
+        SuppliedAuditMaps {
+            outputs,
+            inputs,
+            effects,
+        },
     )?;
     print_report(
         explain(&a, &query, p.has("--show-paths"), strict)?,

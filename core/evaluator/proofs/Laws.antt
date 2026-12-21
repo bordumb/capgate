@@ -4,18 +4,21 @@ from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌
 from Rattle.capgate_core.specs.Model use
     Bytes, acknowledged, action, action_seq_v2, action_v2, allowed, allowed_v2, byte, caps, caps_v2,
     carve_out_contains, carve_out_matches, contains, contains_v2, denied, denied_v2, end, end_v2,
-    ex_base, ex_count, hop_ns, inc_slot, le, leaf, malformed, narrows, narrows_v2, none_contain,
-    now_v2, ordered, ordered_v2, q_active, q_per_call, q_total, q_used, quota_narrows_slot,
-    quota_slot_ok, quotas_ok, reason, reason_v2, req_caps_v2, req_cost, req_ns, reply, revoke,
-    revoked_v2, slice, slot, start, start_v2, state_seq_v2, subset, successor, word, zeros
-from native.Bool use all_below, eqb, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff, of_all_below
+    equal_path, ex_base, ex_count, excludes_ok_v2, expected_kind, hop_ns, hop_v2, inactive_v2,
+    inc_slot, le, leaf, malformed, narrows, narrows_v2, none_contain, now_v2, ordered, ordered_v2,
+    q_active, q_per_call, q_total, q_used, quota_narrows_slot, quota_slot_ok, quotas_ok, reason,
+    reason_v2, req_caps_v2, req_cost, req_ns, reply, revoke, revoked_v2, same_scope, scope_kind,
+    slice, slot, start, start_v2, state_seq_v2, subset, successor, width, word, zeros
+from native.Bits use bit_and_assoc
+from native.Bool use
+    all_below, all_below_of_forall, eqb, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff, of_all_below
 from native.List use
     drop, drop-drop, drop_left, length, length-append, length-drop, length-take_of_le, take,
     take-take, take_left
 from native.Nat use
     add-mul-div_left, add-mul-mod_self_left, add-zero, div-eq_of_lt, div-lt_iff_lt-mul,
     eq-zero-or-pos, mod-add-div, mod-eq_of_lt, zero-add
-from std.Bool use Bool, and-eq-true_iff, cond, false, not, true, ◌&&◌
+from std.Bool use Bool, and-eq-true_iff, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
@@ -188,6 +191,171 @@ carve_out_matches_sound xs inc ex_b ex_cnt target matched =
       let each = of_all_below ex_cnt (λ k. not (contains_v2 xs (ex_b + 132 * k) target)) none_hit j within in
       grind_qf each)
 
+-- Prefix-tree interval transitivity and `Include \ {Excludes}` narrowing soundness.
+abbrev pub valid_mode : Bytes → ℕ → Bool
+valid_mode xs s = eqb (byte xs (s + 1)) 1 || eqb (byte xs (s + 1)) 2
+
+valid_mode_of_scope_kind : (xs : Bytes) (s kind : ℕ) (exact : Bool)
+    → scope_kind xs s kind exact ≡ true
+    → valid_mode xs s ≡ true
+valid_mode_of_scope_kind xs s kind exact ok =
+    let (p4, _) = (and-eq-true_iff _ _).0 ok in
+    let (p3, _) = (and-eq-true_iff _ _).0 p4 in
+    let (p2, _) = (and-eq-true_iff _ _).0 p3 in
+    let (p1, _) = (and-eq-true_iff _ _).0 p2 in
+    let mode_ok : (eqb (byte xs (s + 1)) 1 || (not exact && eqb (byte xs (s + 1)) 2)) ≡ true =
+      ((and-eq-true_iff _ _).0 p1).1 in
+    grind_qf mode_ok
+
+not_true_of_imp_false : (b : Bool) → (b ≡ true → ⊥) → not b ≡ true
+not_true_of_imp_false false _ = refl
+not_true_of_imp_false true h = absurd (h refl)
+
+equal_path_trans : (xs : Bytes) (a b c na nb : ℕ)
+    → na ≤ nb
+    → equal_path xs a b na ≡ true
+    → equal_path xs b c nb ≡ true
+    → equal_path xs a c na ≡ true
+equal_path_trans xs a b c na nb le_ab ab bc =
+    all_below_of_forall na (λ j. eqb (byte xs (a + 4 + j)) (byte xs (c + 4 + j))) λ j lt_a.
+      let lt_b : j < nb = omega (lt_a, le_ab) in
+      let e1 = of_all_below na (λ k. eqb (byte xs (a + 4 + k)) (byte xs (b + 4 + k))) ab j lt_a in
+      let e2 = of_all_below nb (λ k. eqb (byte xs (b + 4 + k)) (byte xs (c + 4 + k))) bc j lt_b in
+      grind_qf (e1, e2)
+
+equal_path_shared_target : (xs : Bytes) (u v t nu nv : ℕ)
+    → nu ≤ nv
+    → equal_path xs u t nu ≡ true
+    → equal_path xs v t nv ≡ true
+    → equal_path xs u v nu ≡ true
+equal_path_shared_target xs u v t nu nv le_uv ut vt =
+    all_below_of_forall nu (λ j. eqb (byte xs (u + 4 + j)) (byte xs (v + 4 + j))) λ j lt_u.
+      let lt_v : j < nv = omega (lt_u, le_uv) in
+      let e1 = of_all_below nu (λ k. eqb (byte xs (u + 4 + k)) (byte xs (t + 4 + k))) ut j lt_u in
+      let e2 = of_all_below nv (λ k. eqb (byte xs (v + 4 + k)) (byte xs (t + 4 + k))) vt j lt_v in
+      grind_qf (e1, e2)
+
+pub contains_trans : (xs : Bytes) (a b c : ℕ)
+    → contains xs a b ≡ true
+    → contains xs b c ≡ true
+    → contains xs a c ≡ true
+contains_trans xs a b c ab bc =
+    let na = width xs a in
+    let nb = width xs b in
+    let le_ab : na ≤ nb = grind_qf ab in
+    let eq_ab : equal_path xs a b na ≡ true = grind_qf ab in
+    let eq_bc : equal_path xs b c nb ≡ true = grind_qf bc in
+    let eq_ac = equal_path_trans xs a b c na nb le_ab eq_ab eq_bc in
+    elim (eq-zero-or-pos (nb - na)) [
+      | inl same_len ↦
+          let eq_len : na ≡ nb = omega (le_ab, same_len) in
+          grind_qf (ab, bc, eq_ac, eq_len)
+      | inr diff_len ↦
+          let lt_ab : na < nb = omega diff_len in
+          let sep_bc =
+            of_all_below nb (λ k. eqb (byte xs (b + 4 + k)) (byte xs (c + 4 + k))) eq_bc na lt_ab in
+          grind_qf (ab, bc, eq_ac, sep_bc)
+    ]
+
+pub contains_v2_trans : (xs : Bytes) (a b c : ℕ)
+    → contains_v2 xs a b ≡ true
+    → contains_v2 xs b c ≡ true
+    → contains_v2 xs a c ≡ true
+contains_v2_trans xs a b c ab bc =
+    let cab : contains xs a b ≡ true = grind_qf ab in
+    let cbc : contains xs b c ≡ true = grind_qf bc in
+    let cac = contains_trans xs a b c cab cbc in
+    grind_qf (ab, bc, cac)
+
+overlap_le_v2 : (xs : Bytes) (u v t : ℕ)
+    → valid_mode xs u ≡ true
+    → valid_mode xs v ≡ true
+    → width xs u ≤ width xs v
+    → contains_v2 xs u t ≡ true
+    → contains_v2 xs v t ≡ true
+    → (contains_v2 xs u v || contains_v2 xs v u) ≡ true
+overlap_le_v2 xs u v t mu mv le_uv ut vt =
+    let nu = width xs u in
+    let nv = width xs v in
+    let eq_ut : equal_path xs u t nu ≡ true = grind_qf ut in
+    let eq_vt : equal_path xs v t nv ≡ true = grind_qf vt in
+    let eq_uv = equal_path_shared_target xs u v t nu nv le_uv eq_ut eq_vt in
+    elim (eq-zero-or-pos (nv - nu)) [
+      | inl same_len ↦
+          let eq_len : nu ≡ nv = omega (le_uv, same_len) in
+          let le_vu : nv ≤ nu = omega eq_len in
+          let eq_vu = equal_path_shared_target xs v u t nv nu le_vu eq_vt eq_ut in
+          grind_qf (ut, vt, mu, mv, eq_len, eq_uv, eq_vu)
+      | inr diff_len ↦
+          let lt_uv : nu < nv = omega diff_len in
+          let sep_vt =
+            of_all_below nv (λ k. eqb (byte xs (v + 4 + k)) (byte xs (t + 4 + k))) eq_vt nu lt_uv in
+          grind_qf (ut, vt, lt_uv, eq_uv, sep_vt)
+    ]
+
+pub overlap_comparable_v2 : (xs : Bytes) (u v t : ℕ)
+    → valid_mode xs u ≡ true
+    → valid_mode xs v ≡ true
+    → contains_v2 xs u t ≡ true
+    → contains_v2 xs v t ≡ true
+    → (contains_v2 xs u v || contains_v2 xs v u) ≡ true
+overlap_comparable_v2 xs u v t mu mv ut vt =
+    elim (eq-zero-or-pos (width xs u - width xs v)) [
+      | inl le_case ↦
+          let le_uv : width xs u ≤ width xs v = omega le_case in
+          overlap_le_v2 xs u v t mu mv le_uv ut vt
+      | inr gt_case ↦
+          let le_vu : width xs v ≤ width xs u = omega gt_case in
+          let swapped = overlap_le_v2 xs v u t mv mu le_vu vt ut in
+          grind_qf swapped
+    ]
+
+pub none_contain_mono : (xs : Bytes) (ex_b ex_cnt sub target : ℕ)
+    → contains_v2 xs sub target ≡ true
+    → none_contain xs ex_b ex_cnt target ≡ true
+    → none_contain xs ex_b ex_cnt sub ≡ true
+none_contain_mono xs ex_b ex_cnt sub target sub_t none_t =
+    all_below_of_forall ex_cnt (λ j. not (contains_v2 xs (ex_b + 132 * j) sub)) λ j within.
+      let no_j =
+        of_all_below ex_cnt (λ k. not (contains_v2 xs (ex_b + 132 * k) target)) none_t j within in
+      not_true_of_imp_false (contains_v2 xs (ex_b + 132 * j) sub) λ hit_sub.
+        let hit_t = contains_v2_trans xs (ex_b + 132 * j) sub target hit_sub sub_t in
+        grind_qf (no_j, hit_t)
+
+pub carve_out_contains_sound : (xs : Bytes) (p_inc p_ex p_cnt c_inc c_ex c_cnt target : ℕ)
+    → valid_mode xs c_inc ≡ true
+    → all_below p_cnt (λ p. valid_mode xs (p_ex + 132 * p)) ≡ true
+    → carve_out_contains xs p_inc p_ex p_cnt c_inc c_ex c_cnt ≡ true
+    → carve_out_matches xs c_inc c_ex c_cnt target ≡ true
+    → carve_out_matches xs p_inc p_ex p_cnt target ≡ true
+carve_out_contains_sound xs p_inc p_ex p_cnt c_inc c_ex c_cnt target c_mode p_modes narrowed matched =
+    let p_in_c : contains_v2 xs p_inc c_inc ≡ true = grind_qf narrowed in
+    let c_in_t : contains_v2 xs c_inc target ≡ true = grind_qf matched in
+    let c_none_t : none_contain xs c_ex c_cnt target ≡ true = grind_qf matched in
+    let p_rules :
+        all_below p_cnt (λ p.
+          let p_slot = p_ex + 132 * p in
+          not (contains_v2 xs p_slot c_inc)
+          && (not (contains_v2 xs c_inc p_slot) || not (none_contain xs c_ex c_cnt p_slot))) ≡ true =
+        grind_qf narrowed in
+    let p_in_t = contains_v2_trans xs p_inc c_inc target p_in_c c_in_t in
+    let p_none_t =
+      all_below_of_forall p_cnt (λ p. not (contains_v2 xs (p_ex + 132 * p) target)) λ p within.
+        let p_slot = p_ex + 132 * p in
+        let p_mode = of_all_below p_cnt (λ k. valid_mode xs (p_ex + 132 * k)) p_modes p within in
+        let p_rule =
+          of_all_below p_cnt
+            (λ k.
+              let s = p_ex + 132 * k in
+              not (contains_v2 xs s c_inc)
+              && (not (contains_v2 xs c_inc s) || not (none_contain xs c_ex c_cnt s)))
+            p_rules p within in
+        not_true_of_imp_false (contains_v2 xs p_slot target) λ hit_p.
+          let comp = overlap_comparable_v2 xs p_slot c_inc target p_mode c_mode hit_p c_in_t in
+          let c_none_p = none_contain_mono xs c_ex c_cnt p_slot target hit_p c_none_t in
+          grind_qf (comp, p_rule, c_none_p) in
+    grind_qf (p_in_t, p_none_t)
+
 -- Overflow-free subtraction bound in `policy.rt` equals unbounded `ℕ` sum bound.
 pub quota_no_underflow_equiv : (cost used tot : ℕ)
     → (leb used tot && leb cost (tot - used)) ≡ leb (used + cost) tot
@@ -251,6 +419,119 @@ v2_counts_and_mask xs valid =
 
 pub requested_nonzero_v2 : (xs : Bytes) → action_v2 xs ≡ true → 0 < req_caps_v2 xs
 requested_nonzero_v2 xs valid = (v2_counts_and_mask xs valid).2
+
+active_hop_v2_of_action : (xs : Bytes) (i : ℕ)
+    → action_v2 xs ≡ true
+    → i < byte xs 6
+    → hop_v2 xs i ≡ true
+active_hop_v2_of_action xs i valid within =
+    let n = byte xs 6 in
+    let (_, le8, _) = v2_counts_and_mask xs valid in
+    let lt8 : i < 8 = omega (within, le8) in
+    let all_hops : (all_below 8 λ k. cond (ltb k n) (hop_v2 xs k) (inactive_v2 xs k)) ≡ true =
+      ((and-eq-true_iff _ _).0 valid).1 in
+    let slot_ok =
+      of_all_below 8 (λ k. cond (ltb k n) (hop_v2 xs k) (inactive_v2 xs k)) all_hops i lt8 in
+    let is_active : ltb i n ≡ true = (ltb-eq-true_iff i n).1 within in
+    ap (λ b. cond b (hop_v2 xs i) (inactive_v2 xs i)) (sym is_active) ∙ slot_ok
+
+active_hop_modes_v2 : (xs : Bytes) (i : ℕ)
+    → hop_v2 xs i ≡ true
+    → (valid_mode xs (inc_slot i) ≡ true)
+      × (all_below (ex_count xs i) (λ j. valid_mode xs (ex_base i + 132 * j)) ≡ true)
+active_hop_modes_v2 xs i hop_ok =
+    let kind = expected_kind (hop_ns xs i) in
+    let (p6, _) = (and-eq-true_iff _ _).0 hop_ok in
+    let (p5, _) = (and-eq-true_iff _ _).0 p6 in
+    let (p4, ex_raw) = (and-eq-true_iff _ _).0 p5 in
+    let ex_ok : excludes_ok_v2 xs i kind ≡ true = ex_raw in
+    let inc_ok : scope_kind xs (inc_slot i) kind false ≡ true =
+      ((and-eq-true_iff _ _).0 p4).1 in
+    let (e3, _) = (and-eq-true_iff _ _).0 ex_ok in
+    let (e2, _) = (and-eq-true_iff _ _).0 e3 in
+    let (e1, _) = (and-eq-true_iff _ _).0 e2 in
+    let ex_each :
+        (all_below (ex_count xs i) λ k.
+          let sk = ex_base i + 132 * k in
+          scope_kind xs sk kind false
+          && contains_v2 xs (inc_slot i) sk
+          && not (same_scope xs (inc_slot i) sk)) ≡ true =
+      ((and-eq-true_iff _ _).0 e1).1 in
+    let inc_mode = valid_mode_of_scope_kind xs (inc_slot i) kind false inc_ok in
+    let ex_modes =
+      all_below_of_forall (ex_count xs i) (λ j. valid_mode xs (ex_base i + 132 * j)) λ j within.
+        let s = ex_base i + 132 * j in
+        let item =
+          of_all_below (ex_count xs i)
+            (λ k.
+              let sk = ex_base i + 132 * k in
+              scope_kind xs sk kind false
+              && contains_v2 xs (inc_slot i) sk
+              && not (same_scope xs (inc_slot i) sk))
+            ex_each j within in
+        let (q1, _) = (and-eq-true_iff _ _).0 item in
+        let sk_ok : scope_kind xs s kind false ≡ true = ((and-eq-true_iff _ _).0 q1).0 in
+        valid_mode_of_scope_kind xs s kind false sk_ok in
+    (inc_mode, ex_modes)
+
+subset_trans : (req c p : ℕ) → bit_and req c ≡ req → bit_and c p ≡ c → bit_and req p ≡ req
+subset_trans req c p hc hp =
+    sym (ap (λ x. bit_and x p) hc) ∙ bit_and_assoc req c p ∙ ap (bit_and req) hp ∙ hc
+
+allow_ancestor_step_v2 : (xs : Bytes)
+    → action_v2 xs ≡ true
+    → reason_v2 xs ≡ 0
+    → (d k : ℕ)
+    → k + d ≡ leaf xs
+    → (hop_ns xs k ≡ req_ns xs)
+      × (bit_and (req_caps_v2 xs) (caps_v2 xs k) ≡ req_caps_v2 xs)
+      × (start_v2 xs k ≤ now_v2 xs)
+      × (now_v2 xs < end_v2 xs k)
+      × (carve_out_matches xs (inc_slot k) (ex_base k) (ex_count xs k) 64 ≡ true)
+allow_ancestor_step_v2 xs valid allow zero k at_leaf =
+    let eq_k : k ≡ leaf xs = omega at_leaf in
+    let (_, _, _, begun, current, granted, ns_eq, matched, _) = allow_leaf_v2 xs allow in
+    rw eq_k (sym ns_eq, granted, begun, current, matched)
+allow_ancestor_step_v2 xs valid allow (suc d) k before_leaf =
+    let child_eq : suc k + d ≡ leaf xs = omega before_leaf in
+    let (c_ns, c_caps, c_start, c_end, c_match) =
+      allow_ancestor_step_v2 xs valid allow d (suc k) child_eq in
+    let lt_leaf : k < leaf xs = omega before_leaf in
+    let (ns_step, caps_step, start_step, end_step, carve_step, _, _) =
+      allow_edge_v2 xs allow k lt_leaf in
+    let (pos_n, _, _) = v2_counts_and_mask xs valid in
+    let k_lt_n : k < byte xs 6 = omega (lt_leaf, pos_n) in
+    let ck_lt_n : suc k < byte xs 6 = omega (lt_leaf, pos_n) in
+    let (_, p_ex_modes) = active_hop_modes_v2 xs k (active_hop_v2_of_action xs k valid k_lt_n) in
+    let (c_inc_mode, _) =
+      active_hop_modes_v2 xs (suc k) (active_hop_v2_of_action xs (suc k) valid ck_lt_n) in
+    let p_match =
+      carve_out_contains_sound xs
+        (inc_slot k) (ex_base k) (ex_count xs k)
+        (inc_slot (suc k)) (ex_base (suc k)) (ex_count xs (suc k))
+        64 c_inc_mode p_ex_modes carve_step c_match in
+    (sym ns_step ∙ c_ns,
+      subset_trans (req_caps_v2 xs) (caps_v2 xs (suc k)) (caps_v2 xs k) c_caps caps_step,
+      omega (start_step, c_start),
+      omega (c_end, end_step),
+      p_match)
+
+-- Every active ancestor hop `k < hop_count` in an allowed `EvaluateActionV2` frame
+-- matches the requested namespace, grants `req_caps_v2`, encloses `now_v2`, and matches
+-- `req_resource` (`64`) under its `Include \ {Excludes}` carve-out rule.
+pub allow_ancestor_v2 : (xs : Bytes)
+    → action_v2 xs ≡ true
+    → reason_v2 xs ≡ 0
+    → (k : ℕ) → k < byte xs 6
+    → (hop_ns xs k ≡ req_ns xs)
+      × (bit_and (req_caps_v2 xs) (caps_v2 xs k) ≡ req_caps_v2 xs)
+      × (start_v2 xs k ≤ now_v2 xs)
+      × (now_v2 xs < end_v2 xs k)
+      × (carve_out_matches xs (inc_slot k) (ex_base k) (ex_count xs k) 64 ≡ true)
+allow_ancestor_v2 xs valid allow k within =
+    let (pos_n, _, _) = v2_counts_and_mask xs valid in
+    let dist_eq : k + (leaf xs - k) ≡ leaf xs = omega (within, pos_n) in
+    allow_ancestor_step_v2 xs valid allow (leaf xs - k) k dist_eq
 
 denial_flag : (why : ℕ) → 0 < why → eqb why 0 ≡ false
 denial_flag why positive = grind_qf
@@ -367,6 +648,21 @@ never_clears [] _ = tt
 never_clears (xs ∷ tail) (size, valid, set, later) =
     let why = revoked xs set in
     (canonical_denial xs size valid omega ∙ ap (denied xs) why, never_clears tail later)
+
+abbrev pub after_revoke_v2 : List Bytes → Type 0
+after_revoke_v2 [] = Unit
+after_revoke_v2 (xs ∷ tail) =
+    (length xs ≡ 6224) × (action_v2 xs ≡ true) × (revoked_v2 xs ≡ 1) × after_revoke_v2 tail
+
+abbrev pub no_dispatch_v2 : List Bytes → Type 0
+no_dispatch_v2 [] = Unit
+no_dispatch_v2 (xs ∷ tail) = (reply xs ≡ denied_v2 xs 2) × no_dispatch_v2 tail
+
+pub never_clears_v2 : (steps : List Bytes) → after_revoke_v2 steps → no_dispatch_v2 steps
+never_clears_v2 [] _ = tt
+never_clears_v2 (xs ∷ tail) (size, valid, set, later) =
+    let why = revoked_v2_precedence xs set in
+    (canonical_denial_v2 xs size valid omega ∙ ap (denied_v2 xs) why, never_clears_v2 tail later)
 
 pub allow_state_and_binding : (xs : Bytes)
     → length xs ≡ 1584
@@ -513,3 +809,23 @@ sequence_history prior [] _ = sym (add-zero prior)
 sequence_history prior (xs ∷ tail) (size, valid, latest, later) =
     let next = sequence_update xs size valid in
     let rest = sequence_history (word (reply xs) 20) tail later in omega
+
+abbrev pub continuous_v2 : ℕ → List Bytes → Type 0
+continuous_v2 _ [] = Unit
+continuous_v2 prior (xs ∷ tail) =
+    (length xs ≡ 6224)
+    × (action_v2 xs ≡ true)
+    × (state_seq_v2 xs ≡ prior)
+    × continuous_v2 (word (reply xs) 20) tail
+
+abbrev pub admissions_v2 : List Bytes → ℕ
+admissions_v2 [] = 0
+admissions_v2 (xs ∷ tail) = changes_v2 xs + admissions_v2 tail
+
+pub sequence_history_v2 : (prior : ℕ) (steps : List Bytes)
+    → continuous_v2 prior steps
+    → last_seq prior steps ≡ prior + admissions_v2 steps
+sequence_history_v2 prior [] _ = sym (add-zero prior)
+sequence_history_v2 prior (xs ∷ tail) (size, valid, latest, later) =
+    let next = sequence_update_v2 xs size valid in
+    let rest = sequence_history_v2 (word (reply xs) 20) tail later in omega

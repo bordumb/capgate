@@ -414,8 +414,13 @@ def main():
                 (
                     "Laws.allow_edge",
                     "Laws.allow_edge_v2",
+                    "Laws.contains_v2_trans",
+                    "Laws.carve_out_contains_sound",
+                    "Laws.allow_ancestor_v2",
                     "Laws.quota_checked_bound",
+                    "Laws.never_clears_v2",
                     "Laws.sequence_update_v2",
+                    "Laws.sequence_history_v2",
                     "Codec.frame_round_trip",
                     "Codec.fields_round_trip",
                     "Laws.sequence_history",

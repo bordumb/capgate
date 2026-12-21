@@ -328,7 +328,7 @@ pub fn verify_chain(
         ));
     }
 
-    let mut seen_kids = BTreeSet::new();
+    let mut seen_kids: BTreeSet<[u8; 32]> = expand_key_kids(&root_entry.key).into_iter().collect();
     seen_kids.insert(root_kid);
     // Seed component separation set from EVERY trusted entry (root + receipt signers).
     let mut seen_components: BTreeSet<Vec<u8>> = epoch
@@ -394,18 +394,17 @@ pub fn verify_chain(
                 "grant exceeds policy ttl_limit",
             ));
         }
-        let child_kid = key_id(&h.child);
         for ekid in expand_key_kids(&h.child) {
             if epoch.is_trusted_kid(&ekid) {
                 return Err(CryptoError::InvalidDelegation(
                     "cannot delegate to a root or receipt key",
                 ));
             }
-        }
-        if !seen_kids.insert(child_kid) {
-            return Err(CryptoError::InvalidDelegation(
-                "repeated key in delegation chain",
-            ));
+            if !seen_kids.insert(ekid) {
+                return Err(CryptoError::InvalidDelegation(
+                    "repeated key in delegation chain",
+                ));
+            }
         }
         for comp in component_keys(&h.child) {
             if !seen_components.insert(comp) {
@@ -427,6 +426,7 @@ pub fn verify_chain(
             hop_rec.signature(),
         )?;
 
+        let child_kid = key_id(&h.child);
         prev_digest =
             digest_slot(prev_issuer.suite, DomainId::HopDigest, hop_rec.raw_signed()).into_bytes();
         prev_issuer = h.child.clone();

@@ -12,6 +12,8 @@ pub struct Fingerprints {
     pub history: [u8; 64],
     pub windows: [u8; 64],
     pub anchor: Option<[u8; 64]>,
+    pub release_manifest: Option<[u8; 64]>,
+    pub publisher_key: Option<[u8; 64]>,
     pub outputs: BTreeMap<ObjectId, [u8; 64]>,
     pub inputs: BTreeMap<ObjectId, [u8; 64]>,
     pub effects: BTreeMap<ObjectId, [u8; 64]>,
@@ -21,4 +23,5 @@ pub(crate) struct VerifiedInputs {
     pub(crate) report: AuditVerificationReport,
     pub(crate) records: Vec<Vec<u8>>,
     pub(crate) fingerprints: Fingerprints,
+    pub(crate) executable_verified: bool,
 }

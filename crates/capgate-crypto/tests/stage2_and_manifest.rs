@@ -14,8 +14,9 @@ use capgate_protocol::{
     SCHEMA_VERSION, SCHEMA_VERSION_V2, SignedObject, SuiteId, TrustBundle, TrustEntry, TrustRole,
     TypedToolCall, evaluate_envelope,
     stage2::{
-        EvaluateRawChainV2, EvaluateRawChainV2Params, ObligationsV2, RattleReleaseManifestBody,
-        ReleaseManifestParams, SIGNATURE_OBLIGATION_BYTES,
+        EvaluateRawChainV2, EvaluateRawChainV2Params, ObligationSpan, ObligationsV2,
+        RattleReleaseManifestBody, ReleaseManifestParams, SIGNATURE_OBLIGATION_BYTES,
+        SignatureObligation,
     },
 };
 use std::collections::BTreeMap;
@@ -275,6 +276,48 @@ fn stage2_single_key_and_cnsa2_round_trip_and_reject_tampering() {
         wrong_nonce_resp[first_ob_body_offset_pos] ^= 1;
         assert!(verify_stage2_obligations(&req_env, &wrong_nonce_resp, &epoch).is_err());
 
+        // Negative control 2b: Overlapping span where ob[1].body_offset == ob[0].signature_offset + 1
+        // MUST be rejected fail-closed by BOTH ObligationsV2::new and ObligationsV2::decode_exact!
+        let ob0 = decoded_resp.obligations()[0];
+        let ob1 = decoded_resp.obligations()[1];
+        let overlapping_body_offset = ob0.signature_offset() + 1;
+        let overlapping_ob1 = SignatureObligation::new(
+            ob1.index(),
+            ob1.domain(),
+            ob1.suite(),
+            *ob1.signer_kid(),
+            ObligationSpan {
+                body_offset: overlapping_body_offset,
+                body_length: ob1.body_length(),
+                signature_offset: overlapping_body_offset + ob1.body_length(),
+            },
+            ob1.digest(),
+        )
+        .unwrap();
+        let mut overlapping_obs = decoded_resp.obligations().to_vec();
+        overlapping_obs[1] = overlapping_ob1;
+        assert!(
+            ObligationsV2::new(
+                nonce,
+                decoded_resp.request_env().to_vec(),
+                decoded_resp.decision_env().to_vec(),
+                overlapping_obs,
+            )
+            .is_err()
+        );
+        let mut raw_overlap_payload = resp_env[12..].to_vec();
+        let ob1_pos = 2
+            + 32
+            + 4
+            + decoded_resp.request_env().len()
+            + 4
+            + decoded_resp.decision_env().len()
+            + 1
+            + SIGNATURE_OBLIGATION_BYTES;
+        raw_overlap_payload[ob1_pos..ob1_pos + SIGNATURE_OBLIGATION_BYTES]
+            .copy_from_slice(&overlapping_ob1.to_bytes());
+        assert!(ObligationsV2::decode_exact(&raw_overlap_payload).is_err());
+
         // Negative control 3: Digest bit-flip inside ObligationsV2 fails closed.
         let mut bad_digest_resp = resp_env.clone();
         let last = bad_digest_resp.len() - 20;
@@ -523,7 +566,7 @@ fn stage2_threshold_v1_schema_v2_resource_domain_round_trips_and_catches_share_t
     let bad_req_env = EvaluateRawChainV2::new(EvaluateRawChainV2Params {
         nonce: [0x99; 32],
         policy_bytes: epoch.policy_bytes().to_vec(),
-        anchor: root_quorum,
+        anchor: root_quorum.clone(),
         now,
         leaf_seq: 0,
         revoked: false,
@@ -539,6 +582,115 @@ fn stage2_threshold_v1_schema_v2_resource_domain_round_trips_and_catches_share_t
         verify_stage2_obligations(&bad_req_env, &bad_resp_env, &epoch),
         Err(CryptoError::SignatureVerificationFailed | CryptoError::InvalidSignatureEncoding(_))
     ));
+
+    // Negative C: Reusing a root ThresholdV1 member key (`r2`) as a child / intermediate member
+    // MUST fail closed in both `derive_stage2_obligations` and `verify_action_submission`!
+    let reused_mid_quorum =
+        assemble_threshold_public_key(2, vec![r2.public_key(), m1.public_key()]).unwrap();
+    let reused_inc =
+        ResourceScope::parse_resource(MatchMode::PrefixSubtree, "services/billing").unwrap();
+    let reused_ext = HopV2Ext::new(&reused_inc, 2, vec![], vec![]).unwrap();
+    let reused_hop0_bytes = HopBody {
+        chain_id,
+        index: 0,
+        revocation_id: ObjectId::from_bytes([0x15; 16]).unwrap(),
+        parent_kid: key_id(&root_quorum),
+        parent_suite: SuiteId::ThresholdV1,
+        child: reused_mid_quorum.clone(),
+        deployment: test_deployment(),
+        scope: reused_inc,
+        mask: 1u64 << 42,
+        can_delegate: true,
+        not_before: now - 100,
+        exp: now + 900,
+        previous: [0u8; 64],
+    }
+    .to_v2_bytes(&reused_ext)
+    .unwrap();
+    let reused_hop0_signed = sign_hop_threshold(&root_quorum, &[&r1, &r3], 0, reused_hop0_bytes);
+    let reused_hop0_digest = digest_slot(
+        SuiteId::ThresholdV1,
+        DomainId::HopDigest,
+        &reused_hop0_signed,
+    )
+    .into_bytes();
+    let reused_hop1_bytes = HopBody {
+        chain_id,
+        index: 1,
+        revocation_id: ObjectId::from_bytes([0x16; 16]).unwrap(),
+        parent_kid: key_id(&reused_mid_quorum),
+        parent_suite: SuiteId::ThresholdV1,
+        child: leaf.public_key(),
+        deployment: test_deployment(),
+        scope: reused_inc,
+        mask: 1u64 << 42,
+        can_delegate: false,
+        not_before: now - 50,
+        exp: now + 600,
+        previous: reused_hop0_digest,
+    }
+    .to_v2_bytes(&reused_ext)
+    .unwrap();
+    let reused_hop1_signed =
+        sign_hop_threshold(&reused_mid_quorum, &[&r2, &m1], 1, reused_hop1_bytes);
+    let reused_chain_raw =
+        DelegationChain::encode_from_signed(&[reused_hop0_signed, reused_hop1_signed]).unwrap();
+    let reused_cd = digest_slot(leaf.suite(), DomainId::ChainDigest, &reused_chain_raw);
+    let reused_target =
+        ResourceScope::parse_resource(MatchMode::Exact, "services/billing/invoices").unwrap();
+    let reused_call = TypedToolCall::new_adapter_v2(
+        AdapterCallV2::new(
+            2,
+            42,
+            reused_target,
+            None,
+            args_digest,
+            b"{\"amount\":250}".to_vec(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let reused_act_bytes = ActionBody::from_typed(
+        test_deployment(),
+        *policy_digest(epoch.policy()).as_bytes(),
+        chain_id,
+        reused_cd,
+        leaf.kid(),
+        1,
+        ObjectId::from_bytes([0x17; 16]).unwrap(),
+        now,
+        reused_call,
+    )
+    .unwrap()
+    .to_bytes();
+    let reused_act_sig = leaf
+        .sign_domain(DomainId::ActionPoP, &reused_act_bytes)
+        .unwrap();
+    let mut reused_w = capgate_protocol::Writer::new();
+    reused_w.write_blob(&reused_chain_raw);
+    SignedObject {
+        body: reused_act_bytes,
+        signature: reused_act_sig,
+    }
+    .encode(&mut reused_w);
+    let reused_sub_bytes = reused_w.into_bytes();
+    let reused_sub = ActionSubmission::decode_exact(&reused_sub_bytes).unwrap();
+    assert!(capgate_crypto::verify_action_submission(&reused_sub, &epoch, now).is_err());
+    let reused_req_env = EvaluateRawChainV2::new(EvaluateRawChainV2Params {
+        nonce: [0xaa; 32],
+        policy_bytes: epoch.policy_bytes().to_vec(),
+        anchor: root_quorum,
+        now,
+        leaf_seq: 0,
+        revoked: false,
+        req_cost: [0, 0],
+        hop_quota_used: [[0; MAX_QUOTA_SLOTS]; MAX_HOPS],
+        submission_bytes: reused_sub_bytes,
+    })
+    .unwrap()
+    .encode_envelope()
+    .unwrap();
+    assert!(derive_stage2_obligations(&reused_req_env).is_err());
 }
 
 #[test]

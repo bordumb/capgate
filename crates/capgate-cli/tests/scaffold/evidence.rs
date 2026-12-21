@@ -1060,4 +1060,129 @@ fn strict_verdict_cli_verifies_signed_release_manifest_and_fails_closed_on_fault
             .code(),
         Some(2)
     );
+
+    // 4. Sibling forensic entrypoint `capgate audit explain`:
+    //    - ReferenceRust incident fails closed under `--strict-verdict`.
+    //    - VerifiedRattleElf incident without `--strict-verdict` reports `"executable_verified": false`.
+    //    - VerifiedRattleElf incident with `--strict-verdict --release-manifest --publisher-key`
+    //      reports `"executable_verified": true` and records `release_manifest` & `publisher_key` SHA-512!
+    let ref_inc = dir.join("ref_incident");
+    let rattle_inc = dir.join("rattle_incident");
+    let custody_dir = dir.join("strict_custody");
+    std::fs::create_dir_all(&ref_inc).unwrap();
+    std::fs::create_dir_all(&rattle_inc).unwrap();
+    std::fs::copy(&jsonl, ref_inc.join("audit.jsonl")).unwrap();
+    std::fs::copy(&sidecar, ref_inc.join("sidecar.bin")).unwrap();
+    std::fs::copy(&rattle_jsonl_path, rattle_inc.join("audit.jsonl")).unwrap();
+    std::fs::copy(&sidecar, rattle_inc.join("sidecar.bin")).unwrap();
+
+    let interval_line = std::fs::read_to_string(&intervals_file).unwrap();
+    let interval_parts: Vec<&str> = interval_line.split_whitespace().collect();
+    let (valid_from, valid_until) = (interval_parts[2], interval_parts[3]);
+
+    assert!(
+        capgate()
+            .args([
+                "custody",
+                "init",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--policy",
+                dir.join("policy.bin").to_str().unwrap(),
+                "--trust",
+                dir.join("trust.bin").to_str().unwrap(),
+                "--valid-from",
+                valid_from,
+                "--valid-until",
+                valid_until,
+                "--out",
+                custody_dir.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 4a. ReferenceRust incident MUST fail closed under `audit explain --strict-verdict`!
+    assert_eq!(
+        capgate()
+            .args([
+                "audit",
+                "explain",
+                ref_inc.to_str().unwrap(),
+                "--trust",
+                custody_dir.to_str().unwrap(),
+                "--strict-verdict",
+                "--release-manifest",
+                manifest_path.to_str().unwrap(),
+                "--publisher-key",
+                pub_path.to_str().unwrap(),
+                "--json",
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+
+    // 4b. Without `--strict-verdict`, `executable_verified` MUST remain `false`.
+    let non_strict_explain = capgate()
+        .args([
+            "audit",
+            "explain",
+            rattle_inc.to_str().unwrap(),
+            "--trust",
+            custody_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(non_strict_explain.status.success());
+    let non_strict_json: serde_json::Value =
+        serde_json::from_slice(&non_strict_explain.stdout).unwrap();
+    assert_eq!(non_strict_json["coverage"]["executable_verified"], false);
+    assert!(non_strict_json["inputs_sha512"]["release_manifest"].is_null());
+
+    // 4c. With `--strict-verdict --release-manifest --publisher-key`, `executable_verified` is `true`
+    //     and `inputs_sha512` records 128-hex-char SHA-512 digests for both inputs!
+    let strict_explain = capgate()
+        .args([
+            "audit",
+            "explain",
+            rattle_inc.to_str().unwrap(),
+            "--trust",
+            custody_dir.to_str().unwrap(),
+            "--strict-verdict",
+            "--release-manifest",
+            manifest_path.to_str().unwrap(),
+            "--publisher-key",
+            pub_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        strict_explain.status.success(),
+        "audit explain strict-verdict failed: {}",
+        String::from_utf8_lossy(&strict_explain.stderr)
+    );
+    let strict_json: serde_json::Value = serde_json::from_slice(&strict_explain.stdout).unwrap();
+    assert_eq!(strict_json["coverage"]["executable_verified"], true);
+    assert_eq!(strict_json["options"]["strict_verdict"], true);
+    assert_eq!(
+        strict_json["inputs_sha512"]["release_manifest"]
+            .as_str()
+            .unwrap()
+            .len(),
+        128
+    );
+    assert_eq!(
+        strict_json["inputs_sha512"]["publisher_key"]
+            .as_str()
+            .unwrap()
+            .len(),
+        128
+    );
 }

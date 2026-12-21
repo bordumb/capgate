@@ -46,10 +46,14 @@ python3 scripts/verification/check_toolchain.py
 ```
 
 The temporary project mounts [Model](specs/Model.antt), [Trace](specs/Trace.antt),
-[Codec](proofs/Codec.antt), [Laws](proofs/Laws.antt) and generated fixture checks. It excludes all
+[Codec](proofs/Codec.antt), [Laws](proofs/Laws.antt), [Loops](proofs/Loops.antt) and generated fixture checks. It excludes all
 Rattle-generated declarations. The model represents bytes as lists of
 natural numbers. The canonical decoder checks each element is below 256,
-including opaque fields and the originating request of a decision. The grammar
+including opaque fields and the originating request of a decision. [Loops](proofs/Loops.antt)
+proves the inductive step preservation and early-exit rejection laws for every
+loop invariant in [Invariants](proofs/Invariants.antt) (`wire::zeros`, `wire::action`,
+`wire::copy`, `resource::valid`'s four-state dot/component automaton,
+`resource::contains`, `policy::reason`, and `main`'s blocking read/write monitor). The grammar
 check uses upstream `Grammar.file` and `Grammar.body` on each original
 source, with the reference bootstrap's normalization budget. It checks
 syntax only. The proof checks keep the standard AnTT proof budget. The standalone report rejects assumptions, signature-only or unchecked declarations, holes, cached dependencies and unexpected native extensions. It reports maximum elaboration and kernel steps per module.
@@ -79,10 +83,18 @@ at the locked Rattle commit.
   of outbound buffers on reads. Establish that shape at the wrapper before
   claiming that the generated trace satisfies the adapter.
 * `rattle/compiler/proving/statements/README.md` explains the callee
-  allowance goal. To discharge it, strengthen the read wrapper or prove a
-  local descriptor-specific wrapper. Keep the descriptor constraint and
-  recheck the entire claim. The [loop obligations](proofs/Invariants.antt)
-  and generated I/O adapter are also awaiting compiler checking.
+  allowance goal. User crates cannot declare `#[system_call]` directly
+  (`rattle/compiler/resolve/src/headers/function.rt:583` restricts raw syscall
+  headers to `--library-crates`), and [main.rt](src/main.rt) already calls
+  `linux::read(0, room)` directly (whose generated `request` carries `sent = []`).
+  To discharge `call_on "read" 0`, add `limit='λ _ number_1 _. call_on "read" number_1'`
+  to the `read)` arm in upstream `rattle/library/std/generate-linux.sh:450`
+  (matching line 451's `write)` arm), regenerate `linux.rt`, re-bootstrap the
+  compiler, and repin [toolchain.lock.json](../../toolchain.lock.json). Keep
+  the descriptor constraint and recheck the entire claim. The
+  [loop obligations](proofs/Invariants.antt), backed by the standalone step
+  theorems in [Loops](proofs/Loops.antt), and the generated I/O adapter are
+  awaiting compiler checking via [qualify_stage1_linux.sh](../../scripts/verification/rattle/qualify_stage1_linux.sh).
 
 ## Verified build gate
 
@@ -91,10 +103,7 @@ The development override resolves the nested Bazel module at `../rattle/rattle` 
 For a release, use fresh isolated siblings at the locked commits, no inherited build outputs or extra overrides. Bootstrap the compiler from those sources, record its hash and all tool versions, and keep the sources immutable during the run. Run from the capgate root on Linux x86-64 with AVX2 after bootstrapping the pinned compiler.
 
 ```sh
-set -eu
-python3 scripts/verification/check_toolchain.py
-bazel build --define checked=off //core/evaluator:capgate_core //core/evaluator:capgate_core.unopt
-python3 scripts/verification/check_toolchain.py
+scripts/verification/rattle/qualify_stage1_linux.sh --out-dir /tmp/stage1-evidence
 ```
 
 The check covers Git revisions, tracked trees, visible uncommitted changes and declared Bazel versions. It cannot authenticate ignored bootstrap binaries, Bazel configuration or caches. Require the independent proof, artifact and provenance checks in 0002 before release. A stale executable or `.verdict` after a failed build is never evidence. The comparison target selects the baseline generator. The O3 target forbids optimization fallback. Both target names share the namespace before the first dot. The generated `.dev` target only rechecks edits.

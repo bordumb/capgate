@@ -2,7 +2,7 @@
 
 **Status** In progress. The Stage 1 CPGE candidate and independent AnTT model are under test. The executable proof, native and x86-run parity, release auditor and signed provenance remain open. Stages 2–4 remain research milestones. No cutover has shipped.
 
-**Evidence** The [Stage 1 acceptance record](../0002_acceptance.md) covers the independent [canonical codec proofs](../../core/evaluator/proofs/Codec.antt), [transition and history laws](../../core/evaluator/proofs/Laws.antt) and [exchange adapter](../../core/evaluator/specs/Adapter.antt) checked against pinned Rattle types. The [build notes](../../core/evaluator/README.md) give the reproduction steps and pending wrapper obligations. [0001](0001_initial_spec.md) defines the candidate v1 protocol.
+**Evidence** The [Stage 1 acceptance record](../0002_acceptance.md) covers the independent [canonical codec proofs](../../core/evaluator/proofs/Codec.antt), [transition and history laws](../../core/evaluator/proofs/Laws.antt), [loop-step preservation theorems](../../core/evaluator/proofs/Loops.antt) and [exchange adapter](../../core/evaluator/specs/Adapter.antt) checked against pinned Rattle types. The [build notes](../../core/evaluator/README.md) and [Linux Stage 1 runner](../../scripts/verification/rattle/qualify_stage1_linux.sh) give the reproduction steps and pending upstream `linux::read` wrapper obligation. [0001](0001_initial_spec.md) defines the candidate v1 protocol.
 
 ## 1. Staging
 

@@ -1,0 +1,306 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Inductive loop-step preservation and early-exit laws for the evaluator's
+-- pure and I/O invariants (wire.rt, resource.rt, policy.rt, main.rt).
+-- Uses only the independent Model and Trace relations; zero generated types.
+from Prim.Native.Nat use min, suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use Rattle.capgate_core.specs.Model as M
+from Rattle.capgate_core.specs.Model use Bytes
+use Rattle.capgate_core.specs.Trace as T
+from native.Bool use all_below, eqb, eqb-eq-true_iff, of_all_below
+from native.List use
+    drop, drop-eq-get_or-cons, get_or-drop, length, length-append, length-drop, length-take_of_le,
+    set, take, take-append-drop, take-suc
+from native.Nat use add-suc, add-zero
+from std.Bool use Bool, cond, false, true
+from std.List use List, append-nil, append_assoc, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- 1. Bounded universal quantifiers (`wire-action`, `policy-reason`).
+pub all_below_step : (i : ℕ) (p : ℕ → Bool)
+    → all_below i p ≡ true
+    → p i ≡ true
+    → all_below (suc i) p ≡ true
+all_below_step i p prior current = grind_qf
+
+pub all_below_reject : (i count : ℕ) (p : ℕ → Bool)
+    → i < count
+    → p i ≡ false
+    → all_below count p ≡ false
+all_below_reject i count p within failed = go (all_below count p) refl
+  where
+    go : (b : Bool) → all_below count p ≡ b → b ≡ false
+    go false _ = refl
+    go true ok =
+        let hit = of_all_below count p ok i within in grind_qf (hit, failed)
+
+pub hop_step : (xs : Bytes) (i : ℕ)
+    → all_below i (M.hop xs) ≡ true
+    → M.hop xs i ≡ true
+    → all_below (suc i) (M.hop xs) ≡ true
+hop_step xs i = all_below_step i (M.hop xs)
+
+pub narrow_step : (xs : Bytes) (i : ℕ)
+    → all_below i (M.narrows xs) ≡ true
+    → M.narrows xs i ≡ true
+    → all_below (suc i) (M.narrows xs) ≡ true
+narrow_step xs i = all_below_step i (M.narrows xs)
+
+-- 2. Zero-padding scanner (`wire-zeros`).
+pub blank_empty : (xs : Bytes) (start : ℕ) → M.blank xs start start ≡ true
+blank_empty xs start =
+    let diff : start - start ≡ 0 = omega in
+    ap (λ k. all_below k (λ j. eqb (M.byte xs (start + j)) 0)) diff
+
+pub blank_step : (xs : Bytes) (start i : ℕ)
+    → start ≤ i
+    → M.blank xs start i ≡ true
+    → M.byte xs i ≡ 0
+    → M.blank xs start (suc i) ≡ true
+blank_step xs start i ordered prior zero_at =
+    let k = i - start in
+    let p : ℕ → Bool = λ j. eqb (M.byte xs (start + j)) 0 in
+    let idx : start + k ≡ i = omega in
+    let next_diff : suc i - start ≡ suc k = omega in
+    let byte_ok : eqb (M.byte xs (start + k)) 0 ≡ true =
+      ap (λ pos. eqb (M.byte xs pos) 0) idx ∙ (eqb-eq-true_iff (M.byte xs i) 0).1 zero_at in
+    ap (λ d. all_below d p) next_diff ∙ all_below_step k p prior byte_ok
+
+pub blank_reject : (xs : Bytes) (start i end : ℕ)
+    → start ≤ i
+    → i < end
+    → eqb (M.byte xs i) 0 ≡ false
+    → M.blank xs start end ≡ false
+blank_reject xs start i end ordered within nonzero =
+    let k = i - start in
+    let idx : start + k ≡ i = omega in
+    let span : k < end - start = omega in
+    let at_k : eqb (M.byte xs (start + k)) 0 ≡ false =
+      ap (λ pos. eqb (M.byte xs pos) 0) idx ∙ nonzero in
+    all_below_reject k (end - start) (λ j. eqb (M.byte xs (start + j)) 0) span at_k
+
+-- 3. Bounded slice overwrite (`wire-copy`).
+set_append_right : {A : Type 0} (prefix suffix : List A) (v : A)
+    → set (prefix ++ suffix) (length prefix) v ≡ prefix ++ set suffix 0 v
+set_append_right [] suffix v = refl
+set_append_right (x ∷ xs) suffix v = ap (λ r. x ∷ r) (set_append_right xs suffix v)
+
+pub overwrite_zero : (orig : Bytes) (dst : ℕ) (ys : Bytes) (src : ℕ)
+    → dst ≤ length orig
+    → M.overwrite orig dst ys src 0 ≡ orig
+overwrite_zero orig dst ys src _ =
+    ap₂ (◌++◌) (append-nil (take dst orig)) (ap (λ k. drop k orig) (add-zero dst))
+    ∙ take-append-drop dst orig
+
+pub overwrite_step : (orig : Bytes) (dst : ℕ) (ys : Bytes) (src i : ℕ)
+    → dst + suc i ≤ length orig
+    → src + suc i ≤ length ys
+    → set (M.overwrite orig dst ys src i) (dst + i) (M.byte ys (src + i))
+      ≡ M.overwrite orig dst ys src (suc i)
+overwrite_step orig dst ys src i dst_ok src_ok =
+    let head = take dst orig in
+    let mid = M.slice ys src i in
+    let prefix = head ++ mid in
+    let tail = drop (dst + i) orig in
+    let after = drop (dst + suc i) orig in
+    let val = M.byte ys (src + i) in
+    let len_head : length head ≡ dst = length-take_of_le dst orig omega in
+    let len_drop_ys = length-drop src ys in
+    let len_mid : length mid ≡ i = length-take_of_le i (drop src ys) omega in
+    let len_prefix : length prefix ≡ dst + i =
+      length-append head mid ∙ ap₂ (◌+◌) len_head len_mid in
+    let set_grouped : set (prefix ++ tail) (dst + i) val ≡ prefix ++ set tail 0 val =
+      ap (λ pos. set (prefix ++ tail) pos val) (sym len_prefix) ∙ set_append_right prefix tail val in
+    let tail_split : tail ≡ M.byte orig (dst + i) ∷ drop (suc (dst + i)) orig =
+      drop-eq-get_or-cons orig (dst + i) 0 omega in
+    let set_tail : set tail 0 val ≡ [ val ] ++ after =
+      ap (λ ts. set ts 0 val) tail_split ∙ ap (λ k. val ∷ drop k orig) (sym (add-suc dst i)) in
+    let slice_next : M.slice ys src (suc i) ≡ mid ++ [ val ] =
+      take-suc (drop src ys) i 0 omega ∙ ap (λ b. mid ++ [ b ]) (get_or-drop src ys i 0) in
+    set_grouped
+    ∙ ap (λ r. prefix ++ r) set_tail
+    ∙ sym (append_assoc prefix [ val ] after)
+    ∙ ap (λ p. p ++ after) (append_assoc head mid [ val ] ∙ ap (λ s. head ++ s) (sym slice_next))
+
+-- 4. Path prefix containment (`resource-contains`).
+pub equal_path_zero : (xs : Bytes) (parent child : ℕ) → M.equal_path xs parent child 0 ≡ true
+equal_path_zero _ _ _ = refl
+
+pub equal_path_step : (xs : Bytes) (parent child i : ℕ)
+    → M.equal_path xs parent child i ≡ true
+    → M.byte xs (parent + 4 + i) ≡ M.byte xs (child + 4 + i)
+    → M.equal_path xs parent child (suc i) ≡ true
+equal_path_step xs parent child i prior same_byte =
+    let p : ℕ → Bool = λ j. eqb (M.byte xs (parent + 4 + j)) (M.byte xs (child + 4 + j)) in
+    let current : p i ≡ true =
+      (eqb-eq-true_iff (M.byte xs (parent + 4 + i)) (M.byte xs (child + 4 + i))).1 same_byte in
+    all_below_step i p prior current
+
+pub equal_path_reject : (xs : Bytes) (parent child i n : ℕ)
+    → i < n
+    → eqb (M.byte xs (parent + 4 + i)) (M.byte xs (child + 4 + i)) ≡ false
+    → M.equal_path xs parent child n ≡ false
+equal_path_reject xs parent child i n within diff =
+    all_below_reject i n (λ j. eqb (M.byte xs (parent + 4 + j)) (M.byte xs (child + 4 + j))) within diff
+
+-- 5. Four-state canonical FsPath component automaton (`resource-valid`).
+-- Once `component n dots` is true (either a non-dot was seen or at least three
+-- characters were seen), every continuation behaves identically to `(3, 2)`.
+pub component_extend : (n dots c : ℕ)
+    → M.component n dots ≡ true
+    → M.component (suc n) (cond (eqb c 46) (suc dots) dots) ≡ true
+component_extend n dots c ok = grind_qf
+
+pub path_usable : (n dots : ℕ) (tail : Bytes)
+    → M.component n dots ≡ true
+    → M.path n dots tail ≡ M.path 3 2 tail
+path_usable n dots [] ok = ok
+path_usable n dots (c ∷ rest) ok =
+    let next_ok = component_extend n dots c ok in
+    let ih = path_usable (suc n) (cond (eqb c 46) (suc dots) dots) rest next_ok in
+    let ih3 = path_usable 4 (cond (eqb c 46) 3 2) rest (component_extend 3 2 c refl) in
+    grind_qf (ok, ih, ih3)
+
+abbrev pub step_state : ℕ → ℕ → Option ℕ
+step_state state c =
+    cond (eqb c 47) (cond (eqb state 3) (some 0) none)
+      (cond (eqb c 46) (some (min 3 (suc state)))
+        (cond (M.ordinary c) (some 3) none))
+
+ordinary_not_dot_or_slash : (c : ℕ) → M.ordinary c ≡ true → (eqb c 47 ≡ false) × (eqb c 46 ≡ false)
+ordinary_not_dot_or_slash c ok = grind_qf
+
+state_cases : (state : ℕ) → state ≤ 3 → (state ≡ 0) ⊎ (state ≡ 1) ⊎ (state ≡ 2) ⊎ (state ≡ 3)
+state_cases state bounded = omega
+
+pub automaton_accept : (state : ℕ) → state ≤ 3 → M.path state (min 2 state) [] ≡ eqb state 3
+automaton_accept state bounded = elim (state_cases state bounded) [
+  | inl s0 ↦ rw s0 refl
+  | inr (inl s1) ↦ rw s1 refl
+  | inr (inr (inl s2)) ↦ rw s2 refl
+  | inr (inr (inr s3)) ↦ rw s3 refl
+]
+
+abbrev pub StepOutcome : ℕ → ℕ → Bytes → Type 0
+StepOutcome state c tail =
+    elim (step_state state c) as (λ _. Type 0) [
+      | some next ↦ (next ≤ 3) × (M.path state (min 2 state) (c ∷ tail) ≡ M.path next (min 2 next) tail)
+      | none ↦ M.path state (min 2 state) (c ∷ tail) ≡ false
+    ]
+
+state_step_concrete : (state c : ℕ) (tail : Bytes)
+    → (state ≡ 0) ⊎ (state ≡ 1) ⊎ (state ≡ 2) ⊎ (state ≡ 3)
+    → StepOutcome state c tail
+state_step_concrete state c tail cases =
+    elim (eqb c 47) as (λ b. eqb c 47 ≡ b → StepOutcome state c tail) [
+      | true ↦ λ slash. elim cases [
+          | inl s0 ↦ rw (s0, slash) refl
+          | inr (inl s1) ↦ rw (s1, slash) refl
+          | inr (inr (inl s2)) ↦ rw (s2, slash) refl
+          | inr (inr (inr s3)) ↦ rw (s3, slash) (omega, refl)
+        ]
+      | false ↦ λ not_slash. elim (eqb c 46) as (λ b. eqb c 46 ≡ b → StepOutcome state c tail) [
+          | true ↦ λ dot. elim cases [
+              | inl s0 ↦ rw (s0, not_slash, dot) (omega, grind_qf)
+              | inr (inl s1) ↦ rw (s1, not_slash, dot) (omega, grind_qf)
+              | inr (inr (inl s2)) ↦
+                  let collapse = path_usable 3 3 tail refl in
+                  rw (s2, not_slash, dot) (omega, grind_qf collapse)
+              | inr (inr (inr s3)) ↦
+                  let collapse = path_usable 4 3 tail refl in
+                  rw (s3, not_slash, dot) (omega, grind_qf collapse)
+            ]
+          | false ↦ λ not_dot. elim (M.ordinary c) as (λ b. M.ordinary c ≡ b → StepOutcome state c tail) [
+              | true ↦ λ ord. elim cases [
+                  | inl s0 ↦
+                      let collapse = path_usable 1 0 tail refl in
+                      rw (s0, not_slash, not_dot, ord) (omega, collapse)
+                  | inr (inl s1) ↦
+                      let collapse = path_usable 2 1 tail refl in
+                      rw (s1, not_slash, not_dot, ord) (omega, collapse)
+                  | inr (inr (inl s2)) ↦
+                      let collapse = path_usable 3 2 tail refl in
+                      rw (s2, not_slash, not_dot, ord) (omega, collapse)
+                  | inr (inr (inr s3)) ↦
+                      let collapse = path_usable 4 2 tail refl in
+                      rw (s3, not_slash, not_dot, ord) (omega, collapse)
+                ]
+              | false ↦ λ not_ord. elim cases [
+                  | inl s0 ↦ rw (s0, not_slash, not_dot, not_ord) refl
+                  | inr (inl s1) ↦ rw (s1, not_slash, not_dot, not_ord) refl
+                  | inr (inr (inl s2)) ↦ rw (s2, not_slash, not_dot, not_ord) refl
+                  | inr (inr (inr s3)) ↦ rw (s3, not_slash, not_dot, not_ord) refl
+                ]
+            ] refl
+        ] refl
+    ] refl
+
+pub automaton_step : (state c : ℕ) (tail : Bytes)
+    → state ≤ 3
+    → StepOutcome state c tail
+automaton_step state c tail bounded = state_step_concrete state c tail (state_cases state bounded)
+
+-- 6. Blocking I/O monitor transitions (`main` `intake` and `loop-sent`).
+same_refl : (xs : Bytes) → eqb (length xs) (length xs) ≡ true
+same_refl xs = (eqb-eq-true_iff (length xs) (length xs)).1 refl
+
+bytes_same_refl : (xs : Bytes) → T.pending (T.writing xs) (T.write 1 (length xs) xs) ≡ true
+bytes_same_refl [] = refl
+bytes_same_refl (x ∷ xs) =
+    let head_eq : eqb x x ≡ true = (eqb-eq-true_iff x x).1 refl in
+    let len_eq : eqb (suc (length xs)) (suc (length xs)) ≡ true =
+      (eqb-eq-true_iff (suc (length xs)) (suc (length xs))).1 refl in
+    let ih = bytes_same_refl xs in
+    grind_qf (head_eq, len_eq, ih)
+
+pub intake_interrupted : (prefix : Bytes)
+    → T.advance (T.reading prefix) (T.read 0 (T.room prefix)) T.interrupted ≡ T.reading prefix
+intake_interrupted prefix =
+    let room_eq : eqb (T.room prefix) (T.room prefix) ≡ true =
+      (eqb-eq-true_iff (T.room prefix) (T.room prefix)).1 refl in
+    rw room_eq refl
+
+pub intake_eof : (prefix : Bytes)
+    → 12 < length prefix
+    → length prefix ≡ T.goal prefix
+    → T.advance (T.reading prefix) (T.read 0 1) (T.ok 0 [])
+      ≡ T.writing (M.reply (drop 12 prefix))
+intake_eof prefix gt12 at_goal = grind_qf
+
+pub intake_header_chunk : (prefix chunk : Bytes) (n : ℕ)
+    → suc n ≤ T.room prefix
+    → length chunk ≡ suc n
+    → length (prefix ++ chunk) < 12
+    → T.advance (T.reading prefix) (T.read 0 (T.room prefix)) (T.ok (suc n) chunk)
+      ≡ T.reading (prefix ++ chunk)
+intake_header_chunk prefix chunk n fits exact under12 = grind_qf
+
+pub intake_body_chunk : (prefix chunk : Bytes) (n : ℕ)
+    → suc n ≤ T.room prefix
+    → length chunk ≡ suc n
+    → 12 ≤ length (prefix ++ chunk)
+    → 0 < M.size (prefix ++ chunk)
+    → length (prefix ++ chunk) ≤ T.goal (prefix ++ chunk)
+    → T.advance (T.reading prefix) (T.read 0 (T.room prefix)) (T.ok (suc n) chunk)
+      ≡ T.reading (prefix ++ chunk)
+intake_body_chunk prefix chunk n fits exact ge12 framed within = grind_qf
+
+pub write_interrupted : (left : Bytes)
+    → T.advance (T.writing left) (T.write 1 (length left) left) T.interrupted ≡ T.writing left
+write_interrupted left =
+    let pend = bytes_same_refl left in rw pend refl
+
+pub write_partial : (left : Bytes) (n : ℕ)
+    → suc n < length left
+    → T.advance (T.writing left) (T.write 1 (length left) left) (T.ok (suc n) [])
+      ≡ T.writing (drop (suc n) left)
+write_partial left n partial =
+    let pend = bytes_same_refl left in grind_qf pend
+
+pub write_complete : (left : Bytes) (n : ℕ)
+    → suc n ≡ length left
+    → T.advance (T.writing left) (T.write 1 (length left) left) (T.ok (suc n) [])
+      ≡ T.success
+write_complete left n done =
+    let pend = bytes_same_refl left in grind_qf pend

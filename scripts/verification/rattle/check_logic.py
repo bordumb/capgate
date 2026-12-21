@@ -40,6 +40,20 @@ MUTATIONS = (
         "byte (acknowledged xs) 29",
         "latched",
     ),
+    (
+        "Loops",
+        "dot run collapse",
+        "some (min 3 (suc state))",
+        "some (min 2 (suc state))",
+        "state_step_concrete",
+    ),
+    (
+        "Loops",
+        "copy destination index",
+        "set (M.overwrite orig dst ys src i) (dst + i)",
+        "set (M.overwrite orig dst ys src i) dst",
+        "overwrite_step",
+    ),
 )
 
 TRACE_CHECKS = """
@@ -187,10 +201,10 @@ def assemble(work):
     (work / "antt-project.json").write_text(json.dumps(project))
     for name in ("Model", "Trace"):
         shutil.copyfile(SPECS / (name + ".antt"), src / (name + ".antt"))
-    for name in ("Laws", "Codec"):
+    for name in ("Laws", "Loops", "Codec"):
         shutil.copyfile(PROOFS / (name + ".antt"), src / (name + ".antt"))
     (src / "Lib.antt").write_text(
-        "pub mod Model\npub mod Trace\npub mod Laws\npub mod Codec\npub mod Cases\n"
+        "pub mod Model\npub mod Trace\npub mod Laws\npub mod Loops\npub mod Codec\npub mod Cases\n"
     )
     (src / "Cases.antt").write_text("\n".join(witnesses()))
 
@@ -201,9 +215,9 @@ def negatives(antt, work):
         original = path.read_text()
         if original.count(old) != 1:
             raise RuntimeError(f"{label} mutation target changed")
-        # The policy law is a quantified assertion in its own module.
+        # Quantified laws and loop-step theorems live in their own modules.
         # The other mutations must fail one of the fixed exchange witnesses.
-        target = "src/Laws.antt" if module == "Laws" else "src/Cases.antt"
+        target = f"src/{module}.antt" if module in ("Laws", "Loops") else "src/Cases.antt"
         path.write_text(original.replace(old, new))
         try:
             result = subprocess.run(
@@ -213,7 +227,9 @@ def negatives(antt, work):
                 stderr=subprocess.STDOUT,
                 text=True,
             )
-            expected = rf"^{re.escape(target)}:\d+:\d+: TypeMismatch: .*in `{theorem}`"
+            expected = (
+                rf"^{re.escape(target)}:\d+:\d+: (?:TypeMismatch|NoProofFound): .*in `{theorem}`"
+            )
             if result.returncode != 1 or not re.search(expected, result.stdout, re.M):
                 raise RuntimeError(
                     f"no proof rejection for {label}, exit {result.returncode}\n{result.stdout[:800]}"
@@ -324,7 +340,7 @@ def main():
         inspect_report(
             antt=args.antt,
             work=work,
-            modules=("Model", "Codec", "Trace", "Laws", "Cases"),
+            modules=("Model", "Codec", "Trace", "Laws", "Loops", "Cases"),
             extensions=["nat"],
         )
         if args.both:
@@ -338,6 +354,8 @@ def main():
                     "Codec.frame_round_trip",
                     "Codec.fields_round_trip",
                     "Laws.sequence_history",
+                    "Loops.overwrite_step",
+                    "Loops.automaton_step",
                 ),
             )
             recheck(

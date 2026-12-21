@@ -16,9 +16,9 @@ in this change. Repeat the checks after edits.
 |---|---|---|
 | [Candidate implementation](../core/evaluator/src/main.rt) | Pinned [reference grammar](../scripts/verification/rattle/check_grammar.py) accepted 4 files and 17 bodies. Both malformed controls failed in each run. | No Rattle type checking, proof generation or code generation. |
 | [Rust projection and protocol oracle](../scripts/verification/rattle/differential.py) | macOS arm64, 3,739 independent exchanges, a 7-step history and 8 scripted traces passed. Six separately compiled mutations differed at the expected reply field or interruption. | Rust compiler and test I/O, no Linux ELF. |
-| [Ordered policy](../core/evaluator/specs/Model.antt), [transfer monitor](../core/evaluator/specs/Trace.antt), [typed codec](../core/evaluator/proofs/Codec.antt) and [laws](../core/evaluator/proofs/Laws.antt) | AnTT accepted 254 declarations with zero holes. Each of the 21 fixed replies checked by `refl` both for the payload and against its complete originating request. | Standalone mathematical definitions and consequences. Native natural-number extension enabled. |
+| [Ordered policy](../core/evaluator/specs/Model.antt), [transfer monitor](../core/evaluator/specs/Trace.antt), [typed codec](../core/evaluator/proofs/Codec.antt), [laws](../core/evaluator/proofs/Laws.antt) and [loop-step laws](../core/evaluator/proofs/Loops.antt) | AnTT accepted 285 declarations with zero holes. Each of the 21 fixed replies checked by `refl` both for the payload and against its complete originating request, and all pure and I/O loop-step preservation theorems checked with zero assumptions. | Standalone mathematical definitions and consequences. Native natural-number extension enabled. |
 | [Exchange adapter](../core/evaluator/specs/Adapter.antt) and [assertions](../scripts/verification/rattle/AdapterCases.antt) | The separate macOS project admitted 68 declarations including the model and trace. It checks short reads, partial and complete writes with nonempty received buffers, and malformed shapes against the pinned Rattle exchange type. | Native naturals, characters and strings enabled. The proof connecting these calls to generated contracts remains open. |
-| [Nine mutation controls](../scripts/verification/rattle/check_logic.py) | Changing the decoder tag, separator, successor, latch, digest source, output descriptor, response binding, originating frame check or revocation flag offset produced the expected type mismatch at the named assertion. | Eight altered relation terms and one altered quantified law. Generated implementation-proof mutations remain open. |
+| [Eleven mutation controls](../scripts/verification/rattle/check_logic.py) | Changing the decoder tag, separator, successor, latch, digest source, output descriptor, response binding, originating frame check, revocation flag offset, dot-run state collapse or copy destination index produced the expected type mismatch at the named assertion. | Eight altered relation terms and three altered quantified laws. Generated implementation-proof mutations remain open. |
 
 The [corpus generator](../scripts/verification/rattle/cases.py) exercises
 every depth, inactive slots, every byte of both example messages, unknown
@@ -30,8 +30,9 @@ operation, fd, requested count and result for each scripted transfer.
 
 On macOS the uncached standalone report used the default limit of
 50,000,000 steps per task. Its largest elaboration task was 2,209,363
-steps in `Laws`, and its largest kernel task was 601,315 in the generated
-fixture module. These measurements exclude Rattle code generation.
+steps in `Laws` (2,118,372 in `Loops`), and its largest kernel task was
+601,315 in the generated fixture module (989 in `Loops`). These measurements
+exclude Rattle code generation.
 
 An isolated, offline Alpine arm64 VM running Linux 6.18.60 accepted the model
 and exchange adapter from `a8201ee` under both kernels. The VM used static
@@ -97,9 +98,12 @@ of a host's clock, state, trusted key selection or execution.
 
 ## Open gates
 
-- Connect the typed codec and decision laws to the implementation under
-  the compiler-generated obligations. Check all loop measures and discharge
-  the [pending descriptor proof](../core/evaluator/README.md#pending-descriptor-proof).
+- Connect the typed codec, decision laws and [loop-step laws](../core/evaluator/proofs/Loops.antt)
+  to the implementation under the compiler-generated obligations via
+  [qualify_stage1_linux.sh](../scripts/verification/rattle/qualify_stage1_linux.sh).
+  Check all loop measures and discharge the
+  [pending descriptor proof](../core/evaluator/README.md#pending-descriptor-proof)
+  after landing `call_on "read" number_1` in upstream `rattle/library/std/generate-linux.sh`.
 - Bootstrap Linux x86-64 AVX2 Rattle. Check the independent guarantee by
   definitional equality, the baseline and whole-program O3 builds, negative
   implementation proofs, actual x86-run and native traces, and deadlines.

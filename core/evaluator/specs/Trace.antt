@@ -56,7 +56,8 @@ finish (reading xs) (ok (suc n) chunk) =
 finish (writing left) interrupted = writing left
 finish (writing left) error = failed
 finish (writing left) (ok zero _) = failed
-finish (writing left) (ok (suc n) []) =
+-- Writes constrains the offered bytes and returned count, never received data.
+finish (writing left) (ok (suc n) _) =
     cond (leb (suc n) (length left))
       (cond (eqb (suc n) (length left)) success (writing (drop (suc n) left))) violation
 finish _ _ = violation

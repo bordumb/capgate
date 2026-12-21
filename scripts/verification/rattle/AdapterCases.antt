@@ -4,7 +4,7 @@ from Prim.Native.Nat use ℕ
 from Prim.Native.String use String
 from Rattle.capgate_core.specs.Adapter use intent, monitor
 from Rattle.capgate_core.specs.Model use Bytes
-from Rattle.capgate_core.specs.Trace use other, read, reading, write
+from Rattle.capgate_core.specs.Trace use other, read, reading, success, violation, write, writing
 from RattleDenotation.Platform use Exchange
 from RattleIntegers.Integer use pos
 from std.List use List, [], ◌∷◌
@@ -37,3 +37,13 @@ missing_buffer = refl
 
 extra_buffer : intent (call "write" [ 1, 2 ] [ [ 4, 5 ], [] ]) ≡ other
 extra_buffer = refl
+
+-- The shared exchange fixture contains [ [ 7, 8 ] ] even for writes.
+short_write : monitor (writing [ 4, 5 ]) [ call "write" [ 1, 2 ] [ [ 4, 5 ] ] ] ≡ writing [ 5 ]
+short_write = refl
+
+full_write : monitor (writing [ 4 ]) [ call "write" [ 1, 1 ] [ [ 4 ] ] ] ≡ success
+full_write = refl
+
+wrong_write : monitor (writing [ 4 ]) [ call "write" [ 1, 1 ] [ [ 3 ] ] ] ≡ violation
+wrong_write = refl

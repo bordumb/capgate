@@ -70,13 +70,25 @@ def fixed():
 
 def cases():
     yield from fixed()
+    decision = bytes.fromhex(VECTORS["allow"])
+    for kind in (3, 4, 5):
+        yield Case(f"non-request-{kind}", decision[:6] + bytes([kind]) + decision[7:], b"")
+    yield Case("requested-prefix", edit(ACTION, (49, 2)), 1)
+    for name, first, second, reason in (
+        ("escalation-before-start", (188, 4), (8, 0), 8),
+        ("start-before-cap", (8, 0), (40, 4), 4),
+        ("expiry-before-cap", (9, 5), (40, 4), 5),
+        ("cap-before-resource", (40, 4), (59, 120), 6),
+    ):
+        yield Case(name, edit(ACTION, first, second), reason)
     for n in range(1, 9):
         request = chain(n)
         yield Case(f"depth-{n}", request, 0)
         for i in range(n, 8):
             for start, width in ((180, 8), (244, 8), (308, 8), (372, 132)):
                 at = start + i * width
-                yield Case(f"inactive-{n}-{at}", edit(request, (at, 1)), 1)
+                for pos in (at, at + width - 1):
+                    yield Case(f"inactive-{n}-{pos}", edit(request, (pos, 1)), 1)
         leaf = n - 1
         for offset, value, reason in (
             (180, 0, 1),
@@ -123,6 +135,7 @@ def cases():
             )
         if n not in (1, 2):
             yield Case(f"unknown-hash-{n}", edit(ACTION, (7, n)), 1)
+            yield Case(f"unknown-revoke-hash-{n}", edit(REVOKE, (6, n)), 1)
             yield Case(f"unknown-mode-{n}", edit(ACTION, (505, n)), 1)
         if n != 1:
             yield Case(f"unknown-resource-{n}", edit(ACTION, (48, n)), 1)

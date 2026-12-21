@@ -5,7 +5,12 @@ scenarios below against two controlled adapters. Production protocol,
 runtime and Rattle integration and qualification remain open. Capgate v1
 grants carry static operation masks only.
 
-**Evidence** [Meter and threshold tests](../../integrations/broker/tests/meter.rs),
+**Evidence** [Separate adapter implementations](../../integrations/broker/tests/independent.rs)
+run a SQLite diagnostic query and an in-memory workload scheduler through
+the same broker and replay logic. They share no call enum or provider store.
+[CLI recovery checks](../../integrations/broker/tests/cli.rs) verify `-32006`
+in a JSON field on a failing command. This pilot implements no JSON-RPC
+transport. [Meter and threshold tests](../../integrations/broker/tests/meter.rs),
 [issuer-signed revocation tests](../../integrations/broker/tests/revocation.rs),
 [storage recovery tests](../../integrations/broker/tests/storage.rs)
 and [local mutation results](../../integrations/broker/README.md#local-acceptance)
@@ -217,6 +222,10 @@ Refuse to certify remaining capacity or ceiling compliance without
 unresolved reservation.
 
 ## 5. Acceptance across two distinct adapters
+
+Checked items apply to the isolated pilot only. Its pinned grant tree and
+supplemental issuance do not create v1 chains. The production RPC response,
+v1 integration and proof obligations are still open.
 
 - [x] Exercise the exact same reservation, threshold-approval and offline
   verification engine against two unrelated adapters in tests (for example, a

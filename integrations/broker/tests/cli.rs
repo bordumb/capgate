@@ -412,3 +412,37 @@ fn inspection_and_status_never_recover_or_require_the_host_signing_key() {
     std::fs::rename(t.0.join("away"), root.join("roles/host")).unwrap();
     assert_eq!(open().reply("pending").unwrap().status, Status::NotExecuted);
 }
+
+#[test]
+fn lost_metered_reply_returns_structured_code_and_blocks_sibling_overdraft() {
+    let t = Temp::new();
+    invoke(&t, &["init", "lab"], true);
+    let args = [
+        "submit",
+        "lab",
+        "analytics",
+        "request",
+        "1",
+        "lab/query.json",
+        "--drop-reply",
+    ];
+    let unknown = invoke(&t, &args, false);
+    assert_eq!(unknown["code"], -32006);
+    assert_eq!(unknown["reply"]["status"], "Unknown");
+    assert_eq!(invoke(&t, &args, false), unknown);
+    let sibling = serde_json::to_vec(&capgate_broker_lab::pilot::query(100)).unwrap();
+    std::fs::write(t.0.join("sibling.json"), sibling).unwrap();
+    let reply = invoke(
+        &t,
+        &["submit", "lab", "secondary", "second", "1", "sibling.json"],
+        false,
+    );
+    assert_eq!(reply["reply"]["status"]["Denied"], "QuotaExceeded");
+    let settled = invoke(&t, &["reconcile", "lab", "analytics:request"], true);
+    assert_eq!(settled["status"], "Succeeded");
+    let db = rusqlite::Connection::open(t.0.join("lab/provider.db")).unwrap();
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM effects", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+}

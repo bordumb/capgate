@@ -32,12 +32,29 @@ allowed = [
 ]
 
 [[crate_policies]]
+name = "capgate-ee-sessions fleet session supervisor and multi-reviewer change governance allowlist"
+packages = ["capgate-ee-sessions"]
+allowed = [
+    "capgate-crypto",
+    "capgate-ee-broker",
+    "capgate-ee-postgres",
+    "capgate-files",
+    "capgate-protocol",
+    "capgate-runtime",
+    "capgate-sdk",
+    "postgres",
+    "serde_json",
+    "sha2",
+]
+
+[[crate_policies]]
 name = "capgate-ee-cli enterprise daemon binary allowlist"
 packages = ["capgate-ee-cli"]
 allowed = [
     "capgate-crypto",
     "capgate-ee-broker",
     "capgate-ee-postgres",
+    "capgate-ee-sessions",
     "capgate-files",
     "capgate-protocol",
     "capgate-runtime",

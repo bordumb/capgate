@@ -107,6 +107,27 @@ impl ThresholdApprovalCoordinator {
         justification_sha512: [u8; 64],
         sla_window: (u64, u64),
     ) -> Result<ObjectId, RuntimeError> {
+        self.submit_escalation_with_excluded_keys(
+            (deployment, parent_chain_bytes, child_pub),
+            requested_grant,
+            justification_sha512,
+            sla_window,
+            &[],
+        )
+    }
+
+    /// Submit a bounded child-grant escalation request while also prohibiting any custodian key
+    /// overlapping `extra_forbidden_keys` (such as the authoring leaf of a frozen workspace review)
+    /// from supplying one of the `k` quorum approval shares (`EE Spec 0002 §3.4`).
+    pub fn submit_escalation_with_excluded_keys(
+        &self,
+        lineage: (&Deployment, &[u8], &EncodedKey),
+        requested_grant: GrantV2Params,
+        justification_sha512: [u8; 64],
+        sla_window: (u64, u64),
+        extra_forbidden_keys: &[EncodedKey],
+    ) -> Result<ObjectId, RuntimeError> {
+        let (deployment, parent_chain_bytes, child_pub) = lineage;
         let (now, expires_at) = sla_window;
         if expires_at <= now {
             return Err(RuntimeError::Conflict(
@@ -114,10 +135,8 @@ impl ThresholdApprovalCoordinator {
             ));
         }
         let prep = prepare_validated_escalation(
-            &self.conn_str,
-            deployment,
-            parent_chain_bytes,
-            child_pub,
+            (&self.conn_str, deployment),
+            (parent_chain_bytes, child_pub, extra_forbidden_keys),
             requested_grant,
             now,
         )?;
@@ -236,13 +255,13 @@ impl ThresholdApprovalCoordinator {
 }
 
 fn prepare_validated_escalation(
-    conn_str: &str,
-    deployment: &Deployment,
-    parent_chain_bytes: &[u8],
-    child_pub: &EncodedKey,
+    target_db: (&str, &Deployment),
+    principals: (&[u8], &EncodedKey, &[EncodedKey]),
     requested_grant: GrantV2Params,
     now: u64,
 ) -> Result<PreparedEscalation, RuntimeError> {
+    let (conn_str, deployment) = target_db;
+    let (parent_chain_bytes, child_pub, extra_forbidden_keys) = principals;
     let parent_chain = DelegationChain::decode_exact(parent_chain_bytes)?;
     let last = parent_chain
         .hops()
@@ -267,7 +286,7 @@ fn prepare_validated_escalation(
         now,
     )?;
     let tp = decode_canonical_threshold_key(&threshold_pub)?;
-    let forbidden = collect_forbidden_principals(&parent_chain, child_pub);
+    let forbidden = collect_forbidden_principals(&parent_chain, child_pub, extra_forbidden_keys);
     let eligible = tp
         .members()
         .iter()
@@ -300,6 +319,7 @@ struct ForbiddenPrincipals {
 fn collect_forbidden_principals(
     parent_chain: &DelegationChain,
     child_pub: &EncodedKey,
+    extra_forbidden_keys: &[EncodedKey],
 ) -> ForbiddenPrincipals {
     let mut kids = BTreeSet::new();
     let mut components = BTreeSet::new();
@@ -313,6 +333,9 @@ fn collect_forbidden_principals(
         }
     };
     add_key(child_pub);
+    for extra in extra_forbidden_keys {
+        add_key(extra);
+    }
     let hops = parent_chain.hops();
     for hop in &hops[..hops.len().saturating_sub(1)] {
         add_key(&hop.body().child);

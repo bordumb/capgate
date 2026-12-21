@@ -212,9 +212,39 @@ impl PostgresStateBackend {
             &mut client,
             deployment,
             parent_chain,
-            requested_window,
+            Some(requested_window),
             now,
         )
+    }
+
+    /// Cryptographically verify an active session or originating leaf `DelegationChain` against
+    /// the deployment's active PostgreSQL epoch, retroactive `historical_trust` cutoffs, RFC 10073
+    /// `component_owners`, and live `tombstones` inside a `REPEATABLE READ` snapshot.
+    pub fn verify_active_session_chain(
+        conn_str: &str,
+        deployment: &Deployment,
+        chain: &DelegationChain,
+        now: u64,
+    ) -> Result<(), RuntimeError> {
+        let mut client = Client::connect(conn_str, NoTls).map_err(pg_err)?;
+        verify_escalation_parent_in_snapshot(&mut client, deployment, chain, None, now)
+    }
+
+    /// Read the deployment's current monotonic `clock_hwm` from PostgreSQL.
+    pub fn read_deployment_clock_hwm(
+        conn_str: &str,
+        deployment: &Deployment,
+    ) -> Result<u64, RuntimeError> {
+        let mut client = Client::connect(conn_str, NoTls).map_err(pg_err)?;
+        let dep_bytes = deployment.to_bytes();
+        let row = client
+            .query_opt(
+                "SELECT clock_hwm FROM deployment_heads WHERE deployment_bytes = $1",
+                &[&dep_bytes.as_slice()],
+            )
+            .map_err(pg_err)?
+            .ok_or_else(|| RuntimeError::State("unprovisioned deployment in postgres".into()))?;
+        decode_u64_le(row.get(0), "deployment_heads.clock_hwm")
     }
 }
 
@@ -578,7 +608,7 @@ fn verify_escalation_parent_in_snapshot(
     client: &mut Client,
     deployment: &Deployment,
     parent_chain: &DelegationChain,
-    requested_window: (u64, u64),
+    requested_window: Option<(u64, u64)>,
     now: u64,
 ) -> Result<(), RuntimeError> {
     let dep_bytes = deployment.to_bytes();
@@ -601,8 +631,8 @@ fn verify_escalation_parent_in_snapshot(
     if now < window.0 || now >= window.1 {
         return Err(RuntimeError::Epoch(EpochError::InactiveCurrent));
     }
-    if requested_window.1 <= requested_window.0
-        || requested_window.1 - requested_window.0 > epoch.policy().ttl_limit
+    if let Some((req_nb, req_exp)) = requested_window
+        && (req_exp <= req_nb || req_exp - req_nb > epoch.policy().ttl_limit)
     {
         return Err(RuntimeError::Conflict(
             "requested escalation window exceeds policy ttl_limit",

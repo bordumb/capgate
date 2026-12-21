@@ -1,0 +1,862 @@
+//! `ThresholdV1` multi-reviewer workspace change governance, `ReviewedWorkspaceAdapter`
+//! (`namespace_id = 4`), and accepted-head CAS guard for outbound releases (`EE Spec 0002 §3.4`).
+
+use crate::manifest::{
+    FrozenCandidateManifest, MAX_ENTRIES, encode_canonical_snapshot, snapshot_sha512,
+};
+use crate::supervisor::{LoadedSessionRow, SessionStatus, load_session_row_for_update};
+use crate::workspace::{build_merged_candidate_tree, insert_published_tree};
+use capgate_crypto::{AdapterCostVerifier, KeyPair, compute_effect_digest};
+use capgate_ee_broker::{
+    ApprovalState, NAMESPACE_HTTP_BROKER, SecretlessHttpBrokerAdapter, ThresholdApprovalCoordinator,
+};
+use capgate_ee_postgres::PostgresStateBackend;
+use capgate_protocol::{
+    CanonicalName, DelegationChain, Deployment, EncodedKey, MatchMode, ObjectId, ProfileId,
+    ProtocolError, QuotaLimit, Reader, ResourceScope, TypedToolCall, Writer, to_hex,
+};
+use capgate_runtime::{AdapterExecOutcome, AdapterReconcileOutcome, ResourceAdapter, RuntimeError};
+use capgate_sdk::GrantV2Params;
+use postgres::{Client, NoTls, Transaction};
+use sha2::{Digest, Sha512};
+use std::sync::Arc;
+
+pub const NAMESPACE_REVIEWED_WORKSPACE: u16 = 4;
+const EERW_MAGIC: &[u8; 4] = b"EERW";
+const EERW_VERSION: u16 = 1;
+
+const REVIEW_ESCALATION_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS ee_review_escalations (
+    request_id BYTEA PRIMARY KEY,
+    deployment_bytes BYTEA NOT NULL,
+    workspace_name TEXT NOT NULL,
+    session_id BYTEA NOT NULL,
+    review_digest BYTEA NOT NULL,
+    publication_op SMALLINT NOT NULL
+);
+"#;
+
+/// Reviewed workspace publication decision (`Apply` = `op_bit 1`, `Discard` = `op_bit 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewPublicationOp {
+    Apply,
+    Discard,
+}
+
+impl ReviewPublicationOp {
+    pub fn op_bit(self) -> u8 {
+        match self {
+            Self::Apply => 1,
+            Self::Discard => 2,
+        }
+    }
+
+    pub fn mask(self) -> u64 {
+        1u64 << self.op_bit()
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Apply => "apply",
+            Self::Discard => "discard",
+        }
+    }
+
+    fn from_u8(raw: u8) -> Result<Self, ProtocolError> {
+        match raw {
+            1 => Ok(Self::Apply),
+            2 => Ok(Self::Discard),
+            _ => Err(ProtocolError::InvalidEnum {
+                field: "eerw.op",
+                value: raw,
+            }),
+        }
+    }
+}
+
+/// Construct the canonical exact `ResourceScope` (`<= 128` bytes) for a single-use reviewed
+/// workspace publication grant (`workspaces/<ws>/revisions/<session_hex>/<review_128_hex>/<op>`).
+pub fn review_publication_resource(
+    workspace_name: &CanonicalName,
+    session_id: ObjectId,
+    review_digest: &[u8; 64],
+    op: ReviewPublicationOp,
+) -> Result<ResourceScope, ProtocolError> {
+    let path = format!(
+        "workspaces/{}/revisions/{}/{}/{}",
+        workspace_name.as_str(),
+        to_hex(session_id.as_bytes()),
+        to_hex(&review_digest[..16]),
+        op.slug(),
+    );
+    ResourceScope::parse_resource(MatchMode::Exact, &path)
+}
+
+/// Canonical wire payload carried inside `AdapterCallV2.adapter_body()` for `NAMESPACE_REVIEWED_WORKSPACE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewedWorkspaceCall {
+    workspace_name: CanonicalName,
+    session_id: ObjectId,
+    review_digest: [u8; 64],
+    changed_count: u64,
+    op: ReviewPublicationOp,
+}
+
+impl ReviewedWorkspaceCall {
+    pub fn new(
+        workspace_name: CanonicalName,
+        session_id: ObjectId,
+        review_digest: [u8; 64],
+        changed_count: u64,
+        op: ReviewPublicationOp,
+    ) -> Result<Self, ProtocolError> {
+        if workspace_name.as_str().len() > 32 {
+            return Err(ProtocolError::InvalidName);
+        }
+        if changed_count == 0 || changed_count > MAX_ENTRIES as u64 {
+            return Err(ProtocolError::InvalidPolicy(
+                "reviewed workspace changed_count out of bounds",
+            ));
+        }
+        Ok(Self {
+            workspace_name,
+            session_id,
+            review_digest,
+            changed_count,
+            op,
+        })
+    }
+
+    pub fn from_manifest(
+        manifest: &FrozenCandidateManifest,
+        op: ReviewPublicationOp,
+    ) -> Result<Self, ProtocolError> {
+        Self::new(
+            manifest.workspace_name().clone(),
+            manifest.session_id(),
+            *manifest.review_digest(),
+            manifest.changes().len() as u64,
+            op,
+        )
+    }
+
+    pub fn workspace_name(&self) -> &CanonicalName {
+        &self.workspace_name
+    }
+    pub fn session_id(&self) -> ObjectId {
+        self.session_id
+    }
+    pub fn review_digest(&self) -> &[u8; 64] {
+        &self.review_digest
+    }
+    pub fn changed_count(&self) -> u64 {
+        self.changed_count
+    }
+    pub fn op(&self) -> ReviewPublicationOp {
+        self.op
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.write_bytes(EERW_MAGIC);
+        w.write_u16(EERW_VERSION);
+        w.write_u8(self.op.op_bit());
+        w.write_blob(self.workspace_name.as_str().as_bytes());
+        w.write_bytes(self.session_id.as_bytes());
+        w.write_bytes(&self.review_digest);
+        w.write_u64(self.changed_count);
+        w.into_bytes()
+    }
+
+    pub fn decode_exact(raw: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(raw);
+        if &r.read_array::<4>()? != EERW_MAGIC {
+            return Err(ProtocolError::InvalidMagic);
+        }
+        if r.read_u16()? != EERW_VERSION {
+            return Err(ProtocolError::UnsupportedVersion(0));
+        }
+        let op = ReviewPublicationOp::from_u8(r.read_u8()?)?;
+        let ws = CanonicalName::from_bytes(r.read_blob(32, "eerw.workspace")?)?;
+        let sid = ObjectId::from_bytes(r.read_array::<16>()?)?;
+        let rdig = r.read_array::<64>()?;
+        let cnt = r.read_u64()?;
+        r.finish()?;
+        Self::new(ws, sid, rdig, cnt, op)
+    }
+}
+
+/// Coordinates `ThresholdV1` `k`-of-`n` multi-reviewer approvals over frozen workspace manifests,
+/// prohibiting author self-approval (`EE Spec 0002 §3.4`).
+pub struct ThresholdChangeGovernor {
+    conn_str: String,
+    coordinator: ThresholdApprovalCoordinator,
+}
+
+impl ThresholdChangeGovernor {
+    pub fn initialize(conn_str: &str) -> Result<Self, RuntimeError> {
+        let coordinator = ThresholdApprovalCoordinator::initialize(conn_str)?;
+        let mut client = Client::connect(conn_str, NoTls)
+            .map_err(|e| RuntimeError::State(format!("governor db connect: {e}")))?;
+        let mut tx = client
+            .transaction()
+            .map_err(|e| RuntimeError::State(format!("governor schema tx: {e}")))?;
+        tx.batch_execute("SELECT pg_advisory_xact_lock(4855490659958572113)")
+            .map_err(|e| RuntimeError::State(format!("governor schema lock: {e}")))?;
+        tx.batch_execute(REVIEW_ESCALATION_SCHEMA_SQL)
+            .map_err(|e| RuntimeError::State(format!("governor schema init: {e}")))?;
+        tx.commit()
+            .map_err(|e| RuntimeError::State(format!("governor schema commit: {e}")))?;
+        Ok(Self {
+            conn_str: conn_str.to_owned(),
+            coordinator,
+        })
+    }
+
+    /// Submit a frozen candidate manifest for `ThresholdV1` `k`-of-`n` reviewer quorum approval.
+    /// Automatically excludes every principal and RFC 10073 component key in the session's
+    /// authoring chain so an author can never self-approve (`Spec 0007`, `EE Spec 0002 §3.4`).
+    pub fn submit_review_escalation(
+        &self,
+        deployment: &Deployment,
+        reviewer_parent_chain_bytes: &[u8],
+        publisher_pub: &EncodedKey,
+        manifest: &FrozenCandidateManifest,
+        op: ReviewPublicationOp,
+        sla_window: (u64, u64),
+    ) -> Result<ObjectId, RuntimeError> {
+        if manifest.deployment() != deployment {
+            return Err(RuntimeError::Conflict("manifest deployment mismatch"));
+        }
+        let author_keys = self.load_verified_frozen_author_keys(deployment, manifest)?;
+        let exact_scope = review_publication_resource(
+            manifest.workspace_name(),
+            manifest.session_id(),
+            manifest.review_digest(),
+            op,
+        )?;
+        let changed = manifest.changes().len() as u64;
+        let (now, expires_at) = sla_window;
+        let requested = GrantV2Params {
+            namespace_id: NAMESPACE_REVIEWED_WORKSPACE,
+            scope: exact_scope,
+            excludes: Vec::new(),
+            quotas: vec![
+                QuotaLimit::new(0, 1, 1)?,
+                QuotaLimit::new(1, changed, changed)?,
+            ],
+            mask: op.mask(),
+            can_delegate: false,
+            not_before: now.saturating_sub(5),
+            exp: expires_at,
+        };
+        let req_id = self.coordinator.submit_escalation_with_excluded_keys(
+            (deployment, reviewer_parent_chain_bytes, publisher_pub),
+            requested,
+            *manifest.review_digest(),
+            sla_window,
+            &author_keys,
+        )?;
+        self.record_review_escalation_link(deployment, manifest, op, req_id)?;
+        Ok(req_id)
+    }
+
+    fn record_review_escalation_link(
+        &self,
+        deployment: &Deployment,
+        manifest: &FrozenCandidateManifest,
+        op: ReviewPublicationOp,
+        req_id: ObjectId,
+    ) -> Result<(), RuntimeError> {
+        let mut client = Client::connect(&self.conn_str, NoTls)
+            .map_err(|e| RuntimeError::State(format!("governor db connect: {e}")))?;
+        let dep = deployment.to_bytes();
+        let op_i16 = i16::from(op.op_bit());
+        client
+            .execute(
+                "INSERT INTO ee_review_escalations \
+                 (request_id, deployment_bytes, workspace_name, session_id, review_digest, publication_op) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[
+                    &req_id.as_bytes().as_slice(),
+                    &dep.as_slice(),
+                    &manifest.workspace_name().as_str(),
+                    &manifest.session_id().as_bytes().as_slice(),
+                    &manifest.review_digest().as_slice(),
+                    &op_i16,
+                ],
+            )
+            .map_err(|e| RuntimeError::State(format!("record review escalation: {e}")))?;
+        Ok(())
+    }
+
+    pub fn record_reviewer_approval(
+        &self,
+        request_id: ObjectId,
+        reviewer_key: &KeyPair,
+        now: u64,
+    ) -> Result<ApprovalState, RuntimeError> {
+        self.coordinator
+            .record_approval(request_id, reviewer_key, now)
+    }
+
+    pub fn record_reviewer_rejection(
+        &self,
+        request_id: ObjectId,
+        reviewer_key: &KeyPair,
+        now: u64,
+    ) -> Result<ApprovalState, RuntimeError> {
+        self.coordinator
+            .record_rejection(request_id, reviewer_key, now)
+    }
+
+    fn load_verified_frozen_author_keys(
+        &self,
+        deployment: &Deployment,
+        manifest: &FrozenCandidateManifest,
+    ) -> Result<Vec<EncodedKey>, RuntimeError> {
+        let mut client = Client::connect(&self.conn_str, NoTls)
+            .map_err(|e| RuntimeError::State(format!("governor db connect: {e}")))?;
+        let mut tx = client
+            .transaction()
+            .map_err(|e| RuntimeError::State(format!("governor tx: {e}")))?;
+        let sess = load_session_row_for_update(&mut tx, deployment, manifest.session_id())?;
+        if sess.status != SessionStatus::Frozen
+            || sess.frozen_review_digest.as_ref() != Some(manifest.review_digest())
+        {
+            return Err(RuntimeError::Conflict(
+                "session is not frozen with matching review_digest",
+            ));
+        }
+        let author_chain = DelegationChain::decode_exact(&sess.chain_bytes)?;
+        let mut excluded: Vec<EncodedKey> = author_chain
+            .hops()
+            .iter()
+            .map(|h| h.body().child.clone())
+            .collect();
+        excluded.push(sess.leaf_pub);
+        tx.commit()
+            .map_err(|e| RuntimeError::State(format!("governor tx commit: {e}")))?;
+        Ok(excluded)
+    }
+}
+
+/// Domain-blind `ResourceAdapter` (`namespace_id = 4`) executing reviewed workspace `Apply` and
+/// `Discard` transitions through `Gateway<PostgresStateBackend>` (`EE Spec 0002 §3.4`).
+pub struct ReviewedWorkspaceAdapter {
+    conn_str: String,
+    deployment: Deployment,
+}
+
+impl ReviewedWorkspaceAdapter {
+    pub fn new(conn_str: &str, deployment: Deployment) -> Self {
+        Self {
+            conn_str: conn_str.to_owned(),
+            deployment,
+        }
+    }
+
+    /// Pure vendor-independent cost schedule callback (`[1, changed_count]`) for offline replay.
+    pub fn cost_verifier() -> AdapterCostVerifier {
+        Arc::new(|call| {
+            let parsed = parse_reviewed_call(call).map_err(|e| e.to_string())?;
+            Ok([1, parsed.changed_count])
+        })
+    }
+}
+
+impl ResourceAdapter for ReviewedWorkspaceAdapter {
+    fn namespace_id(&self) -> u16 {
+        NAMESPACE_REVIEWED_WORKSPACE
+    }
+
+    fn executor_id(&self) -> &str {
+        "ee-reviewed-workspace"
+    }
+
+    fn derive_cost(&self, call: &TypedToolCall) -> Result<[u64; 2], RuntimeError> {
+        let parsed = parse_reviewed_call(call)?;
+        Ok([1, parsed.changed_count])
+    }
+
+    fn execute(
+        &self,
+        idempotency_key: &[u8; 32],
+        call: &TypedToolCall,
+        profile: ProfileId,
+    ) -> AdapterExecOutcome {
+        let parsed = match parse_reviewed_call(call) {
+            Ok(p) => p,
+            Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e),
+        };
+        let now =
+            match PostgresStateBackend::read_deployment_clock_hwm(&self.conn_str, &self.deployment)
+            {
+                Ok(t) => t,
+                Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e),
+            };
+        let Ok(mut client) = Client::connect(&self.conn_str, NoTls) else {
+            return AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::Executor(
+                "reviewed workspace db connect failed".into(),
+            ));
+        };
+        let call_sha: [u8; 64] = Sha512::digest(call.to_bytes()).into();
+        execute_publication_tx(
+            &self.conn_str,
+            &mut client,
+            &self.deployment,
+            (idempotency_key, &call_sha, call.expected_pre_state()),
+            &parsed,
+            profile,
+            now,
+        )
+    }
+
+    fn reconcile(
+        &self,
+        idempotency_key: &[u8; 32],
+        call: &TypedToolCall,
+        _profile: ProfileId,
+    ) -> Result<AdapterReconcileOutcome, RuntimeError> {
+        let _ = parse_reviewed_call(call)?;
+        let Ok(mut client) = Client::connect(&self.conn_str, NoTls) else {
+            return Ok(AdapterReconcileOutcome::StillUncertain);
+        };
+        let Ok(opt) = client.query_opt(
+            "SELECT call_sha512, output_bytes, effect_digest \
+             FROM ee_workspace_publications WHERE idempotency_key = $1",
+            &[&idempotency_key.as_slice()],
+        ) else {
+            return Ok(AdapterReconcileOutcome::StillUncertain);
+        };
+        let Some(row) = opt else {
+            return Ok(AdapterReconcileOutcome::ConfirmedNoEffect);
+        };
+        let expected_sha: [u8; 64] = Sha512::digest(call.to_bytes()).into();
+        if row.get::<_, &[u8]>(0) != expected_sha.as_slice() {
+            return Ok(AdapterReconcileOutcome::ProviderConflict);
+        }
+        let out_bytes: Vec<u8> = row.get(1);
+        let eff_opt = match row.get::<_, Option<Vec<u8>>>(2) {
+            Some(v) => Some(
+                v.try_into()
+                    .map_err(|_| RuntimeError::Executor("corrupt effect_digest".into()))?,
+            ),
+            None => None,
+        };
+        Ok(AdapterReconcileOutcome::Succeeded {
+            output: Some(out_bytes),
+            effect_digest: eff_opt,
+        })
+    }
+}
+
+fn parse_reviewed_call(call: &TypedToolCall) -> Result<ReviewedWorkspaceCall, RuntimeError> {
+    let ad = call.adapter_v2().ok_or_else(|| {
+        RuntimeError::Executor("expected AdapterCallV2 for reviewed workspace".into())
+    })?;
+    if ad.namespace_id() != NAMESPACE_REVIEWED_WORKSPACE {
+        return Err(RuntimeError::Executor(
+            "wrong namespace_id for reviewed workspace".into(),
+        ));
+    }
+    let parsed = ReviewedWorkspaceCall::decode_exact(ad.adapter_body())?;
+    if ad.op_bit() != parsed.op.op_bit() {
+        return Err(RuntimeError::Executor(
+            "op_bit disagrees with ReviewedWorkspaceCall op".into(),
+        ));
+    }
+    let expected_res = review_publication_resource(
+        &parsed.workspace_name,
+        parsed.session_id,
+        &parsed.review_digest,
+        parsed.op,
+    )?;
+    if call.resource() != &expected_res {
+        return Err(RuntimeError::Executor(
+            "target resource disagrees with ReviewedWorkspaceCall identity".into(),
+        ));
+    }
+    if parsed.op == ReviewPublicationOp::Apply && call.expected_pre_state().is_none() {
+        return Err(RuntimeError::Executor(
+            "ReviewedWorkspaceCall Apply requires expected_pre_state".into(),
+        ));
+    }
+    if parsed.op == ReviewPublicationOp::Discard && call.expected_pre_state().is_some() {
+        return Err(RuntimeError::Executor(
+            "ReviewedWorkspaceCall Discard forbids expected_pre_state".into(),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn execute_publication_tx(
+    conn_str: &str,
+    client: &mut Client,
+    deployment: &Deployment,
+    idem: (&[u8; 32], &[u8; 64], Option<&[u8; 64]>),
+    parsed: &ReviewedWorkspaceCall,
+    profile: ProfileId,
+    now: u64,
+) -> AdapterExecOutcome {
+    let Ok(mut tx) = client.transaction() else {
+        return AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::Executor(
+            "failed to open workspace publication tx".into(),
+        ));
+    };
+    if let Ok(Some(existing)) = tx.query_opt(
+        "SELECT call_sha512, output_bytes, effect_digest \
+         FROM ee_workspace_publications WHERE idempotency_key = $1",
+        &[&idem.0.as_slice()],
+    ) {
+        return replay_existing_publication(&existing, idem.1);
+    }
+    let outcome = match parsed.op {
+        ReviewPublicationOp::Apply => {
+            apply_frozen_review_in_tx(conn_str, &mut tx, deployment, idem, parsed, profile, now)
+        }
+        ReviewPublicationOp::Discard => {
+            discard_frozen_review_in_tx(&mut tx, deployment, (idem.0, idem.1), parsed)
+        }
+    };
+    match outcome {
+        Ok(exec_out) => match tx.commit() {
+            Ok(()) => exec_out,
+            Err(e) => AdapterExecOutcome::Uncertain(RuntimeError::Executor(format!(
+                "workspace publication commit uncertain: {e}"
+            ))),
+        },
+        Err(e) => AdapterExecOutcome::ConfirmedNoEffect(e),
+    }
+}
+
+fn replay_existing_publication(
+    existing: &postgres::Row,
+    call_sha: &[u8; 64],
+) -> AdapterExecOutcome {
+    if existing.get::<_, &[u8]>(0) != call_sha.as_slice() {
+        return AdapterExecOutcome::Uncertain(RuntimeError::Executor(
+            "workspace publication idempotency conflict".into(),
+        ));
+    }
+    let out: Vec<u8> = existing.get(1);
+    let eff = existing
+        .get::<_, Option<Vec<u8>>>(2)
+        .and_then(|v| v.try_into().ok());
+    AdapterExecOutcome::Succeeded {
+        output: out,
+        effect_digest: eff,
+    }
+}
+
+fn apply_frozen_review_in_tx(
+    conn_str: &str,
+    tx: &mut Transaction<'_>,
+    deployment: &Deployment,
+    idem: (&[u8; 32], &[u8; 64], Option<&[u8; 64]>),
+    parsed: &ReviewedWorkspaceCall,
+    profile: ProfileId,
+    now: u64,
+) -> Result<AdapterExecOutcome, RuntimeError> {
+    let dep = deployment.to_bytes();
+    let (cur_rev, cur_eff) = lock_workspace_head(tx, &dep, parsed.workspace_name.as_str())?;
+    let sess = load_verified_frozen_session(tx, deployment, parsed)?;
+    // Recheck live originating authoring grant & lease BEFORE inspecting CAS or mutating head!
+    if now >= sess.lease_expires_at {
+        return Err(RuntimeError::Conflict(
+            "originating authoring session lease expired before publication",
+        ));
+    }
+    let author_chain = DelegationChain::decode_exact(&sess.chain_bytes)?;
+    PostgresStateBackend::verify_active_session_chain(conn_str, deployment, &author_chain, now)?;
+
+    let expected_pre = idem
+        .2
+        .ok_or(RuntimeError::Conflict("missing expected_pre_state"))?;
+    if expected_pre != &cur_eff || sess.base_revision != cur_rev {
+        return Ok(AdapterExecOutcome::PreconditionFailed {
+            observed_effect_digest: Some(cur_eff),
+        });
+    }
+    commit_applied_revision(tx, &dep, &sess, (idem.0, idem.1), cur_rev, profile)
+}
+
+fn commit_applied_revision(
+    tx: &mut Transaction<'_>,
+    dep: &[u8],
+    sess: &LoadedSessionRow,
+    idem: (&[u8; 32], &[u8; 64]),
+    cur_rev: u64,
+    profile: ProfileId,
+) -> Result<AdapterExecOutcome, RuntimeError> {
+    let next_rev = cur_rev
+        .checked_add(1)
+        .ok_or(RuntimeError::Conflict("revision overflow"))?;
+    let cand_tree = build_merged_candidate_tree(tx, dep, sess)?;
+    insert_published_tree(tx, dep, sess.workspace_name.as_str(), next_rev, &cand_tree)?;
+    let snap_bytes = encode_canonical_snapshot(&cand_tree);
+    let next_man = snapshot_sha512(&cand_tree);
+    let next_eff = compute_effect_digest(profile, &snap_bytes).into_bytes();
+    let next_i64 = next_rev as i64;
+    tx.execute(
+        "UPDATE ee_managed_workspaces \
+         SET head_revision = $3, head_manifest_digest = $4, head_effect_digest = $5 \
+         WHERE deployment_bytes = $1 AND workspace_name = $2",
+        &[
+            &dep,
+            &sess.workspace_name.as_str(),
+            &next_i64,
+            &next_man.as_slice(),
+            &next_eff.as_slice(),
+        ],
+    )
+    .map_err(|e| RuntimeError::State(format!("advance workspace head: {e}")))?;
+    finalize_session_publication(tx, sess.session_id, SessionStatus::Applied)?;
+    let mut out_bytes = serde_json::json!({
+        "workspace": sess.workspace_name.as_str(),
+        "decision": "apply",
+        "from_revision": cur_rev,
+        "to_revision": next_rev,
+    })
+    .to_string()
+    .into_bytes();
+    out_bytes.push(b'\n');
+    record_publication_idem(tx, idem.0, idem.1, &out_bytes, Some(&next_eff))?;
+    Ok(AdapterExecOutcome::Succeeded {
+        output: out_bytes,
+        effect_digest: Some(next_eff),
+    })
+}
+
+fn discard_frozen_review_in_tx(
+    tx: &mut Transaction<'_>,
+    deployment: &Deployment,
+    idem: (&[u8; 32], &[u8; 64]),
+    parsed: &ReviewedWorkspaceCall,
+) -> Result<AdapterExecOutcome, RuntimeError> {
+    let sess = load_verified_frozen_session(tx, deployment, parsed)?;
+    finalize_session_publication(tx, sess.session_id, SessionStatus::Discarded)?;
+    let mut out_bytes = serde_json::json!({
+        "workspace": sess.workspace_name.as_str(),
+        "decision": "discard",
+        "base_revision": sess.base_revision,
+    })
+    .to_string()
+    .into_bytes();
+    out_bytes.push(b'\n');
+    record_publication_idem(tx, idem.0, idem.1, &out_bytes, None)?;
+    Ok(AdapterExecOutcome::Succeeded {
+        output: out_bytes,
+        effect_digest: None,
+    })
+}
+
+fn lock_workspace_head(
+    tx: &mut Transaction<'_>,
+    dep: &[u8],
+    workspace_name: &str,
+) -> Result<(u64, [u8; 64]), RuntimeError> {
+    let row = tx
+        .query_opt(
+            "SELECT head_revision, head_effect_digest \
+             FROM ee_managed_workspaces \
+             WHERE deployment_bytes = $1 AND workspace_name = $2 FOR UPDATE",
+            &[&dep, &workspace_name],
+        )
+        .map_err(|e| RuntimeError::State(format!("lock managed workspace: {e}")))?
+        .ok_or(RuntimeError::Conflict("unknown managed workspace"))?;
+    let rev = row.get::<_, i64>(0) as u64;
+    let eff: [u8; 64] = row
+        .get::<_, &[u8]>(1)
+        .try_into()
+        .map_err(|_| RuntimeError::State("corrupt head_effect_digest".into()))?;
+    Ok((rev, eff))
+}
+
+fn load_verified_frozen_session(
+    tx: &mut Transaction<'_>,
+    deployment: &Deployment,
+    parsed: &ReviewedWorkspaceCall,
+) -> Result<LoadedSessionRow, RuntimeError> {
+    let sess = load_session_row_for_update(tx, deployment, parsed.session_id)?;
+    if sess.workspace_name != parsed.workspace_name {
+        return Err(RuntimeError::Conflict("session workspace_name mismatch"));
+    }
+    if sess.status != SessionStatus::Frozen {
+        return Err(RuntimeError::Conflict(
+            "session is not in FROZEN reviewable state (already decided, active, or torn down)",
+        ));
+    }
+    if sess.frozen_review_digest.as_ref() != Some(&parsed.review_digest) {
+        return Err(RuntimeError::Conflict(
+            "frozen_review_digest disagrees with ReviewedWorkspaceCall",
+        ));
+    }
+    let fr = tx
+        .query_opt(
+            "SELECT changed_count FROM ee_frozen_reviews WHERE session_id = $1",
+            &[&parsed.session_id.as_bytes().as_slice()],
+        )
+        .map_err(|e| RuntimeError::State(format!("query frozen review: {e}")))?
+        .ok_or(RuntimeError::Conflict("missing frozen review record"))?;
+    if fr.get::<_, i64>(0) as u64 != parsed.changed_count {
+        return Err(RuntimeError::Conflict(
+            "frozen review changed_count disagrees with ReviewedWorkspaceCall",
+        ));
+    }
+    verify_disjoint_quorum_approval(tx, deployment, parsed)?;
+    Ok(sess)
+}
+
+fn verify_disjoint_quorum_approval(
+    tx: &mut Transaction<'_>,
+    deployment: &Deployment,
+    parsed: &ReviewedWorkspaceCall,
+) -> Result<(), RuntimeError> {
+    let dep = deployment.to_bytes();
+    let op_i16 = i16::from(parsed.op.op_bit());
+    let approved = tx
+        .query_opt(
+            "SELECT 1 FROM ee_review_escalations re \
+             JOIN ee_approval_requests ar ON ar.request_id = re.request_id \
+             WHERE re.deployment_bytes = $1 AND re.workspace_name = $2 \
+               AND re.session_id = $3 AND re.review_digest = $4 \
+               AND re.publication_op = $5 AND ar.status = 'APPROVED' LIMIT 1",
+            &[
+                &dep.as_slice(),
+                &parsed.workspace_name.as_str(),
+                &parsed.session_id.as_bytes().as_slice(),
+                &parsed.review_digest.as_slice(),
+                &op_i16,
+            ],
+        )
+        .map_err(|e| RuntimeError::State(format!("verify disjoint review quorum: {e}")))?;
+    if approved.is_none() {
+        return Err(RuntimeError::WrongPrincipal);
+    }
+    Ok(())
+}
+
+fn finalize_session_publication(
+    tx: &mut Transaction<'_>,
+    session_id: ObjectId,
+    terminal: SessionStatus,
+) -> Result<(), RuntimeError> {
+    let sid = session_id.as_bytes().as_slice();
+    tx.execute(
+        "UPDATE ee_fleet_sessions SET status = $2 WHERE session_id = $1",
+        &[&sid, &terminal.as_str()],
+    )
+    .map_err(|e| RuntimeError::State(format!("finalize session status: {e}")))?;
+    tx.execute(
+        "DELETE FROM ee_staged_entries WHERE session_id = $1",
+        &[&sid],
+    )
+    .map_err(|e| RuntimeError::State(format!("clear staged overlay: {e}")))?;
+    Ok(())
+}
+
+fn record_publication_idem(
+    tx: &mut Transaction<'_>,
+    idk: &[u8; 32],
+    call_sha: &[u8; 64],
+    output_bytes: &[u8],
+    effect_digest: Option<&[u8; 64]>,
+) -> Result<(), RuntimeError> {
+    let eff_slice = effect_digest.map(|a| a.as_slice());
+    tx.execute(
+        "INSERT INTO ee_workspace_publications \
+         (idempotency_key, call_sha512, output_bytes, effect_digest) \
+         VALUES ($1, $2, $3, $4)",
+        &[
+            &idk.as_slice(),
+            &call_sha.as_slice(),
+            &output_bytes,
+            &eff_slice,
+        ],
+    )
+    .map_err(|e| RuntimeError::State(format!("record workspace publication: {e}")))?;
+    Ok(())
+}
+
+/// Composes [`SecretlessHttpBrokerAdapter`] (`namespace_id = 2`) with a live managed-workspace
+/// accepted-head CAS check (`Spec 0007` + `Spec 0009`, `EE Spec 0002 §2`): whenever an outbound
+/// HTTP release call specifies `expected_pre_state`, it must equal the pinned workspace's current
+/// committed `head_effect_digest` in PostgreSQL before any outbound HTTP bytes are sent!
+pub struct AcceptedHeadHttpGuardAdapter {
+    conn_str: String,
+    deployment: Deployment,
+    workspace_name: CanonicalName,
+    inner: SecretlessHttpBrokerAdapter,
+}
+
+impl AcceptedHeadHttpGuardAdapter {
+    pub fn new(
+        conn_str: &str,
+        deployment: Deployment,
+        workspace_name: CanonicalName,
+        inner: SecretlessHttpBrokerAdapter,
+    ) -> Self {
+        Self {
+            conn_str: conn_str.to_owned(),
+            deployment,
+            workspace_name,
+            inner,
+        }
+    }
+}
+
+impl ResourceAdapter for AcceptedHeadHttpGuardAdapter {
+    fn namespace_id(&self) -> u16 {
+        NAMESPACE_HTTP_BROKER
+    }
+
+    fn executor_id(&self) -> &str {
+        self.inner.executor_id()
+    }
+
+    fn derive_cost(&self, call: &TypedToolCall) -> Result<[u64; 2], RuntimeError> {
+        self.inner.derive_cost(call)
+    }
+
+    fn execute(
+        &self,
+        idempotency_key: &[u8; 32],
+        call: &TypedToolCall,
+        profile: ProfileId,
+    ) -> AdapterExecOutcome {
+        if let Some(expected_head) = call.expected_pre_state() {
+            let Ok(mut client) = Client::connect(&self.conn_str, NoTls) else {
+                return AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::Executor(
+                    "head guard db connect failed".into(),
+                ));
+            };
+            let Ok(mut tx) = client.transaction() else {
+                return AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::Executor(
+                    "head guard tx failed".into(),
+                ));
+            };
+            let dep = self.deployment.to_bytes();
+            let (_, cur_eff) =
+                match lock_workspace_head(&mut tx, &dep, self.workspace_name.as_str()) {
+                    Ok(v) => v,
+                    Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e),
+                };
+            if &cur_eff != expected_head {
+                return AdapterExecOutcome::PreconditionFailed {
+                    observed_effect_digest: Some(cur_eff),
+                };
+            }
+        }
+        self.inner.execute(idempotency_key, call, profile)
+    }
+
+    fn reconcile(
+        &self,
+        idempotency_key: &[u8; 32],
+        call: &TypedToolCall,
+        profile: ProfileId,
+    ) -> Result<AdapterReconcileOutcome, RuntimeError> {
+        self.inner.reconcile(idempotency_key, call, profile)
+    }
+}

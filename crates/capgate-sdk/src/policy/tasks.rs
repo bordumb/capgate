@@ -54,8 +54,9 @@ fn parse(
         else {
             return Err(SdkError::InvalidInput("expected ten task fields"));
         };
-        if *role != subject.as_str() || !sessions.insert(*session) {
-            return Err(SdkError::InvalidInput("mixed subject or duplicate session"));
+        let role = CanonicalName::parse(role)?;
+        if !sessions.insert(*session) {
+            return Err(SdkError::InvalidInput("duplicate task session"));
         }
         let t = Task {
             session: CanonicalName::parse(session)?,
@@ -88,7 +89,10 @@ fn parse(
             ));
         }
         prev = t.last;
-        tasks.insert(t.first, t);
+        // Apply selection only after validating the shared range and session namespace.
+        if role == *subject {
+            tasks.insert(t.first, t);
+        }
     }
     Ok(tasks)
 }

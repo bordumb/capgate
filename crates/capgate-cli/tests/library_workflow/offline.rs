@@ -383,6 +383,27 @@ fn held_out_recovery_matches_live_trial_and_does_not_change_the_source() {
 }
 
 #[test]
+fn subject_selection_does_not_hide_overlapping_tasks_in_other_roles() {
+    let f = Fixture::new();
+    let mut g = f.prepare();
+    for seq in 1..=2 {
+        g.submit_action(&f.action(seq, "src/data")).unwrap();
+    }
+    f.capture(&mut g, true);
+    f.tasks(3, 6);
+    let path = f.custody().join("tasks.txt");
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace("reviewer s2", "maintainer s2");
+    fs::write(&path, text.replace(" 4 6 ", " 3 6 ")).unwrap();
+    f.reject("suggest", SUGGEST);
+    fs::write(&path, text).unwrap();
+    let result = f.report("suggest", SUGGEST);
+    assert_eq!(result["suggestion"]["successful_operations"], 1);
+    f.reject("simulate", SIMULATE);
+}
+
+#[test]
 fn wider_candidate_retirement_and_missing_anchor_are_visible() {
     let f = Fixture::new();
     let mut g = f.prepare();

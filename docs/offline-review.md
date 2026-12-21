@@ -102,7 +102,8 @@ inclusive ordered disjoint log ranges and half-open Unix-second role windows.
 `result` is `passed` or `incomplete` as assessed independently.
 `sample` is `training` or `held-out`. Select those sets before analysis.
 The collector is responsible for mapping authenticity, coverage and variant
-labels. The report counts unselected actions. Unseen tasks remain unknown.
+labels. One file may describe several roles. Session names and index ranges
+must remain unique across all roles. The report counts unselected actions. Unseen tasks remain unknown.
 
 Suggestions require one standing leaf and baseline. Choose `--operation
 read_file` (default) or `--operation list_directory` separately. Listing

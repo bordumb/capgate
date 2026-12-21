@@ -78,12 +78,12 @@ fn failed_outcome_transaction_holds_the_reservation_on_reopen() {
     lab.at.set(1001);
     let mut b = lab.open(false);
     assert_eq!(b.submit(call, &mut service).unwrap(), unknown);
-    assert_eq!(replay(&b).totals.unwrap()["rows"].unresolved, 150);
+    assert_eq!(replay(&b).totals.unwrap()["rows"].unresolved(), 150);
     assert_eq!(
         b.reconcile("op", &service).unwrap().status,
         Status::Succeeded
     );
-    assert_eq!(replay(&b).totals.unwrap()["rows"].settled, 150);
+    assert_eq!(replay(&b).totals.unwrap()["rows"].settled(), 150);
     assert_eq!(service.confirmed_count().unwrap(), 1);
 }
 

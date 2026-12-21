@@ -11,9 +11,9 @@ fn child_cannot_omit_switch_or_expand_meter() {
     let lab = Lab::new();
     for bound in [
         None,
-        Some(meter("pod_restart", 1, 2)),
-        Some(meter("row", 201, 300)),
-        Some(meter("row", 150, 201)),
+        Some(MeterBound::new("pod_restart", 1, 2).unwrap()),
+        Some(MeterBound::new("row", 201, 300).unwrap()),
+        Some(MeterBound::new("row", 150, 201).unwrap()),
     ] {
         let mut c = lab.config();
         c.grants.get_mut("qa").unwrap().meter = bound;
@@ -26,8 +26,8 @@ fn child_cannot_omit_switch_or_expand_meter() {
 
 #[test]
 fn precedence_and_checked_overflow() {
-    let a = meter("row", 1, 1);
-    let b = meter("row", u64::MAX, u64::MAX);
+    let a = MeterBound::new("row", 1, 1).unwrap();
+    let b = MeterBound::new("row", u64::MAX, u64::MAX).unwrap();
     assert_eq!(
         admit(&[(&a, 1)], Some("pod_restart"), 2),
         Err(Error::UnitMismatch)
@@ -77,9 +77,9 @@ fn sibling_pool_does_not_multiply() {
     );
     assert_eq!(f.confirmed_count().unwrap(), 1);
     let totals = replay(&b).totals.unwrap();
-    assert_eq!(totals["rows"].settled, 120);
-    assert_eq!(totals["qa"].remaining(), 30);
-    assert_eq!(totals["qb"].remaining(), 150);
+    assert_eq!(totals["rows"].settled(), 120);
+    assert_eq!(totals["qa"].remaining().unwrap(), 30);
+    assert_eq!(totals["qb"].remaining().unwrap(), 150);
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn unknown_holds_all_hops_until_reconciliation() {
     assert_eq!(report.unresolved, ["a"]);
     let totals = report.totals.unwrap();
     for id in ["rows", "qa"] {
-        assert_eq!(totals[id].unresolved, 150);
+        assert_eq!(totals[id].unresolved(), 150);
     }
     f.transport = Transport::Disconnected;
     assert_eq!(b.reconcile("a", &f).unwrap().status, Status::Unknown);
@@ -113,7 +113,7 @@ fn unknown_holds_all_hops_until_reconciliation() {
     assert_eq!(b.reconcile("a", &f).unwrap().status, Status::Succeeded);
     assert_eq!(anchor, b.anchor().unwrap());
     assert_eq!(f.confirmed_count().unwrap(), 1);
-    assert_eq!(replay(&b).totals.unwrap()["rows"].remaining(), 50);
+    assert_eq!(replay(&b).totals.unwrap()["rows"].remaining().unwrap(), 50);
 }
 
 #[test]
@@ -174,11 +174,11 @@ fn both_domains_use_the_same_threshold_and_reservation_engine() {
         );
         assert_eq!(f.confirmed_count().unwrap(), 1);
         let t = replay(&b).totals.unwrap();
-        assert_eq!(t[pool].settled, cost);
-        assert_eq!(t["restart"].settled, 0);
-        assert_eq!(t["rows"].settled, 0);
+        assert_eq!(t[pool].settled(), cost);
+        assert_eq!(t["restart"].settled(), 0);
+        assert_eq!(t["rows"].settled(), 0);
         if pool == "extra" {
-            assert_eq!(t["exception"].settled, cost);
+            assert_eq!(t["exception"].settled(), cost);
         }
     }
 }
@@ -199,11 +199,11 @@ fn revoked_origin_reviewer_or_pool_releases_before_dispatch() {
             b.authorize(lab.sign(&i, "a", 1, Some("q"))).unwrap().status,
             Status::Pending
         );
-        assert_eq!(replay(&b).totals.unwrap()["emergency"].unresolved, 6);
+        assert_eq!(replay(&b).totals.unwrap()["emergency"].unresolved(), 6);
         b.revoke(lab.order(&b, revocation)).unwrap();
         assert_eq!(b.dispatch("a", &mut f).unwrap().status, Status::NotExecuted);
         assert_eq!(f.confirmed_count().unwrap(), 0);
-        assert_eq!(replay(&b).totals.unwrap()["emergency"].released, 6);
+        assert_eq!(replay(&b).totals.unwrap()["emergency"].released(), 6);
     }
 }
 
@@ -217,7 +217,7 @@ fn pending_recovery_is_not_a_claim() {
     drop(b);
     let mut b = lab.open(false);
     assert_eq!(b.reply("a").unwrap().status, Status::NotExecuted);
-    assert_eq!(replay(&b).totals.unwrap()["rows"].released, 120);
+    assert_eq!(replay(&b).totals.unwrap()["rows"].released(), 120);
     let second = lab.direct(&b, "secondary", "b", 1, query(100));
     assert_eq!(b.submit(second, &mut f).unwrap().status, Status::Succeeded);
 }
@@ -253,4 +253,13 @@ fn offline_totals_require_external_final_head() {
     assert!(tampered.contains("\"cost\":120"));
     tampered = tampered.replace("\"cost\":120", "\"cost\":1");
     assert!(audit::<TypedCall>(b.policy(), tampered.as_bytes(), None, false).is_err());
+}
+
+#[test]
+fn invalid_meter_cannot_enter_through_constructor_or_policy_codec() {
+    for (unit, per, total) in [("ROW", 1, 1), ("row", 0, 1), ("row", 5, 4), ("row", 1, 0)] {
+        assert_eq!(MeterBound::new(unit, per, total), Err(Error::Invalid));
+        let json = serde_json::json!({"unit":unit,"max_per_call":per,"max_total":total});
+        assert!(serde_json::from_value::<MeterBound>(json).is_err());
+    }
 }

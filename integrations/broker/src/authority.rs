@@ -3,20 +3,48 @@ use capgate_crypto::component_keys;
 use capgate_protocol::{Reader, SuiteId};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "MeterFields")]
 pub struct MeterBound {
-    pub unit: String,
-    pub max_per_call: u64,
-    pub max_total: u64,
+    unit: String,
+    max_per_call: u64,
+    max_total: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeterFields {
+    unit: String,
+    max_per_call: u64,
+    max_total: u64,
+}
+impl TryFrom<MeterFields> for MeterBound {
+    type Error = Error;
+    fn try_from(m: MeterFields) -> Result<Self> {
+        Self::new(&m.unit, m.max_per_call, m.max_total)
+    }
 }
 
 impl MeterBound {
-    fn validate(&self) -> Result<()> {
-        name(&self.unit)?;
+    pub fn new(unit: &str, max_per_call: u64, max_total: u64) -> Result<Self> {
+        name(unit)?;
         require(
-            self.max_per_call > 0 && self.max_per_call <= self.max_total,
+            max_per_call > 0 && max_per_call <= max_total,
             Error::Invalid,
-        )
+        )?;
+        Ok(Self {
+            unit: unit.to_owned(),
+            max_per_call,
+            max_total,
+        })
+    }
+    pub fn unit(&self) -> &str {
+        &self.unit
+    }
+    pub fn max_per_call(&self) -> u64 {
+        self.max_per_call
+    }
+    pub fn max_total(&self) -> u64 {
+        self.max_total
     }
 }
 
@@ -63,9 +91,6 @@ impl Grant {
         }
         for resource in &self.resources {
             resource_id(resource)?;
-        }
-        if let Some(bound) = &self.meter {
-            bound.validate()?;
         }
         Ok(())
     }

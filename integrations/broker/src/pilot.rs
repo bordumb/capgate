@@ -83,14 +83,6 @@ pub fn query(limit: u64) -> TypedCall {
         limit,
     }
 }
-pub fn meter(unit: &str, per: u64, total: u64) -> MeterBound {
-    MeterBound {
-        unit: unit.into(),
-        max_per_call: per,
-        max_total: total,
-    }
-}
-
 const ROLES: [&str; 13] = [
     "revoker",
     "publisher",
@@ -182,43 +174,49 @@ impl Keys {
             "alice",
             None,
             restart(1),
-            Some(meter("pod_restart", 1, 2)),
+            Some(MeterBound::new("pod_restart", 1, 2)?),
         )?;
         grant(
             "emergency",
             "pool",
             None,
             restart(1),
-            Some(meter("pod_restart", 6, 12)),
+            Some(MeterBound::new("pod_restart", 6, 12)?),
         )?;
-        grant("rows", "team", None, query(1), Some(meter("row", 200, 200)))?;
+        grant(
+            "rows",
+            "team",
+            None,
+            query(1),
+            Some(MeterBound::new("row", 200, 200)?),
+        )?;
         grant(
             "qa",
             "alice",
             Some("rows"),
             query(1),
-            Some(meter("row", 150, 150)),
+            Some(MeterBound::new("row", 150, 150)?),
         )?;
         grant(
             "qb",
             "bob",
             Some("rows"),
             query(1),
-            Some(meter("row", 150, 150)),
+            Some(MeterBound::new("row", 150, 150)?),
         )?;
         grant(
             "exception",
             "scheduler",
             None,
             query(1),
-            Some(meter("row", 400, 400)),
+            Some(MeterBound::new("row", 400, 400)?),
         )?;
         grant(
             "extra",
             "pool",
             Some("exception"),
             query(1),
-            Some(meter("row", 300, 300)),
+            Some(MeterBound::new("row", 300, 300)?),
         )?;
         let mut session = |id: &str,
                            origin: &str,

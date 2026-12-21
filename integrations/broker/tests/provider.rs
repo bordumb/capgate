@@ -308,12 +308,12 @@ fn verified_zero_effect_unlocks_after_reply_loss() {
         b.submit(action, &mut service).unwrap().status,
         Status::Unknown
     );
-    assert_eq!(replay(&b).totals.unwrap()["rows"].unresolved, 150);
+    assert_eq!(replay(&b).totals.unwrap()["rows"].unresolved(), 150);
     assert_eq!(
         b.reconcile("first", &service).unwrap().status,
         Status::ConfirmedNoEffect
     );
-    assert_eq!(replay(&b).totals.unwrap()["rows"].released, 150);
+    assert_eq!(replay(&b).totals.unwrap()["rows"].released(), 150);
     service.transport = Transport::Normal;
     let second = lab.direct(&b, "secondary", "second", 1, query(100));
     assert_eq!(

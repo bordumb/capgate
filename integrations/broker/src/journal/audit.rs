@@ -129,10 +129,16 @@ impl Fact {
 
 /// Independent accounting fold. Walk direct parent links, without using the
 /// live projection's chain iterator, reserve, settle or remaining functions.
+#[derive(Default, Copy, Clone)]
+struct RecordedTotals {
+    settled: u64,
+    unresolved: u64,
+    released: u128,
+}
 #[derive(Default)]
 struct Accounting {
     pending: BTreeMap<String, (String, u64)>,
-    totals: BTreeMap<String, Totals>,
+    totals: BTreeMap<String, RecordedTotals>,
 }
 impl Accounting {
     fn observe(&mut self, p: &Policy, e: &Event) -> Result<()> {
@@ -167,22 +173,22 @@ impl Accounting {
         loop {
             let g = p.grant(&node)?;
             if let Some(m) = &g.meter {
-                let t = self.totals.entry(node).or_insert(Totals {
-                    ceiling: m.max_total,
-                    ..Default::default()
-                });
+                let t = self.totals.entry(node).or_default();
                 if let Some(status) = outcome {
                     t.unresolved = t.unresolved.checked_sub(cost).ok_or(Error::Evidence)?;
                     if status == Status::Succeeded {
                         t.settled = t.settled.checked_add(cost).ok_or(Error::Evidence)?;
                     } else {
-                        t.released += u128::from(cost);
+                        t.released = t
+                            .released
+                            .checked_add(u128::from(cost))
+                            .ok_or(Error::Evidence)?;
                     }
                 } else {
                     t.unresolved = t.unresolved.checked_add(cost).ok_or(Error::Evidence)?;
                 }
                 require(
-                    u128::from(t.settled) + u128::from(t.unresolved) <= u128::from(m.max_total),
+                    u128::from(t.settled) + u128::from(t.unresolved) <= u128::from(m.max_total()),
                     Error::Evidence,
                 )?;
             }
@@ -234,12 +240,17 @@ pub fn audit<C: Call>(
         !require_final || anchored_through == state.index,
         Error::WrongAnchor,
     )?;
-    for (id, t) in &state.ledger.0 {
-        let expected = independent.totals.get(id).copied().unwrap_or(Totals {
-            ceiling: t.ceiling,
-            ..Default::default()
-        });
-        require(*t == expected, Error::Evidence)?;
+    for (id, grant) in &policy.cfg.grants {
+        if let Some(m) = &grant.meter {
+            let expected = independent.totals.get(id).copied().unwrap_or_default();
+            let t = state.ledger.balance(id, m)?;
+            require(
+                t.settled() == expected.settled
+                    && t.unresolved() == expected.unresolved
+                    && t.released() == expected.released,
+                Error::Evidence,
+            )?;
+        }
     }
     let reviews_at_log_end = state
         .approvals
@@ -256,7 +267,7 @@ pub fn audit<C: Call>(
         anchored_through,
         reviews_at_log_end,
         unresolved: independent.pending.into_keys().collect(),
-        totals: require_final.then_some(state.ledger.0),
+        totals: require_final.then(|| state.ledger.into_totals()),
         timeline,
     })
 }

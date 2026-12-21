@@ -16,7 +16,7 @@ CASES = [
         "meter",
         "sibling_pool_does_not_multiply",
         "ledger.rs",
-        [("for (id, _) in p.chain(leaf)? {", "for (id, _) in p.chain(leaf)?.into_iter().take(1) {", 2)],
+        [("for (id, grant) in p.chain(leaf)? {", "for (id, grant) in p.chain(leaf)?.into_iter().take(1) {", 1)],
     ),
     (
         "meter",

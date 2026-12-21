@@ -8,7 +8,7 @@ import re
 import subprocess
 import tempfile
 
-from cases import ACTION, REVOKE, ROOT, SOURCE, Case, cases, edit, fixed, word
+from cases import ACTION, ACTION_V2, REVOKE, ROOT, SOURCE, Case, cases, edit, fixed, word
 
 HERE = Path(__file__).resolve().parent
 CLAUSE = re.compile(
@@ -82,7 +82,7 @@ def check(case, runners):
     if isinstance(case.expected, int):
         if not expected or expected[19] != case.expected:
             raise ValueError(
-                f"{case.name} Rust disagrees with expected reason {case.expected}"
+                f"{case.name} Rust disagrees with expected reason {case.expected}, got {expected[19] if expected else None}"
             )
     elif case.expected is not None and expected != case.expected:
         raise ValueError(f"{case.name} Rust disagrees with fixed fixture")
@@ -96,7 +96,7 @@ def check(case, runners):
 
 
 def history(runners):
-    # Feed the committed sequence and separate target latch into fresh processes.
+    # Feed the committed sequence and separate target latch into fresh processes (v1).
     seq = bytes(8)
     revoked = 0
     for order, reason in [(1, 0), (1, 3), (2, 0), (None, 9), (3, 2), (None, 9), (3, 2)]:
@@ -111,9 +111,52 @@ def history(runners):
     if seq != word(2) or revoked != 1:
         raise ValueError("history end state")
 
+    # Multi-step v2 history tracking per-leaf sequence AND cumulative hop quota usage.
+    v2_seq = bytes(8)
+    v2_rev = 0
+    used_leaf = 46
+    for step_name, proposed, cost0, expected_reason in (
+        ("v2-hist-allow-1", 1, 4, 0),
+        ("v2-hist-quota-exceeded", 2, 1, 10),
+        ("v2-hist-zero-cost-allow", 2, 0, 0),
+        ("v2-hist-replay", 2, 0, 3),
+    ):
+        req = edit(
+            ACTION_V2,
+            (10, v2_rev),
+            (24, v2_seq),
+            (32, word(proposed)),
+            (48, word(cost0)),
+            (5968 + 16, word(used_leaf)),
+        )
+        rep = check(Case(step_name, req, expected_reason), runners)
+        v2_seq = rep[20:28]
+        v2_rev = rep[28]
+        if expected_reason == 0:
+            used_leaf += cost0
+    rev_reply = check(Case("v2-hist-revoke", edit(REVOKE, (7, 0), (8, 0)), 9), runners)
+    v2_rev = rev_reply[28]
+    post_rev = edit(
+        ACTION_V2,
+        (10, v2_rev),
+        (24, v2_seq),
+        (32, word(3)),
+        (48, word(0)),
+        (5968 + 16, word(used_leaf)),
+    )
+    rep_rev = check(Case("v2-hist-after-revoke", post_rev, 2), runners)
+    if rep_rev[20:28] != word(2) or rep_rev[28] != 1 or used_leaf != 50:
+        raise ValueError("v2 history end state")
+
 
 def traces(projection):
-    for case in list(fixed())[:2]:
+    fixed_by_name = {c.name: c for c in fixed()}
+    trace_cases = [
+        fixed_by_name["allow"],
+        fixed_by_name["ack"],
+        fixed_by_name["v2-allow-fs"],
+    ]
+    for case in trace_cases:
         for schedule in ("fragment", "read-error", "zero", "write-error"):
             result = run(projection, case, schedule)
             steps = []
@@ -152,7 +195,11 @@ def traces(projection):
 def implementation_controls(work):
     # Each edit must compile and change an observed response at the expected
     # field. A panic or parse error is a broken test, never a successful control.
-    allow, ack = list(fixed())[:2]
+    fixed_by_name = {c.name: c for c in fixed()}
+    allow = fixed_by_name["allow"]
+    ack = fixed_by_name["ack"]
+    v2_dropped = fixed_by_name["v2-dropped-parent-exclude"]
+    v2_overflow = fixed_by_name["v2-quota-overflow"]
     controls = (
         ("wire", "prefix(bytes, b'A')", "prefix(bytes, b'B')", allow, 19, 1),
         ("resource", "!= b'/'", "!= b'.'", allow, 19, 8),
@@ -165,6 +212,22 @@ def implementation_controls(work):
             allow,
             44,
             ACTION[12 + 1520],
+        ),
+        (
+            "resource",
+            "&& none_contain(bytes, c_ex, c_cnt, p_slot)",
+            "&& false",
+            v2_dropped,
+            19,
+            0,
+        ),
+        (
+            "policy",
+            "cost <= pc && used <= tot && cost <= tot - used",
+            "cost <= pc && used.wrapping_add(cost) <= tot",
+            v2_overflow,
+            19,
+            0,
         ),
         ("main", "if count == -4", "if count == -5", allow, None, None),
     )
@@ -229,7 +292,7 @@ def main():
             runners.update(baseline=[baseline], o3=[o3], model=[adapter, o3])
         implementation_controls(work)
         print(
-            "Six compiled projection mutations detected at their expected boundaries."
+            "Eight compiled projection mutations detected at their expected boundaries."
         )
         count = 0
         for case in cases():
@@ -237,8 +300,8 @@ def main():
             count += 1
         history(runners)
         traces(runners["projection"])
-        print(f"{', '.join(runners)} agree on {count} exchanges and 7 history steps.")
-        print("Eight scripted transfer traces passed on the Rust projection only.")
+        print(f"{', '.join(runners)} agree on {count} exchanges and 13 history steps.")
+        print("Twelve scripted transfer traces passed on the Rust projection only.")
 
 
 if __name__ == "__main__":

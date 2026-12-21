@@ -6,7 +6,7 @@
 
 ## 1. Staging
 
-v0.1 targets a Rust reference backend throughout. Stage 1 targets a separate Rattle executable on Linux x86-64 in v0.2 for `EvaluateActionV1` (`kind = 1`) and `RevokeV1` (`kind = 2`). `Policy.schema = 2` requests (`EvaluateActionV2`, `kind = 6`, [Spec 0019](0019_schema_v2_composable_protocol.md)) execute on `Backend 1` (`reference-rust`) and are rejected by `--strict-verdict` until a proved Rattle `EvaluateActionV2` build passes Stage 1 qualification. Later stages are research milestones. Keep the Rust oracle and existing v1 evidence readable. No verified deployment may silently downgrade after a timeout, unsupported host, failed check or missing artifact.
+v0.1 targets a Rust reference backend throughout. Stage 1 targets a separate Rattle executable on Linux x86-64 in v0.2 for `EvaluateActionV1` (`kind = 1`), `RevokeV1` (`kind = 2`), and `Policy.schema = 2` `EvaluateActionV2` (`kind = 6`, [Spec 0019](0019_schema_v2_composable_protocol.md), [Spec 0020](0020_rattle_v2_evaluator_and_stage2_obligations.md)). Live deployments default to `Backend 1` (`reference-rust`), and `--strict-verdict` requires a publisher-signed `RattleReleaseManifest` covering the recorded Rattle ELF digests and evaluated CPGE kinds ([Spec 0020 §3.3](0020_rattle_v2_evaluator_and_stage2_obligations.md#33-signed-rattle-release-manifest-and---strict-verdict-verification)). Later stages are research milestones. Keep the Rust oracle and existing v1 evidence readable. No verified deployment may silently downgrade after a timeout, unsupported host, failed check or missing artifact.
 
 ## 2. Invariants
 

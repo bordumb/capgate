@@ -16,6 +16,9 @@ from cases import ROOT, SOURCE, fixed
 SPECS = SOURCE.parent / "specs"
 PROOFS = SOURCE.parent / "proofs"
 
+FIXED_CASES = list(fixed())
+CASE_INDEX = {c.name: idx for idx, c in enumerate(FIXED_CASES)}
+
 # Mutate terms only. The same positive proof must become a type error at the
 # named assertion. A parser, resource, import or tool failure is never a kill.
 MUTATIONS = (
@@ -24,6 +27,34 @@ MUTATIONS = (
     ("Model", "successor", "eqb proposed (suc prior)", "eqb proposed prior", "reply0"),
     ("Model", "latch", "0, 0, 1 ] (zeros 8)", "0, 0, 0 ] (zeros 8)", "reply1"),
     ("Model", "binding", "slice xs 1456 64", "slice xs 1520 64", "reply0"),
+    (
+        "Model",
+        "v2 carve-out parent exclude coverage",
+        "|| not (none_contain xs c_ex c_cnt p_slot)",
+        "|| true",
+        f"reply{CASE_INDEX['v2-dropped-parent-exclude']}",
+    ),
+    (
+        "Model",
+        "v2 quota checked addition overflow",
+        "leb (q_used xs hop s + req_cost xs s) (q_total xs hop s)",
+        "leb (req_cost xs s) (q_total xs hop s)",
+        f"reply{CASE_INDEX['v2-quota-overflow']}",
+    ),
+    (
+        "Model",
+        "v2 rejection precedence resource vs quota",
+        "(cond enclosed (cond budgeted 0 10) 7)",
+        "(cond budgeted (cond enclosed 0 7) 10)",
+        f"reply{CASE_INDEX['v2-resource-before-quota']}",
+    ),
+    (
+        "Model",
+        "v2 intake payload bound 6224",
+        "(cond (eqb (byte h 6) 6 && eqb n 6224) 6224 0)",
+        "(cond (eqb (byte h 6) 6 && eqb n 1584) 1584 0)",
+        "v2_intake_room",
+    ),
     ("Trace", "trace", "eqb fd 1", "eqb fd 0", "pending_write"),
     (
         "Codec",
@@ -41,6 +72,13 @@ MUTATIONS = (
         "latched",
     ),
     (
+        "Laws",
+        "v2 denial state_seq preservation offset",
+        "slice (denied_v2 xs why) 20 9",
+        "slice (denied_v2 xs why) 21 9",
+        "denial_preserves_v2",
+    ),
+    (
         "Loops",
         "dot run collapse",
         "some (min 3 (suc state))",
@@ -56,7 +94,9 @@ MUTATIONS = (
     ),
 )
 
-TRACE_CHECKS = """
+V2_ALLOW_IDX = CASE_INDEX["v2-allow-fs"]
+
+TRACE_CHECKS = f"""
 abbrev empty : Phase
 empty = reading []
 
@@ -92,6 +132,21 @@ sent = advance sending (write 1 140 response1) (ok 3 [])
 
 abbrev tail : Bytes
 tail = drop 3 response1
+
+abbrev v2_header : Phase
+v2_header = advance empty (read 0 12) (ok 12 (take 12 exchange{V2_ALLOW_IDX}))
+
+v2_intake_room : pending v2_header (read 0 6224) ≡ true
+v2_intake_room = refl
+
+abbrev v2_received : Phase
+v2_received = advance v2_header (read 0 6224) (ok 6224 request{V2_ALLOW_IDX})
+
+v2_eof_probe : pending v2_received (read 0 1) ≡ true
+v2_eof_probe = refl
+
+v2_trailing : advance v2_received (read 0 1) (ok 1 [ 0 ]) ≡ failed
+v2_trailing = refl
 
 retry : advance short (read 0 159) interrupted ≡ short
 retry = refl
@@ -140,15 +195,22 @@ from std.List use [], ◌++◌, ◌∷◌
 from std.Option use none
 from std.Path use refl, ◌≡◌
 """
-    for i, case in enumerate(fixed()):
+    for i, case in enumerate(FIXED_CASES):
         yield f"-- {case.name}"
         yield f"abbrev exchange{i} : Bytes\nexchange{i} = {literal(case.request)}"
         yield f"abbrev request{i} : Bytes\nrequest{i} = drop 12 exchange{i}"
         yield f"abbrev response{i} : Bytes\nresponse{i} = {literal(case.expected)}"
         yield f"reply{i} : reply request{i} ≡ response{i}\nreply{i} = refl"
         yield f"bound{i} : C.canonical (C.decision_for exchange{i}) response{i} ≡ true\nbound{i} = refl"
-    yield """action_frame : C.canonical C.action exchange0 ≡ true
+    v2_res_idx = CASE_INDEX["v2-allow-resource-domain"]
+    yield f"""action_frame : C.canonical C.action exchange0 ≡ true
 action_frame = refl
+
+action_v2_fs_frame : C.canonical C.action_v2 exchange{V2_ALLOW_IDX} ≡ true
+action_v2_fs_frame = refl
+
+action_v2_resource_frame : C.canonical C.action_v2 exchange{v2_res_idx} ≡ true
+action_v2_resource_frame = refl
 
 revoke_frame : C.canonical C.revoke exchange1 ≡ true
 revoke_frame = refl
@@ -351,9 +413,13 @@ def main():
                 "nat",
                 (
                     "Laws.allow_edge",
+                    "Laws.allow_edge_v2",
+                    "Laws.quota_checked_bound",
+                    "Laws.sequence_update_v2",
                     "Codec.frame_round_trip",
                     "Codec.fields_round_trip",
                     "Laws.sequence_history",
+                    "Loops.blank_v2_eq_blank",
                     "Loops.overwrite_step",
                     "Loops.automaton_step",
                 ),

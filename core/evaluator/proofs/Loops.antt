@@ -2,22 +2,22 @@
 -- Inductive loop-step preservation and early-exit laws for the evaluator's
 -- pure and I/O invariants (wire.rt, resource.rt, policy.rt, main.rt).
 -- Uses only the independent Model and Trace relations; zero generated types.
-from Prim.Native.Nat use min, suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 use Rattle.capgate_core.specs.Model as M
 from Rattle.capgate_core.specs.Model use Bytes
 use Rattle.capgate_core.specs.Trace as T
-from native.Bool use all_below, eqb, eqb-eq-true_iff, of_all_below
+from native.Bool use all_below, eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff, of_all_below
 from native.List use
     drop, drop-eq-get_or-cons, get_or-drop, length, length-append, length-drop, length-take_of_le,
     set, take, take-append-drop, take-suc
 from native.Nat use add-suc, add-zero
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, append-nil, append_assoc, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
 
--- 1. Bounded universal quantifiers (`wire-action`, `policy-reason`).
+-- 1. Bounded universal quantifiers (`wire-action`, `wire-action_v2`, `policy-reason`, `policy-reason_v2`).
 pub all_below_step : (i : ℕ) (p : ℕ → Bool)
     → all_below i p ≡ true
     → p i ≡ true
@@ -41,13 +41,50 @@ pub hop_step : (xs : Bytes) (i : ℕ)
     → all_below (suc i) (M.hop xs) ≡ true
 hop_step xs i = all_below_step i (M.hop xs)
 
+pub hop_v2_step : (xs : Bytes) (i : ℕ)
+    → all_below i (M.hop_v2 xs) ≡ true
+    → M.hop_v2 xs i ≡ true
+    → all_below (suc i) (M.hop_v2 xs) ≡ true
+hop_v2_step xs i = all_below_step i (M.hop_v2 xs)
+
 pub narrow_step : (xs : Bytes) (i : ℕ)
     → all_below i (M.narrows xs) ≡ true
     → M.narrows xs i ≡ true
     → all_below (suc i) (M.narrows xs) ≡ true
 narrow_step xs i = all_below_step i (M.narrows xs)
 
--- 2. Zero-padding scanner (`wire-zeros`).
+pub narrow_v2_step : (xs : Bytes) (i : ℕ)
+    → all_below i (M.narrows_v2 xs) ≡ true
+    → M.narrows_v2 xs i ≡ true
+    → all_below (suc i) (M.narrows_v2 xs) ≡ true
+narrow_v2_step xs i = all_below_step i (M.narrows_v2 xs)
+
+pub quota_hop_step : (xs : Bytes) (i : ℕ)
+    → M.quotas_ok xs i ≡ true
+    → M.quota_slot_ok xs i 0 ≡ true
+    → M.quota_slot_ok xs i 1 ≡ true
+    → M.quotas_ok xs (suc i) ≡ true
+quota_hop_step xs i prior s0 s1 =
+    let both : (M.quota_slot_ok xs i 0 && M.quota_slot_ok xs i 1) ≡ true = grind_qf (s0, s1) in
+    all_below_step i (λ k. M.quota_slot_ok xs k 0 && M.quota_slot_ok xs k 1) prior both
+
+pub none_contain_step : (xs : Bytes) (ex_base j target : ℕ)
+    → M.none_contain xs ex_base j target ≡ true
+    → M.contains_v2 xs (ex_base + 132 * j) target ≡ false
+    → M.none_contain xs ex_base (suc j) target ≡ true
+none_contain_step xs ex_base j target prior miss =
+    let step : not (M.contains_v2 xs (ex_base + 132 * j) target) ≡ true = grind_qf miss in
+    all_below_step j (λ k. not (M.contains_v2 xs (ex_base + 132 * k) target)) prior step
+
+pub none_contain_reject : (xs : Bytes) (ex_base j cnt target : ℕ)
+    → j < cnt
+    → M.contains_v2 xs (ex_base + 132 * j) target ≡ true
+    → M.none_contain xs ex_base cnt target ≡ false
+none_contain_reject xs ex_base j cnt target within hit =
+    let fail : not (M.contains_v2 xs (ex_base + 132 * j) target) ≡ false = grind_qf hit in
+    all_below_reject j cnt (λ k. not (M.contains_v2 xs (ex_base + 132 * k) target)) within fail
+
+-- 2. Zero-padding scanner (`wire-zeros` and `blank_v2` linear equivalence).
 pub blank_empty : (xs : Bytes) (start : ℕ) → M.blank xs start start ≡ true
 blank_empty xs start =
     let diff : start - start ≡ 0 = omega in
@@ -79,6 +116,28 @@ blank_reject xs start i end ordered within nonzero =
     let at_k : eqb (M.byte xs (start + k)) 0 ≡ false =
       ap (λ pos. eqb (M.byte xs pos) 0) idx ∙ nonzero in
     all_below_reject k (end - start) (λ j. eqb (M.byte xs (start + j)) 0) span at_k
+
+all_zeros_append : (xs ys : Bytes) → M.all_zeros (xs ++ ys) ≡ (M.all_zeros xs && M.all_zeros ys)
+all_zeros_append [] ys = refl
+all_zeros_append (x ∷ xs) ys = grind_qf (all_zeros_append xs ys)
+
+all_zeros_slice_eq : (xs : Bytes) (start n : ℕ)
+    → start + n ≤ length xs
+    → M.all_zeros (M.slice xs start n) ≡ all_below n (λ j. eqb (M.byte xs (start + j)) 0)
+all_zeros_slice_eq xs start zero _ = refl
+all_zeros_slice_eq xs start (suc n) fits =
+    let len_drop = length-drop start xs in
+    let split_slice : M.slice xs start (suc n) ≡ M.slice xs start n ++ [ M.byte xs (start + n) ] =
+      take-suc (drop start xs) n 0 omega ∙ ap (λ b. M.slice xs start n ++ [ b ]) (get_or-drop start xs n 0) in
+    let ih = all_zeros_slice_eq xs start n omega in
+    let step = ap M.all_zeros split_slice ∙ all_zeros_append (M.slice xs start n) [ M.byte xs (start + n) ] in
+    grind_qf (step, ih)
+
+pub blank_v2_eq_blank : (xs : Bytes) (start end : ℕ)
+    → start ≤ end
+    → end ≤ length xs
+    → M.blank_v2 xs start end ≡ M.blank xs start end
+blank_v2_eq_blank xs start end ordered fits = all_zeros_slice_eq xs start (end - start) omega
 
 -- 3. Bounded slice overwrite (`wire-copy`).
 set_append_right : {A : Type 0} (prefix suffix : List A) (v : A)
@@ -123,7 +182,7 @@ overwrite_step orig dst ys src i dst_ok src_ok =
     ∙ sym (append_assoc prefix [ val ] after)
     ∙ ap (λ p. p ++ after) (append_assoc head mid [ val ] ∙ ap (λ s. head ++ s) (sym slice_next))
 
--- 4. Path prefix containment (`resource-contains`).
+-- 4. Path prefix containment and lexicographic exclude ordering (`resource-contains`, `resource-scope_lt`).
 pub equal_path_zero : (xs : Bytes) (parent child : ℕ) → M.equal_path xs parent child 0 ≡ true
 equal_path_zero _ _ _ = refl
 
@@ -144,7 +203,17 @@ pub equal_path_reject : (xs : Bytes) (parent child i n : ℕ)
 equal_path_reject xs parent child i n within diff =
     all_below_reject i n (λ j. eqb (M.byte xs (parent + 4 + j)) (M.byte xs (child + 4 + j))) within diff
 
--- 5. Four-state canonical FsPath component automaton (`resource-valid`).
+pub lex_lt_same_step : (c : ℕ) (xs ys : Bytes)
+    → M.lex_lt (c ∷ xs) (c ∷ ys) ≡ M.lex_lt xs ys
+lex_lt_same_step c xs ys =
+    let same_c : eqb c c ≡ true = (eqb-eq-true_iff c c).1 refl in rw same_c refl
+
+pub lex_lt_diff_step : (ca cb : ℕ) (xs ys : Bytes)
+    → eqb ca cb ≡ false
+    → M.lex_lt (ca ∷ xs) (cb ∷ ys) ≡ ltb ca cb
+lex_lt_diff_step ca cb xs ys diff = rw diff refl
+
+-- 5. Four-state canonical FsPath/ResourcePath component automaton (`resource-valid_kind`).
 -- Once `component n dots` is true (either a non-dot was seen or at least three
 -- characters were seen), every continuation behaves identically to `(3, 2)`.
 pub component_extend : (n dots c : ℕ)
@@ -266,7 +335,12 @@ pub intake_eof : (prefix : Bytes)
     → length prefix ≡ T.goal prefix
     → T.advance (T.reading prefix) (T.read 0 1) (T.ok 0 [])
       ≡ T.writing (M.reply (drop 12 prefix))
-intake_eof prefix gt12 at_goal = grind_qf
+intake_eof prefix gt12 at_goal =
+    let gt : ltb 12 (length prefix) ≡ true = (ltb-eq-true_iff 12 (length prefix)).1 gt12 in
+    let eq : eqb (length prefix) (T.goal prefix) ≡ true =
+      (eqb-eq-true_iff (length prefix) (T.goal prefix)).1 at_goal in
+    let pend : eqb 1 (T.room prefix) ≡ true = rw eq refl in
+    rw (pend, gt, eq) refl
 
 pub intake_header_chunk : (prefix chunk : Bytes) (n : ℕ)
     → suc n ≤ T.room prefix

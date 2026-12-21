@@ -10,8 +10,12 @@ mod provisioning;
 pub mod threshold;
 mod verified_inputs;
 
+pub use capgate_crypto::stage2::{
+    VerifiedStage2Output, derive_stage2_obligations, verify_stage2_obligations,
+};
 pub use capgate_crypto::{
-    AdapterCostVerifier, AuditVerificationReport, KeyPair, compute_effect_digest,
+    AdapterCostVerifier, AuditVerificationReport, KeyPair, VerifiedReleaseManifest,
+    compute_effect_digest, sign_release_manifest, verify_release_manifest,
 };
 pub use evidence::{
     CustodyEpochInput, EventStreamVerificationReport, ReceiptBundle, VerificationRequirements,

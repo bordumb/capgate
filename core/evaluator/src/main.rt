@@ -16,7 +16,7 @@ fn main() -> u8
     always io { specs.Own specs.ExchangePrefix io.log }
     ensures io { specs.Exits result (specs.all_calls io.log) }
 {
-    let mut request = [0u8; 1597];
+    let mut request = [0u8; 6237];
     let mut used = 0;
     let mut target = 12;
     'intake: loop {

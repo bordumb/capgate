@@ -5,6 +5,7 @@
 
 pub mod codec;
 pub mod policy;
+pub mod stage2;
 pub mod wire;
 
 pub use codec::*;
@@ -567,6 +568,8 @@ pub enum EnvelopeKind {
     EvaluateActionV1 = 1,
     RevokeV1 = 2,
     DecisionV1 = 3,
+    EvaluateRawChainV2 = 4,
+    ObligationsV2 = 5,
     EvaluateActionV2 = 6,
 }
 
@@ -576,18 +579,20 @@ impl EnvelopeKind {
             1 => Some(Self::EvaluateActionV1),
             2 => Some(Self::RevokeV1),
             3 => Some(Self::DecisionV1),
-            // 4 (EvaluateRawChainV2) and 5 (ObligationsV2) remain reserved per 0001/0002.
+            4 => Some(Self::EvaluateRawChainV2),
+            5 => Some(Self::ObligationsV2),
             6 => Some(Self::EvaluateActionV2),
             _ => None,
         }
     }
 
-    pub const fn payload_len(self) -> usize {
+    pub const fn fixed_payload_len(self) -> Option<usize> {
         match self {
-            Self::EvaluateActionV1 => ACTION_BYTES,
-            Self::RevokeV1 => REVOKE_BYTES,
-            Self::DecisionV1 => DECISION_BYTES,
-            Self::EvaluateActionV2 => ACTION_V2_BYTES,
+            Self::EvaluateActionV1 => Some(ACTION_BYTES),
+            Self::RevokeV1 => Some(REVOKE_BYTES),
+            Self::DecisionV1 => Some(DECISION_BYTES),
+            Self::EvaluateRawChainV2 | Self::ObligationsV2 => None,
+            Self::EvaluateActionV2 => Some(ACTION_V2_BYTES),
         }
     }
 }
@@ -703,7 +708,7 @@ mod tests {
                 RecordDomain::from_u8(id).is_some(),
                 matches!(id, 6..=8 | 14 | 20)
             );
-            assert_eq!(EnvelopeKind::from_u8(id).is_some(), matches!(id, 1..=3 | 6));
+            assert_eq!(EnvelopeKind::from_u8(id).is_some(), matches!(id, 1..=6));
             assert_eq!(DecisionKind::from_u8(id).is_some(), matches!(id, 0..=2));
             assert_eq!(ReasonCode::from_u8(id).is_some(), matches!(id, 0..=10));
             assert_eq!(ExecOutcome::from_u8(id).is_some(), matches!(id, 1..=6));

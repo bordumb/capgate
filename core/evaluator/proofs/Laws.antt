@@ -1,19 +1,23 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Logical consequences of the independent relation. No generated definitions used.
-from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.capgate_core.specs.Model use
-    Bytes, acknowledged, action, allowed, byte, caps, contains, denied, end, le, leaf, malformed,
-    narrows, ordered, reason, reply, revoke, slice, slot, start, subset, successor, word, zeros
-from native.Bool use all_below, eqb, leb, ltb, of_all_below
+    Bytes, acknowledged, action, action_seq_v2, action_v2, allowed, allowed_v2, byte, caps, caps_v2,
+    carve_out_contains, carve_out_matches, contains, contains_v2, denied, denied_v2, end, end_v2,
+    ex_base, ex_count, hop_ns, inc_slot, le, leaf, malformed, narrows, narrows_v2, none_contain,
+    now_v2, ordered, ordered_v2, q_active, q_per_call, q_total, q_used, quota_narrows_slot,
+    quota_slot_ok, quotas_ok, reason, reason_v2, req_caps_v2, req_cost, req_ns, reply, revoke,
+    revoked_v2, slice, slot, start, start_v2, state_seq_v2, subset, successor, word, zeros
+from native.Bool use all_below, eqb, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff, of_all_below
 from native.List use
     drop, drop-drop, drop_left, length, length-append, length-drop, length-take_of_le, take,
     take-take, take_left
 from native.Nat use
     add-mul-div_left, add-mul-mod_self_left, add-zero, div-eq_of_lt, div-lt_iff_lt-mul,
     eq-zero-or-pos, mod-add-div, mod-eq_of_lt, zero-add
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, and-eq-true_iff, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use inl, inr
+from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
 
 -- The two directions of the unaligned little-endian integer codec at any width.
@@ -58,6 +62,27 @@ all_guards true true true true true false _ h = absurd omega
 all_guards true true true true true true false h = absurd omega
 all_guards true true true true true true true _ = (refl, refl, refl, refl, refl, refl, refl)
 
+pub all_guards_v2 : (a b c d e f g q : Bool)
+    → ordered_v2 a b c d e f g q ≡ 0
+    → (a ≡ true)
+      × (b ≡ true)
+      × (c ≡ true)
+      × (d ≡ true)
+      × (e ≡ true)
+      × (f ≡ true)
+      × (g ≡ true)
+      × (q ≡ true)
+all_guards_v2 false _ _ _ _ _ _ _ h = absurd omega
+all_guards_v2 true false _ _ _ _ _ _ h = absurd omega
+all_guards_v2 true true false _ _ _ _ _ h = absurd omega
+all_guards_v2 true true true false _ _ _ _ h = absurd omega
+all_guards_v2 true true true true false _ _ _ h = absurd omega
+all_guards_v2 true true true true true false _ _ h = absurd omega
+all_guards_v2 true true true true true true false _ h = absurd omega
+all_guards_v2 true true true true true true true false h = absurd omega
+all_guards_v2 true true true true true true true true _ =
+    (refl, refl, refl, refl, refl, refl, refl, refl)
+
 abbrev guards : (xs : Bytes)
     → reason xs ≡ 0
     → (eqb (byte xs 24) 0 ≡ true)
@@ -73,6 +98,30 @@ guards xs =
       (ltb (word xs 8) (end xs (leaf xs))) (subset (word xs 40) (caps xs (leaf xs)))
       (contains xs (slot (leaf xs)) 48)
 
+abbrev guards_v2 : (xs : Bytes)
+    → reason_v2 xs ≡ 0
+    → (eqb (revoked_v2 xs) 0 ≡ true)
+      × (successor (state_seq_v2 xs) (action_seq_v2 xs) ≡ true)
+      × (all_below (leaf xs) (narrows_v2 xs) ≡ true)
+      × (leb (start_v2 xs (leaf xs)) (now_v2 xs) ≡ true)
+      × (ltb (now_v2 xs) (end_v2 xs (leaf xs)) ≡ true)
+      × (subset (req_caps_v2 xs) (caps_v2 xs (leaf xs)) ≡ true)
+      × ((eqb (req_ns xs) (hop_ns xs (leaf xs))
+          && carve_out_matches xs (inc_slot (leaf xs)) (ex_base (leaf xs)) (ex_count xs (leaf xs)) 64) ≡ true)
+      × (quotas_ok xs (byte xs 6) ≡ true)
+guards_v2 xs =
+    let i = leaf xs in
+    all_guards_v2
+      (eqb (revoked_v2 xs) 0)
+      (successor (state_seq_v2 xs) (action_seq_v2 xs))
+      (all_below i (narrows_v2 xs))
+      (leb (start_v2 xs i) (now_v2 xs))
+      (ltb (now_v2 xs) (end_v2 xs i))
+      (subset (req_caps_v2 xs) (caps_v2 xs i))
+      (eqb (req_ns xs) (hop_ns xs i)
+        && carve_out_matches xs (inc_slot i) (ex_base i) (ex_count xs i) 64)
+      (quotas_ok xs (byte xs 6))
+
 pub allow_edge : (xs : Bytes)
     → reason xs ≡ 0
     → (i : ℕ) → i < leaf xs
@@ -83,6 +132,22 @@ pub allow_edge : (xs : Bytes)
 allow_edge xs allow i small =
     let (_, _, edges, _, _, _, _) = guards xs allow in
     let step : narrows xs i ≡ true = of_all_below (leaf xs) (narrows xs) edges i small in grind_qf
+
+pub allow_edge_v2 : (xs : Bytes)
+    → reason_v2 xs ≡ 0
+    → (i : ℕ) → i < leaf xs
+    → (hop_ns xs (suc i) ≡ hop_ns xs i)
+      × (bit_and (caps_v2 xs (suc i)) (caps_v2 xs i) ≡ caps_v2 xs (suc i))
+      × (start_v2 xs i ≤ start_v2 xs (suc i))
+      × (end_v2 xs (suc i) ≤ end_v2 xs i)
+      × (carve_out_contains xs (inc_slot i) (ex_base i) (ex_count xs i)
+          (inc_slot (suc i)) (ex_base (suc i)) (ex_count xs (suc i)) ≡ true)
+      × (quota_narrows_slot xs i (suc i) 0 ≡ true)
+      × (quota_narrows_slot xs i (suc i) 1 ≡ true)
+allow_edge_v2 xs allow i small =
+    let (_, _, edges, _, _, _, _, _) = guards_v2 xs allow in
+    let step : narrows_v2 xs i ≡ true = of_all_below (leaf xs) (narrows_v2 xs) edges i small in
+    grind_qf
 
 pub allow_leaf : (xs : Bytes)
     → reason xs ≡ 0
@@ -96,6 +161,61 @@ pub allow_leaf : (xs : Bytes)
 allow_leaf xs allow =
     let (live, fresh, _, begun, current, granted, enclosed) = guards xs allow in grind_qf
 
+pub allow_leaf_v2 : (xs : Bytes)
+    → reason_v2 xs ≡ 0
+    → (revoked_v2 xs ≡ 0)
+      × (state_seq_v2 xs < 18446744073709551615)
+      × (action_seq_v2 xs ≡ suc (state_seq_v2 xs))
+      × (start_v2 xs (leaf xs) ≤ now_v2 xs)
+      × (now_v2 xs < end_v2 xs (leaf xs))
+      × (bit_and (req_caps_v2 xs) (caps_v2 xs (leaf xs)) ≡ req_caps_v2 xs)
+      × (req_ns xs ≡ hop_ns xs (leaf xs))
+      × (carve_out_matches xs (inc_slot (leaf xs)) (ex_base (leaf xs)) (ex_count xs (leaf xs)) 64 ≡ true)
+      × (quotas_ok xs (byte xs 6) ≡ true)
+allow_leaf_v2 xs allow =
+    let (live, fresh, _, begun, current, granted, enclosed, budgeted) = guards_v2 xs allow in
+    grind_qf
+
+-- Carve-out match requires inclusion AND non-containment by every active exclude.
+pub carve_out_matches_sound : (xs : Bytes) (inc ex_b ex_cnt target : ℕ)
+    → carve_out_matches xs inc ex_b ex_cnt target ≡ true
+    → (contains_v2 xs inc target ≡ true)
+      × ((j : ℕ) → j < ex_cnt → contains_v2 xs (ex_b + 132 * j) target ≡ false)
+carve_out_matches_sound xs inc ex_b ex_cnt target matched =
+    let inc_ok : contains_v2 xs inc target ≡ true = grind_qf in
+    let none_hit : none_contain xs ex_b ex_cnt target ≡ true = grind_qf in
+    (inc_ok, λ j within.
+      let each = of_all_below ex_cnt (λ k. not (contains_v2 xs (ex_b + 132 * k) target)) none_hit j within in
+      grind_qf each)
+
+-- Overflow-free subtraction bound in `policy.rt` equals unbounded `ℕ` sum bound.
+pub quota_no_underflow_equiv : (cost used tot : ℕ)
+    → (leb used tot && leb cost (tot - used)) ≡ leb (used + cost) tot
+quota_no_underflow_equiv cost used tot = grind_qf
+
+-- On `reason_v2 xs ≡ 0`, every active quota slot across all active hops satisfies exact
+-- non-overflowing per-call and cumulative bounds in unbounded `ℕ`.
+pub quota_checked_bound : (xs : Bytes)
+    → reason_v2 xs ≡ 0
+    → (i : ℕ) → i < byte xs 6
+    → (s : ℕ) → (s ≡ 0 ⊎ s ≡ 1)
+    → q_active xs i s ≡ 1
+    → (req_cost xs s ≤ q_per_call xs i s) × (q_used xs i s + req_cost xs s ≤ q_total xs i s)
+quota_checked_bound xs allow i within s slot_case active_slot =
+    let (_, _, _, _, _, _, _, budgeted) = guards_v2 xs allow in
+    let hop_ok =
+      of_all_below (byte xs 6) (λ k. quota_slot_ok xs k 0 && quota_slot_ok xs k 1) budgeted i within in
+    elim slot_case [
+      | inl s0 ↦
+          let slot0 : quota_slot_ok xs i 0 ≡ true = grind_qf hop_ok in
+          let act0 : q_active xs i 0 ≡ 1 = sym (ap (q_active xs i) s0) ∙ active_slot in
+          rw s0 (grind_qf (slot0, act0))
+      | inr s1 ↦
+          let slot1 : quota_slot_ok xs i 1 ≡ true = grind_qf hop_ok in
+          let act1 : q_active xs i 1 ≡ 1 = sym (ap (q_active xs i) s1) ∙ active_slot in
+          rw s1 (grind_qf (slot1, act1))
+    ]
+
 -- An acknowledged order saturates the latch, irrespective of its old value.
 pub latched : (xs : Bytes) → (word (acknowledged xs) 20 ≡ 1) × (byte (acknowledged xs) 28 ≡ 1)
 latched xs = (refl, refl)
@@ -103,28 +223,101 @@ latched xs = (refl, refl)
 pub revoked : (xs : Bytes) → byte xs 24 ≡ 1 → reason xs ≡ 2
 revoked xs h = grind_qf
 
+pub revoked_v2_precedence : (xs : Bytes) → revoked_v2 xs ≡ 1 → reason_v2 xs ≡ 2
+revoked_v2_precedence xs h = grind_qf
+
 pub requested_nonzero : (xs : Bytes) → action xs ≡ true → 0 < word xs 40
 requested_nonzero xs valid = grind_qf
 
+v2_counts_and_mask : (xs : Bytes)
+    → action_v2 xs ≡ true
+    → (0 < byte xs 6) × (byte xs 6 ≤ 8) × (0 < req_caps_v2 xs)
+v2_counts_and_mask xs valid =
+    let n = byte xs 6 in
+    let (p10, _) = (and-eq-true_iff _ _).0 valid in
+    let (p9, _) = (and-eq-true_iff _ _).0 p10 in
+    let (p8, _) = (and-eq-true_iff _ _).0 p9 in
+    let (p7, _) = (and-eq-true_iff _ _).0 p8 in
+    let (p6, mask_ok) = (and-eq-true_iff _ _).0 p7 in
+    let (p5, _) = (and-eq-true_iff _ _).0 p6 in
+    let (p4, _) = (and-eq-true_iff _ _).0 p5 in
+    let (p3, _) = (and-eq-true_iff _ _).0 p4 in
+    let (p2, le8) = (and-eq-true_iff _ _).0 p3 in
+    let (_, gt0) = (and-eq-true_iff _ _).0 p2 in
+    let (pos_caps, _) = (and-eq-true_iff _ _).0 mask_ok in
+    ((ltb-eq-true_iff 0 n).0 gt0,
+      (leb-eq-true_iff n 8).0 le8,
+      (ltb-eq-true_iff 0 (req_caps_v2 xs)).0 pos_caps)
+
+pub requested_nonzero_v2 : (xs : Bytes) → action_v2 xs ≡ true → 0 < req_caps_v2 xs
+requested_nonzero_v2 xs valid = (v2_counts_and_mask xs valid).2
+
+denial_flag : (why : ℕ) → 0 < why → eqb why 0 ≡ false
+denial_flag why positive = grind_qf
+
 pub allow_reply :
     (xs : Bytes) → length xs ≡ 1584 → action xs ≡ true → reason xs ≡ 0 → reply xs ≡ allowed xs
-allow_reply xs size valid ok = grind_qf
+allow_reply xs size valid ok =
+    let is_1584 : eqb (length xs) 1584 ≡ true = rw size refl in
+    let is_ok : eqb (reason xs) 0 ≡ true = rw ok refl in
+    rw (is_1584, valid, is_ok) refl
+
+pub allow_reply_v2 :
+    (xs : Bytes) → length xs ≡ 6224 → action_v2 xs ≡ true → reason_v2 xs ≡ 0 → reply xs ≡ allowed_v2 xs
+allow_reply_v2 xs size valid ok =
+    let not_1584 : eqb (length xs) 1584 ≡ false = rw size refl in
+    let is_6224 : eqb (length xs) 6224 ≡ true = rw size refl in
+    let is_ok : eqb (reason_v2 xs) 0 ≡ true = rw ok refl in
+    rw (not_1584, is_6224, valid, is_ok) refl
 
 pub canonical_denial : (xs : Bytes)
     → length xs ≡ 1584
     → action xs ≡ true
     → 0 < reason xs
     → reply xs ≡ denied xs (reason xs)
-canonical_denial xs size valid failed = grind_qf
+canonical_denial xs size valid failed =
+    let is_1584 : eqb (length xs) 1584 ≡ true = rw size refl in
+    let not_ok = denial_flag (reason xs) failed in
+    rw (is_1584, valid, not_ok) refl
+
+pub canonical_denial_v2 : (xs : Bytes)
+    → length xs ≡ 6224
+    → action_v2 xs ≡ true
+    → 0 < reason_v2 xs
+    → reply xs ≡ denied_v2 xs (reason_v2 xs)
+canonical_denial_v2 xs size valid failed =
+    let not_1584 : eqb (length xs) 1584 ≡ false = rw size refl in
+    let is_6224 : eqb (length xs) 6224 ≡ true = rw size refl in
+    let not_ok = denial_flag (reason_v2 xs) failed in
+    rw (not_1584, is_6224, valid, not_ok) refl
 
 pub ack_reply : (xs : Bytes) → length xs ≡ 160 → revoke xs ≡ true → reply xs ≡ acknowledged xs
-ack_reply xs size valid = grind_qf
+ack_reply xs size valid =
+    let not_1584 : eqb (length xs) 1584 ≡ false = rw size refl in
+    let not_6224 : eqb (length xs) 6224 ≡ false = rw size refl in
+    let is_160 : eqb (length xs) 160 ≡ true = rw size refl in
+    rw (not_1584, not_6224, is_160, valid) refl
 
 pub bad_action : (xs : Bytes) → length xs ≡ 1584 → action xs ≡ false → reply xs ≡ malformed
-bad_action xs size invalid = grind_qf
+bad_action xs size invalid =
+    let is_1584 : eqb (length xs) 1584 ≡ true = rw size refl in
+    let not_6224 : eqb (length xs) 6224 ≡ false = rw size refl in
+    let not_160 : eqb (length xs) 160 ≡ false = rw size refl in
+    rw (is_1584, invalid, not_6224, not_160) refl
+
+pub bad_action_v2 : (xs : Bytes) → length xs ≡ 6224 → action_v2 xs ≡ false → reply xs ≡ malformed
+bad_action_v2 xs size invalid =
+    let not_1584 : eqb (length xs) 1584 ≡ false = rw size refl in
+    let is_6224 : eqb (length xs) 6224 ≡ true = rw size refl in
+    let not_160 : eqb (length xs) 160 ≡ false = rw size refl in
+    rw (not_1584, is_6224, invalid, not_160) refl
 
 pub bad_revoke : (xs : Bytes) → length xs ≡ 160 → revoke xs ≡ false → reply xs ≡ malformed
-bad_revoke xs size invalid = grind_qf
+bad_revoke xs size invalid =
+    let not_1584 : eqb (length xs) 1584 ≡ false = rw size refl in
+    let not_6224 : eqb (length xs) 6224 ≡ false = rw size refl in
+    let is_160 : eqb (length xs) 160 ≡ true = rw size refl in
+    rw (not_1584, not_6224, is_160, invalid) refl
 
 abbrev slice_length : (xs : Bytes) (p n : ℕ) → p + n ≤ length xs → length (slice xs p n) ≡ n
 slice_length xs p n size = let len = length-drop p xs in length-take_of_le n (drop p xs) omega
@@ -141,6 +334,16 @@ pub denial_preserves : (xs : Bytes) (why : ℕ)
 denial_preserves xs why n =
     let len = slice_length xs 16 9 omega in
     (first (slice xs 16 9) (zeros 111) 9 len, rest (slice xs 16 9) (zeros 111) 9 len)
+
+pub denial_preserves_v2 : (xs : Bytes) (why : ℕ)
+    → length xs ≡ 6224
+    → (slice (denied_v2 xs why) 20 9 ≡ slice xs 24 8 ++ [ revoked_v2 xs ])
+      × (drop 29 (denied_v2 xs why) ≡ zeros 111)
+denial_preserves_v2 xs why n =
+    let state = slice xs 24 8 ++ [ revoked_v2 xs ] in
+    let size8 = slice_length xs 24 8 omega in
+    let len : length state ≡ 9 = length-append (slice xs 24 8) [ revoked_v2 xs ] ∙ ap (λ k. k + 1) size8 in
+    (first state (zeros 111) 9 len, rest state (zeros 111) 9 len)
 
 pub malformed_zero : drop 20 malformed ≡ zeros 120
 malformed_zero = refl
@@ -190,10 +393,38 @@ allow_state_and_binding xs n active =
         ∙ first mask tail 8 mask_size,
       ap (take 64) after_mask ∙ first binding (zeros 32) 64 (slice_length xs 1456 64 omega))
 
+pub allow_state_and_binding_v2 : (xs : Bytes)
+    → length xs ≡ 6224
+    → leaf xs < 8
+    → (slice (allowed_v2 xs) 20 9 ≡ slice xs 32 8 ++ [ 0 ])
+      × (slice (allowed_v2 xs) 36 8 ≡ slice xs (216 + 8 * leaf xs) 8)
+      × (slice (allowed_v2 xs) 44 64 ≡ slice xs 6096 64)
+allow_state_and_binding_v2 xs n active =
+    let state = slice xs 32 8 ++ [ 0 ] in
+    let mask = slice xs (216 + 8 * leaf xs) 8 in
+    let binding = slice xs 6096 64 in
+    let tail = binding ++ zeros 32 in
+    let size = slice_length xs 32 8 omega in
+    let len : length state ≡ 9 = length-append (slice xs 32 8) [ 0 ] ∙ ap (λ k. k + 1) size in
+    let rest_of_state = zeros 7 ++ (mask ++ tail) in
+    let after_state = rest state rest_of_state 9 len in
+    let mask_size = slice_length xs (216 + 8 * leaf xs) 8 omega in
+    let after_mask =
+      sym (drop-drop 15 9 (state ++ rest_of_state))
+      ∙ ap (drop 15) after_state
+      ∙ rest mask tail 8 mask_size in
+    (first state rest_of_state 9 len,
+      ap (take 8) (sym (drop-drop 7 9 (state ++ rest_of_state)) ∙ ap (drop 7) after_state)
+        ∙ first mask tail 8 mask_size,
+      ap (take 64) after_mask ∙ first binding (zeros 32) 64 (slice_length xs 6096 64 omega))
+
 -- Sequence histories project one leaf stream. Unlike the per-target latch,
 -- the sequence is advanced only by an ALLOW and is read from the actual reply.
 abbrev pub changes : Bytes → ℕ
 changes xs = cond (eqb (reason xs) 0) 1 0
+
+abbrev pub changes_v2 : Bytes → ℕ
+changes_v2 xs = cond (eqb (reason_v2 xs) 0) 1 0
 
 denial_change : (why : ℕ) → 0 < why → cond (eqb why 0) (suc zero) zero ≡ 0
 denial_change why positive = grind_qf
@@ -224,6 +455,39 @@ sequence_update xs size valid = elim (eq-zero-or-pos (reason xs)) [
       let committed =
         ap (λ result. word result 20) (canonical_denial xs size valid rejected) ∙ ap le unchanged in
       let delta : changes xs ≡ 0 = denial_change (reason xs) rejected in omega
+]
+
+pub sequence_update_v2 : (xs : Bytes)
+    → length xs ≡ 6224
+    → action_v2 xs ≡ true
+    → word (reply xs) 20 ≡ state_seq_v2 xs + changes_v2 xs
+sequence_update_v2 xs size valid = elim (eq-zero-or-pos (reason_v2 xs)) [
+  | inl ok ↦
+      let (_, _, successor, _, _, _, _, _, _) = allow_leaf_v2 xs ok in
+      let (pos_n, le_8, _) = v2_counts_and_mask xs valid in
+      let active : leaf xs < 8 = omega (pos_n, le_8) in
+      let (state, _, _) = allow_state_and_binding_v2 xs size active in
+      let bytes = slice xs 32 8 in
+      let count = slice_length xs 32 8 omega in
+      let take_state =
+        sym (take-take 8 9 (drop 20 (allowed_v2 xs)))
+        ∙ ap (take 8) state
+        ∙ first bytes [ 0 ] 8 count in
+      let committed =
+        ap (λ frame. word frame 20) (allow_reply_v2 xs size valid ok) ∙ ap le take_state in
+      let delta : changes_v2 xs ≡ 1 = ap (λ n. cond (eqb n 0) (suc zero) zero) ok in omega
+  | inr rejected ↦
+      let frame = denied_v2 xs (reason_v2 xs) in
+      let state = (denial_preserves_v2 xs (reason_v2 xs) size).0 in
+      let bytes = slice xs 24 8 in
+      let count = slice_length xs 24 8 omega in
+      let unchanged =
+        sym (take-take 8 9 (drop 20 frame))
+        ∙ ap (take 8) state
+        ∙ first bytes [ revoked_v2 xs ] 8 count in
+      let committed =
+        ap (λ result. word result 20) (canonical_denial_v2 xs size valid rejected) ∙ ap le unchanged in
+      let delta : changes_v2 xs ≡ 0 = denial_change (reason_v2 xs) rejected in omega
 ]
 
 abbrev pub continuous : ℕ → List Bytes → Type 0

@@ -316,6 +316,27 @@ fn write_private_custody_file(path: &Path, bytes: &[u8]) -> Result<(), SdkError>
     Ok(())
 }
 
+fn load_strict_release_manifest(
+    release_manifest: Option<(&Path, &Path)>,
+) -> Result<Option<capgate_crypto::VerifiedReleaseManifest>, SdkError> {
+    let Some((manifest_path, publisher_key_path)) = release_manifest else {
+        return Ok(None);
+    };
+    let manifest_bytes = read_input(manifest_path).map_err(|cause| SdkError::EvidenceSource {
+        label: "release_manifest",
+        cause: Box::new(cause),
+    })?;
+    let publisher_key =
+        crate::load_public_key(publisher_key_path).map_err(|cause| SdkError::EvidenceSource {
+            label: "publisher_key",
+            cause: Box::new(cause),
+        })?;
+    Ok(Some(capgate_crypto::verify_release_manifest(
+        &manifest_bytes,
+        &publisher_key,
+    )?))
+}
+
 /// Untrusted records and sidecar, paired with separately supplied trust inputs.
 pub struct ReceiptBundle<'a> {
     pub jsonl: &'a Path,
@@ -349,10 +370,23 @@ impl ReceiptBundle<'_> {
         requirements: VerificationRequirements,
         adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
     ) -> Result<AuditVerificationReport, SdkError> {
+        self.verify_with_release_manifest(deployment, requirements, None, adapter_cost_verifiers)
+    }
+
+    /// Replay and verify the log with an optional `(release_manifest_path, publisher_key_path)` pair
+    /// for `--strict-verdict` Rattle ELF qualification (`Spec 0020 §3.3`).
+    pub fn verify_with_release_manifest(
+        &self,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        release_manifest: Option<(&Path, &Path)>,
+        adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
+    ) -> Result<AuditVerificationReport, SdkError> {
         Ok(self
             .verify_inputs_full(
                 deployment,
                 requirements,
+                release_manifest,
                 BTreeMap::new(),
                 BTreeMap::new(),
                 adapter_cost_verifiers,
@@ -374,6 +408,7 @@ impl ReceiptBundle<'_> {
         self.verify_inputs_full(
             deployment,
             requirements,
+            None,
             supplied_outputs,
             supplied_effects,
             BTreeMap::new(),
@@ -384,6 +419,7 @@ impl ReceiptBundle<'_> {
         &self,
         deployment: &Deployment,
         requirements: VerificationRequirements,
+        release_manifest: Option<(&Path, &Path)>,
         supplied_outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
         supplied_effects: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
         adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
@@ -405,8 +441,10 @@ impl ReceiptBundle<'_> {
         verify_sidecar_against_trusted_history(&records, &sidecar_hist, &trusted_hist)?;
         let outputs = hash_supplied_map(&supplied_outputs);
         let effects = hash_supplied_map(&supplied_effects);
+        let strict_manifest = load_strict_release_manifest(release_manifest)?;
         let mut opts = VerifyOptions {
             strict_verdict: requirements.strict_verdict,
+            strict_manifest,
             require_anchor: requirements.require_anchor,
             require_final_anchor: requirements.require_final_anchor,
             effective_intervals: Some(intervals),

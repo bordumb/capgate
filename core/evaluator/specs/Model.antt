@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Canonical payload predicates and ordered decision relation for CPGE v1.
+-- Canonical payload predicates and ordered decision relations for CPGE v1 (kinds 1, 2)
+-- and Policy.schema = 2 EvaluateActionV2 (kind 6, 6,224-byte payload).
 -- Inputs represent lists of bytes. Every field uses a payload-relative offset.
 from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
 from native.Bool use all_below, eqb, leb, ltb
@@ -26,9 +27,20 @@ zeros (suc n) = 0 ∷ zeros n
 abbrev pub blank : Bytes → ℕ → ℕ → Bool
 blank xs start end = all_below (end - start) λ i. eqb (byte xs (start + i)) 0
 
+abbrev pub all_zeros : Bytes → Bool
+all_zeros [] = true
+all_zeros (x ∷ xs) = eqb x 0 && all_zeros xs
+
+-- Linear-time slice zero test equivalent to `blank` whenever `end ≤ length xs`.
+abbrev pub blank_v2 : Bytes → ℕ → ℕ → Bool
+blank_v2 xs start end = all_zeros (slice xs start (end - start))
+
 abbrev pub le : Bytes → ℕ
 le [] = 0
 le (x ∷ xs) = x + 256 * le xs
+
+abbrev pub u16_at : Bytes → ℕ → ℕ
+u16_at xs i = le (slice xs i 2)
 
 abbrev pub word : Bytes → ℕ → ℕ
 word xs i = le (slice xs i 8)
@@ -46,7 +58,9 @@ abbrev pub size : Bytes → ℕ
 size h =
     let n = le (slice h 8 4) in
     cond (prefix h 69 && eqb (byte h 7) 0)
-      (cond (eqb (byte h 6) 1 && eqb n 1584) 1584 (cond (eqb (byte h 6) 2 && eqb n 160) 160 0)) 0
+      (cond (eqb (byte h 6) 1 && eqb n 1584) 1584
+        (cond (eqb (byte h 6) 2 && eqb n 160) 160
+          (cond (eqb (byte h 6) 6 && eqb n 6224) 6224 0))) 0
 
 abbrev pub ordinary : ℕ → Bool
 ordinary c =
@@ -69,6 +83,20 @@ path n dots (c ∷ tail) =
 abbrev pub width : Bytes → ℕ → ℕ
 width xs i = le (slice xs (i + 2) 2)
 
+abbrev pub expected_kind : ℕ → ℕ
+expected_kind ns = cond (eqb ns 1) 1 2
+
+abbrev pub scope_kind : Bytes → ℕ → ℕ → Bool → Bool
+scope_kind xs i kind exact =
+    let n = width xs i in
+    let mode = byte xs (i + 1) in
+    eqb (byte xs i) kind
+    && (eqb mode 1 || (not exact && eqb mode 2))
+    && ltb 0 n
+    && leb n 128
+    && path 0 0 (slice xs (i + 4) n)
+    && blank_v2 xs (i + 4 + n) (i + 132)
+
 abbrev pub scope : Bytes → ℕ → Bool → Bool
 scope xs i exact =
     let n = width xs i in
@@ -79,6 +107,13 @@ scope xs i exact =
     && leb n 128
     && path 0 0 (slice xs (i + 4) n)
     && blank xs (i + 4 + n) (i + 132)
+
+abbrev pub scope_any : Bytes → ℕ → Bool
+scope_any xs i =
+    (eqb (byte xs i) 1 || eqb (byte xs i) 2) && scope_kind xs i (byte xs i) false
+
+abbrev pub scopes_any : Bytes → ℕ → ℕ → Bool
+scopes_any xs base cnt = all_below cnt λ j. scope_any xs (base + 132 * j)
 
 abbrev pub equal_path : Bytes → ℕ → ℕ → ℕ → Bool
 equal_path xs p c n = all_below n λ j. eqb (byte xs (p + 4 + j)) (byte xs (c + 4 + j))
@@ -92,12 +127,55 @@ contains xs p c =
     && ((eqb n m && (tree || eqb (byte xs (c + 1)) 1))
         || (tree && ltb n m && eqb (byte xs (c + 4 + n)) 47))
 
+abbrev pub contains_v2 : Bytes → ℕ → ℕ → Bool
+contains_v2 xs p c = eqb (byte xs p) (byte xs c) && contains xs p c
+
+abbrev pub same_scope : Bytes → ℕ → ℕ → Bool
+same_scope xs a b = all_below 132 λ j. eqb (byte xs (a + j)) (byte xs (b + j))
+
+abbrev pub lex_lt : Bytes → Bytes → Bool
+lex_lt [] [] = false
+lex_lt [] (_ ∷ _) = true
+lex_lt (_ ∷ _) [] = false
+lex_lt (x ∷ xs) (y ∷ ys) = cond (eqb x y) (lex_lt xs ys) (ltb x y)
+
+abbrev pub scope_lt : Bytes → ℕ → ℕ → Bool
+scope_lt xs a b =
+    let ma = byte xs (a + 1) in
+    let mb = byte xs (b + 1) in
+    ltb ma mb
+    || (eqb ma mb && lex_lt (slice xs (a + 4) (width xs a)) (slice xs (b + 4) (width xs b)))
+
+abbrev pub none_contain : Bytes → ℕ → ℕ → ℕ → Bool
+none_contain xs ex_base ex_cnt target =
+    all_below ex_cnt λ j. not (contains_v2 xs (ex_base + 132 * j) target)
+
+abbrev pub carve_out_matches : Bytes → ℕ → ℕ → ℕ → ℕ → Bool
+carve_out_matches xs inc ex_base ex_cnt target =
+    contains_v2 xs inc target && none_contain xs ex_base ex_cnt target
+
+abbrev pub carve_out_contains : Bytes → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+carve_out_contains xs p_inc p_ex p_cnt c_inc c_ex c_cnt =
+    contains_v2 xs p_inc c_inc
+    && none_contain xs c_ex c_cnt c_inc
+    && all_below p_cnt λ p.
+        let p_slot = p_ex + 132 * p in
+        not (contains_v2 xs p_slot c_inc)
+        && (not (contains_v2 xs c_inc p_slot) || not (none_contain xs c_ex c_cnt p_slot))
+
 abbrev pub digests : Bytes → ℕ → ℕ → Bool
 digests xs alg i =
     eqb alg 1 || (eqb alg 2 && blank xs (i + 48) (i + 64) && blank xs (i + 112) (i + 128))
 
+abbrev pub digests_v2 : Bytes → ℕ → ℕ → Bool
+digests_v2 xs alg i =
+    eqb alg 1 || (eqb alg 2 && blank_v2 xs (i + 48) (i + 64) && blank_v2 xs (i + 112) (i + 128))
+
 abbrev pub mask : ℕ → Bool
 mask n = ltb 0 n && leb n 7
+
+abbrev pub mask_v2 : ℕ → ℕ → Bool
+mask_v2 ns n = ltb 0 n && (not (eqb ns 1) || leb n 7)
 
 abbrev pub caps : Bytes → ℕ → ℕ
 caps xs i = word xs (180 + i * 8)
@@ -132,6 +210,135 @@ action xs =
     && scope xs 48 true
     && all_below 8 λ i. cond (ltb i n) (hop xs i) (inactive xs i)
 
+-- EvaluateActionRequestV2 (6,224-byte payload, CPGE kind = 6, magic b"CPG2").
+abbrev pub req_ns : Bytes → ℕ
+req_ns xs = u16_at xs 8
+
+abbrev pub revoked_v2 : Bytes → ℕ
+revoked_v2 xs = byte xs 10
+
+abbrev pub now_v2 : Bytes → ℕ
+now_v2 xs = word xs 16
+
+abbrev pub state_seq_v2 : Bytes → ℕ
+state_seq_v2 xs = word xs 24
+
+abbrev pub action_seq_v2 : Bytes → ℕ
+action_seq_v2 xs = word xs 32
+
+abbrev pub req_caps_v2 : Bytes → ℕ
+req_caps_v2 xs = word xs 40
+
+abbrev pub req_cost : Bytes → ℕ → ℕ
+req_cost xs s = word xs (48 + 8 * s)
+
+abbrev pub hop_ns : Bytes → ℕ → ℕ
+hop_ns xs i = u16_at xs (200 + 2 * i)
+
+abbrev pub caps_v2 : Bytes → ℕ → ℕ
+caps_v2 xs i = word xs (216 + 8 * i)
+
+abbrev pub start_v2 : Bytes → ℕ → ℕ
+start_v2 xs i = word xs (280 + 8 * i)
+
+abbrev pub end_v2 : Bytes → ℕ → ℕ
+end_v2 xs i = word xs (344 + 8 * i)
+
+abbrev pub inc_slot : ℕ → ℕ
+inc_slot i = 408 + 132 * i
+
+abbrev pub ex_count : Bytes → ℕ → ℕ
+ex_count xs i = byte xs (1464 + i)
+
+abbrev pub ex_base : ℕ → ℕ
+ex_base i = 1472 + 528 * i
+
+abbrev pub ex_slot : ℕ → ℕ → ℕ
+ex_slot i j = ex_base i + 132 * j
+
+abbrev pub q_active : Bytes → ℕ → ℕ → ℕ
+q_active xs i s = byte xs (5696 + 2 * i + s)
+
+abbrev pub q_per_call : Bytes → ℕ → ℕ → ℕ
+q_per_call xs i s = word xs (5712 + 16 * i + 8 * s)
+
+abbrev pub q_total : Bytes → ℕ → ℕ → ℕ
+q_total xs i s = word xs (5840 + 16 * i + 8 * s)
+
+abbrev pub q_used : Bytes → ℕ → ℕ → ℕ
+q_used xs i s = word xs (5968 + 16 * i + 8 * s)
+
+abbrev pub excludes_ok_v2 : Bytes → ℕ → ℕ → Bool
+excludes_ok_v2 xs i kind =
+    let cnt = ex_count xs i in
+    let inc = inc_slot i in
+    let base = ex_base i in
+    leb cnt 4
+    && all_below cnt (λ j.
+        let s = base + 132 * j in
+        scope_kind xs s kind false
+        && contains_v2 xs inc s
+        && not (same_scope xs inc s))
+    && all_below (cnt - 1) (λ j. scope_lt xs (base + 132 * j) (base + 132 * suc j))
+    && all_below cnt (λ a.
+        all_below cnt (λ b. eqb a b || not (contains_v2 xs (base + 132 * a) (base + 132 * b))))
+    && blank_v2 xs (base + 132 * cnt) (base + 528)
+
+abbrev pub quota_def_ok_v2 : Bytes → ℕ → ℕ → Bool
+quota_def_ok_v2 xs i s =
+    let act = q_active xs i s in
+    let pc = q_per_call xs i s in
+    let tot = q_total xs i s in
+    let used = q_used xs i s in
+    cond (eqb act 1) (ltb 0 pc && leb pc tot)
+      (eqb act 0 && eqb pc 0 && eqb tot 0 && eqb used 0)
+
+abbrev pub hop_v2 : Bytes → ℕ → Bool
+hop_v2 xs i =
+    let ns = hop_ns xs i in
+    let kind = expected_kind ns in
+    ltb 0 ns
+    && mask_v2 ns (caps_v2 xs i)
+    && ltb (start_v2 xs i) (end_v2 xs i)
+    && scope_kind xs (inc_slot i) kind false
+    && excludes_ok_v2 xs i kind
+    && quota_def_ok_v2 xs i 0
+    && quota_def_ok_v2 xs i 1
+
+abbrev pub inactive_v2 : Bytes → ℕ → Bool
+inactive_v2 xs i =
+    eqb (hop_ns xs i) 0
+    && eqb (caps_v2 xs i) 0
+    && eqb (start_v2 xs i) 0
+    && eqb (end_v2 xs i) 0
+    && blank_v2 xs (inc_slot i) (inc_slot (suc i))
+    && eqb (ex_count xs i) 0
+    && blank_v2 xs (ex_base i) (ex_base (suc i))
+    && eqb (q_active xs i 0) 0
+    && eqb (q_active xs i 1) 0
+    && eqb (q_per_call xs i 0) 0
+    && eqb (q_per_call xs i 1) 0
+    && eqb (q_total xs i 0) 0
+    && eqb (q_total xs i 1) 0
+    && eqb (q_used xs i 0) 0
+    && eqb (q_used xs i 1) 0
+
+abbrev pub action_v2 : Bytes → Bool
+action_v2 xs =
+    let n = byte xs 6 in
+    let rns = req_ns xs in
+    prefix xs 50
+    && ltb 0 n
+    && leb n 8
+    && ltb 0 rns
+    && leb (revoked_v2 xs) 1
+    && blank_v2 xs 11 16
+    && mask_v2 rns (req_caps_v2 xs)
+    && scope_kind xs 64 (expected_kind rns) true
+    && blank_v2 xs 196 200
+    && digests_v2 xs (byte xs 7) 6096
+    && all_below 8 λ i. cond (ltb i n) (hop_v2 xs i) (inactive_v2 xs i)
+
 abbrev pub revoke : Bytes → Bool
 revoke xs =
     prefix xs 82
@@ -154,11 +361,50 @@ narrows xs i =
     && leb (end xs (suc i)) (end xs i)
     && contains xs (slot i) (slot (suc i))
 
+abbrev pub quota_narrows_slot : Bytes → ℕ → ℕ → ℕ → Bool
+quota_narrows_slot xs parent child s =
+    not (eqb (q_active xs parent s) 1)
+    || (eqb (q_active xs child s) 1
+        && leb (q_per_call xs child s) (q_per_call xs parent s)
+        && leb (q_total xs child s) (q_total xs parent s))
+
+abbrev pub narrows_v2 : Bytes → ℕ → Bool
+narrows_v2 xs i =
+    let c = suc i in
+    eqb (hop_ns xs c) (hop_ns xs i)
+    && subset (caps_v2 xs c) (caps_v2 xs i)
+    && leb (start_v2 xs i) (start_v2 xs c)
+    && leb (end_v2 xs c) (end_v2 xs i)
+    && carve_out_contains xs (inc_slot i) (ex_base i) (ex_count xs i)
+        (inc_slot c) (ex_base c) (ex_count xs c)
+    && quota_narrows_slot xs i c 0
+    && quota_narrows_slot xs i c 1
+
+abbrev pub quota_slot_ok : Bytes → ℕ → ℕ → Bool
+quota_slot_ok xs hop s =
+    not (eqb (q_active xs hop s) 1)
+    || (leb (req_cost xs s) (q_per_call xs hop s)
+        && leb (q_used xs hop s + req_cost xs s) (q_total xs hop s))
+
+abbrev pub quotas_ok : Bytes → ℕ → Bool
+quotas_ok xs count = all_below count λ i. quota_slot_ok xs i 0 && quota_slot_ok xs i 1
+
 abbrev pub ordered : Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
 ordered live fresh narrowed begun current granted enclosed =
     cond live
       (cond fresh
         (cond narrowed (cond begun (cond current (cond granted (cond enclosed 0 7) 6) 5) 4) 8) 3)
+      2
+
+abbrev pub ordered_v2 : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+ordered_v2 live fresh narrowed begun current granted enclosed budgeted =
+    cond live
+      (cond fresh
+        (cond narrowed
+          (cond begun
+            (cond current (cond granted (cond enclosed (cond budgeted 0 10) 7) 6) 5) 4)
+          8)
+        3)
       2
 
 abbrev pub leaf : Bytes → ℕ
@@ -170,6 +416,20 @@ reason xs =
     ordered (eqb (byte xs 24) 0) (successor (word xs 16) (word xs 32)) (all_below i (narrows xs))
       (leb (start xs i) (word xs 8)) (ltb (word xs 8) (end xs i)) (subset (word xs 40) (caps xs i))
       (contains xs (slot i) 48)
+
+abbrev pub reason_v2 : Bytes → ℕ
+reason_v2 xs =
+    let i = leaf xs in
+    ordered_v2
+      (eqb (revoked_v2 xs) 0)
+      (successor (state_seq_v2 xs) (action_seq_v2 xs))
+      (all_below i (narrows_v2 xs))
+      (leb (start_v2 xs i) (now_v2 xs))
+      (ltb (now_v2 xs) (end_v2 xs i))
+      (subset (req_caps_v2 xs) (caps_v2 xs i))
+      (eqb (req_ns xs) (hop_ns xs i)
+        && carve_out_matches xs (inc_slot i) (ex_base i) (ex_count xs i) 64)
+      (quotas_ok xs (byte xs 6))
 
 abbrev pub response : ℕ → ℕ → Bytes → Bytes → Bytes → Bytes
 response decision why state effective binding =
@@ -189,8 +449,17 @@ allowed xs =
 abbrev pub denied : Bytes → ℕ → Bytes
 denied xs why = response 0 why (slice xs 16 9) (zeros 8) (zeros 64)
 
+abbrev pub allowed_v2 : Bytes → Bytes
+allowed_v2 xs =
+    response 1 0 (slice xs 32 8 ++ [ 0 ]) (slice xs (216 + 8 * leaf xs) 8) (slice xs 6096 64)
+
+abbrev pub denied_v2 : Bytes → ℕ → Bytes
+denied_v2 xs why = response 0 why (slice xs 24 8 ++ [ revoked_v2 xs ]) (zeros 8) (zeros 64)
+
 abbrev pub reply : Bytes → Bytes
 reply xs =
     cond (eqb (length xs) 1584 && action xs)
       (cond (eqb (reason xs) 0) (allowed xs) (denied xs (reason xs)))
-      (cond (eqb (length xs) 160 && revoke xs) (acknowledged xs) malformed)
+      (cond (eqb (length xs) 6224 && action_v2 xs)
+        (cond (eqb (reason_v2 xs) 0) (allowed_v2 xs) (denied_v2 xs (reason_v2 xs)))
+        (cond (eqb (length xs) 160 && revoke xs) (acknowledged xs) malformed))

@@ -27,7 +27,18 @@ pub fn payload_size(header: &[u8]) -> usize
     if header[6] == 2 && header[8] == 160 && header[9] == 0 {
         return 160;
     }
+    if header[6] == 6 && header[8] == 80 && header[9] == 24 {
+        return 6224;
+    }
     0
+}
+
+#[total]
+pub fn halfword(bytes: &[u8], at: usize) -> u16
+    requires { at + 2 ≤ length bytes.now }
+    ensures { result ≡ specs.Model.u16_at bytes.now at }
+{
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
 
 #[total]
@@ -73,6 +84,13 @@ fn mask(value: u64) -> bool
 }
 
 #[total]
+fn mask_v2(ns: u16, value: u64) -> bool
+    ensures { result ≡ specs.Model.mask_v2 ns value }
+{
+    value > 0 && (ns != 1 || value <= 7)
+}
+
+#[total]
 fn action(bytes: &[u8]) -> bool
     requires { length bytes.now ≡ 1584 }
     ensures { result ≡ specs.Model.action bytes.now }
@@ -102,6 +120,120 @@ fn action(bytes: &[u8]) -> bool
 }
 
 #[total]
+fn valid_excludes_v2(bytes: &[u8], i: usize, kind: u8) -> bool
+    requires bounds { length bytes.now ≡ 6224 × i < 8 }
+    requires inc_ok { (kind ≡ 1 ⊎ kind ≡ 2) × specs.Model.scope_kind bytes.now (408 + 132 * i) kind false ≡ true }
+    ensures { result ≡ specs.Model.excludes_ok_v2 bytes.now i kind }
+{
+    let cnt = bytes[1464 + i] as usize;
+    if cnt > 4 {
+        return false;
+    }
+    let inc = 408 + 132 * i;
+    let base = 1472 + 528 * i;
+    let mut j = 0;
+    while j < cnt {
+        let slot_j = base + 132 * j;
+        if !resource::valid_kind(bytes, slot_j, kind, false)
+            || !resource::contains_v2(bytes, inc, slot_j)
+            || resource::same_scope(bytes, inc, slot_j)
+        {
+            return false;
+        }
+        if j > 0 && !resource::scope_lt(bytes, base + 132 * (j - 1), slot_j) {
+            return false;
+        }
+        j += 1;
+    }
+    let mut a = 0;
+    while a < cnt {
+        let mut b = 0;
+        while b < cnt {
+            if a != b && resource::contains_v2(bytes, base + 132 * a, base + 132 * b) {
+                return false;
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    zeros(bytes, base + 132 * cnt, base + 528)
+}
+
+#[total]
+fn valid_quota_slot_v2(bytes: &[u8], i: usize, s: usize) -> bool
+    requires { length bytes.now ≡ 6224 × i < 8 × s < 2 }
+    ensures { result ≡ specs.Model.quota_def_ok_v2 bytes.now i s }
+{
+    let act = bytes[5696 + 2 * i + s];
+    let pc = word(bytes, 5712 + 16 * i + 8 * s);
+    let tot = word(bytes, 5840 + 16 * i + 8 * s);
+    let used = word(bytes, 5968 + 16 * i + 8 * s);
+    if act == 1 {
+        pc > 0 && pc <= tot
+    } else if act == 0 {
+        pc == 0 && tot == 0 && used == 0
+    } else {
+        false
+    }
+}
+
+#[total]
+fn valid_hop_v2(bytes: &[u8], i: usize) -> bool
+    requires { length bytes.now ≡ 6224 × i < 8 }
+    ensures { result ≡ specs.Model.hop_v2 bytes.now i }
+{
+    let ns = halfword(bytes, 200 + 2 * i);
+    if ns == 0 || !mask_v2(ns, word(bytes, 216 + 8 * i))
+        || word(bytes, 280 + 8 * i) >= word(bytes, 344 + 8 * i)
+    {
+        return false;
+    }
+    let kind = resource::expected_kind(ns);
+    if !resource::valid_kind(bytes, 408 + 132 * i, kind, false) {
+        return false;
+    }
+    valid_excludes_v2(bytes, i, kind)
+        && valid_quota_slot_v2(bytes, i, 0)
+        && valid_quota_slot_v2(bytes, i, 1)
+}
+
+#[total]
+fn action_v2(bytes: &[u8]) -> bool
+    requires { length bytes.now ≡ 6224 }
+    ensures { result ≡ specs.Model.action_v2 bytes.now }
+{
+    let count = bytes[6] as usize;
+    let rns = halfword(bytes, 8);
+    if !prefix(bytes, b'2') || count == 0 || count > 8 || rns == 0
+        || bytes[10] > 1 || !zeros(bytes, 11, 16)
+        || !mask_v2(rns, word(bytes, 40))
+        || !resource::valid_kind(bytes, 64, resource::expected_kind(rns), true)
+        || !zeros(bytes, 196, 200)
+        || !digests(bytes, bytes[7], 6096)
+    {
+        return false;
+    }
+    let mut i = 0;
+    while i < count {
+        if !valid_hop_v2(bytes, i) {
+            return false;
+        }
+        i += 1;
+    }
+    zeros(bytes, 200 + 2 * count, 216)
+        && zeros(bytes, 216 + 8 * count, 280)
+        && zeros(bytes, 280 + 8 * count, 344)
+        && zeros(bytes, 344 + 8 * count, 408)
+        && zeros(bytes, 408 + 132 * count, 1464)
+        && zeros(bytes, 1464 + count, 1472)
+        && zeros(bytes, 1472 + 528 * count, 5696)
+        && zeros(bytes, 5696 + 2 * count, 5712)
+        && zeros(bytes, 5712 + 16 * count, 5840)
+        && zeros(bytes, 5840 + 16 * count, 5968)
+        && zeros(bytes, 5968 + 16 * count, 6096)
+}
+
+#[total]
 fn revoke(bytes: &[u8]) -> bool
     requires { length bytes.now ≡ 160 }
     ensures { result ≡ specs.Model.revoke bytes.now }
@@ -124,7 +256,7 @@ fn copy(reply: &mut [u8; 140], dst: usize, bytes: &[u8], src: usize, size: usize
 
 #[total]
 pub fn evaluate(bytes: &[u8]) -> [u8; 140]
-    requires { (length bytes.now ≡ 1584) ⊎ (length bytes.now ≡ 160) }
+    requires { (length bytes.now ≡ 1584) ⊎ (length bytes.now ≡ 160) ⊎ (length bytes.now ≡ 6224) }
     ensures { result ≡ specs.Model.reply bytes.now }
 {
     let mut reply = [0u8; 140];
@@ -152,6 +284,18 @@ pub fn evaluate(bytes: &[u8]) -> [u8; 140]
             copy(&mut reply, 44, bytes, 1456, 64);
         } else {
             copy(&mut reply, 20, bytes, 16, 9);
+        }
+    } else if bytes.len() == 6224 && action_v2(bytes) {
+        let reason = policy::reason_v2(bytes);
+        reply[19] = reason;
+        if reason == 0 {
+            reply[18] = 1;
+            copy(&mut reply, 20, bytes, 32, 8);
+            copy(&mut reply, 36, bytes, 216 + 8 * (bytes[6] as usize - 1), 8);
+            copy(&mut reply, 44, bytes, 6096, 64);
+        } else {
+            copy(&mut reply, 20, bytes, 24, 8);
+            reply[28] = bytes[10];
         }
     } else if bytes.len() == 160 && revoke(bytes) {
         reply[18] = 2;

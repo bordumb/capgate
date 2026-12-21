@@ -1018,8 +1018,10 @@ pub struct EpochInterval {
 /// Options for offline genesis-to-head log verification.
 #[derive(Clone, Default)]
 pub struct VerifyOptions {
-    /// Fail closed until independently verified Stage 1 release manifest evidence is supplied.
+    /// Fail closed unless independently verified Stage 1 release manifest evidence is supplied in `strict_manifest`.
     pub strict_verdict: bool,
+    /// Optional cryptographically verified `RattleReleaseManifest` required when `strict_verdict` is `true` (`Spec 0020 §3.3`).
+    pub strict_manifest: Option<crate::VerifiedReleaseManifest>,
     pub expected_checkpoint_index: Option<u64>,
     pub expected_checkpoint_hash: Option<[u8; 64]>,
     pub require_anchor: bool,
@@ -1041,6 +1043,7 @@ impl core::fmt::Debug for VerifyOptions {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("VerifyOptions")
             .field("strict_verdict", &self.strict_verdict)
+            .field("strict_manifest", &self.strict_manifest.is_some())
             .field("expected_checkpoint_index", &self.expected_checkpoint_index)
             .field("expected_checkpoint_hash", &self.expected_checkpoint_hash)
             .field("require_anchor", &self.require_anchor)
@@ -1082,7 +1085,7 @@ pub fn replay_with_location(
     options: &VerifyOptions,
 ) -> Result<AuditVerificationReport, ReplayFailure> {
     let mut record = None;
-    let result = if options.strict_verdict {
+    let result = if options.strict_verdict && options.strict_manifest.is_none() {
         Err(CryptoError::StrictVerdictUnavailable)
     } else if options.effective_intervals.is_none() {
         Err(CryptoError::MissingIntervals)

@@ -4,6 +4,7 @@
 pub mod digest;
 #[cfg(unix)]
 pub mod ipc_wire;
+pub mod stage2;
 pub mod suite;
 pub mod verify;
 
@@ -47,6 +48,7 @@ pub enum CryptoError {
         recorded_at: u64,
     },
     StrictVerdictUnavailable,
+    StrictVerdictRejected(String),
     MissingIntervals,
     ReconstructedRequestMismatch {
         record: u64,
@@ -91,7 +93,8 @@ impl core::fmt::Display for CryptoError {
                 write!(f, "missing trusted policy/bundle history for epoch {epoch}")
             }
             Self::SameSecondEpoch { record, previous, next, recorded_at } => write!(f, "log verification failed: record {record}: epoch advanced from {previous} to {next} at same recorded_at {recorded_at}"),
-            Self::StrictVerdictUnavailable => f.write_str("log verification failed: strict_verdict requires Stage 1 verified Rattle release manifest evidence (not yet supported in v0.1)"),
+            Self::StrictVerdictUnavailable => f.write_str("log verification failed: strict_verdict requires a publisher-signed Rattle release manifest (--release-manifest and --publisher-key)"),
+            Self::StrictVerdictRejected(m) => write!(f, "log verification failed: strict_verdict rejected: {m}"),
             Self::MissingIntervals => f.write_str("policy mismatch: effective_intervals schedule is required for offline log verification"),
             Self::ReconstructedRequestMismatch { record } => write!(f, "log verification failed: record {record}: reconstructed CPGE request bytes mismatch"),
             Self::UnmatchedOutput(id) => write!(f, "log verification failed: supplied output for {id:?} did not match any Succeeded Exec record"),

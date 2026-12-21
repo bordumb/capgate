@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fixed 132-byte FsPath slots. Length is one byte only after checking the high byte.
+//! Fixed 132-byte Scope slots (FsPath = 1, ResourcePath = 2) and carve-out lattice helpers.
 
 #[total]
 fn ordinary(c: u8) -> bool
@@ -10,13 +10,20 @@ fn ordinary(c: u8) -> bool
 }
 
 #[total]
-pub fn valid(bytes: &[u8], at: usize, exact: bool) -> bool
+pub fn expected_kind(ns: u16) -> u8
+    ensures { result ≡ specs.Model.expected_kind ns }
+{
+    if ns == 1 { 1 } else { 2 }
+}
+
+#[total]
+pub fn valid_kind(bytes: &[u8], at: usize, kind: u8, exact: bool) -> bool
     requires { at + 132 ≤ length bytes.now }
-    ensures { result ≡ specs.Model.scope bytes.now at exact }
+    ensures { result ≡ specs.Model.scope_kind bytes.now at kind exact }
 {
     let size = bytes[at + 2] as usize;
     let mode = bytes[at + 1];
-    if bytes[at] != 1 || (mode != 1 && (exact || mode != 2))
+    if bytes[at] != kind || (mode != 1 && (exact || mode != 2))
         || bytes[at + 3] != 0 || size == 0 || size > 128
     {
         return false;
@@ -48,9 +55,17 @@ pub fn valid(bytes: &[u8], at: usize, exact: bool) -> bool
 }
 
 #[total]
-pub fn contains(bytes: &[u8], parent: usize, child: usize) -> bool
+pub fn valid(bytes: &[u8], at: usize, exact: bool) -> bool
+    requires { at + 132 ≤ length bytes.now }
+    ensures { result ≡ specs.Model.scope bytes.now at exact }
+{
+    valid_kind(bytes, at, 1, exact)
+}
+
+#[total]
+fn contains_inner(bytes: &[u8], parent: usize, child: usize) -> bool
     requires bounds { parent + 132 ≤ length bytes.now × child + 132 ≤ length bytes.now }
-    requires active { specs.Model.scope bytes.now parent false ≡ true × specs.Model.scope bytes.now child false ≡ true }
+    requires active { specs.Model.scope_any bytes.now parent ≡ true × specs.Model.scope_any bytes.now child ≡ true }
     ensures { result ≡ specs.Model.contains bytes.now parent child }
 {
     let n = bytes[parent + 2] as usize;
@@ -71,6 +86,113 @@ pub fn contains(bytes: &[u8], parent: usize, child: usize) -> bool
             return false;
         }
         i += 1;
+    }
+    true
+}
+
+#[total]
+pub fn contains(bytes: &[u8], parent: usize, child: usize) -> bool
+    requires bounds { parent + 132 ≤ length bytes.now × child + 132 ≤ length bytes.now }
+    requires active { specs.Model.scope bytes.now parent false ≡ true × specs.Model.scope bytes.now child false ≡ true }
+    ensures { result ≡ specs.Model.contains bytes.now parent child }
+{
+    contains_inner(bytes, parent, child)
+}
+
+#[total]
+pub fn contains_v2(bytes: &[u8], parent: usize, child: usize) -> bool
+    requires bounds { parent + 132 ≤ length bytes.now × child + 132 ≤ length bytes.now }
+    requires active { specs.Model.scope_any bytes.now parent ≡ true × specs.Model.scope_any bytes.now child ≡ true }
+    ensures { result ≡ specs.Model.contains_v2 bytes.now parent child }
+{
+    bytes[parent] == bytes[child] && contains_inner(bytes, parent, child)
+}
+
+#[total]
+pub fn same_scope(bytes: &[u8], a: usize, b: usize) -> bool
+    requires { a + 132 ≤ length bytes.now × b + 132 ≤ length bytes.now }
+    ensures { result ≡ specs.Model.same_scope bytes.now a b }
+{
+    let mut i = 0;
+    while i < 132 {
+        if bytes[a + i] != bytes[b + i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+pub fn scope_lt(bytes: &[u8], a: usize, b: usize) -> bool
+    requires bounds { a + 132 ≤ length bytes.now × b + 132 ≤ length bytes.now }
+    requires active { specs.Model.scope_any bytes.now a ≡ true × specs.Model.scope_any bytes.now b ≡ true }
+    ensures { result ≡ specs.Model.scope_lt bytes.now a b }
+{
+    let ma = bytes[a + 1];
+    let mb = bytes[b + 1];
+    if ma != mb {
+        return ma < mb;
+    }
+    let n = bytes[a + 2] as usize;
+    let m = bytes[b + 2] as usize;
+    let limit = if n < m { n } else { m };
+    let mut i = 0;
+    while i < limit {
+        let ca = bytes[a + 4 + i];
+        let cb = bytes[b + 4 + i];
+        if ca != cb {
+            return ca < cb;
+        }
+        i += 1;
+    }
+    n < m
+}
+
+#[total]
+pub fn none_contain(bytes: &[u8], ex_base: usize, ex_cnt: usize, target: usize) -> bool
+    requires bounds { ex_base + 132 * ex_cnt ≤ length bytes.now × target + 132 ≤ length bytes.now }
+    requires active { specs.Model.scopes_any bytes.now ex_base ex_cnt ≡ true × specs.Model.scope_any bytes.now target ≡ true }
+    ensures { result ≡ specs.Model.none_contain bytes.now ex_base ex_cnt target }
+{
+    let mut j = 0;
+    while j < ex_cnt {
+        if contains_v2(bytes, ex_base + 132 * j, target) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+#[total]
+pub fn carve_out_matches(bytes: &[u8], inc: usize, ex_base: usize, ex_cnt: usize, target: usize) -> bool
+    requires bounds { inc + 132 ≤ length bytes.now × ex_base + 132 * ex_cnt ≤ length bytes.now × target + 132 ≤ length bytes.now }
+    requires active { specs.Model.scope_any bytes.now inc ≡ true × specs.Model.scopes_any bytes.now ex_base ex_cnt ≡ true × specs.Model.scope_any bytes.now target ≡ true }
+    ensures { result ≡ specs.Model.carve_out_matches bytes.now inc ex_base ex_cnt target }
+{
+    contains_v2(bytes, inc, target) && none_contain(bytes, ex_base, ex_cnt, target)
+}
+
+#[total]
+pub fn carve_out_contains(bytes: &[u8], p_inc: usize, p_ex: usize, p_cnt: usize, c_inc: usize, c_ex: usize, c_cnt: usize) -> bool
+    requires bounds { p_inc + 132 ≤ length bytes.now × p_ex + 132 * p_cnt ≤ length bytes.now × c_inc + 132 ≤ length bytes.now × c_ex + 132 * c_cnt ≤ length bytes.now }
+    requires active { specs.Model.scope_any bytes.now p_inc ≡ true × specs.Model.scopes_any bytes.now p_ex p_cnt ≡ true × specs.Model.scope_any bytes.now c_inc ≡ true × specs.Model.scopes_any bytes.now c_ex c_cnt ≡ true }
+    ensures { result ≡ specs.Model.carve_out_contains bytes.now p_inc p_ex p_cnt c_inc c_ex c_cnt }
+{
+    if !contains_v2(bytes, p_inc, c_inc) || !none_contain(bytes, c_ex, c_cnt, c_inc) {
+        return false;
+    }
+    let mut p = 0;
+    while p < p_cnt {
+        let p_slot = p_ex + 132 * p;
+        if contains_v2(bytes, p_slot, c_inc) {
+            return false;
+        }
+        if contains_v2(bytes, c_inc, p_slot) && none_contain(bytes, c_ex, c_cnt, p_slot) {
+            return false;
+        }
+        p += 1;
     }
     true
 }

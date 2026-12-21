@@ -94,7 +94,8 @@ Local store:  capgate submit-revoke --audience NAME --workspace ID --state PATH 
         "verify-receipt" => Some(
             "Usage: capgate verify-receipt --audience NAME --workspace ID --jsonl PATH --sidecar PATH \
 --trusted-history PATH --effective-intervals PATH [--anchor PATH] \
-[--require-anchor] [--require-final-anchor] [--strict-verdict] [--check-host-claim] [--json]",
+[--require-anchor] [--require-final-anchor] \
+[--strict-verdict --release-manifest PATH --publisher-key PATH] [--check-host-claim] [--json]",
         ),
         "audit" => Some(
             "Usage: capgate audit explain INCIDENT --trust CUSTODY [--path PATH] [--operation TOOL] \

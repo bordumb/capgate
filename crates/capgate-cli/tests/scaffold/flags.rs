@@ -21,6 +21,63 @@ fn help_and_version_accept_no_extra_arguments() {
 }
 
 #[test]
+fn subcommand_help_prints_usage_and_rejects_extra_arguments() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["keygen", "--help"], "--suite"),
+        (&["keygen", "-h"], "--out-key"),
+        (
+            &["provision", "--help"],
+            "--policy", /* substring not needed; check --epoch */
+        ),
+        (
+            &["migrate-epoch-windows", "--help"],
+            "--effective-intervals",
+        ),
+        (&["grant", "--help"], "--root-key"),
+        (&["attenuate", "--help"], "--parent-chain"),
+        (&["revoke", "--help"], "--target-chain"),
+        (&["serve", "--help"], "--socket"),
+        (&["checkpoint", "--help"], "--out-anchor"),
+        (&["mcp-proxy", "--help"], "--leaf-key"),
+        (&["sign-action", "--help"], "--tool"),
+        (&["submit", "--help"], "--submission"),
+        (&["submit-revoke", "--help"], "--revocation"),
+        (&["verify-receipt", "--help"], "--trusted-history"),
+        (&["audit", "--help"], "audit explain"),
+        (&["audit", "explain", "--help"], "--trust"),
+        (&["policy", "--help"], "policy suggest"),
+        (&["policy", "suggest", "--help"], "--subject"),
+        (&["policy", "simulate", "--help"], "--candidate"),
+    ];
+    for &(args, expected) in cases {
+        let expected = if args[0] == "provision" {
+            "--epoch"
+        } else {
+            expected
+        };
+        let out = capgate().args(args).output().unwrap();
+        assert!(out.status.success(), "failed for {args:?}: {:?}", out);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains(expected), "missing {expected} in {text}");
+        let mut with_extra = args.to_vec();
+        with_extra.push("--extra");
+        assert_eq!(
+            capgate().args(&with_extra).status().unwrap().code(),
+            Some(2),
+            "expected fail-closed on {with_extra:?}"
+        );
+    }
+    assert_eq!(
+        capgate()
+            .args(["unknown-cmd", "--help"])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+}
+
+#[test]
 fn cli_fails_closed_on_missing_or_invalid_inputs() {
     assert_eq!(capgate().status().unwrap().code(), Some(2));
     assert_eq!(

@@ -82,6 +82,17 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
     let (cmd, flags) = rest
         .split_first()
         .ok_or("expected policy suggest or simulate")?;
+    if super::help::is_help(flags) {
+        return match cmd.as_str() {
+            "suggest" => super::help::print_help(
+                "Usage: capgate policy suggest --evidence DIR --trust DIR --subject ROLE --out FILE [--inventory FILE] [--operation TOOL] [--show-paths]",
+            ),
+            "simulate" => super::help::print_help(
+                "Usage: capgate policy simulate --evidence DIR --trust DIR --candidate FILE [--show-paths]",
+            ),
+            _ => Err("expected policy suggest or simulate".into()),
+        };
+    }
     let mut values = vec!["--evidence", "--trust"];
     match cmd.as_str() {
         "suggest" => values.extend(["--subject", "--out", "--inventory", "--operation"]),

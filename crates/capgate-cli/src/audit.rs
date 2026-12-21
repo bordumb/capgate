@@ -266,6 +266,12 @@ fn print_report(report: Value, machine: bool) -> CliResult<()> {
 }
 
 pub(super) fn run(rest: &[String]) -> CliResult<()> {
+    if let [cmd, tail @ ..] = rest
+        && cmd == "explain"
+        && super::help::is_help(tail)
+    {
+        return super::help::print_help(super::help::command_usage("audit").expect("audit usage"));
+    }
     let [cmd, dir, flags @ ..] = rest else {
         return Err("usage: audit explain INCIDENT --trust CUSTODY [--json]".into());
     };

@@ -4,6 +4,7 @@ mod caller;
 mod delegate;
 mod evidence;
 mod gateway;
+mod help;
 mod policy;
 mod setup;
 
@@ -53,6 +54,11 @@ fn run(args: &[String]) -> CliResult<()> {
         "usage: capgate <keygen|provision|migrate-epoch-windows|serve|grant|attenuate|revoke|sign-action|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt|audit|policy> [flags]",
     )?;
     let rest = &args[1..];
+    if help::is_help(rest)
+        && let Some(usage) = help::command_usage(cmd)
+    {
+        return help::print_help(usage);
+    }
 
     match cmd {
         "keygen" => setup::keygen(rest),

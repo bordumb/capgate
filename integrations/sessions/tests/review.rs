@@ -637,3 +637,34 @@ fn private_edit_history_survives_reopen_and_limits_same_size_rewrites() {
     let (_, mut other) = fixture.start();
     other.create(other.root(), "fresh", false).unwrap();
 }
+
+#[test]
+fn same_file_rename_is_a_checked_noop_and_directories_are_never_replaced() {
+    let fixture = Fixture::new();
+    let (id, mut editor) = fixture.start();
+    let root = editor.root();
+    let inode = editor.lookup(root, "login").unwrap().inode;
+    let directory = editor.create(root, "folder", true).unwrap();
+    let events = fixture.store().history(&id).unwrap().len();
+    editor.rename(root, "login", "login", false).unwrap();
+    assert!(matches!(
+        editor.rename(root, "login", "login", true),
+        Err(Error::Exists)
+    ));
+    assert!(matches!(
+        editor.rename(root, "missing", "missing", false),
+        Err(Error::Missing)
+    ));
+    assert!(matches!(
+        editor.rename(root, "login", "folder", false),
+        Err(Error::IsDirectory)
+    ));
+    assert_eq!(editor.read(inode).unwrap(), b"before");
+    assert!(editor.stat(directory.inode).unwrap().directory);
+    assert_eq!(fixture.store().history(&id).unwrap().len(), events);
+    fixture.store().revoke(&id).unwrap();
+    assert!(matches!(
+        editor.rename(root, "login", "login", false),
+        Err(Error::Revoked)
+    ));
+}

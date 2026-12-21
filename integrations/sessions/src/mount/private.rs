@@ -15,6 +15,7 @@ fn errno(e: Error) -> Errno {
     match e {
         Error::Missing => Errno::ENOENT,
         Error::Exists => Errno::EEXIST,
+        Error::IsDirectory => Errno::EISDIR,
         Error::NonEmpty => Errno::ENOTEMPTY,
         Error::Storage(db) if db.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) => {
             Errno::ENOSPC

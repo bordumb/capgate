@@ -33,6 +33,7 @@ pub enum Error {
     Missing,
     Exists,
     NonEmpty,
+    IsDirectory,
     Stale,
     StaleBase { expected: i64, current: i64 },
     Denied,

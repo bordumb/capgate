@@ -230,25 +230,35 @@ impl Editor {
     pub fn rename(&mut self, parent: i64, from: &str, to: &str, exclusive: bool) -> Result<()> {
         self.access(|tx, s, now| {
             s.rights.require(Right::RenameFile)?;
-            s.rights.require(Right::RemoveFile)?;
             let source = child(tx, s, parent, from)?;
             let target = child(tx, s, parent, to)?;
             let original = named(tx, s, &source)?.ok_or(Error::Missing)?;
-            if original.directory || source == target {
+            if original.directory {
                 return Err(Error::Invalid);
             }
-            let mode = original_mode(tx, s, &target, false)?;
-            if let Some(existing) = named(tx, s, &target)? {
+            if source == target {
+                return if exclusive {
+                    Err(Error::Exists)
+                } else {
+                    Ok(())
+                };
+            }
+            s.rights.require(Right::RemoveFile)?;
+            let destination = named(tx, s, &target)?;
+            if let Some(existing) = &destination {
                 if exclusive {
                     return Err(Error::Exists);
                 }
                 if existing.directory {
-                    return Err(Error::Invalid);
+                    return Err(Error::IsDirectory);
                 }
                 s.rights.require(Right::ModifyFile)?;
-                tx.execute("DELETE FROM private_entry WHERE inode=?", [existing.inode])?;
             } else {
                 s.rights.require(Right::CreateFile)?;
+            }
+            let mode = original_mode(tx, s, &target, false)?;
+            if let Some(existing) = destination {
+                tx.execute("DELETE FROM private_entry WHERE inode=?", [existing.inode])?;
             }
             tx.execute(
                 "UPDATE private_entry SET path=?,mode=? WHERE inode=?",

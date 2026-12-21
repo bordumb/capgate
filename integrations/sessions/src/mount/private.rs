@@ -29,6 +29,18 @@ fn errno(e: Error) -> Errno {
     }
 }
 
+// Clamp while the kernel offset still has its full width. Converting first
+// can turn an offset beyond EOF into a valid index on 32-bit clients.
+fn bounded_index(offset: u64, len: usize) -> usize {
+    offset.min(len as u64) as usize
+}
+
+fn read_slice(data: &[u8], offset: u64, size: u32) -> &[u8] {
+    let start = bounded_index(offset, data.len());
+    let end = bounded_index(offset.saturating_add(u64::from(size)), data.len());
+    &data[start..end]
+}
+
 fn name(value: &OsStr) -> Result<&str> {
     value.to_str().ok_or(Error::Invalid)
 }
@@ -116,7 +128,8 @@ impl Filesystem for Private {
         }
         match self.with(req, |e| e.list(self.inode(ino))) {
             Ok(items) => {
-                for (ix, item) in items.into_iter().enumerate().skip(offset as usize) {
+                let start = bounded_index(offset, items.len());
+                for (ix, item) in items.into_iter().enumerate().skip(start) {
                     if reply.add(
                         INodeNo(item.inode as u64),
                         ix as u64 + 1,
@@ -154,13 +167,8 @@ impl Filesystem for Private {
         if ino.0 != fh.0 {
             return reply.error(Errno::ESTALE);
         }
-        let Some(end) = offset.checked_add(size as u64) else {
-            return reply.error(Errno::EINVAL);
-        };
         match self.with(req, |e| e.read(self.inode(ino))) {
-            Ok(data) => {
-                reply.data(&data[data.len().min(offset as usize)..data.len().min(end as usize)])
-            }
+            Ok(data) => reply.data(read_slice(&data, offset, size)),
             Err(err) => reply.error(err),
         }
     }
@@ -318,4 +326,20 @@ pub fn serve_private(editor: Editor, fd: File) -> io::Result<()> {
         Config::default(),
     )?
     .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bounded_index, read_slice};
+
+    #[test]
+    fn large_offsets_never_wrap_back_into_private_data() {
+        let data = b"some bytes";
+        assert_eq!(read_slice(data, 2, 2), b"me");
+        assert_eq!(read_slice(data, 5, u32::MAX), b"bytes");
+        for offset in [data.len() as u64, 1_u64 << 32, (1_u64 << 32) + 2, u64::MAX] {
+            assert_eq!(bounded_index(offset, 5), 5);
+            assert!(read_slice(data, offset, u32::MAX).is_empty());
+        }
+    }
 }

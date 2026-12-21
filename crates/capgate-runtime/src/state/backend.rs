@@ -349,6 +349,10 @@ impl StateBackend for StateStore {
         self.quota_usage(tombstone)
     }
 
+    fn has_any_tombstone(&self, tombstones: &[TombstoneKey]) -> Result<bool, RuntimeError> {
+        StateStore::has_any_tombstone(self, tombstones)
+    }
+
     fn non_checkpoint_since_last(&self) -> Result<u64, RuntimeError> {
         StateStore::non_checkpoint_since_last(self)
     }
@@ -488,6 +492,28 @@ fn any_tombstone_set(
         }
     }
     Ok(false)
+}
+
+impl StateStore {
+    /// Check whether any tombstone in `tombstones` is permanently recorded in SQLite.
+    pub fn has_any_tombstone(&self, tombstones: &[TombstoneKey]) -> Result<bool, RuntimeError> {
+        for t in tombstones {
+            let exists = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM tombstones WHERE tombstone_key = ?1",
+                    params![tombstone_db_key(t)],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(sql_err)?
+                .is_some();
+            if exists {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 fn persist_action_rows(

@@ -348,6 +348,11 @@ pub trait StateBackend {
         Ok(QuotaPoolCounts::default())
     }
 
+    fn has_any_tombstone(&self, tombstones: &[TombstoneKey]) -> Result<bool, RuntimeError> {
+        let _ = tombstones;
+        Ok(false)
+    }
+
     fn non_checkpoint_since_last(&self) -> Result<u64, RuntimeError> {
         Ok(self.admission_state()?.non_checkpoint_since_last)
     }

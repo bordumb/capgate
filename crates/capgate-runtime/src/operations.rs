@@ -292,6 +292,47 @@ impl GatewayConfig<'_> {
         })
     }
 
+    pub fn execute_session_decision<E: Display>(
+        &self,
+        session_store: &crate::local_session::LocalSessionStore,
+        params: crate::local_session::SessionDecisionParams<'_>,
+        load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
+    ) -> Result<(crate::local_session::LocalSessionView, SubmissionReport), RuntimeError> {
+        ensure_outside_workspace("session store", session_store.root_path(), self.workspace)
+            .map_err(Filesystem)?;
+        ensure_outside_workspace("state", self.state, session_store.root_path())
+            .map_err(Filesystem)?;
+        self.check_paths(&[])?;
+        let mut gw = self.open_for_requests(load_key, Startup::Caller)?;
+        gw.register_adapter(std::sync::Arc::new(
+            crate::local_session::LocalWorkspaceRevisionAdapter::new(session_store.clone()),
+        ))?;
+        let mut view_slot = None;
+        let (PublishedSubmission { receipt, export }, checkpoint) = publish_submission(
+            &mut gw,
+            self.exports,
+            |gw| {
+                let (view, res) = crate::local_session::submit_reviewed_session_decision(
+                    session_store,
+                    gw,
+                    params,
+                )?;
+                view_slot = Some(view);
+                Ok(res)
+            },
+            |gw, _| gw.finalize_checkpoint_or_halt(),
+        )?;
+        let view = view_slot.ok_or(RuntimeError::Conflict("missing session view"))?;
+        Ok((
+            view,
+            SubmissionReport {
+                receipt,
+                checkpoint,
+                export,
+            },
+        ))
+    }
+
     #[cfg(unix)]
     pub fn serve<E: Display>(
         &self,

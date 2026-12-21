@@ -79,6 +79,22 @@ capgate access install --store DIR --request ID --leaf-key PATH [--out PATH] [--
             "Usage: capgate checkpoint --audience NAME --workspace ID --state PATH --gateway-key PATH \
 --workspace-dir DIR [--export-jsonl PATH --export-sidecar PATH] [--out-anchor PATH]",
         ),
+        "run" => Some(
+            "Usage: capgate run (--workspace NAME --session-store DIR | --demo [--session-store DIR]) \
+--grant PATH --policy PATH --trust PATH [--state PATH] [--mode <enforced|cooperative>] \
+[--changes <read-only|review>] [--session-id ID] [--issued-at SEC] [--json] -- <CMD> [ARGS...]",
+        ),
+        "session" => Some(
+            "Usage:\n  \
+capgate session check [--require-enforced] [--json]\n  \
+capgate session init-workspace --session-store DIR --source-dir DIR --workspace-name NAME [--policy PATH | --profile <default|cnsa2|ed25519|stateless-hash>] [--json]\n  \
+capgate session inspect --session-store DIR --session ID [--json]\n  \
+capgate session freeze --session-store DIR --session ID --policy PATH --trust PATH [--state PATH] [--issued-at SEC] [--json]\n  \
+capgate session diff --session-store DIR --session ID [--policy PATH --trust PATH] [--state PATH] [--issued-at SEC] [--json]\n  \
+capgate session test --session-store DIR --session ID [--json] -- <CMD> [ARGS...]\n  \
+capgate session apply --session-store DIR --session ID [--review ID] --reviewer-chain PATH --reviewer-key PATH --audience NAME --workspace ID --state PATH --gateway-key PATH --workspace-dir DIR [--export-jsonl PATH --export-sidecar PATH] [--issued-at SEC] [--json]\n  \
+capgate session discard --session-store DIR --session ID [--review ID] --reviewer-chain PATH --reviewer-key PATH --audience NAME --workspace ID --state PATH --gateway-key PATH --workspace-dir DIR [--export-jsonl PATH --export-sidecar PATH] [--issued-at SEC] [--json]",
+        ),
         "mcp-proxy" => Some(
             "Usage:\n  \
 Split caller: capgate mcp-proxy --socket PATH --gateway-pub PATH (--chain PATH ... --leaf-key PATH [--start-seq N] [--exclude-exact PATH ...] [--exclude-prefix PATH ...] | --principal NAME=CHAIN:KEY ...)\n  \
@@ -111,11 +127,14 @@ Local store:  capgate submit-revoke --audience NAME --workspace ID --state PATH 
 [--strict-verdict --release-manifest PATH --publisher-key PATH] [--unit-catalog PATH] [--check-host-claim] [--json]",
         ),
         "audit" => Some(
-            "Usage: capgate audit explain INCIDENT --trust CUSTODY [--path PATH] [--operation TOOL] \
+            "Usage:\n  \
+capgate audit explain INCIDENT --trust CUSTODY [--path PATH] [--operation TOOL] \
 [--receipt ID] [--operation-id ID] [--grant DIGEST] [--since SEC] [--until SEC] \
 [--output-for RECEIPT --output FILE] [--input-for RECEIPT --input FILE] \
 [--effect-for RECEIPT --effect FILE] [--unit-catalog PATH] [--show-paths] [--require-final-anchor] \
-[--strict-verdict --release-manifest PATH --publisher-key PATH] [--json]",
+[--strict-verdict --release-manifest PATH --publisher-key PATH] [--json]\n  \
+capgate audit merge-enclaves --mission-trust PATH (--mission-grant PATH | [--namespace ID] --mission-quota SLOT:TOTAL ...) \
+--enclave DIR ... --trust DIR ... [--label NAME ...] [--unit-catalog PATH] [--require-final-anchor] [--json]",
         ),
         "policy" => Some(
             "Usage:\n  \

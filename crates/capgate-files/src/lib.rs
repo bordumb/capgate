@@ -117,6 +117,184 @@ pub fn is_char_device_no_follow(path: &Path) -> bool {
     }
 }
 
+/// Structured host OS containment preflight snapshot (`Spec 0005 §1–§3`, `Spec 0023 §3.1.1`).
+///
+/// Never silently downgrades `Enforced` containment to `Cooperative`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostContainmentCapabilities {
+    os: &'static str,
+    unprivileged_caller: bool,
+    fuse_available: bool,
+    openat2_resolve_beneath: bool,
+    seccomp_unotify: bool,
+    user_ns_mount_isolation: bool,
+    enforced_ready: bool,
+}
+
+impl HostContainmentCapabilities {
+    /// Probe the running host kernel and process credentials without modifying host state.
+    pub fn probe() -> Self {
+        let os = std::env::consts::OS;
+        let unprivileged = is_unprivileged_euid();
+        let fuse = os == "linux" && is_char_device_no_follow(Path::new("/dev/fuse"));
+        let openat2 = probe_linux_openat2();
+        let seccomp = probe_linux_seccomp_unotify();
+        let user_ns = probe_linux_user_ns_mount_isolation();
+        Self::from_parts(os, unprivileged, fuse, openat2, seccomp, user_ns)
+    }
+
+    /// Deterministic constructor for cross-platform preflight and negative-control tests.
+    pub const fn from_parts(
+        os: &'static str,
+        unprivileged_caller: bool,
+        fuse_available: bool,
+        openat2_resolve_beneath: bool,
+        seccomp_unotify: bool,
+        user_ns_mount_isolation: bool,
+    ) -> Self {
+        let is_linux = matches!(os.as_bytes(), b"linux");
+        let enforced_ready = is_linux
+            && unprivileged_caller
+            && fuse_available
+            && openat2_resolve_beneath
+            && seccomp_unotify
+            && user_ns_mount_isolation;
+        Self {
+            os,
+            unprivileged_caller,
+            fuse_available,
+            openat2_resolve_beneath,
+            seccomp_unotify,
+            user_ns_mount_isolation,
+            enforced_ready,
+        }
+    }
+
+    pub const fn os(&self) -> &'static str {
+        self.os
+    }
+    pub const fn unprivileged_caller(&self) -> bool {
+        self.unprivileged_caller
+    }
+    pub const fn fuse_available(&self) -> bool {
+        self.fuse_available
+    }
+    pub const fn openat2_resolve_beneath(&self) -> bool {
+        self.openat2_resolve_beneath
+    }
+    pub const fn seccomp_unotify(&self) -> bool {
+        self.seccomp_unotify
+    }
+    pub const fn user_ns_mount_isolation(&self) -> bool {
+        self.user_ns_mount_isolation
+    }
+    pub const fn enforced_ready(&self) -> bool {
+        self.enforced_ready
+    }
+
+    /// Ordered list of missing prerequisites preventing `EnforcementMode::Enforced`.
+    pub fn missing_enforced_prerequisites(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if self.os != "linux" {
+            missing.push("linux_kernel");
+        }
+        if !self.unprivileged_caller {
+            missing.push("unprivileged_euid");
+        }
+        if !self.fuse_available {
+            missing.push("fuse_device(/dev/fuse)");
+        }
+        if !self.openat2_resolve_beneath {
+            missing.push("openat2_resolve_beneath");
+        }
+        if !self.seccomp_unotify {
+            missing.push("seccomp_unotify");
+        }
+        if !self.user_ns_mount_isolation {
+            missing.push("user_ns_mount_isolation");
+        }
+        missing
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_openat2() -> bool {
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    const RESOLVE_BENEATH: u64 = 0x08;
+    let how = OpenHow {
+        flags: (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY) as u64,
+        mode: 0,
+        resolve: RESOLVE_BENEATH,
+    };
+    let dot = b".\0";
+    // SAFETY: `SYS_openat2` reads `dot` (NUL-terminated) and `how` (exact 24-byte `open_how` ABI).
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            dot.as_ptr().cast::<libc::c_char>(),
+            (&raw const how).cast::<libc::c_void>(),
+            core::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd >= 0 {
+        // SAFETY: `fd` was just returned by `SYS_openat2` and is owned solely here.
+        unsafe {
+            let _ = libc::close(fd as libc::c_int);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn probe_linux_openat2() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_seccomp_unotify() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/seccomp/actions_avail")
+        .map(|s| s.split_whitespace().any(|tok| tok == "user_notif"))
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn probe_linux_seccomp_unotify() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_user_ns_mount_isolation() -> bool {
+    if std::fs::symlink_metadata("/proc/self/ns/user").is_err()
+        || std::fs::symlink_metadata("/proc/self/ns/mnt").is_err()
+    {
+        return false;
+    }
+    if let Ok(clone_ctl) = std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
+        && clone_ctl.trim() == "0"
+    {
+        return false;
+    }
+    if let Ok(max_ns) = std::fs::read_to_string("/proc/sys/user/max_user_namespaces")
+        && max_ns.trim() == "0"
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn probe_linux_user_ns_mount_isolation() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

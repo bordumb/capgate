@@ -27,6 +27,7 @@ pub mod classifier;
 pub mod executor;
 mod files;
 pub mod ipc;
+pub mod local_session;
 pub mod mcp;
 pub mod operations;
 pub mod state;
@@ -39,6 +40,7 @@ pub use adapter::{
     RevokeStage, RevokeTxCommit, StateBackend, StateWriteTx, StoredAttempt, StoredAttemptState,
     TrustSnapshot, TxCommitKind, TxHeadContext, derive_idempotency_key,
 };
+pub use capgate_files::HostContainmentCapabilities;
 pub use classifier::*;
 pub use executor::*;
 pub use ipc::*;

@@ -97,7 +97,7 @@ pub(super) fn load_with_release_manifest(
     )?)
 }
 
-fn verify_independent_history_file(history: &Path, sidecar: &Path) -> CliResult<()> {
+pub(super) fn verify_independent_history_file(history: &Path, sidecar: &Path) -> CliResult<()> {
     if std::fs::symlink_metadata(history)?.is_symlink() {
         return Err("history.bin must be an independently retained regular file".into());
     }
@@ -113,7 +113,7 @@ fn verify_independent_history_file(history: &Path, sidecar: &Path) -> CliResult<
     Ok(())
 }
 
-fn load_deployment_from_custody(trust: &Path) -> CliResult<Deployment> {
+pub(super) fn load_deployment_from_custody(trust: &Path) -> CliResult<Deployment> {
     let deployment =
         read_input(&trust.join("deployment")).map_err(|e| format!("deployment: {e}"))?;
     let (audience, workspace) = std::str::from_utf8(&deployment)?
@@ -464,16 +464,23 @@ fn print_report(report: Value, machine: bool) -> CliResult<()> {
 
 pub(super) fn run(rest: &[String]) -> CliResult<()> {
     if let [cmd, tail @ ..] = rest
-        && cmd == "explain"
+        && (cmd == "explain" || cmd == "merge-enclaves")
         && super::help::is_help(tail)
     {
         return super::help::print_help(super::help::command_usage("audit").expect("audit usage"));
     }
+    if let [cmd, tail @ ..] = rest
+        && cmd == "merge-enclaves"
+    {
+        return super::audit_merge::run_merge_enclaves(tail);
+    }
     let [cmd, dir, flags @ ..] = rest else {
-        return Err("usage: audit explain INCIDENT --trust CUSTODY [--json]".into());
+        return Err(
+            "usage: audit <explain INCIDENT --trust CUSTODY | merge-enclaves ...> [--json]".into(),
+        );
     };
     if cmd != "explain" {
-        return Err("expected audit explain".into());
+        return Err("expected audit explain or audit merge-enclaves".into());
     }
     let p = ParsedArgs::parse(
         flags,

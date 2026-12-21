@@ -1,0 +1,27 @@
+//! Unified single-host staged copy-on-write workspace lifecycle, honest OS containment preflight,
+//! isolated candidate test runner, and `LocalWorkspaceRevisionAdapter` (`namespace_id = 4`, `Spec 0023 §3.1`).
+
+mod adapter;
+mod manifest;
+mod runner;
+mod snapshot;
+mod store;
+
+pub use adapter::{
+    LocalWorkspaceRevisionAdapter, NAMESPACE_LOCAL_WORKSPACE_REVISION, OP_BIT_WORKSPACE_APPLY,
+    OP_BIT_WORKSPACE_DISCARD, SessionDecisionParams, WorkspaceRevisionCallPayload,
+    derive_local_workspace_revision_cost, submit_reviewed_session_decision,
+};
+pub use manifest::{CandidateChangeEntry, CandidateChangeOp, FrozenCandidateManifest};
+pub use runner::{
+    ScrubbedEnvAllowlist, SessionRunParams, ensure_demo_workspace_initialized,
+    run_bounded_subprocess_session, test_frozen_candidate, verify_session_mode_preflight,
+};
+pub use snapshot::{
+    MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_TOTAL_BYTES, SnapshotEntryKind,
+    SnapshotObject, WorkspaceTreeSnapshot,
+};
+pub use store::{
+    LocalSessionLifecycle, LocalSessionStore, LocalSessionView, SessionChangesMode,
+    WorkspaceHeadView,
+};

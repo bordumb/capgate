@@ -2,8 +2,8 @@
 //! signed record emission, and genesis-to-head offline audit log verification (Spec 0001 §4.A, §4.E).
 
 use crate::{
-    CryptoError, KeyPair, decode_canonical_threshold_key, digest_slot, key_id, policy_digest,
-    trust_digest, verify_domain,
+    CryptoError, KeyPair, component_keys, decode_canonical_threshold_key, digest_slot, key_id,
+    policy_digest, trust_digest, verify_domain,
 };
 use capgate_protocol::{
     ActionRequestFields, ActionSubmission, AuthRecordBody, BackendId, CallOperation,
@@ -15,25 +15,6 @@ use capgate_protocol::{
     evaluate_action, verify_decision_response,
 };
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Extract visible component public keys from an `EncodedKey` to detect RFC 10073 §9.3 reuse.
-pub fn component_keys(key: &EncodedKey) -> Vec<Vec<u8>> {
-    match key.suite {
-        SuiteId::HybridEd25519MlDsa65 => {
-            if key.raw.len() == 1952 + 32 {
-                let (ml, ed) = key.raw.split_at(1952);
-                vec![ml.to_vec(), ed.to_vec()]
-            } else {
-                vec![key.raw.clone()]
-            }
-        }
-        SuiteId::Cnsa2MlDsa87 | SuiteId::Ed25519Compat => vec![key.raw.clone()],
-        SuiteId::ThresholdV1 => match ThresholdPublicKeyPayload::decode_exact(&key.raw) {
-            Ok(tp) => tp.members().iter().flat_map(component_keys).collect(),
-            Err(_) => vec![key.raw.clone()],
-        },
-    }
-}
 
 /// Extract `(raw_component_bytes, direct_base_key_kid)` pairs for RFC 10073 §9.3 component
 /// ownership tracking across epochs and quorums (Spec 0018 §2).

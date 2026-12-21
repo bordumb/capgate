@@ -3,7 +3,7 @@
 //! - Suite 2: Pure FIPS 204 ML-DSA-87 (`M=T`, `ctx=C(d)`)
 //! - Suite 3: Strict RFC 8032 §5.1.7 Ed25519 (`M=SHA-512(T)`, canonical A/R/S, no small-order, uncofactored)
 
-use crate::{CryptoError, component_keys, digest_slot, key_id, raw_sha512};
+use crate::{CryptoError, digest_slot, key_id, raw_sha512};
 use capgate_protocol::{
     DomainId, EncodedKey, SuiteId, ThresholdPublicKeyPayload, ThresholdSignaturePayload,
     build_transcript,
@@ -36,6 +36,25 @@ const MLDSA87_PK_LEN: usize = 2592;
 const MLDSA87_SIG_LEN: usize = 4627;
 const ED25519_LEN: usize = 32;
 const ED25519_SIG_LEN: usize = 64;
+
+/// Extract visible component public keys from an `EncodedKey` to detect RFC 10073 §9.3 reuse.
+pub fn component_keys(key: &EncodedKey) -> Vec<Vec<u8>> {
+    match key.suite {
+        SuiteId::HybridEd25519MlDsa65 => {
+            if key.raw.len() == MLDSA65_PK_LEN + ED25519_LEN {
+                let (ml, ed) = key.raw.split_at(MLDSA65_PK_LEN);
+                vec![ml.to_vec(), ed.to_vec()]
+            } else {
+                vec![key.raw.clone()]
+            }
+        }
+        SuiteId::Cnsa2MlDsa87 | SuiteId::Ed25519Compat => vec![key.raw.clone()],
+        SuiteId::ThresholdV1 => match ThresholdPublicKeyPayload::decode_exact(&key.raw) {
+            Ok(tp) => tp.members().iter().flat_map(component_keys).collect(),
+            Err(_) => vec![key.raw.clone()],
+        },
+    }
+}
 
 /// Build the length-delimited quorum-bound member payload
 /// `enclosing_domain:u8 || threshold_kid:b32 || slot_index:u8 || len_u64_le(payload) || payload`

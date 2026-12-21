@@ -28,6 +28,7 @@ CHOICES = {
     "BSD-3-Clause": "BSD-3-Clause",
     "MIT": "MIT",
     "Apache-2.0 OR MIT": "MIT",
+    "BSD-2-Clause OR Apache-2.0 OR MIT": "MIT",
     "MIT OR Apache-2.0": "MIT",
     "MIT/Apache-2.0": "MIT",
     "MIT OR Apache-2.0 OR BSD-1-Clause": "MIT",

@@ -48,6 +48,7 @@ def inventory(offline):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--require-approved", action="store_true")
     parser.add_argument("--write", action="store_true")
     options = parser.parse_args()
     actual = inventory(options.offline)
@@ -55,5 +56,8 @@ if __name__ == "__main__":
         REPORT.write_text(actual)
     elif REPORT.read_text() != actual:
         raise SystemExit("Pilot inventory changed. Review new dependencies before updating the report.")
+    pending = actual.count("PENDING REVIEW")
+    if options.require_approved and pending:
+        raise SystemExit(f"Pilot inventory has {pending} unreviewed license expression(s).")
     print(f"Pilot-only dependencies: {len(actual.splitlines()) - 1}. "
-          f"Pending maintainer review: {actual.count('PENDING REVIEW')}.")
+          f"Pending maintainer review: {pending}.")

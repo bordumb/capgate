@@ -42,7 +42,7 @@ jobs:
         env:
           CAPGATE_TEST_NODE_PROXY: "1"
       - run: cargo test --release -p capgate-protocol --locked
-      - run: cargo test --release --locked -p capgate-cli --test library_workflow offline:: -- --include-ignored
+      - run: "cargo test --release --locked -p capgate-cli --test library_workflow offline:: -- --include-ignored"
       - run: python3 scripts/verification/offline_mutations.py
       - run: node scripts/verification/check_vectors.mjs
       - run: node --check packages/mcp-proxy/src/cli.mjs
@@ -70,7 +70,7 @@ jobs:
             cargo clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings
             cargo test --manifest-path "$manifest" --locked
           done
-      - run: python3 scripts/compliance/check_pilot_dependencies.py --offline
+      - run: python3 scripts/compliance/check_pilot_dependencies.py --offline --require-approved
       - run: python3 integrations/broker/check_mutations.py
       - name: Compare the Rust projection with the v1 reference evaluator
         run: python3 scripts/verification/rattle/differential.py

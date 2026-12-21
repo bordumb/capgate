@@ -65,6 +65,7 @@ The non-publishable broker and session workspaces use additional crates.
 [Their inventory](pilot-dependencies.csv) lists archives outside the root
 lockfile. Run `python3 scripts/compliance/check_pilot_dependencies.py` to
 verify it. This check records declarations and flags unknown combinations.
-It grants no release approval. The `zerocopy` and `zerocopy-derive`
-expressions need maintainer review before any distribution. The root
-release check continues to reject unapproved expressions.
+It grants no release approval. All current pilot-only dependencies map to
+approved MIT terms (`zerocopy` and `zerocopy-derive` select `MIT` from
+`BSD-2-Clause OR Apache-2.0 OR MIT`). Any future unreviewed expression is
+flagged as `PENDING REVIEW` until inspected against its crate archive.

@@ -45,8 +45,9 @@ verified all six bidirectional fixtures with OpenSSL 3.6.3.
   session and held descriptors. Qualify independent reviewers, service
   isolation, live provider reconciliation, publication mapping and the
   metered protocol. The broker uses synthetic identities and controlled
-  adapters. The [pilot dependency inventory](../compliance/pilot-dependencies.csv)
-  still needs maintainer review of two entries before distribution.
+  adapters. All 13 entries in the [pilot dependency inventory](../compliance/pilot-dependencies.csv)
+  map to reviewed MIT terms; full archive BOM and notice inspection still
+  apply before any standalone binary distribution.
 - **0008 and 0010** — Run the timed tasks with unfamiliar policy owners and
   incident responders, including cross-version evidence. Automated replay
   cannot measure whether people recognize missing evidence or overbroad access.

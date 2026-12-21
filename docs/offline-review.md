@@ -120,7 +120,7 @@ Keep the proposal and captured JSON private. Existing proposals are never
 overwritten.
 
 Simulation accepts only the generated format 2 TOML subset in canonical
-order. Edit the scope and match mode deliberately. The baseline binds the
+order. The resource kind is explicit. Only kind 1 (filesystem path) is supported. Edit the scope and match mode deliberately. The baseline binds the
 policy digest and every hop's mask and scope. The evaluator holds times,
 sequence, revocations and recorded actions fixed and rejects proposals
 exceeding authenticated ancestors. Writes are incomparable. The report

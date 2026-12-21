@@ -1,24 +1,23 @@
 //! V1 scope geometry and the optional operator-provided inventory.
 use crate::SdkError;
 use capgate_protocol::{MatchMode, ResourceScope};
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
-pub(super) fn cover(distinct: &BTreeSet<String>) -> Result<ResourceScope, SdkError> {
-    let first = distinct.first().ok_or(SdkError::InvalidInput(
-        "no completed successful demand for this operation",
-    ))?;
+pub(super) fn cover(distinct: &HashSet<ResourceScope>) -> Result<ResourceScope, SdkError> {
+    let first = distinct
+        .iter()
+        .min_by_key(|obj| obj.path_str())
+        .ok_or(SdkError::InvalidInput(
+            "no completed successful demand for this operation",
+        ))?;
     if distinct.len() == 1 {
-        return Ok(ResourceScope::parse_fs(MatchMode::Exact, first)?);
+        return Ok(*first);
     }
     // A sibling such as auth-extra may sort between auth and auth/x.
-    let objects = distinct
-        .iter()
-        .map(|path| ResourceScope::parse_fs(MatchMode::Exact, path))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut path = first.as_str();
+    let mut path = first.path_str();
     loop {
         let scope = ResourceScope::parse_fs(MatchMode::PrefixSubtree, path)?;
-        if objects.iter().all(|obj| scope.contains(obj)) {
+        if distinct.iter().all(|obj| scope.contains(obj)) {
             return Ok(scope);
         }
         path = path
@@ -30,7 +29,7 @@ pub(super) fn cover(distinct: &BTreeSet<String>) -> Result<ResourceScope, SdkErr
 
 pub fn extras(
     scope: &ResourceScope,
-    requested: &BTreeSet<String>,
+    requested: &HashSet<ResourceScope>,
     inventory: &str,
 ) -> Result<Vec<String>, SdkError> {
     let mut previous = None;
@@ -42,7 +41,7 @@ pub fn extras(
         }
         previous = Some(path);
         let object = ResourceScope::parse_fs(MatchMode::Exact, path)?;
-        if requested.contains(path) {
+        if requested.contains(&object) {
             found += 1;
         } else if scope.contains(&object) {
             extra.push(path.to_owned());

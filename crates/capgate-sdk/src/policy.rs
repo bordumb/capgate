@@ -14,7 +14,7 @@ use capgate_protocol::{
 pub use comparison::{Change, Comparison};
 pub use filesystem::extras;
 use sha2::{Digest, Sha512};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 pub use tasks::Task;
 
 pub fn digest(bytes: &[u8]) -> String {
@@ -68,11 +68,12 @@ impl Proposal {
             MatchMode::PrefixSubtree => "prefix",
         };
         format!(
-            "format = 2\nsubject = \"{}\"\nbaseline = \"{}\"\noperation = \"{}\"\nleaf_mask = \"{}\"\nmatch = \"{}\"\nscope = \"{}\"\n",
+            "format = 2\nsubject = \"{}\"\nbaseline = \"{}\"\noperation = \"{}\"\nleaf_mask = \"{}\"\nkind = \"{}\"\nmatch = \"{}\"\nscope = \"{}\"\n",
             self.subject.as_str(),
             self.baseline,
             self.operation.tool_name(),
             self.mask,
+            self.scope.kind() as u8,
             mode,
             self.scope.path_str()
         )
@@ -106,12 +107,19 @@ impl Proposal {
         if mask & operation.required_mask() == 0 || mask & !READ_LIST != 0 {
             return Err(bad());
         }
+        let kind = field("kind")?
+            .parse::<u8>()
+            .ok()
+            .and_then(capgate_protocol::ScopeKind::from_u8)
+            .ok_or_else(bad)?;
         let mode = match field("match")? {
             "exact" => MatchMode::Exact,
             "prefix" => MatchMode::PrefixSubtree,
             _ => return Err(bad()),
         };
-        let scope = ResourceScope::parse_fs(mode, field("scope")?)?;
+        let scope = match kind {
+            capgate_protocol::ScopeKind::FsPath => ResourceScope::parse_fs(mode, field("scope")?)?,
+        };
         let p = Self {
             subject,
             baseline,
@@ -130,7 +138,7 @@ pub struct Suggestion {
     pub proposal: Proposal,
     pub current: ResourceScope,
     pub operations: usize,
-    pub distinct: BTreeSet<String>,
+    pub distinct: HashSet<ResourceScope>,
     pub excluded: BTreeMap<&'static str, Vec<u64>>,
 }
 pub struct Difference<'a> {
@@ -154,14 +162,12 @@ fn leaf(a: &Action) -> usize {
 // treating renewed validity windows or session IDs as authorization rules.
 fn baseline(a: &Action) -> String {
     let mut hash = Sha512::new()
-        .chain_update(b"capgate/policy/baseline/v1\0")
+        .chain_update(b"capgate/policy/baseline/v2\0")
         .chain_update(a.policy);
     for i in 0..=leaf(a) {
         let s = a.request.hop_scopes()[i].unwrap();
         hash.update(a.request.hop_caps()[i].to_le_bytes());
-        hash.update([s.kind() as u8, s.match_mode() as u8]);
-        hash.update((s.path_bytes().len() as u64).to_le_bytes());
-        hash.update(s.path_bytes());
+        hash.update(s.to_fixed_bytes());
     }
     to_hex(&hash.finalize())
 }
@@ -239,10 +245,7 @@ impl Dataset<'_> {
                     ExecOutcome::Unknown => "unknown",
                     ExecOutcome::Succeeded if !self.tasks[&e.task].completed => "incomplete_task",
                     ExecOutcome::Succeeded => {
-                        if demand.record(
-                            (a.chain, a.leaf, a.operation_id),
-                            a.resource().path_str().to_owned(),
-                        ) {
+                        if demand.record((a.chain, a.leaf, a.operation_id), *a.resource()) {
                             continue;
                         }
                         "retry"

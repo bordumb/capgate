@@ -1,6 +1,6 @@
 //! Ordered comparisons on a recorded state. No resource names, authority
 //! merging, retry semantics or adapter operations belong in this engine.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Change {
@@ -45,14 +45,14 @@ impl Comparison {
 
 pub(super) struct Demand<I, T> {
     ids: BTreeSet<I>,
-    pub distinct: BTreeSet<T>,
+    pub distinct: HashSet<T>,
 }
 
-impl<I: Ord, T: Ord> Demand<I, T> {
+impl<I: Ord, T: Eq + std::hash::Hash> Demand<I, T> {
     pub fn new() -> Self {
         Self {
             ids: BTreeSet::new(),
-            distinct: BTreeSet::new(),
+            distinct: HashSet::new(),
         }
     }
     pub fn record(&mut self, id: I, resource: T) -> bool {

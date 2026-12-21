@@ -501,6 +501,9 @@ fn simulated_scope_change_preserves_listing_unless_explicitly_removed() {
     );
     let path = f.dir.join("proposal.toml");
     let original = fs::read_to_string(&path).unwrap();
+    assert!(original.contains("kind = \"1\""));
+    fs::write(&path, original.replace("kind = \"1\"", "kind = \"2\"")).unwrap();
+    f.reject("simulate", SIMULATE);
     let edit = |mask: u64| {
         fs::write(
             &path,

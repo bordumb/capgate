@@ -116,7 +116,7 @@ session_start() {
     chown 24001:24001 jail/home jail/tmp
     su -s /bin/sh nobody -c 'umask 077; ./capgate keygen --suite hybrid --out-key caller/leaf --out-pub caller/leaf.pub'
     # shellcheck disable=SC2086
-    ./capgate grant $deployment --root-key witness/root --child-pub caller/leaf.pub --scope "$1" \
+    ./capgate grant $deployment --root-key "$root_key" --child-pub caller/leaf.pub --scope "$1" \
       --match "$2" --mask "$3" --not-before "$start" --exp "$end" --out caller/chain
     cp gw/signer.pub caller/gateway.pub
     cp gw/policy caller/policy
@@ -129,16 +129,16 @@ session_start() {
     ./session mount 2>witness/trace &
     adapter=$!
     tries=0
-    until grep -q ' - fuse capgate ' /proc/self/mountinfo; do
+    until grep -F " $PWD/jail/workspace " /proc/self/mountinfo | grep -q ' - fuse capgate '; do
         tries=$((tries+1))
         if ! kill -0 "$adapter" || [ "$tries" -ge 100 ]; then cat witness/trace; exit 1; fi
         sleep 0.05
     done
 }
 revoke() {
-    ./capgate revoke --issuer-key witness/root --target-chain caller/chain --index 0 --policy gw/policy --out "witness/revoke-$1"
+    ./capgate revoke --issuer-key "$root_key" --target-chain caller/chain --index 0 --policy gw/policy --out "witness/revoke-$1"
     pending=$(./session clock)
-    ./capgate submit-revoke --socket ipc/sock --gateway-pub gw/signer.pub --issuer-key witness/root --revocation "witness/revoke-$1"
+    ./capgate submit-revoke --socket ipc/sock --gateway-pub gw/signer.pub --issuer-key "$root_key" --revocation "witness/revoke-$1"
     echo "revoke_ack_us=$(($(./session clock)-pending))"
 }
 retire() {
@@ -150,6 +150,15 @@ retire() {
 if ./session client -- /bin/ls >witness/leak 2>witness/error; then exit 1; fi
 test ! -s witness/leak
 grep 'expected session mount' witness/error
+# Two chains on one deployment. Each gets a distinct mount, client
+# namespace, signing key and home. Only the trusted operator shares the
+# frozen source, witness root and authenticated gateway socket.
+mkdir -m755 sibling
+cp -a jail sibling/jail
+mkdir -m700 sibling/witness sibling/caller
+chown nobody sibling/caller
+for item in session capgate gw ipc; do ln -s "../$item" "sibling/$item"; done
+root_key=$PWD/witness/root
 session_start src/auth prefix 3
 trap 'test ! -f witness/trace || tail -12 witness/trace' EXIT
 test "$(./session client -- /bin/cat src/auth/login.rs)" = "pub fn login() {}"
@@ -186,6 +195,13 @@ if [ "$#" -gt 0 ]; then
     ./session client -- "$@" || application_rc=$?
     echo "Application exit=$application_rc" >&2
 fi
+primary=$adapter
+cd sibling
+session_start src/auth/login.rs exact 1
+sibling=$adapter
+test "$(./session client -- /bin/cat src/auth/login.rs)" = "pub fn login() {}"
+cd ..
+adapter=$primary
 mkfifo witness/ack
 ./session client -- /bin/sh -ec '
     /bin/check probe
@@ -208,8 +224,9 @@ exec 3>&-
 wait "$client"
 grep '^probe revoked' witness/probe
 grep -E 'VmHWM|VmRSS' "/proc/$(awk -v pid="$adapter" '/^NSpid:/{if($NF==pid)print $2}' /proc/[0-9]*/status |tail -1)/status" || true
-retire prefix
-session_start src/auth/login.rs exact 1
+cd sibling
+adapter=$sibling
+# The other mount is still present and its held handle was just refused.
 ./session client -- /bin/sh -ec '
     test ! -e /home/probe
     test "$(ls src/auth)" = login.rs
@@ -218,6 +235,7 @@ session_start src/auth/login.rs exact 1
     grep "Permission denied" /tmp/err
 '
 if grep -q ListDirectory witness/trace; then exit 1; fi
+echo "Sibling mount still reads under its independent grant after prefix revocation"
 revoke exact
 kill -KILL "$adapter"
 wait "$adapter" || true
@@ -225,8 +243,11 @@ if ./session client -- /bin/cat src/auth/login.rs >witness/leak 2>witness/error;
 test ! -s witness/leak
 grep -E 'not connected|NotConnected' witness/error
 umount jail/workspace
-mv witness/trace witness/exact.trace
+mv witness/trace ../witness/exact.trace
 rm caller/chain caller/leaf caller/leaf.pub
+cd ..
+adapter=$primary
+retire prefix
 session_start src/large exact 1
 ./session client -- /bin/check probe-large
 revoke large

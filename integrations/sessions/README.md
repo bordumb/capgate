@@ -87,9 +87,12 @@ scratch paths. No procfs, gateway socket or backing path is mounted
 there. A seccomp filter refuses file-backed mappings for the whole
 client process tree. This limitation excludes dynamic clients. The
 fixture allows only static executables placed by the operator. Exit
-of the namespace init ends its descendants. Sessions run sequentially
-with fresh scratch directories. A shared, persistent service, simultaneous
-sessions, authenticated client login, cancellation recovery and reliable
+of the namespace init ends its descendants. Two independent mounts can share a frozen
+snapshot and gateway. The fixture checks an exact grant before and after
+the prefix grant is revoked, while both mounts are still present. The
+unprivileged processes use separate jails, PID namespaces, homes and
+scratch paths. The trusted launchers reuse VM identities. A persistent
+multi-user service, authenticated login, cancellation recovery and reliable
 interactive signal forwarding remain open.
 
 ## Managed editing path
@@ -244,3 +247,10 @@ revocation during tests, stale accepted heads, writer exclusion during
 revision use and SQL aborts at seven publication transitions. SQL fault injection
 does not establish power-loss behavior. No hosted clients or human review
 trials were run.
+
+In a follow-up run on the same guest, the [broker fixture](../../docs/linux-broker-trial.md)
+and the two simultaneous mounts passed together. The exact reader could
+still read after the prefix reader lost access on both a held descriptor
+and a fresh open. Final replay verified 581 records with 191 successes,
+four denials, three revocations and no pending or unknown outcomes. This
+run omitted the benchmark loop. Its counts differ from the timing run.

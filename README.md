@@ -2,7 +2,7 @@
 
 Capgate lets an agent read, list or write files under a delegated grant. A caller signs the exact operation and path. A local gateway checks the grant, records the decision, and records the outcome separately. An offline verifier can replay the decisions from the signed log.
 
-**Experimental Rust implementation for macOS and Linux.** The Rattle evaluator and formal verification are planned for [Stage 1](docs/specs/0002_rattle_migration.md). The current backend uses Rust. Treat this as a development preview.
+**Experimental Rust implementation for macOS and Linux.** The [candidate evaluator and independent model](docs/0002_acceptance.md) have local checks. Executable verification remains open. The current backend uses Rust. Treat this as a development preview.
 
 ## Try it locally
 
@@ -98,6 +98,16 @@ Migration checks every digest, requires contiguous intervals and replays the sig
 
 Legacy stores halted with `export_halted = 1` and no pins require `capgate checkpoint --export-jsonl <path> --export-sidecar <path>` with the deployment and gateway arguments to reconcile the export.
 
+## Isolated experiments
+
+The [Linux fixtures](integrations/sessions/README.md) cover ordinary shell
+reads, two concurrent mounts and private edits with frozen operator tests.
+The [local broker](integrations/broker/README.md) exercises temporary access,
+reviewed publication of an accepted workspace revision and shared budgets.
+The [combined trial](docs/linux-broker-trial.md) uses a static caller inside a
+disposable VM. These workspaces are excluded from the v0.1 distribution.
+They have separate state, trust inputs and qualification requirements.
+
 ## Specifications
 
 - [Spec 0000 — Design philosophy](docs/specs/0000_design_philosophy.md)
@@ -105,12 +115,17 @@ Legacy stores halted with `export_halted = 1` and no pins require `capgate check
 - [Spec 0002 — Rattle migration, proof obligations and release gates](docs/specs/0002_rattle_migration.md)
 - [Spec 0003 — CLI and SDK boundaries](docs/specs/0003_cli_sdk_boundaries.md)
 - [Spec 0004 — Release readiness and test evidence](docs/specs/0004_release_readiness.md)
-- [Spec 0005 — Transparent filesystem access for isolated agent sessions (draft)](docs/specs/0005_transparent_filesystem.md)
-- [Spec 0006 — Dynamic access requests (draft)](docs/specs/0006_dynamic_access_requests.md)
-- [Spec 0007 — Reviewable workspace changes (draft)](docs/specs/0007_reviewable_workspace_changes.md)
+- [Spec 0005 — Transparent filesystem access for isolated agent sessions](docs/specs/0005_transparent_filesystem.md)
+- [Spec 0006 — Dynamic access requests](docs/specs/0006_dynamic_access_requests.md)
+- [Spec 0007 — Reviewable workspace changes](docs/specs/0007_reviewable_workspace_changes.md)
 - [Spec 0008 — Policy discovery and simulation](docs/specs/0008_policy_discovery_and_simulation.md)
-- [Spec 0009 — Credential and network mediation (draft)](docs/specs/0009_credential_and_network_mediation.md)
+- [Spec 0009 — Credential and network mediation](docs/specs/0009_credential_and_network_mediation.md)
 - [Spec 0010 — Independent audit and incident reconstruction](docs/specs/0010_incident_reconstruction.md)
+- [Spec 0011 — Refactoring rules](docs/specs/0011_refactoring_rules.md)
+- [Spec 0012 — Runtime boundaries](docs/specs/0012_runtime_boundaries.md)
+- [Spec 0013 — Domain types](docs/specs/0013_domain_types.md)
+- [Spec 0014 — Adapters and tests](docs/specs/0014_adapters_and_tests.md)
+- [Spec 0015 — Remaining runtime gaps](docs/specs/0015_remaining_runtime_gaps.md)
 - [Spec 0016 — Metered capabilities and threshold approvals](docs/specs/0016_bounded_service_budgets.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)

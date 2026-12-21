@@ -1,7 +1,7 @@
 # Spec 0005 — Transparent filesystem access for isolated agent sessions
 
 **Status** In progress. The disposable Linux shell and direct file API work
-through a read-only mount. The installed supervisor, simultaneous sessions,
+through a read-only mount. The installed supervisor, multi-user isolation,
 both real clients, interruption recovery and performance qualification remain open.
 
 **Evidence** The [Linux experiment and timings](../../integrations/sessions/README.md#local-evidence)
@@ -365,8 +365,9 @@ kernel, mount options, policy, timings and verifier report with the test run.
 - [ ] **Ordinary shell.** Pass §1 with a real mount, both backing paths
   inaccessible, and no MCP process. Repeat with a small program using the
   filesystem API directly. Verify operation independence from command names.
-  The VM exercises these file operations. The operator-facing launch and
-  concurrent sibling session transcript still need to pass.
+  The VM exercises these file operations and a concurrent sibling mount
+  that stays readable after the first grant is revoked. The operator-facing
+  launch and inspection workflow still needs to pass.
 - [ ] **Both clients.** Pass the same checks with installed Codex and Claude
   Code, including native readers and a child process. Verify startup discovery,
   terminal interaction, separate scratch storage and fresh reads after

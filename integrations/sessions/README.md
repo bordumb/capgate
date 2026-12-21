@@ -251,9 +251,12 @@ revision use and SQL aborts at seven publication transitions. SQL fault injectio
 does not establish power-loss behavior. No hosted clients or human review
 trials were run.
 
-In an earlier run on the same guest, before the parent rechecks, the [broker fixture](../../docs/linux-broker-trial.md)
+A later run with the [broker fixture](../../docs/linux-broker-trial.md)
 and the two simultaneous mounts passed together. The exact reader could
 still read after the prefix reader lost access on both a held descriptor
-and a fresh open. Final replay verified 581 records with 191 successes,
-four denials, three revocations and no pending or unknown outcomes. This
-run omitted the benchmark loop. Its counts differ from the timing run.
+and a fresh open. A separate grant exercised a missing socket before
+submission and a real executor failure reading a mode 000 file. The same
+mount served a new signed read after each failure. Final replay verified
+723 records with 237 successes, one failure, four denials, four revocations
+and no pending or unknown outcomes. This run included the recovery checks
+and omitted the benchmark loop. Its counts differ from the timing run.

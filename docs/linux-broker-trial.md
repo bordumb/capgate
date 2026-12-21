@@ -63,7 +63,8 @@ controlled provider reported success and withheld duplicate output on
 exact retry. The broker journal passed final-anchor replay. The
 [file API probe](../integrations/sessions/src/linux/probe.rs) also
 confirmed socket creation returned EPERM. The v1 filesystem log verified
-separately with three revocations and zero pending or unknown effects.
+separately with four revocations, one intentional execution failure and
+zero pending or unknown effects.
 
 The trusted VM harness selects one synthetic operation. It provides no
 general client messaging service, live provider connection or human review.

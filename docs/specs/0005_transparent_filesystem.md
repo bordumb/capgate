@@ -9,6 +9,8 @@ link the [shell and replay fixture](../../scripts/sessions/test_linux_view.sh)
 and [bounded view tests](../../integrations/sessions/tests/view.rs).
 [Mount admission tests](../../integrations/sessions/src/gateway/grant.rs)
 cover signed widening of paths, masks and time windows. The
+[adapter tests](../../integrations/sessions/src/gateway.rs) distinguish
+terminal execution failures from uncertain submissions. The
 `capgate run` interface below remains proposed. The [required broker gate](../linux-broker-trial.md#required-broker-gate)
 covers a static client with no signing keys and a controlled local service.
 
@@ -322,9 +324,11 @@ Client-buffered data and model memory cannot be recalled.
   and `EIO` for invalid or untrusted responses. Surface bounded service
   timeouts and disconnected mounts distinctly. Kernel failures can differ
   by platform. No error may return protected bytes or reveal the real path.
-- On cancellation, disconnect, timeout or uncertain commit, stop delivery
-  and reconcile the outstanding action before issuing another on that
-  stream. Never retry an uncertain execution with a new action ID. A dead
+- If a disconnect occurs before action transmission, return the error.
+  A confirmed execution failure returns `EIO`. Both permit a new request
+  with a freshly queried sequence. Neither retries the original action.
+- If cancellation, disconnect or timeout leaves an action uncertain, stop
+  delivery and reconcile before issuing another on that stream. Never retry an uncertain execution with a new action ID. A dead
   gateway or daemon must leave an unusable view. Remount with a fresh
   generation and invalidate old handles.
 

@@ -16,6 +16,7 @@ pub enum Fault {
     Limit,
     Unavailable,
     Uncertain,
+    ExecutionFailed,
 }
 
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]

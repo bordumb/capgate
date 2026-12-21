@@ -53,7 +53,12 @@ as_gateway 'keygen --suite hybrid --out-key gw/signer --out-pub gw/signer.pub'
 chown daemon gw/root.pub
 mkdir gw/ws
 mount -t tmpfs -o size=32m,mode=0755 tmpfs gw/ws
-mkdir -p gw/ws/src/auth
+mkdir -p gw/ws/src/auth gw/ws/partial
+echo unreadable >gw/ws/partial/unreadable
+echo readable >gw/ws/partial/readable
+chmod 000 gw/ws/partial/unreadable
+chmod 755 gw/ws/partial
+chmod 644 gw/ws/partial/readable
 echo 'pub fn login() {}' > gw/ws/src/auth/login.rs
 echo secret > gw/ws/src/private.rs
 echo sibling >gw/ws/src/author
@@ -133,7 +138,7 @@ session_start() {
     cp gw/signer.pub caller/gateway.pub
     cp gw/policy caller/policy
     chown nobody caller/chain caller/gateway.pub caller/policy
-    if [ "$2" = prefix ] && [ "${SESSION_BENCHMARK:-0}" = 1 ]; then
+    if [ "$1" = src/auth ] && [ "${SESSION_BENCHMARK:-0}" = 1 ]; then
         ./session measure native
         su -s /bin/sh nobody -c './session measure gateway' 2>witness/direct.trace
     fi
@@ -261,6 +266,22 @@ rm caller/chain caller/leaf caller/leaf.pub
 cd ..
 adapter=$primary
 retire prefix
+# Fail before sending an action, then after a confirmed execution. In both
+# cases the same mount must serve a new independent request at the right seq.
+session_start partial prefix 3
+mv ipc/sock ipc/parked
+if ./session client -- /bin/cat partial/readable >witness/leak 2>witness/error; then exit 1; fi
+test ! -s witness/leak
+grep -Ei 'not connected|NotConnected' witness/error
+mv ipc/parked ipc/sock
+test "$(./session client -- /bin/cat partial/readable)" = readable
+if ./session client -- /bin/cat partial/unreadable >witness/leak 2>witness/error; then exit 1; fi
+test ! -s witness/leak
+grep -i 'I/O error' witness/error
+grep 'outcome=Some(Failed)' witness/trace
+test "$(./session client -- /bin/cat partial/readable)" = readable
+revoke partial
+retire partial
 session_start src/large exact 1
 ./session client -- /bin/check probe-large
 revoke large
@@ -277,7 +298,7 @@ mv gw/head witness/head
 # shellcheck disable=SC2086
 ./capgate verify-receipt $deployment --jsonl gw/log --sidecar gw/sidecar --trusted-history witness/history \
   --effective-intervals witness/windows --anchor witness/head --require-final-anchor >witness/verified
-grep -E 'allowed=[1-9][0-9]* denied=[1-9][0-9]* revoked=3 succeeded=[1-9][0-9]* .*pending=0 .*anchored=true unanchored_suffix=0' witness/verified
+grep -E 'allowed=[1-9][0-9]* denied=[1-9][0-9]* revoked=4 succeeded=[1-9][0-9]* failed=[1-9][0-9]* .*pending=0 .*anchored=true unanchored_suffix=0' witness/verified
 echo "jsonl_bytes=$(wc -c <gw/log)"
 trap - EXIT
 echo 'Session shell and API revocation verified.'

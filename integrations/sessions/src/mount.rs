@@ -22,7 +22,7 @@ fn errno(error: Fault) -> Errno {
     match error {
         Fault::Denied => Errno::EACCES,
         Fault::Missing => Errno::ENOENT,
-        Fault::Invalid | Fault::Uncertain => Errno::EIO,
+        Fault::Invalid | Fault::Uncertain | Fault::ExecutionFailed => Errno::EIO,
         Fault::Unavailable => Errno::ENOTCONN,
         Fault::Limit => Errno::EOVERFLOW,
         Fault::Stale => Errno::ESTALE,

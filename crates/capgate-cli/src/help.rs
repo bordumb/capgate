@@ -23,6 +23,10 @@ pub(super) fn command_usage(cmd: &str) -> Option<&'static str> {
 --valid-from SEC --valid-until SEC --state PATH --workspace-dir DIR \
 [--ttl-limit SEC] [--skew SEC] [--schema <1|2>] [--out-policy PATH] [--out-trust PATH]",
         ),
+        "custody" => Some(
+            "Usage: capgate custody init --audience NAME --workspace ID --policy PATH --trust PATH \
+--valid-from SEC --valid-until SEC --out DIR [--anchor PATH]",
+        ),
         "migrate-epoch-windows" => Some(
             "Usage: capgate migrate-epoch-windows --audience NAME --workspace ID --state PATH --effective-intervals PATH",
         ),

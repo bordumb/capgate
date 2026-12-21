@@ -25,6 +25,8 @@ fn subcommand_help_prints_usage_and_rejects_extra_arguments() {
     let cases: &[(&[&str], &str)] = &[
         (&["keygen", "--help"], "--suite"),
         (&["keygen", "-h"], "--out-key"),
+        (&["custody", "--help"], "custody init"),
+        (&["custody", "init", "--help"], "--valid-from"),
         (
             &["provision", "--help"],
             "--policy", /* substring not needed; check --epoch */

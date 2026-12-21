@@ -13,8 +13,18 @@ use zeroize::Zeroize;
 
 pub const RFC10073_PREFIX: &[u8] = b"CompositeAlgorithmSignatures2025";
 pub const RFC10073_LABEL_MLDSA65_ED25519_SHA512: &[u8] = b"COMPSIG-MLDSA65-Ed25519-SHA512";
-const IPC_AUTH_PREFIX: &[u8] = b"CAPGATE-IPC-V1\0";
-const IPC_AUTH_CTX: &[u8] = b"capgate.v1.ipc.auth";
+struct TranscriptDomain {
+    prefix: &'static [u8],
+    context: &'static [u8],
+}
+const IPC: TranscriptDomain = TranscriptDomain {
+    prefix: b"CAPGATE-IPC-V1\0",
+    context: b"capgate.v1.ipc.auth",
+};
+const BROKER: TranscriptDomain = TranscriptDomain {
+    prefix: b"CAPGATE-BROKER-RECORD-V1\0",
+    context: b"capgate.broker.record.v1",
+};
 
 const MLDSA65_PK_LEN: usize = 1952;
 const MLDSA65_SIG_LEN: usize = 3309;
@@ -95,7 +105,8 @@ fn verify_ed25519_strict(
         .map_err(|_| CryptoError::SignatureVerificationFailed)
 }
 
-fn build_ipc_transcript(
+fn framed_transcript(
+    domain: &TranscriptDomain,
     suite: SuiteId,
     role_tag: &[u8],
     payload: &[u8],
@@ -103,14 +114,13 @@ fn build_ipc_transcript(
     let role_len: u8 = role_tag
         .len()
         .try_into()
-        .map_err(|_| CryptoError::InvalidSignatureEncoding("ipc role tag exceeds 255 bytes"))?;
+        .map_err(|_| CryptoError::InvalidSignatureEncoding("role tag exceeds 255 bytes"))?;
     let payload_len: u32 = payload
         .len()
         .try_into()
-        .map_err(|_| CryptoError::InvalidSignatureEncoding("ipc payload too large"))?;
-    let mut out =
-        Vec::with_capacity(IPC_AUTH_PREFIX.len() + 2 + role_tag.len() + 4 + payload.len());
-    out.extend_from_slice(IPC_AUTH_PREFIX);
+        .map_err(|_| CryptoError::InvalidSignatureEncoding("payload too large"))?;
+    let mut out = Vec::with_capacity(domain.prefix.len() + 2 + role_tag.len() + 4 + payload.len());
+    out.extend_from_slice(domain.prefix);
     out.push(suite.as_u8());
     out.push(role_len);
     out.extend_from_slice(role_tag);
@@ -127,12 +137,32 @@ pub fn verify_channel_auth(
     payload: &[u8],
     signature: &[u8],
 ) -> Result<(), CryptoError> {
+    verify_framed(&IPC, key, role_tag, payload, signature)
+}
+
+/// Verify a durable pilot record under the pinned role key. No IPC or v1 fallback.
+pub fn verify_broker_record(
+    key: &EncodedKey,
+    role_tag: &[u8],
+    payload: &[u8],
+    signature: &[u8],
+) -> Result<(), CryptoError> {
+    verify_framed(&BROKER, key, role_tag, payload, signature)
+}
+
+fn verify_framed(
+    domain: &TranscriptDomain,
+    key: &EncodedKey,
+    role_tag: &[u8],
+    payload: &[u8],
+    signature: &[u8],
+) -> Result<(), CryptoError> {
     if signature.len() != key.suite.signature_len() {
         return Err(CryptoError::InvalidSignatureEncoding(
             "suite signature length mismatch",
         ));
     }
-    let transcript = build_ipc_transcript(key.suite, role_tag, payload)?;
+    let transcript = framed_transcript(domain, key.suite, role_tag, payload)?;
     match key.suite {
         SuiteId::HybridEd25519MlDsa65 => {
             if key.raw.len() != MLDSA65_PK_LEN + ED25519_LEN {
@@ -140,7 +170,7 @@ pub fn verify_channel_auth(
             }
             let (ml_pk_bytes, ed_pk_bytes) = key.raw.split_at(MLDSA65_PK_LEN);
             let (ml_sig_bytes, ed_sig_bytes) = signature.split_at(MLDSA65_SIG_LEN);
-            let m_prime = composite_message_rep(&transcript, IPC_AUTH_CTX)?;
+            let m_prime = composite_message_rep(&transcript, domain.context)?;
 
             let ml_pk_enc = ml_pk_bytes
                 .try_into()
@@ -169,7 +199,7 @@ pub fn verify_channel_auth(
                 .map_err(|_| CryptoError::InvalidSignatureEncoding("mldsa87 sig length"))?;
             let ml_sig = MlSig::<MlDsa87>::decode(ml_sig_enc)
                 .ok_or(CryptoError::InvalidSignatureEncoding("mldsa87 sig decode"))?;
-            if ml_vk.verify_with_context(&transcript, IPC_AUTH_CTX, &ml_sig) {
+            if ml_vk.verify_with_context(&transcript, domain.context, &ml_sig) {
                 Ok(())
             } else {
                 Err(CryptoError::SignatureVerificationFailed)
@@ -458,14 +488,32 @@ impl KeyPair {
         role_tag: &[u8],
         payload: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
+        self.sign_framed(&IPC, role_tag, payload)
+    }
+
+    /// Sign a durable pilot record, disjoint from ephemeral IPC and v1 signatures.
+    pub fn sign_broker_record(
+        &self,
+        role_tag: &[u8],
+        payload: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.sign_framed(&BROKER, role_tag, payload)
+    }
+
+    fn sign_framed(
+        &self,
+        domain: &TranscriptDomain,
+        role_tag: &[u8],
+        payload: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
         let suite = self.suite();
-        let transcript = build_ipc_transcript(suite, role_tag, payload)?;
+        let transcript = framed_transcript(domain, suite, role_tag, payload)?;
         match &self.0 {
             KeyPairInner::HybridEd25519MlDsa65 {
                 mldsa_seed,
                 ed_seed,
             } => {
-                let m_prime = composite_message_rep(&transcript, IPC_AUTH_CTX)?;
+                let m_prime = composite_message_rep(&transcript, domain.context)?;
                 let ml_sk = MlSk::<MlDsa65>::from_seed(mldsa_seed.into());
                 let ml_sig = ml_sk
                     .expanded_key()
@@ -482,7 +530,7 @@ impl KeyPair {
                 let ml_sk = MlSk::<MlDsa87>::from_seed(mldsa_seed.into());
                 let ml_sig = ml_sk
                     .expanded_key()
-                    .sign_deterministic(&transcript, IPC_AUTH_CTX)
+                    .sign_deterministic(&transcript, domain.context)
                     .map_err(|_| CryptoError::SignatureVerificationFailed)?;
                 let sig = ml_sig.encode().as_slice().to_vec();
                 debug_assert_eq!(sig.len(), MLDSA87_SIG_LEN);
@@ -493,6 +541,31 @@ impl KeyPair {
                 let ed_sk = EdSk::from_bytes(ed_seed);
                 Ok(ed_sk.sign(&prehash).to_bytes().to_vec())
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durable_records_are_disjoint_from_channel_proofs_and_other_roles() {
+        for suite in [
+            SuiteId::HybridEd25519MlDsa65,
+            SuiteId::Cnsa2MlDsa87,
+            SuiteId::Ed25519Compat,
+        ] {
+            let pair = KeyPair::generate(suite).unwrap();
+            let key = pair.public_key();
+            let ipc = pair.sign_channel_auth(b"vote", b"rs").unwrap();
+            let record = pair.sign_broker_record(b"vote", b"rs").unwrap();
+            verify_broker_record(&key, b"vote", b"rs", &record).unwrap();
+            verify_channel_auth(&key, b"vote", b"rs", &ipc).unwrap();
+            assert!(verify_broker_record(&key, b"vote", b"rs", &ipc).is_err());
+            assert!(verify_channel_auth(&key, b"vote", b"rs", &record).is_err());
+            assert!(verify_broker_record(&key, b"voter", b"s", &record).is_err());
+            assert!(pair.sign_broker_record(&[0; 256], b"").is_err());
         }
     }
 }

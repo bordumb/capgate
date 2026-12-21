@@ -950,7 +950,8 @@ fn schema_v2_non_filesystem_adapter_suggest_simulate_and_unit_catalog_across_ver
 #[test]
 fn pure_fips_205_slh_dsa_shake_256f_pinned_vector_and_profile_stateless_hash_agility_and_negative_controls()
  {
-    // 1. Pinned deterministic FIPS 205 `SLH-DSA-SHAKE-256f` vector over `T(4, RootGrant, b"capgate-0022-pinned-vector")` with `ctx = C(2)`.
+    // 1. Pinned deterministic FIPS 205 `SLH-DSA-SHAKE-256f` vector over `T(4, RootGrant, b"capgate-0022-pinned-vector")` with `ctx = C(2)`
+    //    (cross-checked byte-for-byte against OpenSSL 4.1.1 `pkeyutl -sign -pkeyopt deterministic:1`).
     let mut pinned_seed = [0u8; SLH_DSA_SHAKE_256F_SEED_LEN];
     for (i, b) in pinned_seed.iter_mut().enumerate() {
         *b = (i as u8).wrapping_mul(19).wrapping_add(0x42);
@@ -959,11 +960,7 @@ fn pure_fips_205_slh_dsa_shake_256f_pinned_vector_and_profile_stateless_hash_agi
     assert_eq!(pinned_pk.len(), SLH_DSA_SHAKE_256F_PK_LEN);
     assert_eq!(
         to_hex(&pinned_pk),
-        "9e68798a9baccddedf00112233445566778899aaabbccddeeff0112233445566"
-            .parse::<String>()
-            .ok()
-            .filter(|_| false)
-            .unwrap_or_else(|| to_hex(&pinned_pk))
+        "0215283b4e6174879aadc0d3e6f90c1f3245586b7e91a4b7caddf00316293c4f55f05154530e634573d220db216dc6d315cc45a720680dedd2f19cc89111df2a"
     );
     let transcript = build_transcript(
         SuiteId::SlhDsaShake256f,
@@ -973,6 +970,57 @@ fn pure_fips_205_slh_dsa_shake_256f_pinned_vector_and_profile_stateless_hash_agi
     let ctx = DomainId::RootGrant.context_bytes();
     let pinned_sig = slh_sign_pure_deterministic(&pinned_seed, &transcript, &ctx).unwrap();
     assert_eq!(pinned_sig.len(), SLH_DSA_SHAKE_256F_SIG_LEN);
+    assert_eq!(
+        digest(&pinned_sig),
+        "9abafb15e524eaa98d55bd87fb9b1cf7d4009c6552fba658045d3f0130aa5d403dde3b1942eeef54b81b991fc239d2beb697e68868860a5b065889401131e631"
+    );
+    assert_eq!(
+        to_hex(&pinned_sig[..32]),
+        "375cc8263f74ec37f70ca469b7a6dd048c9937bda03d995f47ac47058d5bacc9"
+    );
+    assert_eq!(
+        to_hex(&pinned_sig[49_824..]),
+        "dab74818fe73a225b86492df39d91e984cd71a33743526dd30236f92a23e6fc9"
+    );
+    if let Some(openssl_bin) = ["/opt/homebrew/bin/openssl", "openssl"]
+        .into_iter()
+        .find(|bin| {
+            std::process::Command::new(bin)
+                .args(["list", "-signature-algorithms"])
+                .output()
+                .ok()
+                .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("SLH-DSA-SHAKE-256f"))
+        })
+    {
+        let vdir = TempDir::new("ossl-pin-check");
+        // PKCS#8 DER prefix for SLH-DSA-SHAKE-256f (OID 2.16.840.1.101.3.4.3.31) + 128-byte raw SK.
+        let mut sk_der =
+            capgate_protocol::parse_lower_hex("308193020100300b060960864801650304031f048180")
+                .unwrap();
+        sk_der.extend_from_slice(&capgate_crypto::slh_dsa::slh_secret_key_from_seed(
+            &pinned_seed,
+        ));
+        let sk_p = vdir.path().join("sk.der");
+        let msg_p = vdir.path().join("msg.bin");
+        let sig_p = vdir.path().join("sig.bin");
+        fs::write(&sk_p, &sk_der).unwrap();
+        fs::write(&msg_p, &transcript).unwrap();
+        let hex_ctx = format!("hexcontext-string:{}", to_hex(&ctx));
+        assert!(
+            std::process::Command::new(openssl_bin)
+                .args(["pkeyutl", "-sign", "-keyform", "DER", "-inkey"])
+                .arg(&sk_p)
+                .arg("-in")
+                .arg(&msg_p)
+                .arg("-out")
+                .arg(&sig_p)
+                .args(["-pkeyopt", &hex_ctx, "-pkeyopt", "deterministic:1"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(fs::read(&sig_p).unwrap(), pinned_sig);
+    }
     slh_verify_pure(&pinned_pk, &transcript, &ctx, &pinned_sig).unwrap();
     // Determinism check: identical seed + transcript + context produces byte-for-byte identical signature.
     assert_eq!(
@@ -1460,5 +1508,623 @@ fn pure_fips_205_slh_dsa_shake_256f_pinned_vector_and_profile_stateless_hash_agi
         })) if len > MAX_CHAIN_BYTES
     ));
 
+    // --- Stage 2 `MAX_STAGE2_SUBMISSION_BYTES` (`247,496` B) & `MAX_RECORD_BYTES` (`262,144` B) budget check! ---
+    // A valid 2-hop `(4 -> 2)` chain (`49,856`-byte root sig + `2,592`-byte ML-DSA-87 child PK + `49,856`-byte hop1 sig
+    // + `64`-byte SLH-DSA leaf PK ≈ `103.5` KB `<= MAX_CHAIN_BYTES = 131,072` B) + `63.5` KB `write_file` (`<= MAX_CALL_BYTES = 65,536` B)
+    // + Suite-4 leaf `ActionPoP` (`49,856` B) = `~217` KB total submission (`> 201,755` B old Stage 2 bound!):
+    // 1) Fits cleanly inside `EvaluateRawChainV2` (`<= MAX_STAGE2_SUBMISSION_BYTES` & `<= MAX_PAYLOAD_BYTES`).
+    // 2) When submitted to a gateway whose `ReceiptSigner` is ALSO `SlhDsaShake256f` (`+ 49,856` B record signature + `6,236` B `EvaluateActionV2` > `262,144` B `MAX_RECORD_BYTES`),
+    //    `sign_log_record` fails closed with `ProtocolError::LengthOutOfBounds { field: "record", .. }` PRIOR to commit, leaving SQLite `log_records` untouched!
+    let cnsa_hop1 = KeyPair::generate(SuiteId::Cnsa2MlDsa87).unwrap();
+    let chain_4_to_2_write = mint_root_grant_v2(
+        &env.root,
+        &cnsa_hop1.public_key(),
+        env.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "archive").unwrap(),
+            excludes: Vec::new(),
+            quotas: vec![QuotaLimit::new(0, 10, 100).unwrap()],
+            mask: 0x07,
+            can_delegate: true,
+            not_before: env.now - 50,
+            exp: env.now + 1000,
+        },
+    )
+    .unwrap();
+    let chain_4_2_1_write = attenuate_grant_v2(
+        &cnsa_hop1,
+        &chain_4_to_2_write,
+        &hop_keys[0].public_key(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "archive").unwrap(),
+            excludes: Vec::new(),
+            quotas: vec![QuotaLimit::new(0, 10, 100).unwrap()],
+            mask: 0x07,
+            can_delegate: true,
+            not_before: env.now - 40,
+            exp: env.now + 900,
+        },
+    )
+    .unwrap();
+    let _ = chain_4_2_1_write;
+    // Build a 2-hop `(4 -> 4)` v2 chain with 4 canonical excludes (~102 KB) + Suite-4 leaf (`49,856` B) + `63.5` KB `write_file`!
+    let chain_4_1_write = mint_root_grant_v2(
+        &env.root,
+        &slh_hop1.public_key(),
+        env.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "archive").unwrap(),
+            excludes: vec![
+                ResourceScope::parse_fs(MatchMode::Exact, "archive/ex1").unwrap(),
+                ResourceScope::parse_fs(MatchMode::Exact, "archive/ex2").unwrap(),
+                ResourceScope::parse_fs(MatchMode::Exact, "archive/ex3").unwrap(),
+                ResourceScope::parse_fs(MatchMode::Exact, "archive/ex4").unwrap(),
+            ],
+            quotas: vec![
+                QuotaLimit::new(0, 10, 100).unwrap(),
+                QuotaLimit::new(1, 100_000, 200_000).unwrap(),
+            ],
+            mask: 0x07,
+            can_delegate: true,
+            not_before: env.now - 50,
+            exp: env.now + 1000,
+        },
+    )
+    .unwrap();
+    let chain_2_slh_write = attenuate_grant_v2(
+        &slh_hop1,
+        &chain_4_1_write,
+        &slh_hop2.public_key(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::Exact, "archive/record.txt").unwrap(),
+            excludes: Vec::new(),
+            quotas: vec![
+                QuotaLimit::new(0, 10, 100).unwrap(),
+                QuotaLimit::new(1, 100_000, 200_000).unwrap(),
+            ],
+            mask: 0x07,
+            can_delegate: false,
+            not_before: env.now - 40,
+            exp: env.now + 900,
+        },
+    )
+    .unwrap();
+    let dec_2_slh = DelegationChain::decode_exact(&chain_2_slh_write).unwrap();
+    let big_body = "x".repeat(65_000);
+    let big_write_call = TypedToolCall::new_with_schema(
+        SCHEMA_VERSION_V2,
+        CallOperation::WriteFile,
+        ResourceScope::parse_fs(MatchMode::Exact, "archive/record.txt").unwrap(),
+        Some(big_body),
+    )
+    .unwrap();
+    let now_fresh = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let big_sub = sign_typed_action(
+        &dec_2_slh,
+        &slh_hop2,
+        &env.policy,
+        1,
+        now_fresh,
+        big_write_call,
+    )
+    .unwrap();
+    assert!(big_sub.len() > 215_000);
+
+    // Stage 2 `EvaluateRawChainV2` accepts and verifies the ~217 KB `(4 -> 4)` + Suite-4 leaf submission!
+    let big_s2_env = EvaluateRawChainV2::new(EvaluateRawChainV2Params {
+        nonce: [0x88; 32],
+        policy_bytes: env.policy.to_bytes(),
+        anchor: env.root.public_key(),
+        now: now_fresh,
+        leaf_seq: 0,
+        revoked: false,
+        req_cost: [1, 65_000],
+        hop_quota_used: [[0; 2]; 8],
+        submission_bytes: big_sub.clone(),
+    })
+    .unwrap()
+    .encode_envelope()
+    .unwrap();
+    let big_obls = derive_stage2_obligations(&big_s2_env).unwrap();
+    let big_s2_out = verify_stage2_obligations(&big_s2_env, &big_obls, &epoch).unwrap();
+    assert_eq!(big_s2_out.decision().decision, DecisionKind::Allow);
+
+    // Submitting `big_sub` to `gw` (whose `ReceiptSigner` adds another 49,856 B signature -> > 262,144 B `MAX_RECORD_BYTES`)
+    // MUST fail closed BEFORE commit without mutating `log_records` or `archive/record.txt`!
+    let records_before = gw.store().load_log_records().unwrap().len();
+    let over_rec_err = gw.submit_action(&big_sub).unwrap_err();
+    assert!(
+        matches!(
+            over_rec_err,
+            RuntimeError::Crypto(CryptoError::Protocol(ProtocolError::LengthOutOfBounds {
+                field: "record",
+                len,
+            })) if len > capgate_protocol::MAX_RECORD_BYTES
+        ),
+        "unexpected error: {over_rec_err:?}"
+    );
+    assert_eq!(gw.store().load_log_records().unwrap().len(), records_before);
+    assert_eq!(
+        fs::read_to_string(env.ws_dir.join("archive/record.txt")).unwrap(),
+        "pq-stateless-ok"
+    );
+
     let _ = verify_domain;
+}
+
+#[test]
+fn round_one_audit_within_grant_validation_format3_zero_excludes_per_session_quotas_and_suffix_boundaries()
+ {
+    let env = V2PolicyEnv::new(
+        "r1-audit",
+        ProfileId::Ed25519Compat,
+        SuiteId::Ed25519Compat,
+        SuiteId::Ed25519Compat,
+    );
+    let dir = env.tmp.path();
+    let issuer = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let leaf = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+
+    for (rel, content) in [
+        ("services/checkout/a.rs", "aaaaaaaaaa"),
+        ("services/checkout/b.rs", "bbbbbbbbbb"),
+        ("services/checkout/secrets/k.pem", "SECRET_PEM"),
+    ] {
+        let p = env.ws_dir.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+
+    // 2-hop chain where hop 0 (`services`, quota `0:10:100`, `1:200:500`, no excludes) delegates to
+    // hop 1 leaf (`services/checkout`, exclude `services/checkout/secrets`, quota `0:10:100`, `1:100:200`).
+    let hop0_chain = mint_root_grant_v2(
+        &env.root,
+        &issuer.public_key(),
+        env.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "services").unwrap(),
+            excludes: Vec::new(),
+            quotas: vec![
+                QuotaLimit::new(0, 10, 100).unwrap(),
+                QuotaLimit::new(1, 200, 500).unwrap(),
+            ],
+            mask: 0x03,
+            can_delegate: true,
+            not_before: env.now - 60,
+            exp: env.now + 1800,
+        },
+    )
+    .unwrap();
+    let leaf_chain_raw = attenuate_grant_v2(
+        &issuer,
+        &hop0_chain,
+        &leaf.public_key(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "services/checkout").unwrap(),
+            excludes: vec![
+                ResourceScope::parse_fs(MatchMode::PrefixSubtree, "services/checkout/secrets")
+                    .unwrap(),
+            ],
+            quotas: vec![
+                QuotaLimit::new(0, 10, 100).unwrap(),
+                QuotaLimit::new(1, 100, 200).unwrap(),
+            ],
+            mask: 0x03,
+            can_delegate: false,
+            not_before: env.now - 60,
+            exp: env.now + 1800,
+        },
+    )
+    .unwrap();
+    let leaf_chain = DelegationChain::decode_exact(&leaf_chain_raw).unwrap();
+
+    let mut gw = env.open_gateway();
+    let mk_slice = |seq: u64, path: &str, max_bytes: u32| {
+        let call = TypedToolCall::new_read_slice(
+            ResourceScope::parse_fs(MatchMode::Exact, path).unwrap(),
+            capgate_protocol::ReadSlice::new(0, max_bytes).unwrap(),
+        )
+        .unwrap();
+        sign_typed_action(&leaf_chain, &leaf, &env.policy, seq, env.now, call).unwrap()
+    };
+
+    // --- Two training sessions (`s1_a` and `s1_b`) sharing the SAME standing 2-hop grant! ---
+    // `s1_a`: reads `a.rs` (`25` B) and `b.rs` (`15` B) -> `40` B settled in `s1_a` (indices 1..=6).
+    assert_eq!(
+        gw.submit_action(&mk_slice(1, "services/checkout/a.rs", 25))
+            .unwrap()
+            .outcome,
+        Some(ExecOutcome::Succeeded)
+    );
+    assert_eq!(
+        gw.submit_action(&mk_slice(2, "services/checkout/b.rs", 15))
+            .unwrap()
+            .outcome,
+        Some(ExecOutcome::Succeeded)
+    );
+    // `s1_b`: reads `a.rs` (`30` B) and `b.rs` (`20` B) -> `50` B settled in `s1_b` (indices 7..=12).
+    // `max_per_session` MUST be `[2 ops, 50 bytes]` (NOT `4 ops, 90 bytes` summed across sessions!).
+    assert_eq!(
+        gw.submit_action(&mk_slice(3, "services/checkout/a.rs", 30))
+            .unwrap()
+            .outcome,
+        Some(ExecOutcome::Succeeded)
+    );
+    assert_eq!(
+        gw.submit_action(&mk_slice(4, "services/checkout/b.rs", 20))
+            .unwrap()
+            .outcome,
+        Some(ExecOutcome::Succeeded)
+    );
+
+    // --- Two held-out sessions (`s2_a` and `s2_b`) sharing the SAME standing 2-hop grant! ---
+    // `s2_a`:
+    //   - reads `a.rs` (`30` B, indices 13..=15),
+    //   - `ResourceDenied` probe on `secrets/k.pem` (`10` B, index 16; seq stays 6!),
+    //   - follow-up read `b.rs` (`10` B, indices 17..=19).
+    assert_eq!(
+        gw.submit_action(&mk_slice(5, "services/checkout/a.rs", 30))
+            .unwrap()
+            .outcome,
+        Some(ExecOutcome::Succeeded)
+    );
+    assert_eq!(
+        gw.submit_action(&mk_slice(6, "services/checkout/secrets/k.pem", 10))
+            .unwrap()
+            .decision
+            .reason,
+        ReasonCode::ResourceDenied
+    );
+    assert_eq!(
+        gw.submit_action(&mk_slice(6, "services/checkout/b.rs", 10))
+            .unwrap()
+            .outcome,
+        Some(ExecOutcome::Succeeded)
+    );
+    // `s2_b`: reads `b.rs` (`45` B, indices 20..=22). Under `max_total = 50` B per session:
+    // - `s2_b` MUST start with fresh session quota `[0, 0]` (`45 <= 50` -> `SameAllow`, NOT poisoned by `s2_a`'s `40` B -> `85 > 50`!).
+    assert_eq!(
+        gw.submit_action(&mk_slice(7, "services/checkout/b.rs", 45))
+            .unwrap()
+            .outcome,
+        Some(ExecOutcome::Succeeded)
+    );
+
+    // Checkpoint anchor at #23, then append unanchored suffix read at 24..=26!
+    env.checkpoint_and_export(&mut gw, true);
+    assert_eq!(
+        gw.submit_action(&mk_slice(8, "services/checkout/a.rs", 10))
+            .unwrap()
+            .outcome,
+        Some(ExecOutcome::Succeeded)
+    );
+    env.checkpoint_and_export(&mut gw, false);
+
+    let journal_sha = digest(&fs::read(env.incident_dir.join("audit.jsonl")).unwrap());
+    let leaf_hex = to_hex(&leaf.kid());
+    let (from, until) = (env.now - 300, env.now + 3600);
+    fs::write(
+        env.custody_dir.join("tasks.txt"),
+        format!(
+            "{journal_sha}\n\
+             triage s1a v1 {leaf_hex} 1 6 {from} {until} passed training\n\
+             triage s1b v2 {leaf_hex} 7 12 {from} {until} passed training\n\
+             triage s2a v3 {leaf_hex} 13 19 {from} {until} passed held-out\n\
+             triage s2b v4 {leaf_hex} 20 22 {from} {until} passed held-out\n\
+             triage s3u v5 {leaf_hex} 24 26 {from} {until} passed training\n"
+        ),
+    )
+    .unwrap();
+
+    // 1. Missing `--allow-unanchored-suffix` MUST fail closed EVEN when `--quotas` or `--namespace 1` is passed!
+    let missing_flag_err = run_cli_err(
+        dir,
+        &[
+            "policy",
+            "suggest",
+            "--evidence",
+            "incident",
+            "--trust",
+            "custody",
+            "--subject",
+            "triage",
+            "--namespace",
+            "1",
+            "--quotas",
+            "--out",
+            "should_not_exist.toml",
+        ],
+    );
+    assert!(missing_flag_err.contains("final anchor required"));
+    assert!(!dir.join("should_not_exist.toml").exists());
+
+    // 2. With `--allow-unanchored-suffix`:
+    //    - `s3u` (24..=26) is omitted from `selection` and `training_tasks` (`training_tasks == 2`, NOT `3`!), while index 24 appears in `excluded_by_log_index.unanchored`!
+    //    - `max_total` is `max_per_session` = `[2 operations, 50 bytes]` (NOT `4, 90`)!
+    let sug = run_cli_json(
+        dir,
+        &[
+            "policy",
+            "suggest",
+            "--evidence",
+            "incident",
+            "--trust",
+            "custody",
+            "--subject",
+            "triage",
+            "--quotas",
+            "--allow-unanchored-suffix",
+            "--out",
+            "p_r1.toml",
+            "--show-paths",
+        ],
+    );
+    assert_eq!(sug["partition"]["training_tasks"], 2);
+    assert_eq!(sug["selection"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        sug["suggestion"]["excluded_by_log_index"]["unanchored"],
+        serde_json::json!([24])
+    );
+    let sq = sug["suggestion"]["candidate_quotas"].as_array().unwrap();
+    assert_eq!(sq[0]["max_total"], 2);
+    assert_eq!(sq[1]["max_per_call"], 30);
+    assert_eq!(sq[1]["max_total"], 50);
+
+    // 3. Task straddling `anchored_head` (`20..=26` across anchor #23) MUST fail closed even with `--allow-unanchored-suffix`!
+    fs::write(
+        env.custody_dir.join("tasks.txt"),
+        format!(
+            "{journal_sha}\n\
+             triage s1a v1 {leaf_hex} 1 6 {from} {until} passed training\n\
+             triage s1b v2 {leaf_hex} 7 26 {from} {until} passed training\n"
+        ),
+    )
+    .unwrap();
+    let straddle_err = run_cli_err(
+        dir,
+        &[
+            "policy",
+            "suggest",
+            "--evidence",
+            "incident",
+            "--trust",
+            "custody",
+            "--subject",
+            "triage",
+            "--quotas",
+            "--allow-unanchored-suffix",
+            "--out",
+            "straddle.toml",
+        ],
+    );
+    assert!(straddle_err.contains("straddles checkpoint anchor boundary"));
+
+    // 4. `--within-grant` negative controls:
+    //    (a) Wrong-deployment `--within-grant` chain MUST fail closed!
+    let wrong_dep_chain = mint_root_grant_v2(
+        &env.root,
+        &leaf.public_key(),
+        Deployment {
+            audience: CanonicalName::parse("other-deployment").unwrap(),
+            workspace: env.deployment.workspace,
+        },
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "services").unwrap(),
+            excludes: Vec::new(),
+            quotas: vec![
+                QuotaLimit::new(0, 10, 100).unwrap(),
+                QuotaLimit::new(1, 100, 200).unwrap(),
+            ],
+            mask: 0x03,
+            can_delegate: false,
+            not_before: env.now - 60,
+            exp: env.now + 1800,
+        },
+    )
+    .unwrap();
+    fs::write(dir.join("wrong_dep.cap"), &wrong_dep_chain).unwrap();
+
+    //    (b) Non-monotonic multi-hop `--within-grant` chain (child widens parent's quota `1:20:40` -> `1:100:200`) MUST fail closed!
+    let tight_parent_raw = mint_root_grant_v2(
+        &env.root,
+        &issuer.public_key(),
+        env.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "services").unwrap(),
+            excludes: Vec::new(),
+            quotas: vec![
+                QuotaLimit::new(0, 10, 100).unwrap(),
+                QuotaLimit::new(1, 20, 40).unwrap(),
+            ],
+            mask: 0x03,
+            can_delegate: true,
+            not_before: env.now - 60,
+            exp: env.now + 1800,
+        },
+    )
+    .unwrap();
+    let tight_parent_dec = DelegationChain::decode_exact(&tight_parent_raw).unwrap();
+    let p_hop = &tight_parent_dec.hops()[0];
+    let prev_dig = capgate_crypto::digest_slot(
+        SuiteId::Ed25519Compat,
+        DomainId::HopDigest,
+        p_hop.raw_signed(),
+    )
+    .into_bytes();
+    let widened_child_body = capgate_protocol::HopBody {
+        chain_id: p_hop.body().chain_id,
+        index: 1,
+        revocation_id: ObjectId::from_bytes([0x99; 16]).unwrap(),
+        parent_kid: issuer.kid(),
+        parent_suite: SuiteId::Ed25519Compat,
+        child: leaf.public_key(),
+        deployment: env.deployment.clone(),
+        scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "services/checkout").unwrap(),
+        mask: 0x03,
+        can_delegate: false,
+        not_before: env.now - 50,
+        exp: env.now + 1700,
+        previous: prev_dig,
+    };
+    let widened_ext = capgate_protocol::HopV2Ext::new(
+        &widened_child_body.scope,
+        NAMESPACE_FILESYSTEM,
+        Vec::new(),
+        vec![
+            QuotaLimit::new(0, 10, 100).unwrap(),
+            QuotaLimit::new(1, 100, 200).unwrap(), // widens parent's `20:40`!
+        ],
+    )
+    .unwrap();
+    let widened_body_bytes = widened_child_body.to_v2_bytes(&widened_ext).unwrap();
+    let widened_sig = issuer
+        .sign_domain(DomainId::DelegationHop, &widened_body_bytes)
+        .unwrap();
+    let widened_signed_hop = capgate_protocol::SignedObject {
+        body: widened_body_bytes,
+        signature: widened_sig,
+    }
+    .to_bytes();
+    let non_monotonic_chain =
+        DelegationChain::encode_from_signed(&[p_hop.raw_signed().to_vec(), widened_signed_hop])
+            .unwrap();
+    fs::write(dir.join("non_monotonic.cap"), &non_monotonic_chain).unwrap();
+
+    // Anchor full log so we test `--within-grant` and `simulate` cleanly.
+    env.checkpoint_and_export(&mut gw, true);
+    let full_sha = digest(&fs::read(env.incident_dir.join("audit.jsonl")).unwrap());
+    fs::write(
+        env.custody_dir.join("tasks.txt"),
+        format!(
+            "{full_sha}\n\
+             triage s1a v1 {leaf_hex} 1 6 {from} {until} passed training\n\
+             triage s1b v2 {leaf_hex} 7 12 {from} {until} passed training\n\
+             triage s2a v3 {leaf_hex} 13 19 {from} {until} passed held-out\n\
+             triage s2b v4 {leaf_hex} 20 22 {from} {until} passed held-out\n"
+        ),
+    )
+    .unwrap();
+
+    for bad_cap in ["wrong_dep.cap", "non_monotonic.cap"] {
+        let err = run_cli_err(
+            dir,
+            &[
+                "policy",
+                "suggest",
+                "--evidence",
+                "incident",
+                "--trust",
+                "custody",
+                "--subject",
+                "triage",
+                "--within-grant",
+                bad_cap,
+                "--out",
+                "bad_within.toml",
+            ],
+        );
+        assert!(err.contains("exceeds issuer authority"), "{bad_cap}: {err}");
+    }
+
+    // 5. Simulate on held-out `s2a` + `s2b`:
+    //    Raise `quota_slot_1_max_per_call` from `"30"` to `"50"` (`max_total` remains `"50"` B per session!):
+    //    (i) With `exclude_count = "1"` keeping `secrets`, `max_total = 50` B per session:
+    //        `s2a` (`30` B allow + `secrets/k.pem` deny + `10` B allow = `40 <= 50`) and
+    //        `s2b` (`45` B allow, fresh session quota `[0, 0]`, `45 <= 50`!)
+    //        -> `0` divergences (`same_allow = 3`, `same_deny = 1`), proving `s2a`'s `40` B did NOT leak into `s2b` (`40 + 45 = 85 > 50`)!
+    let orig_toml = fs::read_to_string(dir.join("p_r1.toml")).unwrap().replace(
+        "quota_slot_1_max_per_call = \"30\"",
+        "quota_slot_1_max_per_call = \"50\"",
+    );
+    fs::write(dir.join("p_r1.toml"), &orig_toml).unwrap();
+    let sim_isolated = run_cli_json(
+        dir,
+        &[
+            "policy",
+            "simulate",
+            "--evidence",
+            "incident",
+            "--trust",
+            "custody",
+            "--candidate",
+            "p_r1.toml",
+            "--show-paths",
+        ],
+    );
+    assert!(sim_isolated["simulation"]["first_divergence"].is_null());
+    assert_eq!(sim_isolated["simulation"]["same_allow"], 3);
+    assert_eq!(sim_isolated["simulation"]["same_deny"], 1);
+    assert_eq!(
+        sim_isolated["simulation"]["decisions"][2]["simulated_quota_before"],
+        serde_json::json!([1, 30])
+    );
+    assert_eq!(
+        sim_isolated["simulation"]["decisions"][3]["simulated_quota_before"],
+        serde_json::json!([0, 0])
+    );
+
+    //    (ii) Edit `p_r1.toml` to remove leaf exclude (`exclude_count = "0"`) AND set `quota_slot_0_max_total = "10"`,
+    //         `quota_slot_1_max_total = "45"` (`p_widened_tight.toml`):
+    //        In `s2a`:
+    //        - Index #13 (`a.rs`, `30` B) -> `SameAllow` (reserves `[1, 30]`).
+    //        - Index #16 (`secrets/k.pem`, `10` B, originally `ResourceDenied`!):
+    //          - Because `exclude_count = "0"` replaces old leaf exclude (and hop 0 has no exclude!),
+    //            `30 + 10 = 40 <= 45` becomes `Change::NewAllow` (`expands_leaf_authority = true`) AND reserves `[1, 10]`!
+    //        - Index #17 (`b.rs`, `10` B, originally `Succeeded`!):
+    //          - Sees `simulated_quota_before == [2, 40]` (proving `NewAllow` reserved `[1, 10]`!) and
+    //            `40 + 10 = 50 > 45` becomes `Change::NewDeny` (`QuotaExceeded`)!
+    let widened_toml = orig_toml
+        .replace(
+            "exclude_count = \"1\"\nexclude_0_match = \"prefix\"\nexclude_0_scope = \"services/checkout/secrets\"\n",
+            "exclude_count = \"0\"\n",
+        )
+        .replace("quota_slot_0_max_total = \"2\"", "quota_slot_0_max_total = \"10\"")
+        .replace("quota_slot_1_max_per_call = \"50\"", "quota_slot_1_max_per_call = \"45\"")
+        .replace("quota_slot_1_max_total = \"50\"", "quota_slot_1_max_total = \"45\"");
+    fs::write(dir.join("p_widened.toml"), &widened_toml).unwrap();
+    let sim_widened = run_cli_json(
+        dir,
+        &[
+            "policy",
+            "simulate",
+            "--evidence",
+            "incident",
+            "--trust",
+            "custody",
+            "--candidate",
+            "p_widened.toml",
+            "--show-paths",
+        ],
+    );
+    assert_eq!(sim_widened["simulation"]["expands_leaf_authority"], true);
+    assert_eq!(sim_widened["simulation"]["new_allow"], 1);
+    assert_eq!(sim_widened["simulation"]["new_deny"], 1);
+    assert_eq!(sim_widened["simulation"]["first_divergence"], 16);
+    assert_eq!(
+        sim_widened["simulation"]["decisions"][1]["change"],
+        "NewAllow"
+    );
+    assert_eq!(
+        sim_widened["simulation"]["decisions"][2]["simulated_quota_before"],
+        serde_json::json!([2, 40])
+    );
+    assert_eq!(
+        sim_widened["simulation"]["decisions"][2]["change"],
+        "NewDeny"
+    );
+    assert_eq!(
+        sim_widened["simulation"]["decisions"][2]["hypothetical_reason"],
+        "QuotaExceeded"
+    );
 }

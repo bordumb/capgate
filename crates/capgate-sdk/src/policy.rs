@@ -7,14 +7,17 @@ pub mod units;
 
 use crate::{
     SdkError,
-    audit::{Action, EvalRequest, Progress},
+    audit::{Action, EvalRequest, GrantId, Progress},
+    public_key_id,
 };
+use capgate_crypto::digest_slot;
 use capgate_protocol::{
     ActionRequestFields, ActionRequestV2Fields, CallOperation, CanonicalName, DecisionKind,
-    DelegationChain, EvaluateActionRequestV1, EvaluateActionRequestV2, ExecOutcome,
-    MAX_HOP_EXCLUDES, MAX_HOPS, MAX_QUOTA_SLOTS, MatchMode, NAMESPACE_FILESYSTEM, ObjectId,
-    QuotaLimit, ReasonCode, ResourceScope, ScopeKind, carve_out_rule_contains, evaluate_action,
-    evaluate_action_v2, to_hex, validate_canonical_excludes,
+    DelegationChain, Deployment, DomainId, EvaluateActionRequestV1, EvaluateActionRequestV2,
+    ExecOutcome, MAX_HOP_EXCLUDES, MAX_HOPS, MAX_QUOTA_SLOTS, MatchMode, NAMESPACE_FILESYSTEM,
+    ObjectId, ParsedSignedHop, QuotaLimit, ReasonCode, ResourceScope, ScopeKind,
+    carve_out_rule_contains, evaluate_action, evaluate_action_v2, to_hex,
+    validate_canonical_excludes,
 };
 pub use comparison::{Change, Comparison};
 pub use filesystem::{InventoryCarveOut, extras, synthesize_carve_outs};
@@ -54,6 +57,7 @@ impl PartitionSummary {
 }
 
 pub struct Dataset<'a> {
+    deployment: Deployment,
     subject: CanonicalName,
     tasks: BTreeMap<u64, Task>,
     examples: Vec<Example<'a>>,
@@ -598,16 +602,16 @@ fn baseline(a: &Action) -> String {
 fn hypothetical(
     a: &Action,
     p: &Proposal,
-    sim_leaf_quota_used: Option<[u64; MAX_QUOTA_SLOTS]>,
+    sim_hop_quota_used: Option<[[u64; MAX_QUOTA_SLOTS]; MAX_HOPS]>,
 ) -> Result<(bool, ReasonCode), SdkError> {
     let i = leaf(a);
     match &a.request {
         EvalRequest::V1(r) if p.format_version == 2 => hypothetical_v1(a, r, p),
         EvalRequest::V1(r) => {
             let lifted = lift_v1_request_to_v2(r)?;
-            hypothetical_v2(&lifted, i, p, sim_leaf_quota_used)
+            hypothetical_v2(&lifted, i, p, sim_hop_quota_used)
         }
-        EvalRequest::V2(r) => hypothetical_v2(r, i, p, sim_leaf_quota_used),
+        EvalRequest::V2(r) => hypothetical_v2(r, i, p, sim_hop_quota_used),
     }
 }
 
@@ -684,7 +688,7 @@ fn hypothetical_v2(
     r: &EvaluateActionRequestV2,
     i: usize,
     p: &Proposal,
-    sim_leaf_quota_used: Option<[u64; MAX_QUOTA_SLOTS]>,
+    sim_hop_quota_used: Option<[[u64; MAX_QUOTA_SLOTS]; MAX_HOPS]>,
 ) -> Result<(bool, ReasonCode), SdkError> {
     if p.namespace_id != r.req_namespace_id() {
         return Err(SdkError::InvalidInput(
@@ -692,6 +696,7 @@ fn hypothetical_v2(
         ));
     }
     let leaf_ex = merge_leaf_excludes_v2(
+        p.format_version,
         &p.scope,
         &p.excludes,
         &r.hop_excludes()[i],
@@ -706,7 +711,7 @@ fn hypothetical_v2(
         r,
         i,
         p,
-        sim_leaf_quota_used,
+        sim_hop_quota_used,
         QuotaView {
             active: &mut q_active,
             per_call: &mut q_per_call,
@@ -779,18 +784,24 @@ fn apply_proposal_quotas_v2(
     r: &EvaluateActionRequestV2,
     i: usize,
     p: &Proposal,
-    sim_leaf_quota_used: Option<[u64; MAX_QUOTA_SLOTS]>,
+    sim_hop_quota_used: Option<[[u64; MAX_QUOTA_SLOTS]; MAX_HOPS]>,
     qv: QuotaView<'_>,
 ) -> Result<(), SdkError> {
+    apply_ancestor_simulated_usage(
+        i,
+        sim_hop_quota_used.as_ref(),
+        &mut *qv.used,
+        r.hop_quota_active(),
+    );
     if p.format_version < 3 {
-        apply_simulated_quota_usage_only(i, sim_leaf_quota_used, qv);
+        apply_simulated_quota_usage_only(i, sim_hop_quota_used.map(|m| m[i]), qv);
         return Ok(());
     }
     qv.active[i] = [false; MAX_QUOTA_SLOTS];
     qv.per_call[i] = [0; MAX_QUOTA_SLOTS];
     qv.total[i] = [0; MAX_QUOTA_SLOTS];
     qv.used[i] = [0; MAX_QUOTA_SLOTS];
-    let sim_used = sim_leaf_quota_used.unwrap_or(r.hop_quota_used()[i]);
+    let sim_used = sim_hop_quota_used.map_or(r.hop_quota_used()[i], |m| m[i]);
     for ql in &p.quotas {
         let s = usize::from(ql.slot_id());
         ensure_slot_within_ancestors(r, i, s, ql)?;
@@ -800,6 +811,22 @@ fn apply_proposal_quotas_v2(
         qv.used[i][s] = sim_used[s];
     }
     ensure_no_dropped_active_slots(r, i, &qv)
+}
+
+fn apply_ancestor_simulated_usage(
+    leaf_idx: usize,
+    sim_hop_quota_used: Option<&[[u64; MAX_QUOTA_SLOTS]; MAX_HOPS]>,
+    used: &mut [[u64; MAX_QUOTA_SLOTS]; MAX_HOPS],
+    active: &[[bool; MAX_QUOTA_SLOTS]; MAX_HOPS],
+) {
+    let Some(sim_all) = sim_hop_quota_used else {
+        return;
+    };
+    for h in 0..leaf_idx {
+        for (s, &u) in sim_all[h].iter().enumerate() {
+            used[h][s] = if active[h][s] { u } else { 0 };
+        }
+    }
 }
 
 fn apply_simulated_quota_usage_only(
@@ -860,12 +887,13 @@ fn ensure_no_dropped_active_slots(
 }
 
 fn merge_leaf_excludes_v2(
+    format_version: u8,
     scope: &ResourceScope,
     proposal_excludes: &[ResourceScope],
     leaf_excludes: &[Option<ResourceScope>],
     orig_ex_cnt: usize,
 ) -> Result<Vec<ResourceScope>, SdkError> {
-    if !proposal_excludes.is_empty() {
+    if format_version >= 3 {
         validate_canonical_excludes(scope, proposal_excludes)
             .map_err(|_| SdkError::ProposalExceedsAuthority)?;
         return Ok(proposal_excludes.to_vec());
@@ -905,19 +933,92 @@ fn verify_ancestors_contain_v2(
     Ok(())
 }
 
-fn extract_authority_ceiling(raw_chain: &[u8]) -> Result<AuthorityCeiling, SdkError> {
+fn extract_authority_ceiling(
+    raw_chain: &[u8],
+    expected_deployment: &Deployment,
+) -> Result<AuthorityCeiling, SdkError> {
     let chain = DelegationChain::decode_exact(raw_chain)?;
-    let last = chain
-        .hops()
-        .last()
-        .ok_or(SdkError::ProposalExceedsAuthority)?;
+    let hops = chain.hops();
+    let first = hops.first().ok_or(SdkError::ProposalExceedsAuthority)?;
+    if &first.body().deployment != expected_deployment {
+        return Err(SdkError::ProposalExceedsAuthority);
+    }
+    let ns = first.namespace_id();
+    let mut seen_rev_ids = HashSet::from([first.body().revocation_id]);
+    let mut effective_quotas: [Option<QuotaLimit>; MAX_QUOTA_SLOTS] = [None; MAX_QUOTA_SLOTS];
+    merge_hop_quotas_monotonic(&mut effective_quotas, first.quotas())?;
+
+    for idx in 1..hops.len() {
+        validate_ceiling_hop_edge(
+            &hops[idx - 1],
+            &hops[idx],
+            expected_deployment,
+            ns,
+            &mut seen_rev_ids,
+        )?;
+        merge_hop_quotas_monotonic(&mut effective_quotas, hops[idx].quotas())?;
+    }
+    let last = hops.last().ok_or(SdkError::ProposalExceedsAuthority)?;
     Ok(AuthorityCeiling {
-        namespace_id: last.namespace_id(),
+        namespace_id: ns,
         include: last.body().scope,
         excludes: last.excludes().to_vec(),
         mask: last.body().mask,
-        quotas: last.quotas().to_vec(),
+        quotas: effective_quotas.into_iter().flatten().collect(),
     })
+}
+
+fn validate_ceiling_hop_edge(
+    parent: &ParsedSignedHop,
+    child: &ParsedSignedHop,
+    expected_deployment: &Deployment,
+    expected_ns: u16,
+    seen_rev_ids: &mut HashSet<ObjectId>,
+) -> Result<(), SdkError> {
+    let pb = parent.body();
+    let cb = child.body();
+    let expected_prev =
+        digest_slot(pb.parent_suite, DomainId::HopDigest, parent.raw_signed()).into_bytes();
+    if &cb.deployment != expected_deployment
+        || cb.chain_id != pb.chain_id
+        || !seen_rev_ids.insert(cb.revocation_id)
+        || !pb.can_delegate
+        || cb.parent_kid != public_key_id(&pb.child)
+        || cb.parent_suite != pb.child.suite
+        || cb.previous != expected_prev
+        || child.namespace_id() != expected_ns
+        || (cb.mask & !pb.mask) != 0
+        || cb.not_before < pb.not_before
+        || cb.exp > pb.exp
+        || !carve_out_rule_contains(&pb.scope, parent.excludes(), &cb.scope, child.excludes())
+        || !parent
+            .dependencies()
+            .iter()
+            .all(|d| child.dependencies().contains(d))
+    {
+        return Err(SdkError::ProposalExceedsAuthority);
+    }
+    Ok(())
+}
+
+fn merge_hop_quotas_monotonic(
+    effective: &mut [Option<QuotaLimit>; MAX_QUOTA_SLOTS],
+    hop_quotas: &[QuotaLimit],
+) -> Result<(), SdkError> {
+    for (slot, eff) in effective.iter_mut().enumerate() {
+        let child_q = hop_quotas.iter().find(|q| usize::from(q.slot_id()) == slot);
+        match (*eff, child_q) {
+            (Some(_), None) => return Err(SdkError::ProposalExceedsAuthority),
+            (Some(pq), Some(cq))
+                if cq.max_per_call() > pq.max_per_call() || cq.max_total() > pq.max_total() =>
+            {
+                return Err(SdkError::ProposalExceedsAuthority);
+            }
+            (_, Some(cq)) => *eff = Some(*cq),
+            (None, None) => {}
+        }
+    }
+    Ok(())
 }
 
 fn action_matches_target(a: &Action, target: SuggestTarget) -> bool {
@@ -1046,7 +1147,7 @@ impl Dataset<'_> {
         }
         let ceiling = opts
             .within_grant_chain
-            .map(extract_authority_ceiling)
+            .map(|raw| extract_authority_ceiling(raw, &self.deployment))
             .transpose()?;
         let first = self.examples[0].action;
         if first.namespace_id != target.namespace_id() {
@@ -1086,9 +1187,13 @@ impl Dataset<'_> {
                     "mixed authority, select one standing policy and grant shape",
                 ));
             }
-            if let Some(tag) =
-                classify_action_for_suggest(a, target, self.tasks[&e.task].completed, &mut acc)
-            {
+            if let Some(tag) = classify_action_for_suggest(
+                e.task,
+                a,
+                target,
+                self.tasks[&e.task].completed,
+                &mut acc,
+            ) {
                 acc.excluded.entry(tag).or_default().push(a.index);
             }
         }
@@ -1113,18 +1218,24 @@ impl Dataset<'_> {
             if baseline(a) != p.baseline {
                 return Err(SdkError::BaselineChanged);
             }
-            state.observe_action(a, self.tasks[&e.task].session.as_str(), p, include_writes)?;
+            state.observe_action(
+                e.task,
+                a,
+                self.tasks[&e.task].session.as_str(),
+                p,
+                include_writes,
+            )?;
         }
         Ok(state.into_simulation())
     }
 }
 
 struct CollectedSuggestDemand {
-    demand: comparison::Demand<(ObjectId, [u8; 32], ObjectId), ResourceScope>,
+    demand: comparison::Demand<(ObjectId, [u8; 32], GrantId, ObjectId), ResourceScope>,
     excluded: BTreeMap<&'static str, Vec<u64>>,
     max_per_call: [u64; MAX_QUOTA_SLOTS],
-    lineage_totals: BTreeMap<(ObjectId, [u8; 32]), LineageQuotaAccumulator>,
-    seen_quota_ops: HashSet<(ObjectId, [u8; 32], ObjectId)>,
+    lineage_totals: BTreeMap<(u64, GrantId), LineageQuotaAccumulator>,
+    seen_quota_ops: HashSet<(u64, GrantId, ObjectId)>,
     unresolved_indices: Vec<u64>,
 }
 
@@ -1134,37 +1245,37 @@ struct SimulationAccumulator<'a> {
     rows: Vec<Difference<'a>>,
     wider: bool,
     new_deny_by_reason: BTreeMap<String, usize>,
-    sim_quota_by_lineage: BTreeMap<(ObjectId, [u8; 32]), [u64; MAX_QUOTA_SLOTS]>,
-    seen_settled_ops: HashSet<(ObjectId, [u8; 32], ObjectId)>,
+    sim_quota_by_grant: BTreeMap<(u64, GrantId), [u64; MAX_QUOTA_SLOTS]>,
+    seen_settled_ops: HashSet<(u64, GrantId, ObjectId)>,
 }
 
 impl<'a> SimulationAccumulator<'a> {
     fn observe_action(
         &mut self,
+        task_id: u64,
         a: &'a Action,
         session: &'a str,
         p: &Proposal,
         include_writes: bool,
     ) -> Result<(), SdkError> {
         self.wider |= proposal_expands_leaf(a, p);
-        let quota_before = self
-            .sim_quota_by_lineage
-            .get(&(a.chain, a.leaf))
-            .copied()
-            .unwrap_or([0; MAX_QUOTA_SLOTS]);
-        let use_sim_quota = p.format_version >= 3 && !p.quotas.is_empty();
+        let leaf_idx = leaf(a);
+        let hop_quota_before = self.load_hop_quota_before(task_id, a, leaf_idx);
+        let quota_before = hop_quota_before[leaf_idx];
         let skipped_write = !include_writes
             && a.namespace_id == NAMESPACE_FILESYSTEM
             && a.operation == Some(CallOperation::WriteFile);
         let result = if skipped_write {
             None
         } else {
-            Some(hypothetical(a, p, use_sim_quota.then_some(quota_before))?)
+            Some(hypothetical(a, p, Some(hop_quota_before))?)
         };
         if let Some((true, _)) = result {
             advance_simulated_quota(
+                task_id,
                 a,
-                &mut self.sim_quota_by_lineage,
+                leaf_idx,
+                &mut self.sim_quota_by_grant,
                 &mut self.seen_settled_ops,
             );
         }
@@ -1194,6 +1305,23 @@ impl<'a> SimulationAccumulator<'a> {
         Ok(())
     }
 
+    fn load_hop_quota_before(
+        &self,
+        task_id: u64,
+        a: &Action,
+        leaf_idx: usize,
+    ) -> [[u64; MAX_QUOTA_SLOTS]; MAX_HOPS] {
+        let mut hop_used = [[0u64; MAX_QUOTA_SLOTS]; MAX_HOPS];
+        for (h, slot) in hop_used.iter_mut().enumerate().take(leaf_idx + 1) {
+            if let Some(&gid) = a.grants.get(h)
+                && let Some(&u) = self.sim_quota_by_grant.get(&(task_id, gid))
+            {
+                *slot = u;
+            }
+        }
+        hop_used
+    }
+
     fn into_simulation(self) -> Simulation<'a> {
         Simulation {
             comparison: self.comparison,
@@ -1204,7 +1332,12 @@ impl<'a> SimulationAccumulator<'a> {
     }
 }
 
+fn leaf_grant_id(a: &Action) -> GrantId {
+    a.grants.get(leaf(a)).copied().unwrap_or([0u8; 64])
+}
+
 fn classify_action_for_suggest(
+    task_id: u64,
     a: &Action,
     target: SuggestTarget,
     task_completed: bool,
@@ -1216,20 +1349,21 @@ fn classify_action_for_suggest(
     match a.progress {
         Progress::Denied(_) => Some("denied"),
         Progress::Pending => {
-            record_unresolved_quota_exposure(a, acc);
+            record_unresolved_quota_exposure(task_id, a, acc);
             Some("pending")
         }
         Progress::Claimed { .. } => {
-            record_unresolved_quota_exposure(a, acc);
+            record_unresolved_quota_exposure(task_id, a, acc);
             Some("claimed")
         }
         Progress::Reported { outcome, .. } | Progress::Reconciled { outcome, .. } => {
-            classify_reported_outcome(a, outcome, task_completed, acc)
+            classify_reported_outcome(task_id, a, outcome, task_completed, acc)
         }
     }
 }
 
 fn classify_reported_outcome(
+    task_id: u64,
     a: &Action,
     outcome: ExecOutcome,
     task_completed: bool,
@@ -1238,27 +1372,32 @@ fn classify_reported_outcome(
     match outcome {
         ExecOutcome::Failed => Some("failed"),
         ExecOutcome::TimedOut => {
-            record_unresolved_quota_exposure(a, acc);
+            record_unresolved_quota_exposure(task_id, a, acc);
             Some("timed_out")
         }
         ExecOutcome::NotExecuted => Some("cancelled"),
         ExecOutcome::PreconditionFailed => Some("precondition_failed"),
         ExecOutcome::Unknown => {
-            record_unresolved_quota_exposure(a, acc);
+            record_unresolved_quota_exposure(task_id, a, acc);
             Some("unknown")
         }
         ExecOutcome::Succeeded if !task_completed => Some("incomplete_task"),
-        ExecOutcome::Succeeded => record_succeeded_demand(a, acc),
+        ExecOutcome::Succeeded => record_succeeded_demand(task_id, a, acc),
     }
 }
 
-fn record_succeeded_demand(a: &Action, acc: &mut CollectedSuggestDemand) -> Option<&'static str> {
-    let op_key = (a.chain, a.leaf, a.operation_id);
+fn record_succeeded_demand(
+    task_id: u64,
+    a: &Action,
+    acc: &mut CollectedSuggestDemand,
+) -> Option<&'static str> {
+    let lgid = leaf_grant_id(a);
+    let op_key = (a.chain, a.leaf, lgid, a.operation_id);
     if !acc.demand.record(op_key, *a.resource()) {
         return Some("retry");
     }
     let cost = a.req_cost();
-    let entry = acc.lineage_totals.entry((a.chain, a.leaf)).or_default();
+    let entry = acc.lineage_totals.entry((task_id, lgid)).or_default();
     for (s, &c) in cost.iter().enumerate() {
         acc.max_per_call[s] = acc.max_per_call[s].max(c);
         entry.settled[s] = entry.settled[s].saturating_add(c);
@@ -1266,14 +1405,15 @@ fn record_succeeded_demand(a: &Action, acc: &mut CollectedSuggestDemand) -> Opti
     None
 }
 
-fn record_unresolved_quota_exposure(a: &Action, acc: &mut CollectedSuggestDemand) {
+fn record_unresolved_quota_exposure(task_id: u64, a: &Action, acc: &mut CollectedSuggestDemand) {
     let cost = a.req_cost();
     if cost == [0; MAX_QUOTA_SLOTS] {
         return;
     }
+    let lgid = leaf_grant_id(a);
     acc.unresolved_indices.push(a.index);
-    if acc.seen_quota_ops.insert((a.chain, a.leaf, a.operation_id)) {
-        let entry = acc.lineage_totals.entry((a.chain, a.leaf)).or_default();
+    if acc.seen_quota_ops.insert((task_id, lgid, a.operation_id)) {
+        let entry = acc.lineage_totals.entry((task_id, lgid)).or_default();
         for (s, &c) in cost.iter().enumerate() {
             entry.unresolved[s] = entry.unresolved[s].saturating_add(c);
         }
@@ -1373,7 +1513,7 @@ fn build_suggestion_carve_out(
 fn synthesize_slot_quotas(
     first: &Action,
     max_per_call: &[u64; MAX_QUOTA_SLOTS],
-    lineage_totals: &BTreeMap<(ObjectId, [u8; 32]), LineageQuotaAccumulator>,
+    lineage_totals: &BTreeMap<(u64, GrantId), LineageQuotaAccumulator>,
     ceiling: Option<&AuthorityCeiling>,
     force_synthesize: bool,
 ) -> Result<Vec<SynthesizedSlotQuota>, SdkError> {
@@ -1402,7 +1542,7 @@ fn synthesize_slot_quotas(
 fn synthesize_single_slot_quota(
     slot: usize,
     slot_per_call: u64,
-    lineage_totals: &BTreeMap<(ObjectId, [u8; 32]), LineageQuotaAccumulator>,
+    lineage_totals: &BTreeMap<(u64, GrantId), LineageQuotaAccumulator>,
     existing_leaf: &[QuotaLimit],
     ceiling: Option<&AuthorityCeiling>,
 ) -> Result<Option<SynthesizedSlotQuota>, SdkError> {
@@ -1595,7 +1735,7 @@ fn verify_proposal_against_ceiling_and_first(
             }
         }
     }
-    let _ = hypothetical(first, proposal, Some([0; MAX_QUOTA_SLOTS]))?;
+    let _ = hypothetical(first, proposal, Some([[0; MAX_QUOTA_SLOTS]; MAX_HOPS]))?;
     Ok(())
 }
 
@@ -1621,22 +1761,24 @@ fn proposal_expands_leaf(a: &Action, p: &Proposal) -> bool {
     false
 }
 
-/// Update simulated per-grant 2-slot `(settled + unresolved_reserved)` pool across the action's
-/// recorded execution lifecycle (`Spec 0019 §2.C`, `Spec 0022 §3.1.3`):
-/// - `Succeeded`, `Pending`, `Claimed`, `Unknown`, `TimedOut` hold the reservation (`settled` or `reserved`).
+/// Update simulated per-(session, GrantId) 2-slot `(settled + unresolved_reserved)` pools across
+/// every active own hop (`0..=leaf_idx`) along the action's recorded execution lifecycle (`Spec 0019 §2.C`, `Spec 0022 §3.1.3`):
+/// - `Succeeded`, `Pending`, `Claimed`, `Unknown`, `TimedOut`, and counterfactual `NewAllow`
+///   (`Progress::Denied(_)`, whose execution outcome is unknown) hold the reservation.
 /// - `Failed` (`ConfirmedNoEffect`), `NotExecuted`, `PreconditionFailed`, and `Reconciled(Failed)` release it.
 fn advance_simulated_quota(
+    task_id: u64,
     a: &Action,
-    sim_quota_by_lineage: &mut BTreeMap<(ObjectId, [u8; 32]), [u64; MAX_QUOTA_SLOTS]>,
-    seen_settled_ops: &mut HashSet<(ObjectId, [u8; 32], ObjectId)>,
+    leaf_idx: usize,
+    sim_quota_by_grant: &mut BTreeMap<(u64, GrantId), [u64; MAX_QUOTA_SLOTS]>,
+    seen_settled_ops: &mut HashSet<(u64, GrantId, ObjectId)>,
 ) {
     let cost = a.req_cost();
     if cost == [0; MAX_QUOTA_SLOTS] {
         return;
     }
     let retains_charge = match a.progress {
-        Progress::Denied(_) => false,
-        Progress::Pending | Progress::Claimed { .. } => true,
+        Progress::Denied(_) | Progress::Pending | Progress::Claimed { .. } => true,
         Progress::Reported { outcome, .. } | Progress::Reconciled { outcome, .. } => {
             matches!(
                 outcome,
@@ -1644,9 +1786,16 @@ fn advance_simulated_quota(
             )
         }
     };
-    if retains_charge && seen_settled_ops.insert((a.chain, a.leaf, a.operation_id)) {
-        let pool = sim_quota_by_lineage
-            .entry((a.chain, a.leaf))
+    if !retains_charge {
+        return;
+    }
+    let lgid = leaf_grant_id(a);
+    if !seen_settled_ops.insert((task_id, lgid, a.operation_id)) {
+        return;
+    }
+    for &gid in a.grants.iter().take(leaf_idx + 1) {
+        let pool = sim_quota_by_grant
+            .entry((task_id, gid))
             .or_insert([0; MAX_QUOTA_SLOTS]);
         for (p_slot, &c) in pool.iter_mut().zip(cost.iter()) {
             *p_slot = p_slot.saturating_add(c);

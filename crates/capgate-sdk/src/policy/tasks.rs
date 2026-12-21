@@ -109,7 +109,9 @@ impl<'a> Dataset<'a> {
     }
 
     /// Select mapped tasks over the anchored prefix while excluding and disclosing any unanchored
-    /// suffix records (`Spec 0022 §3.1.1`). Still requires at least one independent checkpoint anchor.
+    /// suffix records (`Spec 0022 §3.1.1`). Still requires at least one independent checkpoint anchor,
+    /// fails closed if any mapped task straddles the checkpoint anchor boundary, and omits tasks
+    /// situated in the unanchored suffix from `selection`.
     pub fn select_anchored_prefix(
         audit: &'a Investigation,
         subject: CanonicalName,
@@ -126,34 +128,15 @@ impl<'a> Dataset<'a> {
         held_out: bool,
         allow_unanchored_suffix: bool,
     ) -> Result<Self, SdkError> {
-        let rep = audit.report();
-        if !rep.anchored || (!allow_unanchored_suffix && rep.unanchored_suffix_records != 0) {
-            return Err(SdkError::Evidence(format!(
-                "final anchor required, {} records uncovered",
-                rep.unanchored_suffix_records
-            )));
-        }
-        let anchored_head = rep.record_count - rep.unanchored_suffix_records;
-        let uncovered_index_range =
-            (rep.unanchored_suffix_records > 0).then_some((anchored_head + 1, rep.record_count));
-
+        let (anchored_head, uncovered_index_range) =
+            anchored_head_and_uncovered(audit, allow_unanchored_suffix)?;
         let tasks = parse(mapping, audit, &subject)?;
-        let training_tasks = tasks.values().filter(|t| !t.held_out).count();
-        let held_out_tasks = tasks.values().filter(|t| t.held_out).count();
         let tally = partition_actions_by_tasks(audit, &tasks, held_out, anchored_head)?;
         if tally.seen.len() != tasks.len() || tasks.is_empty() {
             return Err(SdkError::NoTaskEvidence);
         }
-        if tally.examples.is_empty() {
-            return Err(SdkError::EmptyTaskPartition {
-                partition: if held_out { "held-out" } else { "training" },
-                other_partition_tasks: if held_out {
-                    training_tasks
-                } else {
-                    held_out_tasks
-                },
-            });
-        }
+        let (anchored_tasks, training_tasks, held_out_tasks) =
+            filter_anchored_tasks(tasks, anchored_head, held_out, tally.examples.is_empty())?;
         let partition = PartitionSummary {
             held_out_selected: held_out,
             training_tasks,
@@ -164,8 +147,9 @@ impl<'a> Dataset<'a> {
             uncovered_index_range,
         };
         Ok(Self {
+            deployment: audit.deployment().clone(),
             subject,
-            tasks: tasks
+            tasks: anchored_tasks
                 .into_iter()
                 .filter(|(_, t)| t.held_out == held_out)
                 .collect(),
@@ -178,6 +162,55 @@ impl<'a> Dataset<'a> {
             uncovered_actions: tally.uncovered_actions,
         })
     }
+}
+
+fn anchored_head_and_uncovered(
+    audit: &Investigation,
+    allow_unanchored_suffix: bool,
+) -> Result<(u64, Option<(u64, u64)>), SdkError> {
+    let rep = audit.report();
+    if !rep.anchored || (!allow_unanchored_suffix && rep.unanchored_suffix_records != 0) {
+        return Err(SdkError::Evidence(format!(
+            "final anchor required, {} records uncovered",
+            rep.unanchored_suffix_records
+        )));
+    }
+    let anchored_head = rep.record_count - rep.unanchored_suffix_records;
+    let range =
+        (rep.unanchored_suffix_records > 0).then_some((anchored_head + 1, rep.record_count));
+    Ok((anchored_head, range))
+}
+
+fn filter_anchored_tasks(
+    tasks: BTreeMap<u64, Task>,
+    anchored_head: u64,
+    held_out: bool,
+    empty_examples: bool,
+) -> Result<(BTreeMap<u64, Task>, usize, usize), SdkError> {
+    for t in tasks.values() {
+        if t.first <= anchored_head && t.last > anchored_head {
+            return Err(SdkError::InvalidInput(
+                "mapped task straddles checkpoint anchor boundary",
+            ));
+        }
+    }
+    let anchored_tasks: BTreeMap<u64, Task> = tasks
+        .into_iter()
+        .filter(|(_, t)| t.last <= anchored_head)
+        .collect();
+    let training_tasks = anchored_tasks.values().filter(|t| !t.held_out).count();
+    let held_out_tasks = anchored_tasks.values().filter(|t| t.held_out).count();
+    if empty_examples {
+        return Err(SdkError::EmptyTaskPartition {
+            partition: if held_out { "held-out" } else { "training" },
+            other_partition_tasks: if held_out {
+                training_tasks
+            } else {
+                held_out_tasks
+            },
+        });
+    }
+    Ok((anchored_tasks, training_tasks, held_out_tasks))
 }
 
 struct TaskActionTally<'a> {

@@ -70,7 +70,7 @@ fn parse_suggest_target(p: &ParsedArgs) -> CliResult<(SuggestTarget, bool)> {
         if namespace_id == NAMESPACE_FILESYSTEM {
             let op = CallOperation::from_tool_name(op_name_opt.unwrap_or("read_file"))
                 .ok_or("unsupported operation")?;
-            return Ok((SuggestTarget::Filesystem(op), true));
+            return Ok((SuggestTarget::Filesystem(op), false));
         }
         return Err("missing --op-bit for external --namespace".into());
     }
@@ -333,13 +333,7 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
     let trust = p.path("--trust")?;
     let audit = audit::load(p.path("--evidence")?, trust, false, Default::default())?;
     let mapping = read_input(&trust.join("tasks.txt"))?;
-    let allow_unanchored = candidate.is_none()
-        && (p.has("--allow-unanchored-suffix")
-            || p.opt("--namespace").is_some()
-            || p.opt("--op-bit").is_some()
-            || p.has("--carve-outs")
-            || p.has("--quotas")
-            || p.opt("--within-grant").is_some());
+    let allow_unanchored = candidate.is_none() && p.has("--allow-unanchored-suffix");
     let set = if allow_unanchored {
         Dataset::select_anchored_prefix(&audit, role, std::str::from_utf8(&mapping)?, false)?
     } else {

@@ -1,3 +1,4 @@
+mod access;
 mod args;
 mod audit;
 mod caller;
@@ -20,7 +21,7 @@ const HELP: &str = "Capgate — signed filesystem grants and offline receipt ver
 Usage: capgate <command> [flags]
 
 Setup      keygen, threshold-key, provision, custody init, migrate-epoch-windows
-Delegate   grant, attenuate, revoke, cosign
+Delegate   grant, attenuate, revoke, cosign, access
 Gateway    serve, checkpoint
 Caller     mcp-proxy, sign-action, submit, submit-revoke
 Evidence   verify-receipt, audit explain, policy suggest, policy simulate
@@ -53,7 +54,7 @@ fn run(args: &[String]) -> CliResult<()> {
         }
     }
     let cmd = args.first().map(String::as_str).ok_or(
-        "usage: capgate <keygen|threshold-key|provision|custody|migrate-epoch-windows|serve|grant|attenuate|revoke|cosign|sign-action|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt|audit|policy> [flags]",
+        "usage: capgate <keygen|threshold-key|provision|custody|migrate-epoch-windows|serve|grant|attenuate|revoke|cosign|access|sign-action|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt|audit|policy> [flags]",
     )?;
     let rest = &args[1..];
     if help::is_help(rest)
@@ -72,6 +73,7 @@ fn run(args: &[String]) -> CliResult<()> {
         "attenuate" => delegate::attenuate(rest),
         "revoke" => delegate::revoke(rest),
         "cosign" => threshold::cosign(rest),
+        "access" => access::run(rest),
         "sign-action" => caller::sign_action(rest),
         "serve" => gateway::serve(rest),
         "submit" => caller::submit(rest, RequestKind::Action),

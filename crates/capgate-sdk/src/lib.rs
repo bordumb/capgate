@@ -1,5 +1,6 @@
 //! Caller-side signing adapter and key-management helpers for `capgate` v1 (Spec 0001 §3–§4).
 
+pub mod access;
 pub mod audit;
 mod evidence;
 #[cfg(unix)]
@@ -14,7 +15,7 @@ pub use capgate_crypto::stage2::{
     VerifiedStage2Output, derive_stage2_obligations, verify_stage2_obligations,
 };
 pub use capgate_crypto::{
-    AdapterCostVerifier, AuditVerificationReport, KeyPair, VerifiedReleaseManifest,
+    AdapterCostVerifier, AuditVerificationReport, KeyPair, ValidatedEpoch, VerifiedReleaseManifest,
     compute_effect_digest, sign_release_manifest, verify_release_manifest,
 };
 pub use evidence::{
@@ -26,22 +27,25 @@ pub use evidence::{
 pub use ipc::{CallerActionResult, CallerClient, CallerPublicationReport, IpcClientError};
 pub use keyring::{
     CapabilityKeyring, KeyringError, MAX_KEYRING_CHAINS, evaluate_chain_fit,
-    evaluate_chain_fit_for_ns, select_unambiguous_chain, select_unambiguous_chain_for_caps,
+    evaluate_chain_fit_for_ns, select_unambiguous_chain, select_unambiguous_chain_at,
+    select_unambiguous_chain_for_caps,
 };
 pub use provisioning::Provisioning;
 pub use threshold::{
     ThresholdIntentKind, assemble_threshold_intent, build_threshold_public_key,
     decode_threshold_attenuation_hop, prepare_threshold_attenuation,
-    prepare_threshold_attenuation_v2, prepare_threshold_revocation, prepare_threshold_root_grant,
-    prepare_threshold_root_grant_v2, public_key_id, sign_threshold_intent_share,
+    prepare_threshold_attenuation_v2, prepare_threshold_attenuation_v3,
+    prepare_threshold_revocation, prepare_threshold_root_grant, prepare_threshold_root_grant_v2,
+    prepare_threshold_root_grant_v3, public_key_id, sign_threshold_intent_share,
 };
 
 use capgate_crypto::{CryptoError, digest_slot, random_object_id};
 use capgate_protocol::{
     ActionBody, AdapterCallV2, DecisionFrameV1, DecisionKind, DelegationChain, Deployment,
-    DomainId, EncodedKey, HopBody, HopV2Ext, MAX_HOPS, MAX_QUOTA_SLOTS, NAMESPACE_FILESYSTEM,
-    ParsedSignedHop, PolicyRecord, ProtocolError, QuotaLimit, ResourceScope, RevokeOrderBody,
-    SuiteId, ToolCallRecord, TypedToolCall, Writer, carve_out_rule_contains,
+    DomainId, EncodedKey, HopBody, HopV2Ext, HopV3Ext, MAX_HOP_DEPENDENCIES, MAX_HOPS,
+    MAX_QUOTA_SLOTS, NAMESPACE_FILESYSTEM, ParsedSignedHop, PolicyRecord, ProtocolError,
+    QuotaLimit, ResourceScope, RevokeOrderBody, SuiteId, TombstoneDependency, ToolCallRecord,
+    TypedToolCall, Writer, carve_out_rule_contains,
 };
 use std::path::Path;
 
@@ -74,6 +78,7 @@ pub enum SdkError {
     NoTaskEvidence,
     #[cfg(unix)]
     Ipc(IpcClientError),
+    Keyring(KeyringError),
     Io(std::io::Error),
     InvalidInput(&'static str),
 }
@@ -100,6 +105,11 @@ impl From<CryptoError> for SdkError {
 impl From<std::io::Error> for SdkError {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e)
+    }
+}
+impl From<KeyringError> for SdkError {
+    fn from(e: KeyringError) -> Self {
+        Self::Keyring(e)
     }
 }
 
@@ -131,6 +141,7 @@ impl core::fmt::Display for SdkError {
             Self::NoTaskEvidence => f.write_str("task selection lacks evidence"),
             #[cfg(unix)]
             Self::Ipc(e) => write!(f, "{e}"),
+            Self::Keyring(e) => write!(f, "{e}"),
             Self::Evidence(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::InvalidInput(m) => write!(f, "invalid input: {m}"),
@@ -146,6 +157,7 @@ impl std::error::Error for SdkError {
             Self::EvidenceSource { cause, .. } => Some(cause.as_ref()),
             #[cfg(unix)]
             Self::Ipc(e) => Some(e),
+            Self::Keyring(e) => Some(e),
             Self::Protocol(e) => Some(e),
             _ => None,
         }
@@ -474,6 +486,11 @@ pub fn attenuate_grant(
             "parent key does not match chain leaf",
         ));
     }
+    if !last.dependencies().is_empty() {
+        return Err(SdkError::InvalidInput(
+            "parent hop carries v3 cross-branch dependencies; use attenuate_grant_v3",
+        ));
+    }
     check_parent_to_child_narrowing(
         parent_chain.hops(),
         &ChildHopSpec {
@@ -588,6 +605,11 @@ pub(crate) fn build_attenuated_v2_hop_bytes(
     if !last_body.can_delegate {
         return Err(SdkError::InvalidInput("parent hop lacks can_delegate"));
     }
+    if !last.dependencies().is_empty() {
+        return Err(SdkError::InvalidInput(
+            "parent hop carries v3 cross-branch dependencies; use attenuate_grant_v3",
+        ));
+    }
     let spec = ChildHopSpec {
         namespace_id: ext.namespace_id(),
         mask: params.mask,
@@ -597,6 +619,11 @@ pub(crate) fn build_attenuated_v2_hop_bytes(
         excludes: ext.excludes(),
         quotas: ext.quotas(),
     };
+    if !last.dependencies().is_empty() {
+        return Err(SdkError::InvalidInput(
+            "parent hop carries v3 cross-branch dependencies; use attenuate_grant_v3",
+        ));
+    }
     check_parent_to_child_narrowing(parent_chain.hops(), &spec)?;
     let next_index = last_body
         .index
@@ -629,13 +656,10 @@ pub(crate) fn build_attenuated_v2_hop_bytes(
     Ok(body_bytes)
 }
 
-/// Attenuate an existing delegation chain by appending one schema-v2 (`Hop.version = 2`) child hop.
-pub fn attenuate_grant_v2(
+fn decode_parent_for_attenuation(
     parent_key: &KeyPair,
     parent_chain_bytes: &[u8],
-    child: &EncodedKey,
-    params: GrantV2Params,
-) -> Result<Vec<u8>, SdkError> {
+) -> Result<DelegationChain, SdkError> {
     let parent_chain = DelegationChain::decode_exact(parent_chain_bytes)?;
     let last = parent_chain
         .hops()
@@ -646,13 +670,14 @@ pub fn attenuate_grant_v2(
             "parent key does not match chain leaf",
         ));
     }
-    let body_bytes = build_attenuated_v2_hop_bytes(
-        &parent_chain,
-        parent_key.kid(),
-        parent_key.suite(),
-        child,
-        params,
-    )?;
+    Ok(parent_chain)
+}
+
+fn sign_and_append_hop(
+    parent_key: &KeyPair,
+    parent_chain: &DelegationChain,
+    body_bytes: Vec<u8>,
+) -> Result<Vec<u8>, SdkError> {
     let sig = parent_key.sign_domain(DomainId::DelegationHop, &body_bytes)?;
     let mut w = Writer::new();
     w.write_blob(&body_bytes);
@@ -666,6 +691,242 @@ pub fn attenuate_grant_v2(
     let chain_bytes = DelegationChain::encode_from_signed(&raw_hops)?;
     let _ = DelegationChain::decode_exact(&chain_bytes)?;
     Ok(chain_bytes)
+}
+
+/// Attenuate an existing delegation chain by appending one schema-v2 (`Hop.version = 2`) child hop.
+pub fn attenuate_grant_v2(
+    parent_key: &KeyPair,
+    parent_chain_bytes: &[u8],
+    child: &EncodedKey,
+    params: GrantV2Params,
+) -> Result<Vec<u8>, SdkError> {
+    let parent_chain = decode_parent_for_attenuation(parent_key, parent_chain_bytes)?;
+    let body_bytes = build_attenuated_v2_hop_bytes(
+        &parent_chain,
+        parent_key.kid(),
+        parent_key.suite(),
+        child,
+        params,
+    )?;
+    sign_and_append_hop(parent_key, &parent_chain, body_bytes)
+}
+
+/// Extract sorted, deduplicated [`TombstoneDependency`] entries and the minimum effective `exp`
+/// ceiling across `1..=4` depended-on chains (`Spec 0021 §3.2.1`).
+pub fn extract_chain_dependencies(
+    dep_specs: &[(&[u8], Option<usize>)],
+    expected_deployment: &Deployment,
+) -> Result<(Vec<TombstoneDependency>, u64), SdkError> {
+    if dep_specs.is_empty() {
+        return Err(SdkError::InvalidInput(
+            "cross-branch dependency list cannot be empty",
+        ));
+    }
+    let mut deps = Vec::new();
+    let mut min_exp = u64::MAX;
+    for &(chain_bytes, hop_idx_opt) in dep_specs {
+        let chain = DelegationChain::decode_exact(chain_bytes)?;
+        if &chain.hops()[0].body().deployment != expected_deployment {
+            return Err(SdkError::InvalidInput(
+                "depended-on chain deployment disagrees with target deployment",
+            ));
+        }
+        min_exp = min_exp.min(effective_chain_exp(&chain)?);
+        collect_chain_hop_dependencies(&chain, hop_idx_opt, &mut deps)?;
+    }
+    deps.sort_by_key(TombstoneDependency::to_bytes);
+    deps.dedup();
+    if deps.is_empty() || deps.len() > MAX_HOP_DEPENDENCIES {
+        return Err(SdkError::InvalidInput(
+            "cross-branch dependencies must contain 1..=4 unique hop tombstones",
+        ));
+    }
+    Ok((deps, min_exp))
+}
+
+pub(crate) fn effective_chain_exp(chain: &DelegationChain) -> Result<u64, SdkError> {
+    let mut max_nb = 0u64;
+    let mut min_exp = u64::MAX;
+    for hop in chain.hops() {
+        max_nb = max_nb.max(hop.body().not_before);
+        min_exp = min_exp.min(hop.body().exp);
+    }
+    if min_exp <= max_nb {
+        return Err(SdkError::InvalidInput(
+            "chain has empty effective validity window",
+        ));
+    }
+    Ok(min_exp)
+}
+
+fn collect_chain_hop_dependencies(
+    chain: &DelegationChain,
+    hop_idx_opt: Option<usize>,
+    out: &mut Vec<TombstoneDependency>,
+) -> Result<(), SdkError> {
+    if let Some(leaf) = chain.hops().last() {
+        out.extend_from_slice(leaf.dependencies());
+    }
+    match hop_idx_opt {
+        Some(idx) => out.push(TombstoneDependency::from_chain_hop(chain, idx)?),
+        None => {
+            for idx in 0..chain.hops().len() {
+                out.push(TombstoneDependency::from_chain_hop(chain, idx)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Mint a single-hop schema-v2 `Hop.version = 3` root grant tethered to `dependencies` (`Spec 0021`).
+pub fn mint_root_grant_v3(
+    root: &KeyPair,
+    child: &EncodedKey,
+    deployment: Deployment,
+    params: GrantV2Params,
+    mut dependencies: Vec<TombstoneDependency>,
+) -> Result<Vec<u8>, SdkError> {
+    if child.suite == SuiteId::ThresholdV1 && !params.can_delegate {
+        return Err(SdkError::InvalidInput(
+            "ThresholdV1 child hop requires --can-delegate (leaf ActionPoP requires a base suite)",
+        ));
+    }
+    let v2_ext = params.canonical_v2_ext()?;
+    let chain_id = random_object_id()?;
+    dependencies.sort_by_key(TombstoneDependency::to_bytes);
+    dependencies.dedup();
+    let v3_ext = HopV3Ext::new(chain_id, dependencies)?;
+    let body = HopBody {
+        chain_id,
+        index: 0,
+        revocation_id: random_object_id()?,
+        parent_kid: root.kid(),
+        parent_suite: root.suite(),
+        child: child.clone(),
+        deployment,
+        scope: params.scope,
+        mask: params.mask,
+        can_delegate: params.can_delegate,
+        not_before: params.not_before,
+        exp: params.exp,
+        previous: [0u8; 64],
+    };
+    let body_bytes = body.to_v3_bytes(&v2_ext, &v3_ext)?;
+    let sig = root.sign_domain(DomainId::RootGrant, &body_bytes)?;
+    let mut w = Writer::new();
+    w.write_blob(&body_bytes);
+    w.write_bytes(&sig);
+    let chain_bytes = DelegationChain::encode_from_signed(&[w.into_bytes()])?;
+    let _ = DelegationChain::decode_exact(&chain_bytes)?;
+    Ok(chain_bytes)
+}
+
+pub(crate) fn build_attenuated_v3_hop_bytes(
+    parent_chain: &DelegationChain,
+    parent_kid: [u8; 32],
+    parent_suite: SuiteId,
+    child: &EncodedKey,
+    params: GrantV2Params,
+    mut dependencies: Vec<TombstoneDependency>,
+) -> Result<Vec<u8>, SdkError> {
+    if child.suite == SuiteId::ThresholdV1 && !params.can_delegate {
+        return Err(SdkError::InvalidInput(
+            "ThresholdV1 child hop requires --can-delegate (leaf ActionPoP requires a base suite)",
+        ));
+    }
+    let v2_ext = params.canonical_v2_ext()?;
+    let last = parent_chain
+        .hops()
+        .last()
+        .ok_or(SdkError::InvalidInput("empty parent chain"))?;
+    if !last.body().can_delegate {
+        return Err(SdkError::InvalidInput("parent hop lacks can_delegate"));
+    }
+    dependencies.extend_from_slice(last.dependencies());
+    dependencies.sort_by_key(TombstoneDependency::to_bytes);
+    dependencies.dedup();
+    let v3_ext = HopV3Ext::new(last.body().chain_id, dependencies)?;
+    check_parent_to_child_narrowing(
+        parent_chain.hops(),
+        &ChildHopSpec {
+            namespace_id: v2_ext.namespace_id(),
+            mask: params.mask,
+            not_before: params.not_before,
+            exp: params.exp,
+            scope: &params.scope,
+            excludes: v2_ext.excludes(),
+            quotas: v2_ext.quotas(),
+        },
+    )?;
+    encode_attenuated_v3_hop(
+        last,
+        parent_kid,
+        parent_suite,
+        child,
+        params,
+        &v2_ext,
+        &v3_ext,
+    )
+}
+
+fn encode_attenuated_v3_hop(
+    last: &ParsedSignedHop,
+    parent_kid: [u8; 32],
+    parent_suite: SuiteId,
+    child: &EncodedKey,
+    params: GrantV2Params,
+    v2_ext: &HopV2Ext,
+    v3_ext: &HopV3Ext,
+) -> Result<Vec<u8>, SdkError> {
+    let last_body = last.body();
+    let next_index = last_body
+        .index
+        .checked_add(1)
+        .filter(|&idx| (idx as usize) < MAX_HOPS)
+        .ok_or(SdkError::InvalidInput("delegation chain exceeds 8 hops"))?;
+    let prev_digest = digest_slot(
+        last_body.parent_suite,
+        DomainId::HopDigest,
+        last.raw_signed(),
+    )
+    .into_bytes();
+    let body = HopBody {
+        chain_id: last_body.chain_id,
+        index: next_index,
+        revocation_id: random_object_id()?,
+        parent_kid,
+        parent_suite,
+        child: child.clone(),
+        deployment: last_body.deployment.clone(),
+        scope: params.scope,
+        mask: params.mask,
+        can_delegate: params.can_delegate,
+        not_before: params.not_before,
+        exp: params.exp,
+        previous: prev_digest,
+    };
+    Ok(body.to_v3_bytes(v2_ext, v3_ext)?)
+}
+
+/// Attenuate an existing delegation chain by appending a `Hop.version = 3` child hop inheriting
+/// all parent cross-branch dependencies plus `extra_dependencies` (`Spec 0021 §3.1.3`).
+pub fn attenuate_grant_v3(
+    parent_key: &KeyPair,
+    parent_chain_bytes: &[u8],
+    child: &EncodedKey,
+    params: GrantV2Params,
+    extra_dependencies: Vec<TombstoneDependency>,
+) -> Result<Vec<u8>, SdkError> {
+    let parent_chain = decode_parent_for_attenuation(parent_key, parent_chain_bytes)?;
+    let body_bytes = build_attenuated_v3_hop_bytes(
+        &parent_chain,
+        parent_key.kid(),
+        parent_key.suite(),
+        child,
+        params,
+        extra_dependencies,
+    )?;
+    sign_and_append_hop(parent_key, &parent_chain, body_bytes)
 }
 
 /// Construct a validated schema-v2 domain-blind [`TypedToolCall`] (`AdapterCallV2`, `tag = 0x10`),

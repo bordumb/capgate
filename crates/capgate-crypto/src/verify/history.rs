@@ -149,6 +149,12 @@ impl<'a> ReplayHistory<'a> {
         for rkid in expand_key_kids(&root_entry.key) {
             self.check_cutoff(&rkid, at)?;
         }
+        for dep_tk in chain.dependency_tombstones() {
+            let dep_root = epoch.lookup_key(&dep_tk.root_kid, TrustRole::Root, at)?;
+            for rkid in expand_key_kids(&dep_root.key) {
+                self.check_cutoff(&rkid, at)?;
+            }
+        }
         for hop in hops {
             for ekid in expand_key_kids(&hop.body().child) {
                 if self.role_by_kid.contains_key(&ekid) {

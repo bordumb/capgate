@@ -2,11 +2,12 @@
 
 use crate::{
     ADAPTER_CALL_V2_TAG, BackendId, CallOperation, CanonicalDigest64, EnforcementMode, ExecOutcome,
-    HOP_VERSION_V2, HashAlgId, KNOWN_CAPS_MASK, MAX_CALL_BYTES, MAX_CHAIN_BYTES, MAX_HOP_EXCLUDES,
-    MAX_HOPS, MAX_NAME_BYTES, MAX_QUOTA_SLOTS, MAX_READ_SLICE_BYTES, MAX_RECORD_BYTES,
-    MAX_SCOPE_LEN, MAX_SKEW_S, MAX_THRESHOLD_MEMBERS, MAX_TRUST_ENTRIES, MAX_TTL_LIMIT_S,
-    MIN_TTL_LIMIT_S, NAMESPACE_FILESYSTEM, PROTOCOL_VERSION, ProfileId, ProtocolError,
-    RecordDomain, RequestKind, SCHEMA_VERSION, SCHEMA_VERSION_V2, SCOPE_BYTES, SuiteId, TrustRole,
+    HOP_VERSION_V2, HOP_VERSION_V3, HashAlgId, KNOWN_CAPS_MASK, MAX_CALL_BYTES, MAX_CHAIN_BYTES,
+    MAX_HOP_DEPENDENCIES, MAX_HOP_EXCLUDES, MAX_HOPS, MAX_NAME_BYTES, MAX_QUOTA_SLOTS,
+    MAX_READ_SLICE_BYTES, MAX_RECORD_BYTES, MAX_SCOPE_LEN, MAX_SKEW_S, MAX_THRESHOLD_MEMBERS,
+    MAX_TRUST_ENTRIES, MAX_TTL_LIMIT_S, MIN_TTL_LIMIT_S, NAMESPACE_FILESYSTEM, PROTOCOL_VERSION,
+    ProfileId, ProtocolError, RecordDomain, RequestKind, SCHEMA_VERSION, SCHEMA_VERSION_V2,
+    SCOPE_BYTES, SuiteId, TOMBSTONE_DEPENDENCY_BYTES, TrustRole,
 };
 
 /// Checked little-endian byte reader that enforces exact lengths without overflow or panic.
@@ -1154,6 +1155,184 @@ impl HopV2Ext {
     }
 }
 
+/// Fixed 160-byte cross-branch tombstone dependency (`Hop.version = 3`, `Spec 0021 §3.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TombstoneDependency {
+    root_kid: [u8; 32],
+    chain_id: ObjectId,
+    parent_kid: [u8; 32],
+    previous: [u8; 64],
+    revocation_id: ObjectId,
+}
+
+impl TombstoneDependency {
+    pub fn new(
+        root_kid: [u8; 32],
+        chain_id: ObjectId,
+        parent_kid: [u8; 32],
+        previous: [u8; 64],
+        revocation_id: ObjectId,
+    ) -> Result<Self, ProtocolError> {
+        if root_kid == [0u8; 32] || parent_kid == [0u8; 32] {
+            return Err(ProtocolError::ZeroId);
+        }
+        Ok(Self {
+            root_kid,
+            chain_id,
+            parent_kid,
+            previous,
+            revocation_id,
+        })
+    }
+
+    /// Derive the [`TombstoneDependency`] identifying `hop_index` inside `chain`.
+    pub fn from_chain_hop(
+        chain: &DelegationChain,
+        hop_index: usize,
+    ) -> Result<Self, ProtocolError> {
+        let hops = chain.hops();
+        let target = hops
+            .get(hop_index)
+            .ok_or(ProtocolError::LengthOutOfBounds {
+                field: "dependency.hop_index",
+                len: hop_index,
+            })?;
+        let root_kid = hops[0].body().parent_kid;
+        let h = target.body();
+        Self::new(
+            root_kid,
+            h.chain_id,
+            h.parent_kid,
+            h.previous,
+            h.revocation_id,
+        )
+    }
+
+    pub const fn root_kid(&self) -> &[u8; 32] {
+        &self.root_kid
+    }
+    pub const fn chain_id(&self) -> ObjectId {
+        self.chain_id
+    }
+    pub const fn parent_kid(&self) -> &[u8; 32] {
+        &self.parent_kid
+    }
+    pub const fn previous(&self) -> &[u8; 64] {
+        &self.previous
+    }
+    pub const fn revocation_id(&self) -> ObjectId {
+        self.revocation_id
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.write_bytes(&self.root_kid);
+        self.chain_id.encode(w);
+        w.write_bytes(&self.parent_kid);
+        w.write_bytes(&self.previous);
+        self.revocation_id.encode(w);
+    }
+
+    pub fn to_bytes(&self) -> [u8; TOMBSTONE_DEPENDENCY_BYTES] {
+        let mut out = [0u8; TOMBSTONE_DEPENDENCY_BYTES];
+        out[0..32].copy_from_slice(&self.root_kid);
+        out[32..48].copy_from_slice(self.chain_id.as_bytes());
+        out[48..80].copy_from_slice(&self.parent_kid);
+        out[80..144].copy_from_slice(&self.previous);
+        out[144..160].copy_from_slice(self.revocation_id.as_bytes());
+        out
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, ProtocolError> {
+        let root_kid = r.read_array::<32>()?;
+        let chain_id = ObjectId::decode(r)?;
+        let parent_kid = r.read_array::<32>()?;
+        let previous = r.read_array::<64>()?;
+        let revocation_id = ObjectId::decode(r)?;
+        Self::new(root_kid, chain_id, parent_kid, previous, revocation_id)
+    }
+
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        if bytes.len() != TOMBSTONE_DEPENDENCY_BYTES {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "TombstoneDependency",
+                len: bytes.len(),
+            });
+        }
+        let mut r = Reader::new(bytes);
+        let dep = Self::decode(&mut r)?;
+        r.finish()?;
+        Ok(dep)
+    }
+}
+
+/// Version-3 delegation hop extension (`Hop.version = 3`, `Spec 0021 §3.1`), carrying `1..=4`
+/// strictly sorted non-self-lineage cross-branch [`TombstoneDependency`] entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HopV3Ext {
+    dependencies: Vec<TombstoneDependency>,
+}
+
+impl HopV3Ext {
+    pub fn new(
+        hop_chain_id: ObjectId,
+        dependencies: Vec<TombstoneDependency>,
+    ) -> Result<Self, ProtocolError> {
+        if dependencies.is_empty() || dependencies.len() > MAX_HOP_DEPENDENCIES {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "hop.dependencies",
+                len: dependencies.len(),
+            });
+        }
+        let mut prev_bytes: Option<[u8; TOMBSTONE_DEPENDENCY_BYTES]> = None;
+        for dep in &dependencies {
+            if dep.chain_id() == hop_chain_id {
+                return Err(ProtocolError::InvalidPolicy(
+                    "hop cross-branch dependency cannot reference its own chain_id",
+                ));
+            }
+            let curr_bytes = dep.to_bytes();
+            if let Some(prev) = prev_bytes
+                && curr_bytes <= prev
+            {
+                return Err(ProtocolError::InvalidPolicy(
+                    "hop cross-branch dependencies must be strictly sorted with no duplicates",
+                ));
+            }
+            prev_bytes = Some(curr_bytes);
+        }
+        Ok(Self { dependencies })
+    }
+
+    pub fn dependencies(&self) -> &[TombstoneDependency] {
+        &self.dependencies
+    }
+
+    pub fn decode_for_chain(
+        r: &mut Reader<'_>,
+        hop_chain_id: ObjectId,
+    ) -> Result<Self, ProtocolError> {
+        let count = r.read_u8()? as usize;
+        if count == 0 || count > MAX_HOP_DEPENDENCIES {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "hop.dependencies",
+                len: count,
+            });
+        }
+        let mut deps = Vec::with_capacity(count);
+        for _ in 0..count {
+            deps.push(TombstoneDependency::decode(r)?);
+        }
+        Self::new(hop_chain_id, deps)
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.write_u8(self.dependencies.len() as u8);
+        for dep in &self.dependencies {
+            dep.encode(w);
+        }
+    }
+}
+
 /// `Hop = version:u16 | chain_id:id | index:u8 | revocation_id:id | parent_kid:b32 | parent_suite:u8 | child:Key | deployment | scope:Scope | mask:u64 | can_delegate:bool | not_before:time | exp:time | previous:b64`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HopBody {
@@ -1180,15 +1359,18 @@ impl HopBody {
         Ok(h)
     }
 
-    /// Decode either a v1 (`Hop.version = 1`) or v2 (`Hop.version = 2`) hop body.
-    pub fn decode_any_exact(bytes: &[u8]) -> Result<(Self, Option<HopV2Ext>), ProtocolError> {
+    /// Decode a v1 (`Hop.version = 1`), v2 (`Hop.version = 2`), or v3 (`Hop.version = 3`) hop body.
+    pub fn decode_full_exact(
+        bytes: &[u8],
+    ) -> Result<(Self, Option<HopV2Ext>, Option<HopV3Ext>), ProtocolError> {
         let mut r = Reader::new(bytes);
         let ver = r.read_u16()?;
-        if ver != PROTOCOL_VERSION && ver != HOP_VERSION_V2 {
+        if ver != PROTOCOL_VERSION && ver != HOP_VERSION_V2 && ver != HOP_VERSION_V3 {
             return Err(ProtocolError::UnsupportedVersion(ver));
         }
-        let body = Self::decode_core(&mut r, ver == HOP_VERSION_V2)?;
-        let v2_ext = if ver == HOP_VERSION_V2 {
+        let allow_v2 = ver >= HOP_VERSION_V2;
+        let body = Self::decode_core(&mut r, allow_v2)?;
+        let v2_ext = if allow_v2 {
             let ext = HopV2Ext::decode_for_scope(&mut r, &body.scope)?;
             if ext.namespace_id() == NAMESPACE_FILESYSTEM && (body.mask & !KNOWN_CAPS_MASK) != 0 {
                 return Err(ProtocolError::InvalidMask);
@@ -1197,7 +1379,18 @@ impl HopBody {
         } else {
             None
         };
+        let v3_ext = if ver == HOP_VERSION_V3 {
+            Some(HopV3Ext::decode_for_chain(&mut r, body.chain_id)?)
+        } else {
+            None
+        };
         r.finish()?;
+        Ok((body, v2_ext, v3_ext))
+    }
+
+    /// Decode a v1, v2, or v3 hop body, returning `(body, v2_ext)`.
+    pub fn decode_any_exact(bytes: &[u8]) -> Result<(Self, Option<HopV2Ext>), ProtocolError> {
+        let (body, v2_ext, _) = Self::decode_full_exact(bytes)?;
         Ok((body, v2_ext))
     }
 
@@ -1290,7 +1483,22 @@ impl HopBody {
         self.encode_fields(HOP_VERSION_V2, &mut w);
         ext.encode(&mut w);
         let bytes = w.into_bytes();
-        let _ = Self::decode_any_exact(&bytes)?;
+        let _ = Self::decode_full_exact(&bytes)?;
+        Ok(bytes)
+    }
+
+    /// Encode a `Hop.version = 3` hop body carrying `v2_ext` and `v3_ext`, re-verifying all invariants.
+    pub fn to_v3_bytes(
+        &self,
+        v2_ext: &HopV2Ext,
+        v3_ext: &HopV3Ext,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        let mut w = Writer::with_capacity(1024);
+        self.encode_fields(HOP_VERSION_V3, &mut w);
+        v2_ext.encode(&mut w);
+        v3_ext.encode(&mut w);
+        let bytes = w.into_bytes();
+        let _ = Self::decode_full_exact(&bytes)?;
         Ok(bytes)
     }
 }
@@ -1300,6 +1508,7 @@ impl HopBody {
 pub struct ParsedSignedHop {
     body: HopBody,
     v2_ext: Option<HopV2Ext>,
+    v3_ext: Option<HopV3Ext>,
     body_bytes: Vec<u8>,
     signature: Vec<u8>,
     raw_signed: Vec<u8>,
@@ -1312,8 +1521,15 @@ impl ParsedSignedHop {
     pub const fn v2_ext(&self) -> Option<&HopV2Ext> {
         self.v2_ext.as_ref()
     }
+    pub const fn v3_ext(&self) -> Option<&HopV3Ext> {
+        self.v3_ext.as_ref()
+    }
+    /// Returns `true` when this hop uses `Hop.version >= 2` (carries `HopV2Ext`, including `version = 3`).
     pub const fn is_v2(&self) -> bool {
         self.v2_ext.is_some()
+    }
+    pub const fn is_v3(&self) -> bool {
+        self.v3_ext.is_some()
     }
     pub fn namespace_id(&self) -> u16 {
         self.v2_ext
@@ -1325,6 +1541,9 @@ impl ParsedSignedHop {
     }
     pub fn quotas(&self) -> &[QuotaLimit] {
         self.v2_ext.as_ref().map_or(&[], HopV2Ext::quotas)
+    }
+    pub fn dependencies(&self) -> &[TombstoneDependency] {
+        self.v3_ext.as_ref().map_or(&[], HopV3Ext::dependencies)
     }
     pub fn body_bytes(&self) -> &[u8] {
         &self.body_bytes
@@ -1371,7 +1590,7 @@ impl DelegationChain {
         for i in 0..count {
             let start = r.position();
             let body_slice = r.read_blob(MAX_CHAIN_BYTES, "hop.body")?;
-            let (body, v2_ext) = HopBody::decode_any_exact(body_slice)?;
+            let (body, v2_ext, v3_ext) = HopBody::decode_full_exact(body_slice)?;
             if body.index as usize != i {
                 return Err(ProtocolError::InvalidPolicy(
                     "hop index must match position",
@@ -1385,6 +1604,7 @@ impl DelegationChain {
             hops.push(ParsedSignedHop {
                 body,
                 v2_ext,
+                v3_ext,
                 body_bytes: body_slice.to_vec(),
                 signature,
                 raw_signed: bytes[start..end].to_vec(),

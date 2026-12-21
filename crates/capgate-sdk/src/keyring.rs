@@ -16,6 +16,7 @@ pub enum KeyringError {
     ExcludedByLocalPolicy,
     NoMatchingChain,
     AmbiguousChainSelection,
+    AmbiguousChainRoute,
 }
 
 impl core::fmt::Display for KeyringError {
@@ -27,8 +28,8 @@ impl core::fmt::Display for KeyringError {
             Self::NoMatchingChain => {
                 f.write_str("no capability chain in keyring authorizes operation and path")
             }
-            Self::AmbiguousChainSelection => f.write_str(
-                "ambiguous capability keyring: multiple chains match with equal specificity",
+            Self::AmbiguousChainSelection | Self::AmbiguousChainRoute => f.write_str(
+                "ambiguous capability keyring route: multiple chains match with equal specificity",
             ),
         }
     }
@@ -100,18 +101,44 @@ pub fn select_unambiguous_chain_for_caps(
     requested_caps: u64,
     target: &ResourceScope,
 ) -> Result<usize, KeyringError> {
+    select_unambiguous_chain_at(
+        chains,
+        exclusions,
+        namespace_id,
+        requested_caps,
+        target,
+        None,
+    )
+}
+
+/// Domain-blind chain selector filtering to chains active at `now_opt` (`not_before <= now < exp`
+/// across all hops) and failing closed with [`KeyringError::AmbiguousChainRoute`] on specificity ties
+/// (`Spec 0021 §3.2.3`).
+pub fn select_unambiguous_chain_at(
+    chains: &[DelegationChain],
+    exclusions: &[ResourceScope],
+    namespace_id: u16,
+    requested_caps: u64,
+    target: &ResourceScope,
+    now_opt: Option<u64>,
+) -> Result<usize, KeyringError> {
     if exclusions.iter().any(|ex| ex.contains(target)) {
         return Err(KeyringError::ExcludedByLocalPolicy);
     }
     if chains.is_empty() || requested_caps == 0 {
         return Err(KeyringError::NoMatchingChain);
     }
-    if chains.len() == 1 {
+    if chains.len() == 1 && now_opt.is_none() {
         return Ok(0);
     }
     let mut best: Option<(usize, (bool, usize))> = None;
     let mut tied = false;
     for (idx, chain) in chains.iter().enumerate() {
+        if let Some(now) = now_opt
+            && !chain_active_at(chain, now)
+        {
+            continue;
+        }
         let (mask, contains, spec) = evaluate_chain_fit_for_ns(chain, namespace_id, target);
         if !contains || (mask & requested_caps) != requested_caps {
             continue;
@@ -133,9 +160,20 @@ pub fn select_unambiguous_chain_for_caps(
     }
     match best {
         None => Err(KeyringError::NoMatchingChain),
-        Some(_) if tied => Err(KeyringError::AmbiguousChainSelection),
+        Some(_) if tied => Err(if now_opt.is_some() {
+            KeyringError::AmbiguousChainRoute
+        } else {
+            KeyringError::AmbiguousChainSelection
+        }),
         Some((idx, _)) => Ok(idx),
     }
+}
+
+fn chain_active_at(chain: &DelegationChain, now: u64) -> bool {
+    chain
+        .hops()
+        .iter()
+        .all(|h| h.body().not_before <= now && now < h.body().exp)
 }
 
 /// Caller-side keyring managing multiple disjoint capability chains (`1..=64`) bound to a single
@@ -211,6 +249,52 @@ impl<'a> CapabilityKeyring<'a> {
         self.streams.get(index)
     }
 
+    /// Install a supplemental capability chain (e.g. a newly approved cross-branch `Hop.version = 3`
+    /// grant) into a running caller keyring without restarting existing streams (`Spec 0021 §3.2`).
+    pub fn install_chain(
+        &mut self,
+        leaf: &'a KeyPair,
+        chain: DelegationChain,
+        start_seq: u64,
+    ) -> Result<usize, SdkError> {
+        if self.streams.len() >= MAX_KEYRING_CHAINS {
+            return Err(SdkError::InvalidInput(
+                "capability keyring exceeds MAX_KEYRING_CHAINS (64)",
+            ));
+        }
+        let root_body = chain.hops()[0].body();
+        let leaf_body = chain
+            .hops()
+            .last()
+            .ok_or(SdkError::InvalidInput("empty chain"))?
+            .body();
+        if root_body.deployment != self.deployment {
+            return Err(SdkError::InvalidInput(
+                "all chains in keyring must share one deployment",
+            ));
+        }
+        if key_id(&leaf_body.child) != leaf.kid() || leaf_body.child.suite != leaf.suite() {
+            return Err(SdkError::InvalidInput(
+                "signing key does not match chain leaf in keyring",
+            ));
+        }
+        let new_term = terminal_hop_digest(&chain);
+        if self
+            .chains_snapshot
+            .iter()
+            .any(|c| terminal_hop_digest(c) == new_term)
+        {
+            return Err(SdkError::InvalidInput(
+                "duplicate leaf grant in capability keyring",
+            ));
+        }
+        let idx = self.streams.len();
+        self.chains_snapshot.push(chain.clone());
+        self.streams
+            .push(ActionStream::new(chain, leaf, start_seq)?);
+        Ok(idx)
+    }
+
     /// Select the unique narrowest matching chain for `call` and sign at that chain's current
     /// sequence number. Returns `(chain_index, signed_submission_bytes)`.
     pub fn sign_call(
@@ -219,24 +303,15 @@ impl<'a> CapabilityKeyring<'a> {
         issued_at: u64,
         call: TypedToolCall,
     ) -> Result<(usize, Vec<u8>), SdkError> {
-        let idx = select_unambiguous_chain_for_caps(
+        let now_filter = (self.chains_snapshot.len() > 1).then_some(issued_at);
+        let idx = select_unambiguous_chain_at(
             &self.chains_snapshot,
             &self.exclusions,
             call.namespace_id(),
             call.requested_caps(),
             call.resource(),
-        )
-        .map_err(|e| match e {
-            KeyringError::ExcludedByLocalPolicy => {
-                SdkError::InvalidInput("target path excluded by caller capability keyring")
-            }
-            KeyringError::NoMatchingChain => SdkError::InvalidInput(
-                "no capability chain in keyring authorizes operation and path",
-            ),
-            KeyringError::AmbiguousChainSelection => SdkError::InvalidInput(
-                "ambiguous capability keyring: multiple chains match with equal specificity",
-            ),
-        })?;
+            now_filter,
+        )?;
         let signed = self.streams[idx].sign_next(policy, issued_at, call)?;
         Ok((idx, signed))
     }

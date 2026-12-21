@@ -1,8 +1,9 @@
 //! Stage 2 raw-chain obligation derivation & full-transcript host verification (`Spec 0020 §3.2`).
 
 use crate::{
-    CryptoError, ValidatedEpoch, check_freshness, component_keys, digest_slot, expand_key_kids,
-    key_id, policy_digest, validate_edge_for_profile, validate_key_for_profile, verify_domain,
+    CryptoError, ValidatedEpoch, check_freshness, component_keys, dependencies_are_subset,
+    digest_slot, expand_key_kids, key_id, policy_digest, validate_edge_for_profile,
+    validate_key_for_profile, verify_domain,
 };
 use capgate_protocol::{
     ActionBody, ActionRequestFields, ActionRequestV2Fields, ActionSubmission, CanonicalDigest64,
@@ -354,8 +355,21 @@ fn validate_stage2_hop(
     let h = hop_rec.body();
     if hop_rec.is_v2() && policy.schema < SCHEMA_VERSION_V2 {
         return Err(CryptoError::PolicyMismatch(
-            "v2 delegation hop requires policy schema >= 2",
+            "v2/v3 delegation hop requires policy schema >= 2",
         ));
+    }
+    if i > 0 && !dependencies_are_subset(hops[i - 1].dependencies(), hop_rec.dependencies()) {
+        return Err(CryptoError::InvalidDelegation(
+            "child hop cannot drop parent cross-branch revocation dependency",
+        ));
+    }
+    if let Some(ep) = epoch_opt
+        && hop_rec
+            .dependencies()
+            .iter()
+            .any(|d| !ep.is_root_kid(d.root_kid()))
+    {
+        return Err(CryptoError::UntrustedKey);
     }
     if h.index as usize != i || h.chain_id != hops[0].body().chain_id {
         return Err(CryptoError::InvalidDelegation(

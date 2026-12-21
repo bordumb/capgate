@@ -756,7 +756,7 @@ fn verify_parent_trust_and_tombstones(
             }
         }
     }
-    if any_tombstone_set(tx, dep_slice, &verified.tombstones)? {
+    if any_tombstone_set(tx, dep_slice, verified.revocation_tombstones())? {
         return Err(RuntimeError::Crypto(CryptoError::KeyRevoked { at: now }));
     }
     Ok(())

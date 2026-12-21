@@ -65,6 +65,16 @@ impl<S: StateBackend> Gateway<S> {
         self.submit_parsed_revoke(&ParsedRevoke::parse(revoke_bytes)?)
     }
 
+    /// Execute a revocation write transaction concurrently with an in-flight `authorize_action_tx`
+    /// (`Tx1`) before `claim_dispatch_action_tx` (`Tx2`) runs.
+    pub fn authorize_revoke_tx(
+        &mut self,
+        revoke_bytes: &[u8],
+    ) -> Result<ActionResult, RuntimeError> {
+        let _ = self.check_store_and_workspace()?;
+        self.submit_parsed_revoke(&ParsedRevoke::parse(revoke_bytes)?)
+    }
+
     fn submit_parsed_revoke(
         &mut self,
         input: &ParsedRevoke<'_>,

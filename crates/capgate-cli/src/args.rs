@@ -142,14 +142,17 @@ impl ParsedArgs {
         })
     }
 
-    pub(super) fn grant_any(&self) -> CliResult<ParsedGrant> {
+    pub(super) fn grant_any_with_force_v2(&self, force_v2: bool) -> CliResult<ParsedGrant> {
         let ex_exact = self.multi("--exclude-exact");
         let ex_prefix = self.multi("--exclude-prefix");
         let quota_specs = self.multi("--quota");
-        if self.opt("--namespace").is_none()
+        let dep_specs = self.multi("--depends-on");
+        if !force_v2
+            && self.opt("--namespace").is_none()
             && ex_exact.is_empty()
             && ex_prefix.is_empty()
             && quota_specs.is_empty()
+            && dep_specs.is_empty()
         {
             return Ok(ParsedGrant::V1(self.grant()?));
         }
@@ -205,6 +208,30 @@ impl ParsedArgs {
             }
             (None, None) => Err("missing required flag --mask (or --ops)".into()),
         }
+    }
+
+    pub(super) fn parse_depends_on_specs(
+        &self,
+        expected_deployment: &Deployment,
+    ) -> CliResult<Option<(Vec<capgate_protocol::TombstoneDependency>, u64)>> {
+        let specs = self.multi("--depends-on");
+        if specs.is_empty() {
+            return Ok(None);
+        }
+        let mut owned_chains: Vec<(Vec<u8>, Option<usize>)> = Vec::with_capacity(specs.len());
+        for raw in specs {
+            let (path_str, idx_opt) = parse_chain_dep_spec(raw)?;
+            let bytes = capgate_sdk::read_input(std::path::Path::new(path_str))?;
+            owned_chains.push((bytes, idx_opt));
+        }
+        let borrowed: Vec<(&[u8], Option<usize>)> = owned_chains
+            .iter()
+            .map(|(b, idx)| (b.as_slice(), *idx))
+            .collect();
+        Ok(Some(capgate_sdk::extract_chain_dependencies(
+            &borrowed,
+            expected_deployment,
+        )?))
     }
 
     pub(super) fn write(&self, artifact: Artifact<'_>, inputs: &[&str]) -> CliResult<()> {
@@ -318,7 +345,7 @@ pub(super) fn parse_scope_for_ns(
     }
 }
 
-fn parse_quota_spec(spec: &str) -> Result<QuotaLimit, String> {
+pub(super) fn parse_quota_spec(spec: &str) -> Result<QuotaLimit, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     if parts.len() != 3 {
         return Err(format!(
@@ -331,4 +358,33 @@ fn parse_quota_spec(spec: &str) -> Result<QuotaLimit, String> {
     let max_per_call = parse_u64(parts[1], "--quota max_per_call")?;
     let max_total = parse_u64(parts[2], "--quota max_total")?;
     QuotaLimit::new(slot, max_per_call, max_total).map_err(|e| e.to_string())
+}
+
+pub(super) fn parse_duration_s(raw: &str) -> Result<u64, String> {
+    if let Some(secs) = raw.strip_suffix('s') {
+        return parse_u64(secs, "--duration");
+    }
+    if let Some(mins) = raw.strip_suffix('m') {
+        return parse_u64(mins, "--duration")?
+            .checked_mul(60)
+            .ok_or_else(|| format!("duration overflow: {raw}"));
+    }
+    if let Some(hours) = raw.strip_suffix('h') {
+        return parse_u64(hours, "--duration")?
+            .checked_mul(3600)
+            .ok_or_else(|| format!("duration overflow: {raw}"));
+    }
+    parse_u64(raw, "--duration")
+}
+
+fn parse_chain_dep_spec(raw: &str) -> Result<(&str, Option<usize>), String> {
+    if let Some((left, right)) = raw.rsplit_once(':')
+        && !left.is_empty()
+        && !right.is_empty()
+        && right.bytes().all(|b| b.is_ascii_digit())
+    {
+        let idx = parse_u64(right, "--depends-on hop_index")? as usize;
+        return Ok((left, Some(idx)));
+    }
+    Ok((raw, None))
 }

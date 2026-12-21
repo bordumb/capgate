@@ -62,6 +62,7 @@ fn select_session_chain(
     exclusions: &[ResourceScope],
     op: CallOperation,
     target: &ResourceScope,
+    now_unix_s: u64,
 ) -> Result<usize, &'static str> {
     if exclusions.iter().any(|ex| ex.contains(target)) {
         return Err("excluded by local --exclude-exact/--exclude-prefix guard");
@@ -76,8 +77,12 @@ fn select_session_chain(
         let mut mask = u64::MAX;
         let mut contains = true;
         for hop in slot.chain.hops() {
-            mask &= hop.body().mask;
-            if !capgate_protocol::carve_out_rule_matches(&hop.body().scope, hop.excludes(), target)
+            let b = hop.body();
+            mask &= b.mask;
+            if hop.namespace_id() != capgate_protocol::NAMESPACE_FILESYSTEM
+                || now_unix_s < b.not_before
+                || now_unix_s >= b.exp
+                || !capgate_protocol::carve_out_rule_matches(&b.scope, hop.excludes(), target)
             {
                 contains = false;
             }
@@ -400,27 +405,31 @@ impl<'a> McpSession<'a> {
                 let Some(op) = call.operation_opt() else {
                     return write_rpc_error(out, &id, -32601, "unsupported non-filesystem tool");
                 };
-                let chain_idx =
-                    match select_session_chain(&self.chains, &self.exclusions, op, call.resource())
-                    {
-                        Ok(idx) => idx,
-                        Err(reason) => {
-                            return write_error_data(
-                                out,
-                                Some(&id),
-                                -32001,
-                                &format!("denied locally before signing: {reason}"),
-                                Some(r#""decision":"Deny","reason":"LocalKeyringPolicy""#),
-                            );
-                        }
-                    };
-                let seq = self.chains[chain_idx].seq.ok_or(RuntimeError::Conflict(
-                    "stream sequence exhausted; use a fresh leaf key",
-                ))?;
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
                     .as_secs();
+                let chain_idx = match select_session_chain(
+                    &self.chains,
+                    &self.exclusions,
+                    op,
+                    call.resource(),
+                    now,
+                ) {
+                    Ok(idx) => idx,
+                    Err(reason) => {
+                        return write_error_data(
+                            out,
+                            Some(&id),
+                            -32001,
+                            &format!("denied locally before signing: {reason}"),
+                            Some(r#""decision":"Deny","reason":"LocalKeyringPolicy""#),
+                        );
+                    }
+                };
+                let seq = self.chains[chain_idx].seq.ok_or(RuntimeError::Conflict(
+                    "stream sequence exhausted; use a fresh leaf key",
+                ))?;
                 let active_chain = &self.chains[chain_idx].chain;
                 let submit = match &mut self.endpoint {
                     Endpoint::Local { gw, leaf, exports } => {

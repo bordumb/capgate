@@ -13,9 +13,9 @@ use capgate_protocol::{
     MAX_HOP_EXCLUDES, MAX_HOPS, MAX_QUOTA_SLOTS, NAMESPACE_FILESYSTEM, ObjectId, ParsedRecord,
     ParsedSignedHop, PolicyRecord, ProfileId, ProtocolError, Reader, ReconcileRecordBody,
     RecordDomain, RequestKind, RevokeRequestV1, RevokeSubmission, SCHEMA_VERSION_V2, SuiteId,
-    ThresholdPublicKeyPayload, TrustBundle, TrustEntry, TrustRole, carve_out_rule_contains,
-    decode_envelope, derive_filesystem_cost, evaluate_action, evaluate_action_v2,
-    verify_decision_response,
+    ThresholdPublicKeyPayload, TombstoneDependency, TrustBundle, TrustEntry, TrustRole,
+    carve_out_rule_contains, decode_envelope, derive_filesystem_cost, evaluate_action,
+    evaluate_action_v2, verify_decision_response,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -232,6 +232,10 @@ impl ValidatedEpoch {
         self.trusted_role_by_kid.contains_key(kid)
     }
 
+    pub fn is_root_kid(&self, kid: &[u8; 32]) -> bool {
+        matches!(self.trusted_role_by_kid.get(kid), Some(TrustRole::Root))
+    }
+
     pub fn entries(&self) -> &[TrustEntry] {
         &self.trust.entries
     }
@@ -261,6 +265,17 @@ impl TombstoneKey {
             parent_kid: hop.parent_kid,
             previous: hop.previous,
             revocation_id: hop.revocation_id,
+        }
+    }
+
+    pub fn from_dependency(deployment: &Deployment, dep: &TombstoneDependency) -> Self {
+        Self {
+            deployment_bytes: deployment.to_bytes(),
+            root_kid: *dep.root_kid(),
+            chain_id: dep.chain_id(),
+            parent_kid: *dep.parent_kid(),
+            previous: *dep.previous(),
+            revocation_id: dep.revocation_id(),
         }
     }
 
@@ -301,7 +316,22 @@ pub struct VerifiedChain {
     pub leaf_kid: [u8; 32],
     pub chain_digest: CanonicalDigest64,
     pub hop_kids: Vec<[u8; 32]>,
+    /// Strictly 1-for-1 with the chain's own `0..hops.len()` hops for Spec 0019 quota pools.
     pub tombstones: Vec<TombstoneKey>,
+    dependency_tombstones: Vec<TombstoneKey>,
+    revocation_tombstones: Vec<TombstoneKey>,
+}
+
+impl VerifiedChain {
+    /// Deduplicated cross-branch [`TombstoneKey`]s inherited via `Hop.version = 3` (`Spec 0021`).
+    pub fn dependency_tombstones(&self) -> &[TombstoneKey] {
+        &self.dependency_tombstones
+    }
+
+    /// Union of the chain's own hop tombstones and all cross-branch dependency tombstones (`Spec 0021`).
+    pub fn revocation_tombstones(&self) -> &[TombstoneKey] {
+        &self.revocation_tombstones
+    }
 }
 
 /// Verify a `DelegationChain` statically against `epoch` (rechecking root validity at `at`).
@@ -342,12 +372,18 @@ pub fn verify_chain(
     let mut prev_digest = [0u8; 64];
     let mut hop_kids = Vec::with_capacity(hops.len());
     let mut tombstones = Vec::with_capacity(hops.len());
+    let mut dep_set: BTreeSet<TombstoneKey> = BTreeSet::new();
 
     for (i, hop_rec) in hops.iter().enumerate() {
         let h = hop_rec.body();
         if hop_rec.is_v2() && epoch.policy.schema < SCHEMA_VERSION_V2 {
             return Err(CryptoError::PolicyMismatch(
-                "v2 delegation hop requires policy schema >= 2",
+                "v2/v3 delegation hop requires policy schema >= 2",
+            ));
+        }
+        if i > 0 && !dependencies_are_subset(hops[i - 1].dependencies(), hop_rec.dependencies()) {
+            return Err(CryptoError::InvalidDelegation(
+                "child hop cannot drop parent cross-branch revocation dependency",
             ));
         }
         if h.index as usize != i {
@@ -433,10 +469,22 @@ pub fn verify_chain(
         prev_kid = child_kid;
         hop_kids.push(child_kid);
         tombstones.push(TombstoneKey::from_hop(&h.deployment, root_kid, h));
+        collect_hop_dependencies(
+            epoch,
+            &h.deployment,
+            hop_rec.dependencies(),
+            at,
+            &mut dep_set,
+        )?;
     }
 
     let leaf_suite = prev_issuer.suite;
     let chain_digest = digest_slot(leaf_suite, DomainId::ChainDigest, chain.raw());
+    let dependency_tombstones: Vec<TombstoneKey> = dep_set.into_iter().collect();
+    let mut revocation_tombstones =
+        Vec::with_capacity(tombstones.len() + dependency_tombstones.len());
+    revocation_tombstones.extend(tombstones.iter().cloned());
+    revocation_tombstones.extend(dependency_tombstones.iter().cloned());
     Ok(VerifiedChain {
         root_kid,
         root_suite,
@@ -447,7 +495,30 @@ pub fn verify_chain(
         chain_digest,
         hop_kids,
         tombstones,
+        dependency_tombstones,
+        revocation_tombstones,
     })
+}
+
+pub(crate) fn dependencies_are_subset(
+    parent_deps: &[TombstoneDependency],
+    child_deps: &[TombstoneDependency],
+) -> bool {
+    parent_deps.iter().all(|pd| child_deps.contains(pd))
+}
+
+fn collect_hop_dependencies(
+    epoch: &ValidatedEpoch,
+    deployment: &Deployment,
+    deps: &[TombstoneDependency],
+    at: u64,
+    dep_set: &mut BTreeSet<TombstoneKey>,
+) -> Result<(), CryptoError> {
+    for dep in deps {
+        epoch.lookup_key(dep.root_kid(), TrustRole::Root, at)?;
+        dep_set.insert(TombstoneKey::from_dependency(deployment, dep));
+    }
+    Ok(())
 }
 
 /// Opaque, freshly verified `ActionSubmission` owning its exact signed bytes and evaluation time.

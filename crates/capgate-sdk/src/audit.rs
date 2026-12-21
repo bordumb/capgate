@@ -534,10 +534,19 @@ impl Investigation {
             self.verified_inputs.insert(receipt);
         }
         let hops = sub.chain().hops();
-        let grants = hops
+        let mut grants: Vec<GrantId> = hops
             .iter()
             .map(|hop| grant_id(deployment, hops[0].body().parent_kid, hop.body()))
             .collect();
+        let mut seen_grants: BTreeSet<GrantId> = grants.iter().copied().collect();
+        for hop in hops {
+            for dep in hop.dependencies() {
+                let gid = TombstoneKey::from_dependency(deployment, dep).grant_id();
+                if seen_grants.insert(gid) {
+                    grants.push(gid);
+                }
+            }
+        }
         let (req_kind, payload) = decode_envelope(&auth.eval_request)?;
         let request = match req_kind {
             EnvelopeKind::EvaluateActionV1 => {

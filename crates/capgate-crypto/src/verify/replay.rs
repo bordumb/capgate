@@ -299,7 +299,7 @@ impl Replay {
         let state_seq = *self.streams.get(verified.stream()).unwrap_or(&0);
         let state_revoked = verified
             .chain()
-            .tombstones
+            .revocation_tombstones()
             .iter()
             .any(|t| self.tombstones.contains(t));
         if !verified.requires_v2_eval() {
@@ -486,7 +486,7 @@ impl Replay {
         if entry
             .verified
             .chain()
-            .tombstones
+            .revocation_tombstones()
             .iter()
             .any(|t| self.tombstones.contains(t))
         {

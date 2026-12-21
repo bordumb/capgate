@@ -18,6 +18,15 @@ impl<S: StateBackend> Gateway<S> {
         Ok(CanonicalName::parse(&raw)?)
     }
 
+    /// Transaction 2 (public test/driver entry point): recheck eligibility under lock before claiming.
+    pub fn claim_dispatch_action_tx(
+        &mut self,
+        auth_receipt_id: ObjectId,
+        submission_bytes: &[u8],
+    ) -> Result<Option<AuthorizedInvocation>, RuntimeError> {
+        self.claim_dispatch_tx(auth_receipt_id, &ParsedAction::parse(submission_bytes)?)
+    }
+
     /// Transaction 2: recheck eligibility under lock and bind persisted bytes before claiming.
     pub(super) fn claim_dispatch_tx(
         &mut self,
@@ -517,6 +526,15 @@ fn dispatch_keys_still_trusted(
                 .iter()
                 .all(|rkid| ensure_not_retroactively_revoked(&ctx.trust.revoked, rkid, now).is_ok())
         });
+    let dep_roots_ok = verified.chain().dependency_tombstones().iter().all(|dtk| {
+        ctx.epoch
+            .lookup_key(&dtk.root_kid, TrustRole::Root, now)
+            .is_ok_and(|re| {
+                capgate_crypto::expand_key_kids(&re.key).iter().all(|rkid| {
+                    ensure_not_retroactively_revoked(&ctx.trust.revoked, rkid, now).is_ok()
+                })
+            })
+    });
     let expanded_hop_kids: Vec<[u8; 32]> = sub
         .chain()
         .hops()
@@ -524,6 +542,7 @@ fn dispatch_keys_still_trusted(
         .flat_map(|h| capgate_crypto::expand_key_kids(&h.body().child))
         .collect();
     root_ok
+        && dep_roots_ok
         && ensure_delegated_kids_valid(
             &ctx.trust.revoked,
             &ctx.trust.trusted,

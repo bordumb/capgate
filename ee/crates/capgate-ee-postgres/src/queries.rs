@@ -84,19 +84,7 @@ pub(crate) fn load_trust_snapshot<C: GenericClient>(
 ) -> Result<TrustSnapshot, RuntimeError> {
     let mut keys = vec![signer_kid];
     if let Some(c) = chain {
-        let hops = c.hops();
-        let root_kid = hops[0].body().parent_kid;
-        keys.push(root_kid);
-        if let Some(re) = epoch
-            .entries()
-            .iter()
-            .find(|e| e.role == TrustRole::Root && key_id(&e.key) == root_kid)
-        {
-            keys.extend(expand_key_kids(&re.key));
-        }
-        for h in hops {
-            keys.extend(expand_key_kids(&h.body().child));
-        }
+        collect_chain_trust_keys(epoch, c, &mut keys);
     }
     let mut snap = TrustSnapshot::default();
     for kid in keys {
@@ -116,6 +104,32 @@ pub(crate) fn load_trust_snapshot<C: GenericClient>(
         }
     }
     Ok(snap)
+}
+
+fn collect_chain_trust_keys(
+    epoch: &ValidatedEpoch,
+    chain: &DelegationChain,
+    keys: &mut Vec<[u8; 32]>,
+) {
+    let hops = chain.hops();
+    push_root_with_members(epoch, hops[0].body().parent_kid, keys);
+    for h in hops {
+        keys.extend(expand_key_kids(&h.body().child));
+        for dep in h.dependencies() {
+            push_root_with_members(epoch, *dep.root_kid(), keys);
+        }
+    }
+}
+
+fn push_root_with_members(epoch: &ValidatedEpoch, root_kid: [u8; 32], keys: &mut Vec<[u8; 32]>) {
+    keys.push(root_kid);
+    if let Some(re) = epoch
+        .entries()
+        .iter()
+        .find(|e| e.role == TrustRole::Root && key_id(&e.key) == root_kid)
+    {
+        keys.extend(expand_key_kids(&re.key));
+    }
 }
 
 pub(crate) fn load_component_owners(

@@ -1,6 +1,8 @@
 # Spec 0021 — Cross-branch revocation dependencies and dynamic access elevation
 
-**Status** Draft.
+**Status** Complete.
+
+**Evidence** [Cross-branch revocation, quota isolation, dynamic access CLI, and multi-chain keyring tests](../../crates/capgate-cli/tests/cross_branch_and_access.rs), [`HopV3Ext` and `TombstoneDependency` wire codec](../../crates/capgate-protocol/src/codec.rs), [chain, Stage 2, and offline replay verification](../../crates/capgate-crypto/src/verify.rs), [SQLite `Tx1`/`Tx2` revocation checks](../../crates/capgate-runtime/src/state/backend.rs), [`AccessStore` and `CapabilityKeyring` SDK modules](../../crates/capgate-sdk/src/access.rs), and [`capgate access` / `--depends-on` CLI subcommands](../../crates/capgate-cli/src/access.rs) verify `Hop.version = 3` (`1..=4` strictly sorted `160`-byte `TombstoneDependency` entries), monotonic `parent.deps ⊆ child.deps` inheritance, asymmetric cross-branch fate sharing across root and leaf revocations in `Tx1`, `Tx2` pre-dispatch recheck (`NotExecuted`) and offline `verify-receipt` / `audit explain` replay, per-hop `Spec 0019` quota pool isolation, single-key and `ThresholdV1` quorum dynamic access elevation across `FsPath` (`namespace_id = 1`) and `ResourcePath` (`namespace_id = 2`), and fail-closed `AmbiguousChainRoute` multi-chain selection.
 
 This specification defines cryptographic cross-branch revocation dependencies
 (`Hop.version = 3` under `Policy.schema = 2`), unambiguous multi-chain keyring
@@ -55,13 +57,13 @@ followed by `HopV3Ext`:
 ```text
 HopV3Ext = dep_count:u8(1..=4) | deps:TombstoneDependency[dep_count]
 
-TombstoneDependency (fixed 144 bytes):
+TombstoneDependency (fixed 160 bytes):
   root_kid:b32 | chain_id:id | parent_kid:b32 | previous:b64 | revocation_id:id
 ```
 
 1. **Canonical uniqueness.** `dep_count` MUST lie in `1..=4` (`dep_count == 0`
    is rejected as non-canonical). Entries in `deps` MUST be strictly sorted in
-   lexicographical byte order of their `144`-byte encoding with no duplicates,
+   lexicographical byte order of their `160`-byte encoding with no duplicates,
    all `ObjectId` fields (`chain_id`, `revocation_id`) MUST be non-zero, and no
    entry may carry `chain_id == hop.chain_id` (intra-chain ancestor cascade is
    already automatic).
@@ -127,7 +129,7 @@ Provide domain-blind cross-branch issuance, request management and routing in
 
 ## 4. Acceptance and negative-control gates
 
-- [ ] **Asymmetric cross-branch fate sharing.** Issue primary session chain `A` (`src/auth`) and supplemental `Hop.version = 3` chain `B` (`src/payments/stripe.rs`, depending on `A`): prove revoking `B` denies `B` (`Revoked`) while `A` continues succeeding, and revoking `A` (at root or leaf hop) immediately causes `B` to fail with `DENY / REVOKED` in both live gateway execution (`Tx1` and `Tx2`) and offline `verify-receipt` replay.
-- [ ] **Monotonic inheritance & canonical encoding negative controls.** Reject `Hop.version = 3` with `dep_count = 0`, unsorted/duplicate dependencies, `dep_count > 4`, self-lineage dependency, or a child hop that omits one of its parent's `TombstoneDependency` entries.
-- [ ] **Quota isolation across tethered branches.** Prove actions executed under supplemental metered chain `B` debit `B`'s `TombstoneKey` quota pools without corrupting or shifting `A`'s per-hop quota pools, and verify `capgate verify-receipt --json` reports accurate per-grant `quota_pools` for both lineages.
-- [ ] **Two-domain dynamic elevation & keyring routing.** Exercise the identical `access request -> inspect -> approve` and multi-chain `CapabilityKeyring` routing flow for both a filesystem exact read (`namespace_id = 1`, `FsPath`) and an unrelated non-filesystem adapter call (`namespace_id >= 2`, `ResourcePath`), including coalescing of duplicate requests, self-approval rejection, deadline clamping to session `A`'s `exp`, and fail-closed rejection on tied ambiguous routes.
+- [x] **Asymmetric cross-branch fate sharing.** Issue primary session chain `A` (`src/auth`) and supplemental `Hop.version = 3` chain `B` (`src/payments/stripe.rs`, depending on `A`): prove revoking `B` denies `B` (`Revoked`) while `A` continues succeeding, and revoking `A` (at root or leaf hop) immediately causes `B` to fail with `DENY / REVOKED` in both live gateway execution (`Tx1` and `Tx2`) and offline `verify-receipt` replay.
+- [x] **Monotonic inheritance & canonical encoding negative controls.** Reject `Hop.version = 3` with `dep_count = 0`, unsorted/duplicate dependencies, `dep_count > 4`, self-lineage dependency, or a child hop that omits one of its parent's `TombstoneDependency` entries.
+- [x] **Quota isolation across tethered branches.** Prove actions executed under supplemental metered chain `B` debit `B`'s `TombstoneKey` quota pools without corrupting or shifting `A`'s per-hop quota pools, and verify `capgate verify-receipt --json` reports accurate per-grant `quota_pools` for both lineages.
+- [x] **Two-domain dynamic elevation & keyring routing.** Exercise the identical `access request -> inspect -> approve` and multi-chain `CapabilityKeyring` routing flow for both a filesystem exact read (`namespace_id = 1`, `FsPath`) and an unrelated non-filesystem adapter call (`namespace_id >= 2`, `ResourcePath`), including coalescing of duplicate requests, self-approval rejection, deadline clamping to session `A`'s `exp`, and fail-closed rejection on tied ambiguous routes.

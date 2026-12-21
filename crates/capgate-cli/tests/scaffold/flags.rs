@@ -243,3 +243,144 @@ fn exports_require_a_pair() {
         );
     }
 }
+
+#[test]
+fn symbolic_ops_flag_mints_identical_masks_and_rejects_conflicts_or_unknowns() {
+    assert_eq!(
+        capgate_protocol::CallOperation::parse_ops_mask("read_file,write_file").unwrap(),
+        5
+    );
+    assert_eq!(
+        capgate_protocol::CallOperation::parse_ops_mask("read_file,list_directory,write_file")
+            .unwrap(),
+        7
+    );
+    for bad in [
+        "",
+        "read",
+        "read_file,read_file",
+        "read_file,",
+        "read_file, write_file",
+    ] {
+        assert!(
+            capgate_protocol::CallOperation::parse_ops_mask(bad).is_err(),
+            "expected error for {bad:?}"
+        );
+    }
+
+    rejects_before_opening_inputs(
+        &[
+            "grant",
+            "--audience",
+            "cli-demo",
+            "--workspace",
+            "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            "--match",
+            "prefix",
+            "--scope",
+            "src",
+            "--mask",
+            "5",
+            "--ops",
+            "read_file,write_file",
+            "--not-before",
+            "10",
+            "--exp",
+            "20",
+            "--out",
+            "unused.cap",
+        ],
+        "specify either --mask or --ops, not both",
+    );
+    rejects_before_opening_inputs(
+        &[
+            "attenuate",
+            "--match",
+            "prefix",
+            "--scope",
+            "src",
+            "--ops",
+            "exec_shell",
+            "--not-before",
+            "10",
+            "--exp",
+            "20",
+            "--out",
+            "unused.cap",
+        ],
+        "unknown operation name",
+    );
+
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        dir,
+        ..
+    } = provisioned();
+    keypair(&dir, "ops_parent");
+    keypair(&dir, "ops_child");
+    let p_cap = dir.join("ops_parent.cap");
+    let c_cap = dir.join("ops_child.cap");
+    assert!(
+        capgate()
+            .args([
+                "grant",
+                "--root-key",
+                dir.join("root.key").to_str().unwrap(),
+                "--child-pub",
+                dir.join("ops_parent.pub").to_str().unwrap(),
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--match",
+                "prefix",
+                "--scope",
+                "src",
+                "--ops",
+                "read_file,list_directory,write_file",
+                "--can-delegate",
+                "--not-before",
+                &(now - 30).to_string(),
+                "--exp",
+                &(now + 300).to_string(),
+                "--out",
+                p_cap.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "attenuate",
+                "--parent-key",
+                dir.join("ops_parent.key").to_str().unwrap(),
+                "--parent-chain",
+                p_cap.to_str().unwrap(),
+                "--child-pub",
+                dir.join("ops_child.pub").to_str().unwrap(),
+                "--match",
+                "exact",
+                "--scope",
+                "src/auth/login.rs",
+                "--ops",
+                "read_file,write_file",
+                "--not-before",
+                &(now - 30).to_string(),
+                "--exp",
+                &(now + 120).to_string(),
+                "--out",
+                c_cap.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let decoded =
+        capgate_protocol::DelegationChain::decode_exact(&std::fs::read(&c_cap).unwrap()).unwrap();
+    assert_eq!(decoded.hops()[0].body().mask, 7);
+    assert_eq!(decoded.hops()[1].body().mask, 5);
+}

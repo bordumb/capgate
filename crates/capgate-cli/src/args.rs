@@ -1,7 +1,7 @@
 use super::CliResult;
 use capgate_protocol::{
-    CanonicalName, Deployment, EnforcementMode, MatchMode, ObjectId, ProfileId, ResourceScope,
-    SuiteId, parse_lower_hex,
+    CallOperation, CanonicalName, Deployment, EnforcementMode, MatchMode, ObjectId, ProfileId,
+    ResourceScope, SuiteId, parse_lower_hex,
 };
 use capgate_runtime::{Artifact, ExportPaths, GatewayConfig, write_artifact};
 use capgate_sdk::GrantParams;
@@ -93,9 +93,18 @@ impl ParsedArgs {
 
     pub(super) fn grant(&self) -> CliResult<GrantParams> {
         let mode = parse_match_mode(self.req("--match")?)?;
+        let scope = ResourceScope::parse_fs_cli(mode, self.req("--scope")?)?;
+        let mask = match (self.opt("--mask"), self.opt("--ops")) {
+            (Some(_), Some(_)) => {
+                return Err("specify either --mask or --ops, not both".into());
+            }
+            (Some(raw), None) => parse_u64(raw, "--mask")?,
+            (None, Some(ops)) => CallOperation::parse_ops_mask(ops)?,
+            (None, None) => return Err("missing required flag --mask (or --ops)".into()),
+        };
         Ok(GrantParams {
-            scope: ResourceScope::parse_fs_cli(mode, self.req("--scope")?)?,
-            mask: self.number("--mask")?,
+            scope,
+            mask,
             can_delegate: self.has("--can-delegate"),
             not_before: self.number("--not-before")?,
             exp: self.number("--exp")?,

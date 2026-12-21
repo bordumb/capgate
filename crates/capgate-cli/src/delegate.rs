@@ -18,6 +18,7 @@ pub(super) fn grant(rest: &[String]) -> CliResult<()> {
             "--match",
             "--scope",
             "--mask",
+            "--ops",
             "--not-before",
             "--exp",
             "--out",
@@ -25,11 +26,13 @@ pub(super) fn grant(rest: &[String]) -> CliResult<()> {
         &["--can-delegate"],
     )?;
 
+    let deployment = p.deployment()?;
+    let params = p.grant()?;
     let bytes = mint_root_grant(
         &load_secret_key(p.path("--root-key")?)?,
         &load_public_key(p.path("--child-pub")?)?,
-        p.deployment()?,
-        p.grant()?,
+        deployment,
+        params,
     )?;
     p.write(Artifact::Grant(&bytes), &["--root-key", "--child-pub"])
 }
@@ -44,6 +47,7 @@ pub(super) fn attenuate(rest: &[String]) -> CliResult<()> {
             "--match",
             "--scope",
             "--mask",
+            "--ops",
             "--not-before",
             "--exp",
             "--out",
@@ -51,11 +55,12 @@ pub(super) fn attenuate(rest: &[String]) -> CliResult<()> {
         &["--can-delegate"],
     )?;
 
+    let params = p.grant()?;
     let bytes = attenuate_grant(
         &load_secret_key(p.path("--parent-key")?)?,
         &read_input(p.path("--parent-chain")?)?,
         &load_public_key(p.path("--child-pub")?)?,
-        p.grant()?,
+        params,
     )?;
     p.write(
         Artifact::Grant(&bytes),

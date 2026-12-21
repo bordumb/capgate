@@ -397,6 +397,27 @@ impl CallOperation {
             _ => None,
         }
     }
+
+    /// Parse a comma-separated list of canonical operation names (`read_file`, `list_directory`,
+    /// `write_file`) into a nonzero capability bitmask, rejecting empty items, duplicates,
+    /// whitespace, and unrecognized names.
+    pub fn parse_ops_mask(spec: &str) -> Result<u64, &'static str> {
+        if spec.is_empty() {
+            return Err("operations list must be non-empty");
+        }
+        let mut mask = 0u64;
+        for item in spec.split(',') {
+            let op = Self::from_tool_name(item).ok_or(
+                "unknown operation name (expected read_file, list_directory, or write_file)",
+            )?;
+            let bit = op.required_mask();
+            if mask & bit != 0 {
+                return Err("duplicate operation in operations list");
+            }
+            mask |= bit;
+        }
+        Ok(mask)
+    }
 }
 
 /// Evidence request kind in Auth records.

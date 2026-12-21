@@ -32,11 +32,13 @@ pub(super) fn command_usage(cmd: &str) -> Option<&'static str> {
         ),
         "grant" => Some(
             "Usage: capgate grant --root-key PATH --child-pub PATH --audience NAME --workspace ID \
---match <exact|prefix> --scope PATH --mask MASK --not-before SEC --exp SEC --out PATH [--can-delegate]",
+--match <exact|prefix> --scope PATH (--mask MASK | --ops read_file,list_directory,write_file) \
+--not-before SEC --exp SEC --out PATH [--can-delegate]",
         ),
         "attenuate" => Some(
             "Usage: capgate attenuate --parent-key PATH --parent-chain PATH --child-pub PATH \
---match <exact|prefix> --scope PATH --mask MASK --not-before SEC --exp SEC --out PATH [--can-delegate]",
+--match <exact|prefix> --scope PATH (--mask MASK | --ops read_file,list_directory,write_file) \
+--not-before SEC --exp SEC --out PATH [--can-delegate]",
         ),
         "revoke" => Some(
             "Usage: capgate revoke --issuer-key PATH --target-chain PATH --index <0..7> --policy PATH \

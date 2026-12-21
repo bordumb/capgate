@@ -1,6 +1,8 @@
-//! Preview adapters. Gateway authorization stays in the signed v1 protocol.
+//! Preview adapters. Gateway authorization stays in the signed protocol.
 #[cfg(unix)]
 pub mod gateway;
+#[cfg(target_os = "linux")]
+pub mod mmap_guard;
 #[cfg(target_os = "linux")]
 pub mod mount;
 #[cfg(unix)]

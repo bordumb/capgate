@@ -2,7 +2,7 @@
 //! Only authenticated records advance the replay state.
 use super::history::ReplayHistory;
 use super::*;
-use capgate_protocol::{CanonicalName, RecordCommon};
+use capgate_protocol::{CanonicalName, RecordCommon, TypedToolCall, decode_read_slice_output};
 
 struct RecordChain {
     prev_hash: [u8; 64],
@@ -430,7 +430,7 @@ impl Replay {
                     ExecOutcome::Succeeded => {
                         self.verify_output(
                             &e,
-                            entry.verified.submission().action().call().operation(),
+                            entry.verified.submission().action().call(),
                             signer_suite,
                             options,
                         )?;
@@ -453,13 +453,14 @@ impl Replay {
     fn verify_output(
         &mut self,
         e: &ExecRecordBody,
-        operation: CallOperation,
+        call: &TypedToolCall,
         signer_suite: SuiteId,
         options: &VerifyOptions,
     ) -> Result<(), CryptoError> {
+        const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
         let expected_index = e.common.log_index;
         let output = options.supplied_outputs.get(&e.auth_receipt_id);
-        match operation {
+        match call.operation() {
             CallOperation::WriteFile => {
                 if output.is_some() {
                     return Err(CryptoError::LogVerificationFailed(format!(
@@ -482,7 +483,15 @@ impl Replay {
                     })?;
                 }
             }
-            CallOperation::ReadFile => {}
+            CallOperation::ReadFile => {
+                if let (Some(slice), Some(bytes)) = (call.read_slice(), output) {
+                    decode_read_slice_output(bytes, slice, MAX_FILE_BYTES).map_err(|_| {
+                        CryptoError::LogVerificationFailed(format!(
+                            "record {expected_index}: invalid read_slice output encoding"
+                        ))
+                    })?;
+                }
+            }
         }
         if let Some(bytes) = output {
             let expected = compute_output_digest(signer_suite, bytes);

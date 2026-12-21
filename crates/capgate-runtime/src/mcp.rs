@@ -251,6 +251,7 @@ impl<'a> McpSession<'a> {
                     Endpoint::Local { gw, leaf, exports } => {
                         submit_and_publish(gw, *exports, |gw| {
                             let epoch = gw.store().current_epoch()?;
+                            let call = call.with_schema(epoch.policy().schema)?;
                             let sub = sign(&self.chain, leaf, epoch.policy(), seq, now, call)
                                 .map_err(|e| Mcp(e.to_string()))?;
                             gw.submit_action(&sub)
@@ -258,6 +259,7 @@ impl<'a> McpSession<'a> {
                     }
                     #[cfg(unix)]
                     Endpoint::Remote { client, leaf } => {
+                        let call = call.with_schema(client.policy().schema)?;
                         sign(&self.chain, leaf, client.policy(), seq, now, call)
                             .map_err(|e| Mcp(e.to_string()))
                             .and_then(|sub| client.submit_action_report(&sub))

@@ -2,9 +2,10 @@
 
 use crate::{
     BackendId, CallOperation, CanonicalDigest64, EnforcementMode, ExecOutcome, HashAlgId,
-    MAX_CALL_BYTES, MAX_CHAIN_BYTES, MAX_HOPS, MAX_NAME_BYTES, MAX_RECORD_BYTES, MAX_SCOPE_LEN,
-    MAX_SKEW_S, MAX_TRUST_ENTRIES, MAX_TTL_LIMIT_S, MIN_TTL_LIMIT_S, PROTOCOL_VERSION, ProfileId,
-    ProtocolError, RecordDomain, RequestKind, SCHEMA_VERSION, SCOPE_BYTES, SuiteId, TrustRole,
+    MAX_CALL_BYTES, MAX_CHAIN_BYTES, MAX_HOPS, MAX_NAME_BYTES, MAX_READ_SLICE_BYTES,
+    MAX_RECORD_BYTES, MAX_SCOPE_LEN, MAX_SKEW_S, MAX_TRUST_ENTRIES, MAX_TTL_LIMIT_S,
+    MIN_TTL_LIMIT_S, PROTOCOL_VERSION, ProfileId, ProtocolError, RecordDomain, RequestKind,
+    SCHEMA_VERSION, SCHEMA_VERSION_V2, SCOPE_BYTES, SuiteId, TrustRole,
 };
 
 /// Checked little-endian byte reader that enforces exact lengths without overflow or panic.
@@ -107,7 +108,7 @@ impl<'a> Reader<'a> {
 
     pub fn read_schema(&mut self) -> Result<u16, ProtocolError> {
         let s = self.read_u16()?;
-        if s != SCHEMA_VERSION {
+        if s != SCHEMA_VERSION && s != SCHEMA_VERSION_V2 {
             return Err(ProtocolError::UnsupportedSchema(s));
         }
         Ok(s)
@@ -914,9 +915,101 @@ pub struct ToolCallRecord {
     pub content: Vec<u8>,
 }
 
-/// An immutable, exact-scope operation. Only a write can carry text.
+/// Validated byte range `[offset, offset + max_bytes)` for schema-v2 `ReadFile` calls.
+/// `max_bytes == 0` authorizes a 0-byte size check returning only the 8-byte total file size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadSlice {
+    offset: u64,
+    max_bytes: u32,
+}
+
+impl ReadSlice {
+    pub const WIRE_BYTES: usize = 12;
+
+    pub fn new(offset: u64, max_bytes: u32) -> Result<Self, ProtocolError> {
+        if max_bytes > MAX_READ_SLICE_BYTES {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "read_slice.max_bytes",
+                len: max_bytes as usize,
+            });
+        }
+        if offset.checked_add(u64::from(max_bytes)).is_none() {
+            return Err(ProtocolError::LengthOverflow);
+        }
+        Ok(Self { offset, max_bytes })
+    }
+
+    pub const fn offset(self) -> u64 {
+        self.offset
+    }
+
+    pub const fn max_bytes(self) -> u32 {
+        self.max_bytes
+    }
+
+    pub fn expected_len(self, total_size: u64) -> usize {
+        total_size
+            .saturating_sub(self.offset)
+            .min(u64::from(self.max_bytes)) as usize
+    }
+
+    pub fn to_bytes(self) -> [u8; Self::WIRE_BYTES] {
+        let mut out = [0u8; Self::WIRE_BYTES];
+        out[..8].copy_from_slice(&self.offset.to_le_bytes());
+        out[8..].copy_from_slice(&self.max_bytes.to_le_bytes());
+        out
+    }
+
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        if bytes.len() != Self::WIRE_BYTES {
+            return Err(ProtocolError::InvalidScope(
+                "schema 2 read content must be empty or 12-byte range",
+            ));
+        }
+        let offset = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+        let max_bytes = u32::from_le_bytes(bytes[8..].try_into().expect("4 bytes"));
+        Self::new(offset, max_bytes)
+    }
+}
+
+/// Encode canonical schema-v2 `ReadSlice` output: `total_size:u64_le || slice_bytes`.
+pub fn encode_read_slice_output(total_size: u64, slice_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + slice_bytes.len());
+    out.extend_from_slice(&total_size.to_le_bytes());
+    out.extend_from_slice(slice_bytes);
+    out
+}
+
+/// Validate and split canonical schema-v2 `ReadSlice` output against `slice` and `max_file_bytes`.
+pub fn decode_read_slice_output(
+    bytes: &[u8],
+    slice: ReadSlice,
+    max_file_bytes: u64,
+) -> Result<(u64, &[u8]), ProtocolError> {
+    if bytes.len() < 8 {
+        return Err(ProtocolError::Truncated);
+    }
+    let total_size = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+    if total_size > max_file_bytes {
+        return Err(ProtocolError::LengthOutOfBounds {
+            field: "read_slice.total_size",
+            len: usize::try_from(total_size).unwrap_or(usize::MAX),
+        });
+    }
+    let data = &bytes[8..];
+    if data.len() != slice.expected_len(total_size) {
+        return Err(ProtocolError::InvalidEnvelope(
+            "read_slice output length disagrees with total_size and slice bounds",
+        ));
+    }
+    Ok((total_size, data))
+}
+
+/// An immutable, exact-scope operation. Schema 1 carries text only on writes;
+/// schema 2 additionally permits 12-byte range parameters on `ReadFile`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedToolCall {
+    schema: u16,
     resource: ResourceScope,
     kind: ToolKind,
 }
@@ -924,6 +1017,7 @@ pub struct TypedToolCall {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ToolKind {
     Read,
+    ReadSlice(ReadSlice),
     List,
     Write(String),
 }
@@ -934,6 +1028,18 @@ impl TypedToolCall {
         resource: ResourceScope,
         content: Option<String>,
     ) -> Result<Self, ProtocolError> {
+        Self::new_with_schema(SCHEMA_VERSION, operation, resource, content)
+    }
+
+    pub fn new_with_schema(
+        schema: u16,
+        operation: CallOperation,
+        resource: ResourceScope,
+        content: Option<String>,
+    ) -> Result<Self, ProtocolError> {
+        if schema != SCHEMA_VERSION && schema != SCHEMA_VERSION_V2 {
+            return Err(ProtocolError::UnsupportedSchema(schema));
+        }
         let kind = match (operation, content) {
             (CallOperation::ReadFile, None) => ToolKind::Read,
             (CallOperation::ListDirectory, None) => ToolKind::List,
@@ -949,19 +1055,59 @@ impl TypedToolCall {
                 ));
             }
         };
-        let call = Self { resource, kind };
-        check_call_size(call.content().len())?;
+        let call = Self {
+            schema,
+            resource,
+            kind,
+        };
+        check_call_size(call.content_len())?;
         if resource.match_mode() != MatchMode::Exact {
             return Err(ProtocolError::InvalidScope("call resource must be Exact"));
         }
         Ok(call)
     }
 
+    pub fn new_read_slice(
+        resource: ResourceScope,
+        slice: ReadSlice,
+    ) -> Result<Self, ProtocolError> {
+        if resource.match_mode() != MatchMode::Exact {
+            return Err(ProtocolError::InvalidScope("call resource must be Exact"));
+        }
+        Ok(Self {
+            schema: SCHEMA_VERSION_V2,
+            resource,
+            kind: ToolKind::ReadSlice(slice),
+        })
+    }
+
+    pub fn with_schema(mut self, schema: u16) -> Result<Self, ProtocolError> {
+        if schema != SCHEMA_VERSION && schema != SCHEMA_VERSION_V2 {
+            return Err(ProtocolError::UnsupportedSchema(schema));
+        }
+        if matches!(self.kind, ToolKind::ReadSlice(_)) && schema != SCHEMA_VERSION_V2 {
+            return Err(ProtocolError::InvalidScope("read_slice requires schema 2"));
+        }
+        self.schema = schema;
+        Ok(self)
+    }
+
+    pub const fn schema(&self) -> u16 {
+        self.schema
+    }
+
     pub const fn operation(&self) -> CallOperation {
         match self.kind {
-            ToolKind::Read => CallOperation::ReadFile,
+            ToolKind::Read | ToolKind::ReadSlice(_) => CallOperation::ReadFile,
             ToolKind::List => CallOperation::ListDirectory,
             ToolKind::Write(_) => CallOperation::WriteFile,
+        }
+    }
+
+    pub const fn read_slice(&self) -> Option<ReadSlice> {
+        match self.kind {
+            ToolKind::ReadSlice(slice) => Some(slice),
+            _ => None,
         }
     }
 
@@ -976,15 +1122,29 @@ impl TypedToolCall {
         }
     }
 
+    fn content_len(&self) -> usize {
+        match &self.kind {
+            ToolKind::Write(text) => text.len(),
+            ToolKind::ReadSlice(_) => ReadSlice::WIRE_BYTES,
+            ToolKind::Read | ToolKind::List => 0,
+        }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::with_capacity(CALL_HEADER_BYTES + self.content().len());
-        encode_call(
-            &mut w,
-            SCHEMA_VERSION,
-            self.operation(),
-            &self.resource,
-            self.content().as_bytes(),
-        );
+        let mut w = Writer::with_capacity(CALL_HEADER_BYTES + self.content_len());
+        match &self.kind {
+            ToolKind::ReadSlice(slice) => {
+                let raw = slice.to_bytes();
+                encode_call(&mut w, self.schema, self.operation(), &self.resource, &raw);
+            }
+            _ => encode_call(
+                &mut w,
+                self.schema,
+                self.operation(),
+                &self.resource,
+                self.content().as_bytes(),
+            ),
+        }
         w.into_bytes()
     }
 
@@ -996,7 +1156,7 @@ impl TypedToolCall {
             });
         }
         let mut r = Reader::new(bytes);
-        r.read_schema()?;
+        let schema = r.read_schema()?;
         let op_raw = r.read_u8()?;
         let operation = CallOperation::from_u8(op_raw).ok_or(ProtocolError::InvalidEnum {
             field: "call.operation",
@@ -1008,10 +1168,11 @@ impl TypedToolCall {
         }
         let content = r.read_blob(MAX_CALL_BYTES, "call.content")?.to_vec();
         r.finish()?;
-        Self::from_parts(operation, resource, content)
+        Self::from_parts(schema, operation, resource, content)
     }
 
     fn from_parts(
+        schema: u16,
         operation: CallOperation,
         resource: ResourceScope,
         content: Vec<u8>,
@@ -1022,6 +1183,9 @@ impl TypedToolCall {
                     ProtocolError::InvalidScope("write content must be valid UTF-8")
                 })?)
             }
+            CallOperation::ReadFile if schema == SCHEMA_VERSION_V2 && !content.is_empty() => {
+                ToolKind::ReadSlice(ReadSlice::decode_exact(&content)?)
+            }
             _ if !content.is_empty() => {
                 return Err(ProtocolError::InvalidScope(
                     "read/list content must be empty",
@@ -1030,7 +1194,11 @@ impl TypedToolCall {
             CallOperation::ReadFile => ToolKind::Read,
             CallOperation::ListDirectory => ToolKind::List,
         };
-        Ok(Self { resource, kind })
+        Ok(Self {
+            schema,
+            resource,
+            kind,
+        })
     }
 }
 
@@ -1061,25 +1229,28 @@ impl TryFrom<ToolCallRecord> for TypedToolCall {
     type Error = ProtocolError;
     fn try_from(raw: ToolCallRecord) -> Result<Self, ProtocolError> {
         check_call_size(raw.content.len())?;
-        if raw.schema != SCHEMA_VERSION {
+        if raw.schema != SCHEMA_VERSION && raw.schema != SCHEMA_VERSION_V2 {
             return Err(ProtocolError::UnsupportedSchema(raw.schema));
         }
         if raw.resource.match_mode() != MatchMode::Exact {
             return Err(ProtocolError::InvalidScope("call resource must be Exact"));
         }
-        Self::from_parts(raw.operation, raw.resource, raw.content)
+        Self::from_parts(raw.schema, raw.operation, raw.resource, raw.content)
     }
 }
 
 impl From<TypedToolCall> for ToolCallRecord {
     fn from(call: TypedToolCall) -> Self {
+        let schema = call.schema;
+        let operation = call.operation();
         Self {
-            schema: SCHEMA_VERSION,
-            operation: call.operation(),
+            schema,
+            operation,
             resource: call.resource,
             content: match call.kind {
                 ToolKind::Write(text) => text.into_bytes(),
-                _ => Vec::new(),
+                ToolKind::ReadSlice(slice) => slice.to_bytes().to_vec(),
+                ToolKind::Read | ToolKind::List => Vec::new(),
             },
         }
     }

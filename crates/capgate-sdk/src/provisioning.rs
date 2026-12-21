@@ -21,6 +21,10 @@ pub struct Provisioning {
 
 impl Provisioning {
     pub fn build(self) -> Result<ValidatedEpoch, SdkError> {
+        self.build_with_schema(SCHEMA_VERSION)
+    }
+
+    pub fn build_with_schema(self, schema: u16) -> Result<ValidatedEpoch, SdkError> {
         let Self {
             deployment,
             profile,
@@ -58,7 +62,7 @@ impl Provisioning {
             epoch,
             ttl_limit,
             skew,
-            schema: SCHEMA_VERSION,
+            schema,
             trust_digest: trust_digest(profile.commitment_suite(), &trust),
         };
 

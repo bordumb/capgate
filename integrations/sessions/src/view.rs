@@ -1,5 +1,7 @@
 //! A frozen, name-only index. Neither a handle nor an inode is a capability.
-use capgate_protocol::{CallOperation, MatchMode, Reader, ResourceScope};
+use capgate_protocol::{
+    CallOperation, MAX_READ_SLICE_BYTES, MatchMode, ReadSlice, Reader, ResourceScope,
+};
 use std::collections::BTreeMap;
 
 pub const MAX_NODES: usize = 100_000;
@@ -32,6 +34,27 @@ pub trait Source {
         operation: CallOperation,
         resource: ResourceScope,
     ) -> Result<Vec<u8>, Fault>;
+
+    /// Fetch an authorized file byte slice along with total regular-file byte length.
+    /// Schema-v2 adapters execute a bounded range read; schema-v1 sources fall back to
+    /// a fresh whole-file read and slice locally.
+    fn fetch_range(
+        &mut self,
+        resource: ResourceScope,
+        slice: ReadSlice,
+    ) -> Result<(u64, Vec<u8>), Fault> {
+        let bytes = self.fetch(CallOperation::ReadFile, resource)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(Fault::Limit);
+        }
+        let total = bytes.len() as u64;
+        let want = slice.expected_len(total);
+        if want == 0 {
+            return Ok((total, Vec::new()));
+        }
+        let start = slice.offset() as usize;
+        Ok((total, bytes[start..start + want].to_vec()))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -175,24 +198,28 @@ impl<S: Source> View<S> {
         }
         reader.finish().map_err(|_| Fault::Invalid)
     }
-    fn file(&mut self, inode: u64) -> Result<Vec<u8>, Fault> {
+    fn file_range(&mut self, inode: u64, slice: ReadSlice) -> Result<(u64, Vec<u8>), Fault> {
         let node = self.node(inode)?;
         if node.kind != Kind::File {
             return Err(Fault::Invalid);
         }
-        let bytes = self.source.fetch(
-            CallOperation::ReadFile,
-            node.resource.ok_or(Fault::Invalid)?,
-        )?;
-        if bytes.len() > MAX_BYTES {
+        let resource = node.resource.ok_or(Fault::Invalid)?;
+        let (total_size, bytes) = self.source.fetch_range(resource, slice)?;
+        if total_size > MAX_BYTES as u64 {
             return Err(Fault::Limit);
         }
-        Ok(bytes)
+        if bytes.len() != slice.expected_len(total_size) {
+            return Err(Fault::Invalid);
+        }
+        Ok((total_size, bytes))
     }
     pub fn attributes(&mut self, inode: u64) -> Result<(Kind, u64), Fault> {
         let kind = self.node(inode)?.kind;
         let size = match kind {
-            Kind::File => self.file(inode)?.len() as u64,
+            Kind::File => {
+                let probe = ReadSlice::new(0, 0).map_err(|_| Fault::Invalid)?;
+                self.file_range(inode, probe)?.0
+            }
             Kind::Directory => {
                 self.check_listing(inode)?;
                 0
@@ -231,10 +258,10 @@ impl<S: Source> View<S> {
         size: u32,
     ) -> Result<Vec<u8>, Fault> {
         self.check_handle(inode, handle)?;
-        let end = offset.checked_add(size.into()).ok_or(Fault::Invalid)?;
-        let bytes = self.file(inode)?;
-        let clamp = |n: u64| n.min(bytes.len() as u64) as usize;
-        Ok(bytes[clamp(offset)..clamp(end)].to_vec())
+        offset.checked_add(size.into()).ok_or(Fault::Invalid)?;
+        let capped = size.min(MAX_READ_SLICE_BYTES);
+        let slice = ReadSlice::new(offset, capped).map_err(|_| Fault::Invalid)?;
+        Ok(self.file_range(inode, slice)?.1)
     }
     /// Borrow the snapshot for this single authorized page. The FUSE bridge
     /// stops consuming at its reply buffer limit. No suffix is copied or cached.

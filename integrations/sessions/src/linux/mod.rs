@@ -9,6 +9,7 @@ mod snapshot;
 
 use capgate_session::{
     gateway::{Adapter, SessionGrant},
+    mmap_guard,
     mount::{self, CLIENT, Reader},
     view::View,
 };
@@ -226,12 +227,37 @@ fn check_stdio() -> Result<()> {
     Ok(())
 }
 
-fn launch(mode: &str, source: &str, command: &OsString, args: &[OsString]) -> Result<()> {
+fn redirect_stdio_to_null() -> io::Result<()> {
+    // SAFETY: replaces PID 1 supervisor stdin/stdout with /dev/null after fork so
+    // PID 2 is the sole holder of any anonymous handoff/command pipes.
+    unsafe {
+        let null_fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+        check(null_fd)?;
+        let res = check(libc::dup2(null_fd, 0)).and_then(|()| check(libc::dup2(null_fd, 1)));
+        if null_fd > 2 {
+            let _ = libc::close(null_fd);
+        }
+        res
+    }
+}
+
+fn launch(mode: &str, source: &str, command: &OsString, args: &[OsString]) -> Result<ExitCode> {
     // SAFETY: getpid reads the calling process's namespace-local PID.
     if unsafe { libc::getpid() } != 1 {
         return Err("isolated client namespace required".into());
     }
     private_mounts()?;
+    // Mount a namespace-local /proc outside jail/ so PID 1 inspects inner-namespace
+    // /proc/<pid>/task while chrooted PID 2 still has no /proc mount.
+    unsafe {
+        check(libc::mount(
+            c"proc".as_ptr(),
+            c"/proc".as_ptr(),
+            c"proc".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            ptr::null(),
+        ))?;
+    }
     let mountpoint = env::current_dir()?.join("jail/workspace");
     if !fs::read_to_string("/proc/self/mountinfo")?
         .lines()
@@ -248,30 +274,74 @@ fn launch(mode: &str, source: &str, command: &OsString, args: &[OsString]) -> Re
     {
         return Err("expected session mount".into());
     }
+    let blocked_dev = fs::symlink_metadata(&mountpoint)?.dev();
     let reader = client_identity()?;
     check_stdio()?;
-    // SAFETY: single-threaded launcher. Do not pass descriptors beyond stdio.
+    // SAFETY: single-threaded launcher. Clear inherited descriptors before creating
+    // the private supervisor handoff socketpair and forking PID 2.
     unsafe {
         check(libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) as i32)?;
-        check(libc::chroot(c"jail".as_ptr()))?;
     }
-    env::set_current_dir("/")?;
-    restrict(reader as u32)?;
-    policy::static_programs_only()?;
-    env::set_current_dir("/workspace")?;
-    if fs::read("/run/capgate/control.txt")? != b"outside the protected workspace\n"
-        || !env::current_dir()?.is_dir()
-    {
-        return Err("session probe failed".into());
+    let (parent_sock, child_sock) = mmap_guard::seqpacket_pair()?;
+    let pid = unsafe { libc::fork() };
+    check(pid)?;
+    if pid == 0 {
+        drop(parent_sock);
+        let err = (|| -> Result<()> {
+            unsafe {
+                check(libc::chroot(c"jail".as_ptr()))?;
+            }
+            env::set_current_dir("/")?;
+            restrict(reader as u32)?;
+            let listener = policy::install_session_filter(1)?;
+            mmap_guard::send_fd(&child_sock, listener.as_raw_fd())?;
+            drop(listener);
+            drop(child_sock);
+            unsafe {
+                check(libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) as i32)?;
+            }
+            env::set_current_dir("/workspace")?;
+            if fs::read("/run/capgate/control.txt")? != b"outside the protected workspace\n"
+                || !env::current_dir()?.is_dir()
+            {
+                return Err("session probe failed".into());
+            }
+            Err(Command::new(command)
+                .args(args)
+                .env_clear()
+                .env("HOME", "/home")
+                .env("PATH", "/bin")
+                .env("TMPDIR", "/tmp")
+                .exec()
+                .into())
+        })();
+        if let Err(msg) = err {
+            eprintln!("error: {msg}");
+        }
+        unsafe { libc::_exit(1) };
     }
-    Err(Command::new(command)
-        .args(args)
-        .env_clear()
-        .env("HOME", "/home")
-        .env("PATH", "/bin")
-        .env("TMPDIR", "/tmp")
-        .exec()
-        .into())
+
+    drop(child_sock);
+    redirect_stdio_to_null()?;
+    let listener = match mmap_guard::recv_fd(&parent_sock) {
+        Ok(fd) => fd,
+        Err(_) => {
+            let mut status: libc::c_int = 0;
+            unsafe {
+                let _ = libc::waitpid(pid, &mut status, 0);
+            }
+            let code = if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else {
+                1
+            };
+            return Ok(ExitCode::from((code & 0xff) as u8));
+        }
+    };
+    drop(parent_sock);
+    let code =
+        mmap_guard::supervise_mmap_notifications(listener, pid, blocked_dev, Some(reader as u32))?;
+    Ok(ExitCode::from((code & 0xff) as u8))
 }
 
 pub fn run() -> Result<ExitCode> {
@@ -349,13 +419,13 @@ pub fn run() -> Result<ExitCode> {
             } else {
                 Purpose::PrivateEdit
             };
-            launch(purpose.mode().0, " - fuse capgate ", program, rest)?;
+            return launch(purpose.mode().0, " - fuse capgate ", program, rest);
         }
         [child, name, sep, program, args @ ..]
             if child == "child" && name == "test-client" && sep == "--" =>
         {
             require_private()?;
-            launch("ro", " - tmpfs capgate-test ", program, args)?;
+            return launch("ro", " - tmpfs capgate-test ", program, args);
         }
         [name, id, review, sep, command @ ..] if name == "test" && sep == "--" => {
             require_private()?;

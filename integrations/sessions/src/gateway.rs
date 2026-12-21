@@ -4,7 +4,7 @@ use crate::view::{Fault, Source};
 use capgate_crypto::KeyPair;
 use capgate_protocol::{
     CallOperation, DecisionKind, DelegationChain, EnforcementMode, ExecOutcome, PolicyRecord,
-    ResourceScope, SCHEMA_VERSION, ToolCallRecord, to_hex,
+    ReadSlice, ResourceScope, SCHEMA_VERSION_V2, TypedToolCall, decode_read_slice_output, to_hex,
 };
 use capgate_runtime::{GatewayClient, RuntimeError};
 use capgate_sdk::{load_public_key, load_secret_key, read_input, sign_typed_action};
@@ -97,12 +97,9 @@ impl Sequence {
     }
 }
 
-impl Source for Adapter {
-    fn fetch(
-        &mut self,
-        operation: CallOperation,
-        resource: ResourceScope,
-    ) -> Result<Vec<u8>, Fault> {
+impl Adapter {
+    fn submit_call(&mut self, call: TypedToolCall) -> Result<Vec<u8>, Fault> {
+        let operation = call.operation();
         let next = self.sequence.begin()?;
         let mut client = GatewayClient::connect(&self.endpoint, &self.gateway, &self.leaf)
             .map_err(|_| Fault::Unavailable)?;
@@ -115,14 +112,6 @@ impl Source for Adapter {
         if client.policy() != &self.policy {
             return Err(Fault::Denied);
         }
-        let call = ToolCallRecord {
-            schema: SCHEMA_VERSION,
-            operation,
-            resource,
-            content: Vec::new(),
-        }
-        .try_into()
-        .map_err(|_| Fault::Invalid)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Fault::Unavailable)?
@@ -156,6 +145,44 @@ impl Source for Adapter {
         });
         self.sequence = Sequence::after(seq, &result);
         result
+    }
+}
+
+impl Source for Adapter {
+    fn fetch(
+        &mut self,
+        operation: CallOperation,
+        resource: ResourceScope,
+    ) -> Result<Vec<u8>, Fault> {
+        let call = TypedToolCall::new_with_schema(self.policy.schema, operation, resource, None)
+            .map_err(|_| Fault::Invalid)?;
+        self.submit_call(call)
+    }
+
+    fn fetch_range(
+        &mut self,
+        resource: ResourceScope,
+        slice: ReadSlice,
+    ) -> Result<(u64, Vec<u8>), Fault> {
+        if self.policy.schema == SCHEMA_VERSION_V2 {
+            let call =
+                TypedToolCall::new_read_slice(resource, slice).map_err(|_| Fault::Invalid)?;
+            let raw = self.submit_call(call)?;
+            let (total_size, bytes) =
+                decode_read_slice_output(&raw, slice, 16 << 20).map_err(|_| Fault::Invalid)?;
+            return Ok((total_size, bytes.to_vec()));
+        }
+        let bytes = self.fetch(CallOperation::ReadFile, resource)?;
+        if bytes.len() > (16 << 20) {
+            return Err(Fault::Limit);
+        }
+        let total = bytes.len() as u64;
+        let want = slice.expected_len(total);
+        if want == 0 {
+            return Ok((total, Vec::new()));
+        }
+        let start = slice.offset() as usize;
+        Ok((total, bytes[start..start + want].to_vec()))
     }
 }
 

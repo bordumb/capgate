@@ -1,8 +1,8 @@
 use super::CliResult;
 use super::args::ParsedArgs;
 use capgate_protocol::{
-    CallOperation, DecisionKind, ExecOutcome, MatchMode, PolicyRecord, RequestKind, ResourceScope,
-    TypedToolCall, to_hex,
+    CallOperation, DecisionKind, ExecOutcome, MatchMode, PolicyRecord, ReadSlice, RequestKind,
+    ResourceScope, TypedToolCall, to_hex,
 };
 use capgate_runtime::{ActionResult, Artifact, McpSession, PublishedSubmission, RuntimeError};
 use capgate_sdk::{load_public_key, load_secret_key, read_input, sign_typed_action};
@@ -151,6 +151,8 @@ pub(super) fn sign_action(rest: &[String]) -> CliResult<()> {
             "--tool",
             "--path",
             "--content",
+            "--offset",
+            "--max-bytes",
             "--out",
         ],
         &[],
@@ -162,10 +164,27 @@ pub(super) fn sign_action(rest: &[String]) -> CliResult<()> {
     let op = CallOperation::from_tool_name(tool).ok_or_else(|| format!("unknown tool: {tool}"))?;
     let resource = ResourceScope::parse_fs_cli(MatchMode::Exact, p.req("--path")?)?;
     let content = p.opt("--content").map(str::to_owned);
-    let call = TypedToolCall::new(op, resource, content)?;
+    let offset = p.opt_number("--offset")?;
+    let max_bytes: Option<u32> = p
+        .opt_number("--max-bytes")?
+        .map(|n| u32::try_from(n).map_err(|_| "--max-bytes exceeds u32::MAX"))
+        .transpose()?;
+    let call = match (offset, max_bytes) {
+        (None, None) => TypedToolCall::new(op, resource, content)?,
+        (Some(off), Some(len)) => {
+            if op != CallOperation::ReadFile || content.is_some() {
+                return Err(
+                    "--offset and --max-bytes apply only to read_file without --content".into(),
+                );
+            }
+            TypedToolCall::new_read_slice(resource, ReadSlice::new(off, len)?)?
+        }
+        _ => return Err("--offset and --max-bytes must be provided together".into()),
+    };
     let chain_bytes = read_input(p.path("--chain")?)?;
     let leaf = load_secret_key(p.path("--leaf-key")?)?;
     let policy = PolicyRecord::decode_exact(&read_input(p.path("--policy")?)?)?;
+    let call = call.with_schema(policy.schema)?;
     let chain = capgate_protocol::DelegationChain::decode_exact(&chain_bytes)?;
     let bytes = sign_typed_action(&chain, &leaf, &policy, seq, issued_at, call)?;
 

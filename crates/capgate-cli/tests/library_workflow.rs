@@ -4,8 +4,9 @@ mod offline;
 use capgate_crypto::{KeyPair, ValidatedEpoch, random_object_id};
 use capgate_protocol::{
     CallOperation, CanonicalName, DecisionKind, Deployment, EnforcementMode, ExecOutcome,
-    MatchMode, ObjectId, ProfileId, ReasonCode, RequestKind, ResourceScope, SCHEMA_VERSION,
-    SuiteId, ToolCallRecord, Writer, to_hex,
+    MatchMode, ObjectId, ProfileId, ReadSlice, ReasonCode, RequestKind, ResourceScope,
+    SCHEMA_VERSION, SCHEMA_VERSION_V2, SuiteId, ToolCallRecord, TypedToolCall, Writer,
+    decode_read_slice_output, encode_read_slice_output, to_hex,
 };
 use capgate_runtime::{
     Artifact, ExportPaths, GatewayConfig, McpSession, ProvisionFiles, StateStore, write_artifact,
@@ -500,4 +501,186 @@ fn same_signed_requests_match_cli_on_equivalent_state() {
         assert_eq!(line, expected);
         assert_eq!(capgate_protocol::parse_lower_hex(id).unwrap().len(), 16);
     }
+}
+
+#[test]
+fn schema_v2_range_reads_enforce_schema_match_and_verify_offline() {
+    let dir = std::env::temp_dir().join(format!(
+        "capgate-v2-{}",
+        to_hex(random_object_id().unwrap().as_bytes())
+    ));
+    let workspace = dir.join("workspace");
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::write(workspace.join("src/data"), b"0123456789abcdef").unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let deployment = Deployment {
+        audience: CanonicalName::parse("consumer").unwrap(),
+        workspace: ObjectId::from_bytes([0x42; 16]).unwrap(),
+    };
+    let key = || KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let (root, gw, leaf) = (key(), key(), key());
+    for (name, k) in [("root", &root), ("gateway", &gw), ("leaf", &leaf)] {
+        save_keypair_exclusive(&dir.join(name), &dir.join(format!("{name}.pub")), k).unwrap();
+    }
+    let epoch = Provisioning {
+        deployment: deployment.clone(),
+        profile: ProfileId::Ed25519Compat,
+        mode: EnforcementMode::Cooperative,
+        epoch: 1,
+        ttl_limit: 86400,
+        skew: 30,
+        root: root.public_key(),
+        gateway: gw.public_key(),
+        valid_from: now - 600,
+        valid_until: now + 86400,
+    }
+    .build_with_schema(SCHEMA_VERSION_V2)
+    .unwrap();
+    let state = dir.join("state.db");
+    let gateway_key = dir.join("gateway");
+    let reopen = reopening();
+    ProvisionFiles {
+        policy: Some(&dir.join("policy")),
+        trust: Some(&dir.join("trust")),
+        ..Default::default()
+    }
+    .provision(&state, &workspace, &epoch, now - 600, now + 86400)
+    .unwrap();
+    let mut history = Writer::new();
+    history.write_blob(epoch.policy_bytes());
+    history.write_blob(epoch.trust_bytes());
+    let history_path = dir.join("history");
+    let windows_path = dir.join("windows");
+    fs::write(&history_path, history.into_bytes()).unwrap();
+    fs::write(
+        &windows_path,
+        format!(
+            "1 {} {} {}\n",
+            to_hex(epoch.policy_digest().as_bytes()),
+            now - 600,
+            now + 86400
+        ),
+    )
+    .unwrap();
+    let scope = ResourceScope::parse_fs(MatchMode::Exact, "src/data").unwrap();
+    let chain_bytes = mint_root_grant(
+        &root,
+        &leaf.public_key(),
+        deployment.clone(),
+        GrantParams {
+            scope,
+            mask: 1,
+            can_delegate: false,
+            not_before: now - 60,
+            exp: now + 900,
+        },
+    )
+    .unwrap();
+    let chain = capgate_protocol::DelegationChain::decode_exact(&chain_bytes).unwrap();
+    let jsonl = dir.join("audit");
+    let sidecar = dir.join("sidecar");
+    let anchor = dir.join("anchor");
+    let config = GatewayConfig {
+        state: &state,
+        workspace: &workspace,
+        gateway_key: &gateway_key,
+        deployment: deployment.clone(),
+        exports: Some(ExportPaths {
+            jsonl: &jsonl,
+            sidecar: &sidecar,
+        }),
+    };
+
+    // A schema-1 call signed against the schema-2 policy digest must be rejected before commit.
+    let wrong_schema_call =
+        TypedToolCall::new_with_schema(SCHEMA_VERSION, CallOperation::ReadFile, scope, None)
+            .unwrap();
+    let wrong_sub =
+        sign_typed_action(&chain, &leaf, epoch.policy(), 1, now, wrong_schema_call).unwrap();
+    {
+        let mut gw_inst = config.open(load_secret_key).unwrap();
+        assert!(gw_inst.submit_action(&wrong_sub).is_err());
+    }
+
+    let submit_slice = |seq: u64, slice: ReadSlice| {
+        let call = TypedToolCall::new_read_slice(scope, slice).unwrap();
+        let sub = sign_typed_action(&chain, &leaf, epoch.policy(), seq, now, call).unwrap();
+        let input = dir.join("req");
+        write_artifact(&input, Artifact::Submission(&sub), &[]).unwrap();
+        let report = config
+            .submit_file(RequestKind::Action, &input, load_secret_key, |_| {})
+            .unwrap();
+        report.checkpoint.unwrap();
+        assert!(report.export.unwrap().is_some());
+        report.receipt
+    };
+
+    // Zero-byte stat probe, mid-file slice, and past-EOF clamped slice.
+    let stat_slice = ReadSlice::new(0, 0).unwrap();
+    let stat_res = submit_slice(1, stat_slice);
+    assert_eq!(stat_res.decision.decision, DecisionKind::Allow);
+    let stat_out = stat_res.output.unwrap();
+    assert_eq!(
+        decode_read_slice_output(&stat_out, stat_slice, 16 << 20).unwrap(),
+        (16, &[][..])
+    );
+
+    let mid_slice = ReadSlice::new(4, 6).unwrap();
+    let mid_res = submit_slice(2, mid_slice);
+    let mid_out = mid_res.output.unwrap();
+    assert_eq!(
+        decode_read_slice_output(&mid_out, mid_slice, 16 << 20).unwrap(),
+        (16, &b"456789"[..])
+    );
+
+    let tail_slice = ReadSlice::new(12, 32).unwrap();
+    let tail_res = submit_slice(3, tail_slice);
+    let tail_out = tail_res.output.unwrap();
+    assert_eq!(
+        decode_read_slice_output(&tail_out, tail_slice, 16 << 20).unwrap(),
+        (16, &b"cdef"[..])
+    );
+
+    let _cp = config.checkpoint(Some(&anchor), load_secret_key).unwrap();
+    drop(reopen);
+
+    let bundle = ReceiptBundle {
+        jsonl: &jsonl,
+        sidecar: &sidecar,
+        trusted_history: &history_path,
+        effective_intervals: &windows_path,
+        anchor: Some(&anchor),
+    };
+    let requirements = VerificationRequirements {
+        require_anchor: true,
+        require_final_anchor: true,
+        ..Default::default()
+    };
+    let report = bundle.verify(&deployment, requirements).unwrap();
+    assert_eq!(report.succeeded_count, 3);
+
+    let mut supplied = std::collections::BTreeMap::new();
+    supplied.insert(stat_res.auth_receipt_id, stat_out);
+    supplied.insert(mid_res.auth_receipt_id, mid_out);
+    supplied.insert(tail_res.auth_receipt_id, tail_out);
+    assert!(
+        bundle
+            .investigate(&deployment, requirements, supplied.clone())
+            .is_ok()
+    );
+
+    // Tampered slice payload length must fail independent replay even before digest check.
+    supplied.insert(
+        mid_res.auth_receipt_id,
+        encode_read_slice_output(16, b"45678"),
+    );
+    assert!(
+        bundle
+            .investigate(&deployment, requirements, supplied)
+            .is_err()
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

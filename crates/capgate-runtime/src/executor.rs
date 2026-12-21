@@ -6,7 +6,9 @@
 
 use crate::RuntimeError;
 use capgate_crypto::encode_directory_output;
-use capgate_protocol::{CallOperation, EnforcementMode, ObjectId, TypedToolCall};
+use capgate_protocol::{
+    CallOperation, EnforcementMode, ObjectId, ReadSlice, TypedToolCall, encode_read_slice_output,
+};
 use std::io::Read;
 use std::path::Path;
 
@@ -309,7 +311,11 @@ impl WorkspaceExecutor {
                 }
                 let f = std::fs::File::open(&current)
                     .map_err(|e| RuntimeError::Executor(format!("open read: {e}")))?;
-                read_bounded(f)
+                if let Some(slice) = call.read_slice() {
+                    read_slice_bounded(f, slice)
+                } else {
+                    read_bounded(f)
+                }
             }
             CallOperation::ListDirectory => {
                 let meta = std::fs::symlink_metadata(&current)
@@ -429,7 +435,12 @@ impl WorkspaceExecutor {
                         "target is not an ordinary file".into(),
                     ));
                 }
-                read_bounded(std::fs::File::from(fd))
+                let f = std::fs::File::from(fd);
+                if let Some(slice) = call.read_slice() {
+                    read_slice_bounded(f, slice)
+                } else {
+                    read_bounded(f)
+                }
             }
             CallOperation::ListDirectory => {
                 let fd = open_one((libc::O_RDONLY | libc::O_DIRECTORY) as u64, 0)
@@ -521,4 +532,62 @@ fn read_bounded(file: std::fs::File) -> Result<Vec<u8>, RuntimeError> {
         ));
     }
     Ok(buf)
+}
+
+fn read_slice_bounded(file: std::fs::File, slice: ReadSlice) -> Result<Vec<u8>, RuntimeError> {
+    let meta = file
+        .metadata()
+        .map_err(|e| RuntimeError::Executor(format!("fstat read_slice: {e}")))?;
+    if !meta.file_type().is_file() {
+        return Err(RuntimeError::Executor(
+            "target is not an ordinary file".into(),
+        ));
+    }
+    let total_size = meta.len();
+    if total_size > MAX_EXEC_READ_BYTES {
+        return Err(RuntimeError::Executor(
+            "file size exceeds MAX_EXEC_READ_BYTES".into(),
+        ));
+    }
+    let want = slice.expected_len(total_size);
+    let mut buf = vec![0u8; want];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let mut filled = 0usize;
+        while filled < want {
+            let n = file
+                .read_at(&mut buf[filled..], slice.offset() + filled as u64)
+                .map_err(|e| RuntimeError::Executor(format!("pread: {e}")))?;
+            if n == 0 {
+                return Err(RuntimeError::Executor(
+                    "concurrent truncation during slice read".into(),
+                ));
+            }
+            filled += n;
+        }
+        if slice.offset().saturating_add(want as u64) >= total_size {
+            let mut extra = [0u8; 1];
+            let tail = file
+                .read_at(&mut extra, total_size)
+                .map_err(|e| RuntimeError::Executor(format!("pread eof check: {e}")))?;
+            if tail != 0 {
+                return Err(RuntimeError::Executor(
+                    "concurrent file growth during slice read".into(),
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut file = file;
+        if want > 0 {
+            file.seek(SeekFrom::Start(slice.offset()))
+                .map_err(|e| RuntimeError::Executor(format!("seek: {e}")))?;
+            file.read_exact(&mut buf)
+                .map_err(|e| RuntimeError::Executor(format!("read_exact: {e}")))?;
+        }
+    }
+    Ok(encode_read_slice_output(total_size, &buf))
 }

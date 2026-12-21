@@ -5,9 +5,11 @@ the grant and try reading again. In a separate experiment, edit a private
 copy, inspect every change and publish one new managed revision.
 
 These are two disposable VM fixtures with a standalone Cargo workspace.
-No client installation, provider credentials, change to an existing checkout
-or modification to the v1 protocol is involved. Neither fixture installs a
-supervisor or enables `capgate run`.
+No client installation, provider credentials or change to an existing checkout
+is involved. `Policy.schema = 1` remains unchanged; the read fixture opts into
+`Policy.schema = 2` (`--schema 2`) so mounted file attributes and chunked reads
+authorize exact byte slices without transferring 16 MiB per FUSE read. Neither
+fixture installs a supervisor or enables `capgate run`.
 
 ## Reproduce
 
@@ -90,10 +92,14 @@ scratch paths. The launcher's standard descriptors must be terminals,
 pipes, the null device or write-only regular files for output. Directory
 descriptors on stdin, stdout and stderr and a readable regular file on
 stdin are rejected before exec in the Linux trial. No procfs, gateway
-socket or backing path is mounted there. A seccomp filter refuses file-backed
-mappings for the whole client process tree. This limitation excludes dynamic clients. The
-fixture allows only static executables placed by the operator. Exit
-of the namespace init ends its descendants.
+socket or backing path is mounted inside the client chroot. A mount-scoped
+[`seccomp_unotify` guard](src/mmap_guard.rs) allows `MAP_ANONYMOUS` mappings
+in-kernel and supervises file-backed `mmap(2)` from the namespace `PID 1`
+outside the chroot: mappings on `/workspace` (`blocked_dev` / `FUSE_SUPER_MAGIC`),
+`PROT_EXEC` mappings on client-owned files, and multithreaded file-backed
+mappings are refused with `EPERM`, while single-threaded `ld-linux.so` library
+loads and read-only non-workspace mappings succeed. Exit of the namespace init
+ends its descendants.
 
 Two independent mounts can share a frozen snapshot and gateway. The
 [launcher](src/linux/mod.rs) checks the session's home and scratch owners
@@ -255,14 +261,15 @@ p50 / p95 / p99. With ten samples the last two are both the maximum.
 | Search four files | 11 / 32 / 32 | 66543 / 72475 / 72475 | 597337 / 668682 / 668682 |
 
 Before using the single-use sequence proposal, the corresponding mounted
-p50s were 155,385, 98,537 and 788,762 microseconds. These small local
-samples cannot establish production latency. Every protected read still
-fetches the whole file. The final-byte probe alone required a 16 MiB
-gateway result for one byte, on top of attribute and open checks. A
-multi-chunk reader repeats that cost for every FUSE request. Reusing
-prior bytes would break revocation. Efficient ranges would need a signed
-operation and independent replay semantics. A representative repository,
-cold-cache controls and a performance budget remain essential.
+p50s were 155,385, 98,537 and 788,762 microseconds. Those initial VM timings
+were recorded under `Policy.schema = 1`, where every protected read fetched the
+whole file (16 MiB for the final-byte probe). Opting into `Policy.schema = 2`
+signs `ReadSlice { offset, max_bytes }` in `TypedToolCall` and records
+`total_size:u64_le || slice_bytes` for independent offline replay, reducing
+multi-chunk 16 MiB reads from quadratic transfers to linear slice transfers
+while still requiring a fresh signed `ActionPoP` per FUSE read. Re-running the
+disposable-VM latency benchmark on a representative repository with cold-cache
+controls and a performance budget remains open.
 
 A separate [large directory test](tests/directory_pages.rs) measures only
 the view on the macOS ARM64 host. It reads 10,000 entries in batches of

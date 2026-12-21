@@ -1,4 +1,4 @@
-use capgate_protocol::{CallOperation, MatchMode, ResourceScope};
+use capgate_protocol::{CallOperation, MatchMode, ReadSlice, ResourceScope};
 use capgate_session::view::{Fault, Kind, Source, View};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -167,4 +167,90 @@ fn positive_lookup_requires_a_current_matching_directory_listing() {
     assert_eq!(view.lookup(auth, "login.rs"), Err(Fault::Denied));
     assert_eq!(view.lookup(auth, "login.rs"), Err(Fault::Invalid));
     assert_eq!(view.lookup(auth, "login.rs"), Err(Fault::Unavailable));
+}
+
+#[test]
+fn range_aware_source_transfers_only_requested_slices_and_observes_revocation() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct SlicedFile {
+        total_size: u64,
+        revoked: Rc<Cell<bool>>,
+        calls: Rc<Cell<usize>>,
+        payload_bytes_transferred: Rc<Cell<usize>>,
+    }
+    impl Source for SlicedFile {
+        fn fetch(&mut self, _: CallOperation, _: ResourceScope) -> Result<Vec<u8>, Fault> {
+            panic!("range-aware source must use fetch_range instead of whole-file fetch");
+        }
+        fn fetch_range(
+            &mut self,
+            resource: ResourceScope,
+            slice: ReadSlice,
+        ) -> Result<(u64, Vec<u8>), Fault> {
+            assert_eq!(resource.path_str(), FILE);
+            assert_eq!(resource.match_mode(), MatchMode::Exact);
+            self.calls.set(self.calls.get() + 1);
+            if self.revoked.get() {
+                return Err(Fault::Denied);
+            }
+            let len = slice.expected_len(self.total_size);
+            let mut out = Vec::with_capacity(len);
+            for idx in 0..len {
+                out.push(((slice.offset() + idx as u64) & 0xff) as u8);
+            }
+            self.payload_bytes_transferred
+                .set(self.payload_bytes_transferred.get() + out.len());
+            Ok((self.total_size, out))
+        }
+    }
+
+    let total_size: u64 = 16 << 20;
+    let revoked = Rc::new(Cell::new(false));
+    let calls = Rc::new(Cell::new(0));
+    let transferred = Rc::new(Cell::new(0));
+    let source = SlicedFile {
+        total_size,
+        revoked: Rc::clone(&revoked),
+        calls: Rc::clone(&calls),
+        payload_bytes_transferred: Rc::clone(&transferred),
+    };
+    let mut view = View::new(
+        source,
+        &ResourceScope::parse_fs(MatchMode::Exact, FILE).unwrap(),
+        index(),
+    )
+    .unwrap();
+    let file = view.lookup(3, "login.rs").unwrap();
+    let (_, size) = view.attributes(file).unwrap();
+    assert_eq!(size, total_size);
+    let handle = view.open(file, Kind::File).unwrap();
+    // attributes + open used 0-byte stat probes without fetching 16 MiB.
+    assert_eq!(transferred.get(), 0);
+    assert_eq!(calls.get(), 2);
+
+    // Sequential 128 KiB reads over all 16 MiB transfer exactly 16 MiB of payload (O(N), not O(N^2)).
+    let chunk: u32 = 128 * 1024;
+    let mut offset: u64 = 0;
+    while offset < total_size {
+        let data = view.read(file, handle, offset, chunk).unwrap();
+        assert_eq!(data.len(), chunk as usize);
+        assert_eq!(data[0], (offset & 0xff) as u8);
+        assert_eq!(
+            data[data.len() - 1],
+            ((offset + u64::from(chunk) - 1) & 0xff) as u8
+        );
+        offset += u64::from(chunk);
+    }
+    assert_eq!(transferred.get(), total_size as usize);
+    assert_eq!(
+        view.read(file, handle, total_size - 3, 16).unwrap().len(),
+        3
+    );
+    assert!(view.read(file, handle, total_size, 16).unwrap().is_empty());
+
+    // Live revocation immediately denies subsequent slice reads on the already-open handle.
+    revoked.set(true);
+    assert_eq!(view.read(file, handle, 0, 4), Err(Fault::Denied));
 }

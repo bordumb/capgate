@@ -7,6 +7,10 @@ both real clients, interruption recovery and performance qualification remain op
 **Evidence** The [Linux experiment and timings](../../integrations/sessions/README.md#local-evidence)
 link the [shell and replay fixture](../../scripts/sessions/test_linux_view.sh)
 and [bounded view tests](../../integrations/sessions/tests/view.rs).
+[Mount-scoped `mmap` supervision](../../integrations/sessions/tests/linux_mmap.rs)
+verifies dynamic-loader compatibility alongside `EPERM` denial on protected
+devices, and [schema-v2 range-read tests](../../crates/capgate-cli/tests/library_workflow.rs)
+verify signed `ReadSlice` execution and offline replay without altering `schema = 1`.
 [Directory pagination](../../integrations/sessions/tests/directory_pages.rs)
 checks authorization through EOF at the 10,000-entry limit.
 [Mount admission tests](../../integrations/sessions/src/gateway/grant.rs)
@@ -301,12 +305,18 @@ still requires its own attribute check. For missing entries, return `ENOENT` onl
 absence. Otherwise return `EACCES`. An editor that needs to discover real
 siblings requires a different grant.
 
-This deliberately expensive baseline preserves v1 semantics. A 4 KiB request
-can require a full 16 MiB read. Respect the [executor limits](../../crates/capgate-runtime/src/executor.rs)
-of 16 MiB per result and 10,000 directory entries. Bound outstanding requests,
-buffered bytes, queue time and execution time. Reject overflow and limit
-violations without partial success. Never encode a range as an unsigned
-parameter to an existing signed call.
+This deliberately expensive `schema = 1` baseline preserves v1 semantics. A 4 KiB
+request under `schema = 1` can require a full 16 MiB read. Deployments provisioned
+with `Policy.schema = 2` (`--schema 2`) instead sign canonical 12-byte
+`ReadSlice { offset: u64, max_bytes: u32 }` bounds inside `TypedToolCall` and
+verify `total_size: u64 || slice_bytes` during offline replay, transferring `0`
+content bytes on `stat`/`open` probes and linear slice bytes across sequential
+reads while still requiring a fresh signed `ActionPoP` per FUSE request. Respect
+the [executor limits](../../crates/capgate-runtime/src/executor.rs) of 16 MiB per
+result and 10,000 directory entries. Bound outstanding requests, buffered bytes,
+queue time and execution time. Reject overflow and limit violations without
+partial success. Never encode a range as an unsigned parameter to an existing
+signed call.
 
 ### Revocation, caching and errors
 
@@ -393,10 +403,12 @@ kernel, mount options, policy, timings and verifier report with the test run.
   isolation on the target kernel. If a requirement needs additional OS
   controls, document and test them before the shell milestone. The
   [Linux launcher](../../integrations/sessions/src/linux/mod.rs) and
-  [mapping filter](../../integrations/sessions/src/linux/policy.rs)
-  support static clients in the disposable VM. The filter blocks all
-  file-backed mappings, including those required by dynamic loaders.
-  Qualify a compatible isolation strategy before passing this gate.
+  [mount-scoped `mmap` guard](../../integrations/sessions/src/mmap_guard.rs)
+  supervise non-anonymous `mmap(2)` via `seccomp_unotify`, permitting
+  single-threaded dynamic library loads outside `/workspace` while denying
+  `/workspace` (`blocked_dev` / `FUSE_SUPER_MAGIC`) mappings with `EPERM`.
+  Disposable-VM qualification with installed dynamic coding clients remains open
+  before closing this gate.
 - [ ] **Ordinary shell.** Pass §1 with a real mount, both backing paths
   inaccessible, and no MCP process. Repeat with a small program using the
   filesystem API directly. Verify operation independence from command names.

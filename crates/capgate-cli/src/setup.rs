@@ -1,6 +1,6 @@
 use super::CliResult;
 use super::args::{ParsedArgs, parse_mode, parse_profile, parse_suite};
-use capgate_protocol::to_hex;
+use capgate_protocol::{SCHEMA_VERSION, SCHEMA_VERSION_V2, to_hex};
 use capgate_runtime::{ProvisionFiles, migrate_epoch_windows};
 use capgate_sdk::{Provisioning, generate_keypair, load_effective_intervals, load_public_key};
 
@@ -45,6 +45,7 @@ pub(super) fn provision(rest: &[String]) -> CliResult<()> {
             "--epoch",
             "--ttl-limit",
             "--skew",
+            "--schema",
             "--root-pub",
             "--gateway-pub",
             "--valid-from",
@@ -60,6 +61,12 @@ pub(super) fn provision(rest: &[String]) -> CliResult<()> {
     let epoch_num = p.number("--epoch")?;
     let valid_from = p.number("--valid-from")?;
     let valid_until = p.number("--valid-until")?;
+    let schema = match p.opt_number("--schema")? {
+        None => SCHEMA_VERSION,
+        Some(1) => SCHEMA_VERSION,
+        Some(2) => SCHEMA_VERSION_V2,
+        Some(other) => return Err(format!("unsupported policy schema: {other}").into()),
+    };
     let root = p.path("--root-pub")?;
     let gateway = p.path("--gateway-pub")?;
     let validated = Provisioning {
@@ -74,7 +81,7 @@ pub(super) fn provision(rest: &[String]) -> CliResult<()> {
         valid_from,
         valid_until,
     }
-    .build()?;
+    .build_with_schema(schema)?;
     ProvisionFiles {
         root_public: Some(root),
         gateway_public: Some(gateway),

@@ -99,7 +99,7 @@ mount -o remount,ro gw/ws
 test -s gw/ws/src/private.rs
 test -s gw/ws/src/auth/login.rs
 before=$(sha256sum gw/ws/src/private.rs gw/ws/src/auth/login.rs)
-provisioned=$(as_gateway "provision $deployment --mode enforced --profile default --epoch 1 --valid-from $start --valid-until $end --root-pub gw/root.pub --gateway-pub gw/signer.pub --state gw/db --workspace-dir gw/ws --out-policy gw/policy --out-trust gw/trust")
+provisioned=$(as_gateway "provision $deployment --mode enforced --profile default --epoch 1 --schema 2 --valid-from $start --valid-until $end --root-pub gw/root.pub --gateway-pub gw/signer.pub --state gw/db --workspace-dir gw/ws --out-policy gw/policy --out-trust gw/trust")
 printf '1 %s %s %s\n' "${provisioned##*policy_digest=}" "$start" "$end" > witness/windows
 for file in gw/policy gw/trust; do
     size=$(wc -c < "$file")

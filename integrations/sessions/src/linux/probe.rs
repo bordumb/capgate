@@ -30,8 +30,25 @@ pub fn check() -> Result<()> {
             Some(libc::EACCES)
         );
     }
+    let control = fs::File::open("/run/capgate/control.txt")?;
+    // SAFETY: read-only private mapping outside /workspace must succeed so
+    // dynamically linked programs and non-workspace control reads work.
+    unsafe {
+        let control_map = libc::mmap(
+            std::ptr::null_mut(),
+            32,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            control.as_raw_fd(),
+            0,
+        );
+        assert_ne!(control_map, libc::MAP_FAILED);
+        let slice = std::slice::from_raw_parts(control_map.cast::<u8>(), 32);
+        assert_eq!(slice, b"outside the protected workspace\n");
+        assert_eq!(libc::munmap(control_map, 32), 0);
+    }
     for mapping in [libc::MAP_PRIVATE, libc::MAP_SHARED] {
-        // SAFETY: the static session policy must deny every file-backed mapping.
+        // SAFETY: the mount-scoped session policy must deny every /workspace mapping.
         let mapped = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -61,11 +78,24 @@ pub fn check() -> Result<()> {
 }
 
 pub fn large() -> Result<()> {
-    let file = fs::File::open("src/large")?;
+    let mut file = fs::File::open("src/large")?;
     assert_eq!(file.metadata()?.len(), 16 << 20);
     let mut final_bytes = [0; 2];
     assert_eq!(file.read_at(&mut final_bytes, (16 << 20) - 1)?, 1);
     assert_eq!(final_bytes, [42, 0]);
+    let mut total = 0usize;
+    let mut last = 0u8;
+    let mut chunk = vec![0u8; 128 * 1024];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        last = chunk[n - 1];
+    }
+    assert_eq!(total, 16 << 20);
+    assert_eq!(last, b'*');
     println!("16 MiB final byte verified");
     Ok(())
 }

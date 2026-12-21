@@ -430,6 +430,9 @@ pub fn verify_action_submission(
     if a.policy_digest() != epoch.policy_digest.as_bytes() {
         return Err(CryptoError::PolicyMismatch("action policy_digest mismatch"));
     }
+    if a.call().schema() != epoch.policy.schema {
+        return Err(CryptoError::PolicyMismatch("action call schema mismatch"));
+    }
     if a.chain_id() != chain.chain_id {
         return Err(CryptoError::BindingMismatch("action chain_id mismatch"));
     }

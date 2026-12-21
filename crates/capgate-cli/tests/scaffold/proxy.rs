@@ -432,3 +432,133 @@ fn multiplexed_proxy_isolates_multiple_principals_on_one_stdio_pipe() {
         after_rev
     );
 }
+
+#[test]
+fn multi_chain_keyring_routes_disjoint_scopes_and_enforces_local_exclusions() {
+    let CliScenario {
+        now,
+        aud,
+        ws_hex,
+        dir,
+        ws,
+        db,
+        session,
+        ..
+    } = granted();
+    std::fs::create_dir_all(ws.join("src/docs")).unwrap();
+    std::fs::write(ws.join("src/docs/CHANGELOG.md"), "notes-v1").unwrap();
+    std::fs::write(ws.join("src/auth/canary.env"), "CANARY=1").unwrap();
+
+    keypair(&dir, "kr_leaf");
+    let g_auth = dir.join("kr_auth.cap");
+    let g_docs = dir.join("kr_docs.cap");
+    assert!(
+        capgate()
+            .args([
+                "attenuate",
+                "--parent-key",
+                dir.join("issuer.key").to_str().unwrap(),
+                "--parent-chain",
+                session.to_str().unwrap(),
+                "--child-pub",
+                dir.join("kr_leaf.pub").to_str().unwrap(),
+                "--match",
+                "prefix",
+                "--scope",
+                "src/auth",
+                "--ops",
+                "read_file",
+                "--not-before",
+                &(now - 30).to_string(),
+                "--exp",
+                &(now + 120).to_string(),
+                "--out",
+                g_auth.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        capgate()
+            .args([
+                "grant",
+                "--root-key",
+                dir.join("root.key").to_str().unwrap(),
+                "--child-pub",
+                dir.join("kr_leaf.pub").to_str().unwrap(),
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--match",
+                "exact",
+                "--scope",
+                "src/docs/CHANGELOG.md",
+                "--ops",
+                "read_file,write_file",
+                "--not-before",
+                &(now - 30).to_string(),
+                "--exp",
+                &(now + 120).to_string(),
+                "--out",
+                g_docs.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let mut child = capgate()
+        .args([
+            "mcp-proxy",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--state",
+            db.to_str().unwrap(),
+            "--gateway-key",
+            dir.join("gw.key").to_str().unwrap(),
+            "--workspace-dir",
+            ws.to_str().unwrap(),
+            "--chain",
+            g_auth.to_str().unwrap(),
+            "--chain",
+            g_docs.to_str().unwrap(),
+            "--leaf-key",
+            dir.join("kr_leaf.key").to_str().unwrap(),
+            "--exclude-exact",
+            "src/auth/canary.env",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let s = child.stdin.as_mut().unwrap();
+        writeln!(s, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-03-26","capabilities":{{}},"clientInfo":{{"name":"kr","version":"1"}}}}}}"#).unwrap();
+        writeln!(
+            s,
+            r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+        )
+        .unwrap();
+        writeln!(s, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"read_file","arguments":{{"path":"src/auth/login.rs"}}}}}}"#).unwrap();
+        writeln!(s, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"write_file","arguments":{{"path":"src/docs/CHANGELOG.md","content":"notes-v2"}}}}}}"#).unwrap();
+        writeln!(s, r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"read_file","arguments":{{"path":"src/auth/canary.env"}}}}}}"#).unwrap();
+        writeln!(s, r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"read_file","arguments":{{"path":"src/payments/k.rs"}}}}}}"#).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<&str> = core::str::from_utf8(&out.stdout).unwrap().lines().collect();
+    assert_eq!(lines.len(), 5, "got: {lines:?}");
+    assert!(lines[1].contains("\"text\":\"ok\""));
+    assert!(lines[2].contains("\"text\":\"ok\""));
+    assert!(lines[3].contains("LocalKeyringPolicy") && lines[3].contains("excluded"));
+    assert!(lines[4].contains("LocalKeyringPolicy") && lines[4].contains("no capability chain"));
+}

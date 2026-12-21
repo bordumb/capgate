@@ -257,7 +257,7 @@ fn parse_principal_binding(
 
 pub(super) fn mcp_proxy(rest: &[String]) -> CliResult<()> {
     // Supports BOTH:
-    // 1. Leaf-only remote mode (`--socket` + `--gateway-pub` + (`--chain` + `--leaf-key` | `--principal ...`)),
+    // 1. Leaf-only remote mode (`--socket` + `--gateway-pub` + (`--chain`... + `--leaf-key` | `--principal ...`)),
     //    holding zero gateway secrets and compatible with enforced & cooperative modes.
     // 2. Combined single-process local mode (explicitly cooperative-only per §1).
     let p = ParsedArgs::parse_with_multi(
@@ -268,7 +268,6 @@ pub(super) fn mcp_proxy(rest: &[String]) -> CliResult<()> {
             "--state",
             "--gateway-key",
             "--workspace-dir",
-            "--chain",
             "--leaf-key",
             "--start-seq",
             "--export-jsonl",
@@ -276,7 +275,12 @@ pub(super) fn mcp_proxy(rest: &[String]) -> CliResult<()> {
             "--socket",
             "--gateway-pub",
         ],
-        &["--principal"],
+        &[
+            "--chain",
+            "--principal",
+            "--exclude-exact",
+            "--exclude-prefix",
+        ],
         &[],
     )?;
 
@@ -289,14 +293,28 @@ pub(super) fn mcp_proxy(rest: &[String]) -> CliResult<()> {
         return Err("--gateway-pub requires --socket".into());
     }
 
+    let mut exclusions = Vec::new();
+    for exact in p.multi("--exclude-exact") {
+        exclusions.push(ResourceScope::parse_fs_cli(MatchMode::Exact, exact)?);
+    }
+    for prefix in p.multi("--exclude-prefix") {
+        exclusions.push(ResourceScope::parse_fs_cli(
+            MatchMode::PrefixSubtree,
+            prefix,
+        )?);
+    }
+
     let principals = p.multi("--principal");
+    let chain_args = p.multi("--chain");
     if !principals.is_empty() {
-        if p.opt("--chain").is_some()
+        if !chain_args.is_empty()
             || p.opt("--leaf-key").is_some()
             || p.opt("--start-seq").is_some()
+            || !exclusions.is_empty()
         {
             return Err(
-                "--principal cannot be combined with --chain, --leaf-key, or --start-seq".into(),
+                "--principal cannot be combined with --chain, --leaf-key, --start-seq, or --exclude-*"
+                    .into(),
             );
         }
         let parsed: Vec<(CanonicalName, &std::path::Path, &std::path::Path)> = principals
@@ -338,8 +356,14 @@ pub(super) fn mcp_proxy(rest: &[String]) -> CliResult<()> {
         )?);
     }
 
+    if chain_args.is_empty() {
+        return Err("missing required flag --chain".into());
+    }
     let start = p.opt_number("--start-seq")?;
-    let chain = p.path("--chain")?;
+    if chain_args.len() > 1 && start.is_some() {
+        return Err("--start-seq cannot be combined with multiple --chain grants".into());
+    }
+    let chain_paths: Vec<&std::path::Path> = chain_args.iter().map(std::path::Path::new).collect();
     let leaf_path = p.path("--leaf-key")?;
     #[cfg(unix)]
     let leaf;
@@ -348,13 +372,32 @@ pub(super) fn mcp_proxy(rest: &[String]) -> CliResult<()> {
         return Err("remote --socket mcp-proxy requires Unix".into());
         #[cfg(unix)]
         {
-            let chain = capgate_protocol::DelegationChain::decode_exact(&read_input(chain)?)?;
+            let mut chains = Vec::with_capacity(chain_paths.len());
+            for cp in &chain_paths {
+                chains.push(capgate_protocol::DelegationChain::decode_exact(
+                    &read_input(cp)?,
+                )?);
+            }
             leaf = load_secret_key(leaf_path)?;
             let gw_pub = load_public_key(p.path("--gateway-pub")?)?;
-            McpSession::remote(p.path("--socket")?, &gw_pub, &leaf, chain, start)?
+            McpSession::remote_keyring(
+                p.path("--socket")?,
+                &gw_pub,
+                &leaf,
+                chains,
+                start,
+                exclusions,
+            )?
         }
     } else {
-        McpSession::local(&p.gateway()?, chain, leaf_path, start, load_secret_key)?
+        McpSession::local_keyring(
+            &p.gateway()?,
+            &chain_paths,
+            leaf_path,
+            start,
+            exclusions,
+            load_secret_key,
+        )?
     };
     Ok(session.run(
         std::io::stdin().lock(),

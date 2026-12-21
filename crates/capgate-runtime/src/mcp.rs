@@ -11,10 +11,10 @@ use RuntimeError::{Filesystem, Mcp};
 use capgate_crypto::{KeyPair, key_id};
 use capgate_protocol::{
     CallOperation, CanonicalName, DecisionKind, DelegationChain, EnforcementMode, ExecOutcome,
-    PolicyRecord, Reader, TypedToolCall, to_hex,
+    MatchMode, ObjectId, PolicyRecord, Reader, ResourceScope, TypedToolCall, to_hex,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Display,
     io::{BufRead, Write},
     path::Path,
@@ -45,11 +45,78 @@ enum Endpoint<'a> {
     },
 }
 
-pub struct McpSession<'a> {
-    endpoint: Endpoint<'a>,
+struct ChainSlot {
     chain: DelegationChain,
     seq: Option<u64>,
+}
+
+pub struct McpSession<'a> {
+    endpoint: Endpoint<'a>,
+    chains: Vec<ChainSlot>,
+    exclusions: Vec<ResourceScope>,
     phase: Phase,
+}
+
+fn select_session_chain(
+    chains: &[ChainSlot],
+    exclusions: &[ResourceScope],
+    op: CallOperation,
+    target: &ResourceScope,
+) -> Result<usize, &'static str> {
+    if exclusions.iter().any(|ex| ex.contains(target)) {
+        return Err("excluded by local --exclude-exact/--exclude-prefix guard");
+    }
+    if chains.len() == 1 {
+        return Ok(0);
+    }
+    let req_bit = op.required_mask();
+    let mut best: Option<(usize, (bool, usize))> = None;
+    let mut tied = false;
+    for (idx, slot) in chains.iter().enumerate() {
+        let mut mask = u64::MAX;
+        let mut contains = true;
+        for hop in slot.chain.hops() {
+            mask &= hop.body().mask;
+            if !hop.body().scope.contains(target) {
+                contains = false;
+            }
+        }
+        if !contains || (mask & req_bit) == 0 {
+            continue;
+        }
+        let leaf_scope = &slot
+            .chain
+            .hops()
+            .last()
+            .expect("non-empty chain")
+            .body()
+            .scope;
+        let spec = (
+            leaf_scope.match_mode() == MatchMode::Exact,
+            leaf_scope.path_str().len(),
+        );
+        match best {
+            None => {
+                best = Some((idx, spec));
+                tied = false;
+            }
+            Some((_, best_spec)) if spec > best_spec => {
+                best = Some((idx, spec));
+                tied = false;
+            }
+            Some((_, best_spec)) if spec == best_spec => {
+                tied = true;
+            }
+            Some(_) => {}
+        }
+    }
+    match best {
+        None => Err("no capability chain in keyring authorizes requested operation and path"),
+        Some(_) if tied => {
+            Err("ambiguous capability keyring: multiple chains match with equal specificity")
+        }
+        Some((idx, _)) => Ok(idx),
+    }
 }
 
 fn check_leaf(chain: &DelegationChain, leaf: &KeyPair) -> Result<(), RuntimeError> {
@@ -83,7 +150,39 @@ impl<'a> McpSession<'a> {
         start_seq: Option<u64>,
         load_key: impl Fn(&Path) -> Result<KeyPair, E>,
     ) -> Result<Self, RuntimeError> {
-        config.check_paths(&[("leaf key", leaf_path), ("chain", chain_path)])?;
+        Self::local_keyring(
+            config,
+            &[chain_path],
+            leaf_path,
+            start_seq,
+            Vec::new(),
+            load_key,
+        )
+    }
+
+    pub fn local_keyring<E: Display>(
+        config: &GatewayConfig<'a>,
+        chain_paths: &[&Path],
+        leaf_path: &Path,
+        start_seq: Option<u64>,
+        exclusions: Vec<ResourceScope>,
+        load_key: impl Fn(&Path) -> Result<KeyPair, E>,
+    ) -> Result<Self, RuntimeError> {
+        if chain_paths.is_empty() || chain_paths.len() > 64 {
+            return Err(RuntimeError::Conflict(
+                "mcp-proxy keyring requires 1..=64 chains",
+            ));
+        }
+        if chain_paths.len() > 1 && start_seq.is_some() {
+            return Err(RuntimeError::Conflict(
+                "--start-seq cannot be combined with multiple --chain grants",
+            ));
+        }
+        let mut checks = vec![("leaf key", leaf_path)];
+        for &cp in chain_paths {
+            checks.push(("chain", cp));
+        }
+        config.check_paths(&checks)?;
         ensure_outside_workspace("leaf key", leaf_path, config.workspace).map_err(Filesystem)?;
         let gw = config.open_for_requests(&load_key, Startup::Caller)?;
         let epoch = gw.store().current_epoch()?;
@@ -92,24 +191,38 @@ impl<'a> McpSession<'a> {
                 "combined mcp-proxy holds leaf and gateway keys; enforced mode requires separate principals",
             ));
         }
-        let chain = DelegationChain::decode_exact(
-            &read_bounded_regular_file(chain_path, MAX_INPUT_BYTES, "chain").map_err(Filesystem)?,
-        )?;
         let leaf = load_key(leaf_path).map_err(|e| Filesystem(e.to_string()))?;
-        check_leaf(&chain, &leaf)?;
-        check_deployment(&chain, epoch.policy())?;
-        let seq = match start_seq {
-            Some(seq) => seq,
-            None => gw.store().next_seq_for_chain(&chain, &leaf.kid())?,
-        };
+        let mut seen_ids: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut chains = Vec::with_capacity(chain_paths.len());
+        for &cp in chain_paths {
+            let chain = DelegationChain::decode_exact(
+                &read_bounded_regular_file(cp, MAX_INPUT_BYTES, "chain").map_err(Filesystem)?,
+            )?;
+            check_leaf(&chain, &leaf)?;
+            check_deployment(&chain, epoch.policy())?;
+            let cid = chain.hops()[0].body().chain_id;
+            if !seen_ids.insert(cid) {
+                return Err(RuntimeError::Conflict(
+                    "duplicate chain_id in mcp-proxy keyring",
+                ));
+            }
+            let seq = match start_seq {
+                Some(seq) => seq,
+                None => gw.store().next_seq_for_chain(&chain, &leaf.kid())?,
+            };
+            chains.push(ChainSlot {
+                chain,
+                seq: Some(seq),
+            });
+        }
         Ok(Self {
             endpoint: Endpoint::Local {
                 gw: Box::new(gw),
                 exports: config.exports,
                 leaf: Box::new(leaf),
             },
-            chain,
-            seq: Some(seq),
+            chains,
+            exclusions,
             phase: Phase::Uninitialized,
         })
     }
@@ -122,20 +235,58 @@ impl<'a> McpSession<'a> {
         chain: DelegationChain,
         start_seq: Option<u64>,
     ) -> Result<Self, RuntimeError> {
-        check_leaf(&chain, leaf)?;
+        Self::remote_keyring(socket, gateway, leaf, vec![chain], start_seq, Vec::new())
+    }
+
+    #[cfg(unix)]
+    pub fn remote_keyring(
+        socket: &Path,
+        gateway: &capgate_protocol::EncodedKey,
+        leaf: &'a KeyPair,
+        raw_chains: Vec<DelegationChain>,
+        start_seq: Option<u64>,
+        exclusions: Vec<ResourceScope>,
+    ) -> Result<Self, RuntimeError> {
+        if raw_chains.is_empty() || raw_chains.len() > 64 {
+            return Err(RuntimeError::Conflict(
+                "mcp-proxy keyring requires 1..=64 chains",
+            ));
+        }
+        if raw_chains.len() > 1 && start_seq.is_some() {
+            return Err(RuntimeError::Conflict(
+                "--start-seq cannot be combined with multiple --chain grants",
+            ));
+        }
+        for c in &raw_chains {
+            check_leaf(c, leaf)?;
+        }
         let mut client = crate::GatewayClient::connect(socket, gateway, leaf)?;
-        check_deployment(&chain, client.policy())?;
-        let seq = match start_seq {
-            Some(seq) => seq,
-            None => client.next_seq(chain.raw())?,
-        };
+        let mut seen_ids: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut chains = Vec::with_capacity(raw_chains.len());
+        for chain in raw_chains {
+            check_deployment(&chain, client.policy())?;
+            let cid = chain.hops()[0].body().chain_id;
+            if !seen_ids.insert(cid) {
+                return Err(RuntimeError::Conflict(
+                    "duplicate chain_id in mcp-proxy keyring",
+                ));
+            }
+            let seq = match start_seq {
+                Some(seq) => seq,
+                None => client.next_seq(chain.raw())?,
+            };
+            chains.push(ChainSlot {
+                chain,
+                seq: Some(seq),
+            });
+        }
         Ok(Self {
             endpoint: Endpoint::Remote {
                 client: Box::new(client),
                 leaf,
             },
-            chain,
-            seq: Some(seq),
+            chains,
+            exclusions,
             phase: Phase::Uninitialized,
         })
     }
@@ -241,7 +392,24 @@ impl<'a> McpSession<'a> {
                 if self.phase != Phase::Ready {
                     return write_rpc_error(out, &id, -32002, "server not initialized");
                 }
-                let seq = self.seq.ok_or(RuntimeError::Conflict(
+                let chain_idx = match select_session_chain(
+                    &self.chains,
+                    &self.exclusions,
+                    call.operation(),
+                    call.resource(),
+                ) {
+                    Ok(idx) => idx,
+                    Err(reason) => {
+                        return write_error_data(
+                            out,
+                            Some(&id),
+                            -32001,
+                            &format!("denied locally before signing: {reason}"),
+                            Some(r#""decision":"Deny","reason":"LocalKeyringPolicy""#),
+                        );
+                    }
+                };
+                let seq = self.chains[chain_idx].seq.ok_or(RuntimeError::Conflict(
                     "stream sequence exhausted; use a fresh leaf key",
                 ))?;
                 let now = SystemTime::now()
@@ -249,12 +417,13 @@ impl<'a> McpSession<'a> {
                     .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
                     .as_secs();
                 let op = call.operation();
+                let active_chain = &self.chains[chain_idx].chain;
                 let submit = match &mut self.endpoint {
                     Endpoint::Local { gw, leaf, exports } => {
                         submit_and_publish(gw, *exports, |gw| {
                             let epoch = gw.store().current_epoch()?;
                             let call = call.with_schema(epoch.policy().schema)?;
-                            let sub = sign(&self.chain, leaf, epoch.policy(), seq, now, call)
+                            let sub = sign(active_chain, leaf, epoch.policy(), seq, now, call)
                                 .map_err(|e| Mcp(e.to_string()))?;
                             gw.submit_action(&sub)
                         })
@@ -262,7 +431,7 @@ impl<'a> McpSession<'a> {
                     #[cfg(unix)]
                     Endpoint::Remote { client, leaf } => {
                         let call = call.with_schema(client.policy().schema)?;
-                        sign(&self.chain, leaf, client.policy(), seq, now, call)
+                        sign(active_chain, leaf, client.policy(), seq, now, call)
                             .map_err(|e| Mcp(e.to_string()))
                             .and_then(|sub| client.submit_action_report(&sub))
                     }
@@ -291,7 +460,7 @@ impl<'a> McpSession<'a> {
                     );
                 }
                 if allowed {
-                    self.seq = res.decision.next_seq.checked_add(1);
+                    self.chains[chain_idx].seq = res.decision.next_seq.checked_add(1);
                 }
                 if !allowed || res.outcome != Some(ExecOutcome::Succeeded) {
                     let (code, msg) = if allowed {

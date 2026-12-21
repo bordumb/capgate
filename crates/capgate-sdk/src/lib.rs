@@ -2,10 +2,15 @@
 
 pub mod audit;
 mod evidence;
+pub mod keyring;
 pub mod policy;
 mod provisioning;
 
 pub use evidence::*;
+pub use keyring::{
+    CapabilityKeyring, KeyringError, MAX_KEYRING_CHAINS, evaluate_chain_fit,
+    select_unambiguous_chain,
+};
 pub use provisioning::*;
 
 use capgate_crypto::{CryptoError, KeyPair, digest_slot, random_object_id};

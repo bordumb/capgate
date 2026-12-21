@@ -738,3 +738,73 @@ fn action_stream_preserves_sequence_across_denials_and_advances_on_allows() {
     assert_eq!(stream.next_seq(), Some(3));
     drop(reopen);
 }
+
+#[test]
+fn capability_keyring_prefers_narrowest_chain_and_rejects_ties() {
+    let f = Fixture::new();
+    let deployment = f.epoch.policy().deployment.clone();
+    let root = load_secret_key(&f.dir.join("root")).unwrap();
+    let mk_grant = |mode, path, mask| {
+        let raw = mint_root_grant(
+            &root,
+            &f.leaf.public_key(),
+            deployment.clone(),
+            GrantParams {
+                scope: ResourceScope::parse_fs_cli(mode, path).unwrap(),
+                mask,
+                can_delegate: false,
+                not_before: f.now - 30,
+                exp: f.now + 300,
+            },
+        )
+        .unwrap();
+        capgate_protocol::DelegationChain::decode_exact(&raw).unwrap()
+    };
+
+    let c_broad = mk_grant(MatchMode::PrefixSubtree, "src", 1);
+    let c_exact = mk_grant(MatchMode::Exact, "src/data", 5);
+    let kr = capgate_sdk::CapabilityKeyring::new(
+        &f.leaf,
+        vec![(c_broad.clone(), 1), (c_exact, 1)],
+        vec![ResourceScope::parse_fs(MatchMode::Exact, "src/secret.env").unwrap()],
+    )
+    .unwrap();
+
+    // Exact match wins over prefix match for `src/data`.
+    let call_exact = TypedToolCall::new(
+        CallOperation::ReadFile,
+        ResourceScope::parse_fs(MatchMode::Exact, "src/data").unwrap(),
+        None,
+    )
+    .unwrap();
+    let (idx, _) = kr
+        .sign_call(f.epoch.policy(), f.now, call_exact.clone())
+        .unwrap();
+    assert_eq!(idx, 1);
+
+    // Excluded path inside `src/*` fails closed before signing.
+    let call_excluded = TypedToolCall::new(
+        CallOperation::ReadFile,
+        ResourceScope::parse_fs(MatchMode::Exact, "src/secret.env").unwrap(),
+        None,
+    )
+    .unwrap();
+    assert!(
+        kr.sign_call(f.epoch.policy(), f.now, call_excluded)
+            .is_err()
+    );
+
+    // Equal-specificity chains fail closed as ambiguous per Spec 0008 §4.
+    let c_dup_scope = mk_grant(MatchMode::PrefixSubtree, "src", 1);
+    let tied_kr = capgate_sdk::CapabilityKeyring::new(
+        &f.leaf,
+        vec![(c_broad, 1), (c_dup_scope, 1)],
+        Vec::new(),
+    )
+    .unwrap();
+    assert!(
+        tied_kr
+            .sign_call(f.epoch.policy(), f.now, call_exact)
+            .is_err()
+    );
+}

@@ -61,7 +61,10 @@ s="$work/session"
 "$pilot" inspect "$s" r82
 ```
 
-Check the session, requester, snapshot, exact path, deadline in Unix seconds
+Both `request` and `receive … request` show the stored request, including
+the original note when another click coalesces into the same request.
+Use `inspect` for its current approval status. Check the session,
+requester, snapshot, exact path, deadline in Unix seconds
 and untrusted note. Paste the displayed review digest after checking them.
 
 ```sh

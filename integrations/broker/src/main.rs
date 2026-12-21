@@ -278,14 +278,15 @@ fn operator(cmd: &str, dir: &Path, args: &[String]) -> Result<()> {
             let intent = b.policy().intent(session, clock() + 600, &typed)?;
             let caller = load_key(dir, b.policy().requester(session)?)?;
             let id = b.request(intent.request(id, note, &caller)?)?;
-            print_json(&id)
+            display(b.policy(), b.inspect(&id)?, None)
         }
 
         ("receive", [kind, path]) => {
             let bytes = load(Path::new(path))?;
             match kind.as_str() {
                 "request" => {
-                    print_json(&b.request(Request::decode::<TypedCall>(b.policy(), &bytes)?)?)
+                    let id = b.request(Request::decode::<TypedCall>(b.policy(), &bytes)?)?;
+                    display(b.policy(), b.inspect(&id)?, None)
                 }
                 "decision" => print_json(&b.decide(Vote::decode(&bytes)?)?),
                 "revocation" => print_json(&b.revoke(RevokeOrder::decode(&bytes)?)?),

@@ -9,7 +9,10 @@ two-person acceptance remain open.
 [issuer-signed revocation tests](../../integrations/broker/tests/revocation.rs),
 [approval and revocation tests](../../integrations/broker/tests/approval.rs)
 and [separate terminal tests](../../integrations/broker/tests/cli.rs)
-cover the controlled fixture. The commands below remain the proposed
+cover the controlled fixture. Requester and reviewer both see the exact
+operation and deadline. The pilot signs a separate route over its own
+pinned policy. It does not issue or install a v1 delegation chain.
+The commands below remain the proposed
 product interface. Existing grants and denials keep their v1 meaning.
 
 ## 1. Keep the review moving

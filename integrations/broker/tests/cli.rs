@@ -79,12 +79,13 @@ fn separate_keys_sign_the_exact_reviewed_draft_across_terminals() {
         ],
         true,
     );
-    invoke(&t, &["receive", "lab", "request", "request"], true);
+    let received = invoke(&t, &["receive", "lab", "request", "request"], true);
     let review = invoke(
         &t,
         &["client", "review", "lab/policy.json", "request"],
         true,
     );
+    assert_eq!(received, review);
     assert_eq!(review["requester"], "alice");
     assert_eq!(review["issuer"], "issuer");
     assert_eq!(
@@ -176,7 +177,7 @@ fn explicit_request_install_fresh_read_and_session_revocation() {
         false,
     );
     assert_eq!(denied["reply"]["status"]["Denied"], "Scope");
-    invoke(
+    let response = invoke(
         &t,
         &[
             "request",
@@ -189,6 +190,17 @@ fn explicit_request_install_fresh_read_and_session_revocation() {
         true,
     );
     let review = invoke(&t, &["inspect", "lab", "q"], true);
+    assert_eq!(response["request_id"], "s17:q");
+    for field in [
+        "session",
+        "requester",
+        "operation",
+        "deadline_unix_s",
+        "untrusted_note",
+        "review_digest",
+    ] {
+        assert_eq!(response[field], review[field]);
+    }
     let digest = review["review_digest"].as_str().unwrap();
     assert_eq!(
         review["operation"]["Read"]["path"],

@@ -14,7 +14,18 @@ impl Gateway {
         self.ensure_workspace_unmoved_and_outside(&[self.store.db_path()])?;
         let gw_kid = self.gateway_key.kid();
         let exec_mode = self.executor.mode();
-        let exec_id_str = self.executor.executor_id().to_string();
+        let ns = sub.action().call().namespace_id();
+        let exec_id_str = if ns == capgate_protocol::NAMESPACE_FILESYSTEM {
+            self.executor.executor_id().to_string()
+        } else {
+            self.adapters
+                .get(&ns)
+                .ok_or_else(|| {
+                    RuntimeError::Executor(format!("unregistered adapter namespace_id {ns}"))
+                })?
+                .executor_id()
+                .to_string()
+        };
 
         let tx = self
             .store
@@ -42,7 +53,8 @@ impl Gateway {
             input.original,
             sub.action().call_bytes(),
         )?;
-        let eligible = check_dispatch_eligibility(&tx, sub, &epoch, &trust_state, now)?;
+        let eligible =
+            check_dispatch_eligibility(&tx, auth_receipt_id, sub, &epoch, &trust_state, now)?;
         let common = next_record_common(&tx, &epoch, gw_kid, now)?;
         let log_index = common.log_index;
         let exec_id = CanonicalName::parse(&exec_id_str)?;
@@ -59,6 +71,7 @@ impl Gateway {
                 rec_hash.as_bytes(),
             )?;
             attempts::finish(&tx, auth_receipt_id, ExecOutcome::NotExecuted)?;
+            quotas::release(&tx, auth_receipt_id)?;
             tx.execute(
                 "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
                 params![now as i64],
@@ -92,9 +105,12 @@ impl Gateway {
 
         // Build invocation strictly from the verified submission's immutable call.
         let call = sub.action().call().clone();
-        Ok(Some(AuthorizedInvocation::new(
+        Ok(Some(AuthorizedInvocation::new_for_epoch(
             auth_receipt_id,
             attempt_id,
+            epoch.policy().deployment.clone(),
+            epoch.policy().profile,
+            epoch.policy().schema,
             call,
         )))
     }
@@ -105,6 +121,7 @@ impl Gateway {
         auth_receipt_id: ObjectId,
         outcome: ExecOutcome,
         output_bytes: Option<&[u8]>,
+        effect_digest: Option<[u8; 64]>,
     ) -> Result<(), RuntimeError> {
         let gw_kid = self.gateway_key.kid();
         let tx = self
@@ -137,6 +154,15 @@ impl Gateway {
             }
             _ => [0u8; 64],
         };
+        let committed_effect = if epoch.policy().schema >= capgate_protocol::SCHEMA_VERSION_V2
+            && matches!(
+                outcome,
+                ExecOutcome::Succeeded | ExecOutcome::PreconditionFailed
+            ) {
+            effect_digest
+        } else {
+            None
+        };
         let (prev_idx, prev_hash) = log_head(&tx)?;
         let log_index = prev_idx
             .checked_add(1)
@@ -156,6 +182,7 @@ impl Gateway {
             started_at,
             outcome,
             output_digest,
+            effect_digest: committed_effect,
         }
         .to_bytes();
         let (rec_bytes, rec_hash) = sign_log_record(&self.gateway_key, RecordDomain::Exec, &body)?;
@@ -167,6 +194,15 @@ impl Gateway {
             rec_hash.as_bytes(),
         )?;
         attempts::finish(&tx, auth_receipt_id, outcome)?;
+        match outcome {
+            ExecOutcome::Succeeded => quotas::settle(&tx, auth_receipt_id)?,
+            ExecOutcome::NotExecuted | ExecOutcome::PreconditionFailed => {
+                quotas::release(&tx, auth_receipt_id)?;
+            }
+            ExecOutcome::Failed | ExecOutcome::TimedOut | ExecOutcome::Unknown => {
+                quotas::lock_terminal(&tx, auth_receipt_id)?;
+            }
+        }
         tx.execute(
             "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
             params![now as i64],
@@ -179,6 +215,7 @@ impl Gateway {
 
 fn check_dispatch_eligibility(
     tx: &rusqlite::Transaction<'_>,
+    auth_receipt_id: ObjectId,
     sub: &ActionSubmission,
     epoch: &ValidatedEpoch,
     trust_state: &trust::Trust,
@@ -226,6 +263,15 @@ fn check_dispatch_eligibility(
             return Ok(false);
         }
     }
+    if verified.requires_v2_eval() {
+        let reserved_cost = quotas::reserved_for_receipt(tx, auth_receipt_id)?;
+        let used = quotas::for_chain(tx, &verified, Some(reserved_cost))?;
+        let check_env =
+            verified.build_eval_envelope_v2(sub.action().seq() - 1, false, reserved_cost, used)?;
+        let (_, rp) = decode_envelope(&check_env)?;
+        let req = capgate_protocol::EvaluateActionRequestV2::decode_exact(rp)?;
+        return Ok(capgate_protocol::evaluate_action_v2(&req).decision == DecisionKind::Allow);
+    }
     let check_env = verified.build_eval_envelope(sub.action().seq() - 1, false)?;
     let (_, rp) = decode_envelope(&check_env)?;
     let req = capgate_protocol::EvaluateActionRequestV1::decode_exact(rp)?;
@@ -246,6 +292,7 @@ fn build_not_executed_record(
         started_at: 0,
         outcome: ExecOutcome::NotExecuted,
         output_digest: [0u8; 64],
+        effect_digest: None,
     }
     .to_bytes()
 }

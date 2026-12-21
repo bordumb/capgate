@@ -59,6 +59,7 @@ impl Gateway {
                 started_at,
                 outcome,
                 output_digest: [0; 64],
+                effect_digest: None,
             }
             .to_bytes();
             let (rec_bytes, rec_hash) =
@@ -71,6 +72,11 @@ impl Gateway {
                 rec_hash.as_bytes(),
             )?;
             attempts::finish(&tx, row.auth_receipt_id, outcome)?;
+            if outcome == ExecOutcome::NotExecuted {
+                quotas::release(&tx, row.auth_receipt_id)?;
+            } else {
+                quotas::lock_terminal(&tx, row.auth_receipt_id)?;
+            }
             tx.execute(
                 "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
                 params![now as i64],

@@ -1,14 +1,17 @@
 use super::CliResult;
-use super::args::ParsedArgs;
+use super::args::{ParsedArgs, parse_scope_for_ns};
 use capgate_protocol::{
-    CallOperation, CanonicalName, DecisionKind, ExecOutcome, MatchMode, PolicyRecord, ReadSlice,
-    ReasonCode, RequestKind, ResourceScope, TypedToolCall, to_hex,
+    CallOperation, CanonicalName, DecisionKind, ExecOutcome, MatchMode, NAMESPACE_FILESYSTEM,
+    PolicyRecord, ReadSlice, ReasonCode, RequestKind, ResourceScope, SCHEMA_VERSION_V2,
+    TypedToolCall, parse_lower_hex, to_hex,
 };
 use capgate_runtime::{
     ActionResult, Artifact, McpSession, MultiplexedMcpSession, MultiplexedPrincipal,
     PublishedSubmission, RuntimeError,
 };
-use capgate_sdk::{load_public_key, load_secret_key, read_input, sign_typed_action};
+use capgate_sdk::{
+    build_adapter_call_v2, load_public_key, load_secret_key, read_input, sign_typed_action,
+};
 use std::io::Write;
 
 fn print_receipt(kind: RequestKind, res: &ActionResult, as_json: bool) -> CliResult<()> {
@@ -186,9 +189,13 @@ pub(super) fn sign_action(rest: &[String]) -> CliResult<()> {
             "--policy",
             "--seq",
             "--issued-at",
+            "--namespace",
             "--tool",
+            "--op-bit",
             "--path",
             "--content",
+            "--body-file",
+            "--expected-pre-state",
             "--offset",
             "--max-bytes",
             "--out",
@@ -198,38 +205,125 @@ pub(super) fn sign_action(rest: &[String]) -> CliResult<()> {
 
     let seq = p.number("--seq")?;
     let issued_at = p.issued_at()?;
-    let tool = p.req("--tool")?;
-    let op = CallOperation::from_tool_name(tool).ok_or_else(|| format!("unknown tool: {tool}"))?;
-    let resource = ResourceScope::parse_fs_cli(MatchMode::Exact, p.req("--path")?)?;
-    let content = p.opt("--content").map(str::to_owned);
     let offset = p.opt_number("--offset")?;
     let max_bytes: Option<u32> = p
         .opt_number("--max-bytes")?
         .map(|n| u32::try_from(n).map_err(|_| "--max-bytes exceeds u32::MAX"))
         .transpose()?;
-    let call = match (offset, max_bytes) {
-        (None, None) => TypedToolCall::new(op, resource, content)?,
-        (Some(off), Some(len)) => {
-            if op != CallOperation::ReadFile || content.is_some() {
+    let use_adapter_v2 = p.opt("--namespace").is_some()
+        || p.opt("--op-bit").is_some()
+        || p.opt("--expected-pre-state").is_some()
+        || p.opt("--body-file").is_some();
+
+    let (chain_bytes, leaf, policy, call) = if use_adapter_v2 {
+        let ns_u64 = p
+            .opt_number("--namespace")?
+            .unwrap_or(u64::from(NAMESPACE_FILESYSTEM));
+        let namespace_id = u16::try_from(ns_u64)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("--namespace must be in 1..=65535 (got {ns_u64})"))?;
+        let op_bit = match (p.opt("--op-bit"), p.opt("--tool")) {
+            (Some(_), Some(_)) => {
+                return Err("specify either --op-bit or --tool, not both".into());
+            }
+            (Some(_), None) => {
+                let raw = p.number("--op-bit")?;
+                u8::try_from(raw)
+                    .ok()
+                    .filter(|&b| b < 64)
+                    .ok_or_else(|| format!("--op-bit out of range (0..=63): {raw}"))?
+            }
+            (None, Some(tool)) => {
+                if namespace_id != NAMESPACE_FILESYSTEM {
+                    return Err("--tool applies only to --namespace 1; use --op-bit".into());
+                }
+                match CallOperation::from_tool_name(tool)
+                    .ok_or_else(|| format!("unknown tool: {tool}"))?
+                {
+                    CallOperation::ReadFile => 0,
+                    CallOperation::ListDirectory => 1,
+                    CallOperation::WriteFile => 2,
+                }
+            }
+            (None, None) => return Err("missing required flag --tool (or --op-bit)".into()),
+        };
+        let target = parse_scope_for_ns(namespace_id, MatchMode::Exact, p.req("--path")?)?;
+        let expected_pre_state = match p.opt("--expected-pre-state") {
+            None => None,
+            Some("absent") => Some([0u8; 64]),
+            Some(hex) => {
+                let raw = parse_lower_hex(hex)?;
+                let arr: [u8; 64] = raw.try_into().map_err(
+                    |_| "--expected-pre-state must be 'absent' or 128 lowercase hex chars",
+                )?;
+                Some(arr)
+            }
+        };
+        let chain_bytes = read_input(p.path("--chain")?)?;
+        let leaf = load_secret_key(p.path("--leaf-key")?)?;
+        let policy = PolicyRecord::decode_exact(&read_input(p.path("--policy")?)?)?;
+        if policy.schema < SCHEMA_VERSION_V2 {
+            return Err("schema-v2 adapter action flags require policy schema >= 2".into());
+        }
+        let adapter_body = match (
+            p.opt_path("--body-file"),
+            p.opt("--content"),
+            offset,
+            max_bytes,
+        ) {
+            (Some(path), None, None, None) => read_input(path)?,
+            (None, Some(text), None, None) => text.as_bytes().to_vec(),
+            (None, None, Some(off), Some(len)) => ReadSlice::new(off, len)?.to_bytes().to_vec(),
+            (None, None, None, None) => Vec::new(),
+            _ => {
                 return Err(
-                    "--offset and --max-bytes apply only to read_file without --content".into(),
+                    "specify at most one payload source: --body-file, --content, or (--offset + --max-bytes)"
+                        .into(),
                 );
             }
-            TypedToolCall::new_read_slice(resource, ReadSlice::new(off, len)?)?
-        }
-        _ => return Err("--offset and --max-bytes must be provided together".into()),
+        };
+        let call = build_adapter_call_v2(
+            leaf.suite(),
+            namespace_id,
+            op_bit,
+            target,
+            expected_pre_state,
+            adapter_body,
+        )?;
+        (chain_bytes, leaf, policy, call)
+    } else {
+        let tool = p.req("--tool")?;
+        let op =
+            CallOperation::from_tool_name(tool).ok_or_else(|| format!("unknown tool: {tool}"))?;
+        let resource = ResourceScope::parse_fs_cli(MatchMode::Exact, p.req("--path")?)?;
+        let content = p.opt("--content").map(str::to_owned);
+        let raw_call = match (offset, max_bytes) {
+            (None, None) => TypedToolCall::new(op, resource, content)?,
+            (Some(off), Some(len)) => {
+                if op != CallOperation::ReadFile || content.is_some() {
+                    return Err(
+                        "--offset and --max-bytes apply only to read_file without --content".into(),
+                    );
+                }
+                TypedToolCall::new_read_slice(resource, ReadSlice::new(off, len)?)?
+            }
+            _ => return Err("--offset and --max-bytes must be provided together".into()),
+        };
+        let chain_bytes = read_input(p.path("--chain")?)?;
+        let leaf = load_secret_key(p.path("--leaf-key")?)?;
+        let policy = PolicyRecord::decode_exact(&read_input(p.path("--policy")?)?)?;
+        let call = raw_call.with_schema(policy.schema)?;
+        (chain_bytes, leaf, policy, call)
     };
-    let chain_bytes = read_input(p.path("--chain")?)?;
-    let leaf = load_secret_key(p.path("--leaf-key")?)?;
-    let policy = PolicyRecord::decode_exact(&read_input(p.path("--policy")?)?)?;
-    let call = call.with_schema(policy.schema)?;
     let chain = capgate_protocol::DelegationChain::decode_exact(&chain_bytes)?;
     let bytes = sign_typed_action(&chain, &leaf, &policy, seq, issued_at, call)?;
 
-    p.write(
-        Artifact::Submission(&bytes),
-        &["--chain", "--leaf-key", "--policy"],
-    )
+    let mut protected_inputs = vec!["--chain", "--leaf-key", "--policy"];
+    if p.opt("--body-file").is_some() {
+        protected_inputs.push("--body-file");
+    }
+    p.write(Artifact::Submission(&bytes), &protected_inputs)
 }
 
 fn parse_principal_binding(

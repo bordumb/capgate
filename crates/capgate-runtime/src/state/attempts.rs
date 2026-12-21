@@ -185,7 +185,7 @@ impl StateStore {
 pub(super) fn init_outcomes(conn: &Connection) -> Result<(), RuntimeError> {
     conn.execute_batch(
         "CREATE TEMP TABLE receipt_outcomes (
-        receipt BLOB PRIMARY KEY, outcome INTEGER NOT NULL CHECK(outcome BETWEEN 1 AND 5)
+        receipt BLOB PRIMARY KEY, outcome INTEGER NOT NULL CHECK(outcome BETWEEN 1 AND 6)
     ) WITHOUT ROWID",
     )
     .map_err(storage)

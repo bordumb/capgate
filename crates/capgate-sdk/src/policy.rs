@@ -5,11 +5,13 @@ mod filesystem;
 mod tasks;
 use crate::{
     SdkError,
-    audit::{Action, Progress},
+    audit::{Action, EvalRequest, Progress},
 };
 use capgate_protocol::{
-    ActionRequestFields, CallOperation, CanonicalName, DecisionKind, EvaluateActionRequestV1,
-    ExecOutcome, MatchMode, ReasonCode, ResourceScope, evaluate_action, to_hex,
+    ActionRequestFields, ActionRequestV2Fields, CallOperation, CanonicalName, DecisionKind,
+    EvaluateActionRequestV1, EvaluateActionRequestV2, ExecOutcome, MAX_QUOTA_SLOTS, MatchMode,
+    NAMESPACE_FILESYSTEM, ReasonCode, ResourceScope, carve_out_rule_contains, evaluate_action,
+    evaluate_action_v2, to_hex, validate_canonical_excludes,
 };
 pub use comparison::{Change, Comparison};
 pub use filesystem::extras;
@@ -150,6 +152,9 @@ impl Proposal {
         };
         let scope = match kind {
             capgate_protocol::ScopeKind::FsPath => ResourceScope::parse_fs(mode, field("scope")?)?,
+            capgate_protocol::ScopeKind::ResourcePath => {
+                ResourceScope::parse_resource(mode, field("scope")?)?
+            }
         };
         let p = Self {
             subject,
@@ -186,55 +191,158 @@ pub struct Simulation<'a> {
 }
 
 fn leaf(a: &Action) -> usize {
-    a.request.hop_count() as usize - 1
+    match &a.request {
+        EvalRequest::V1(r) => r.hop_count() as usize - 1,
+        EvalRequest::V2(r) => r.hop_count() as usize - 1,
+    }
+}
+
+fn leaf_caps(a: &Action) -> u64 {
+    let i = leaf(a);
+    match &a.request {
+        EvalRequest::V1(r) => r.hop_caps()[i],
+        EvalRequest::V2(r) => r.hop_caps()[i],
+    }
 }
 
 // Pin the policy and the shape of the complete standing constraint, without
 // treating renewed validity windows or session IDs as authorization rules.
 fn baseline(a: &Action) -> String {
-    let mut hash = Sha512::new()
-        .chain_update(b"capgate/policy/baseline/v2\0")
-        .chain_update(a.policy);
-    for i in 0..=leaf(a) {
-        let s = a.request.hop_scopes()[i].unwrap();
-        hash.update(a.request.hop_caps()[i].to_le_bytes());
-        hash.update(s.to_fixed_bytes());
+    match &a.request {
+        EvalRequest::V1(r) => {
+            let mut hash = Sha512::new()
+                .chain_update(b"capgate/policy/baseline/v2\0")
+                .chain_update(a.policy);
+            for i in 0..=leaf(a) {
+                let s = r.hop_scopes()[i].unwrap();
+                hash.update(r.hop_caps()[i].to_le_bytes());
+                hash.update(s.to_fixed_bytes());
+            }
+            to_hex(&hash.finalize())
+        }
+        EvalRequest::V2(r) => {
+            let mut hash = Sha512::new()
+                .chain_update(b"capgate/policy/baseline/v2-ext\0")
+                .chain_update(a.policy)
+                .chain_update(r.req_namespace_id().to_le_bytes());
+            for i in 0..=leaf(a) {
+                let s = r.hop_includes()[i].unwrap();
+                hash.update(r.hop_namespaces()[i].to_le_bytes());
+                hash.update(r.hop_caps()[i].to_le_bytes());
+                hash.update(s.to_fixed_bytes());
+                let ex_cnt = r.hop_exclude_counts()[i] as usize;
+                hash.update([ex_cnt as u8]);
+                for j in 0..ex_cnt {
+                    hash.update(r.hop_excludes()[i][j].unwrap().to_fixed_bytes());
+                }
+                for s_idx in 0..MAX_QUOTA_SLOTS {
+                    hash.update([u8::from(r.hop_quota_active()[i][s_idx])]);
+                    hash.update(r.hop_quota_per_call()[i][s_idx].to_le_bytes());
+                    hash.update(r.hop_quota_total()[i][s_idx].to_le_bytes());
+                }
+            }
+            to_hex(&hash.finalize())
+        }
     }
-    to_hex(&hash.finalize())
 }
 
 fn hypothetical(a: &Action, p: &Proposal) -> Result<(bool, ReasonCode), SdkError> {
-    let r = &a.request;
-    let mut caps = *r.hop_caps();
-    let mut scopes = *r.hop_scopes();
     let i = leaf(a);
     let mask = p.mask;
-    // A single-hop chain has no authenticated wider issuer scope.
-    for ancestor in 0..i.max(1) {
-        if mask & !caps[ancestor] != 0 || !scopes[ancestor].unwrap().contains(&p.scope) {
-            return Err(SdkError::ProposalExceedsAuthority);
+    match &a.request {
+        EvalRequest::V1(r) => {
+            let mut caps = *r.hop_caps();
+            let mut scopes = *r.hop_scopes();
+            // A single-hop chain has no authenticated wider issuer scope.
+            for ancestor in 0..i.max(1) {
+                if mask & !caps[ancestor] != 0 || !scopes[ancestor].unwrap().contains(&p.scope) {
+                    return Err(SdkError::ProposalExceedsAuthority);
+                }
+            }
+            caps[i] = mask;
+            scopes[i] = Some(p.scope);
+            let request = EvaluateActionRequestV1::new(ActionRequestFields {
+                hop_count: r.hop_count(),
+                hash_alg: r.hash_alg(),
+                now_unix_s: r.now_unix_s(),
+                state_seq: r.state_seq(),
+                state_revoked: r.state_revoked(),
+                action_seq: r.action_seq(),
+                requested_caps: r.requested_caps(),
+                req_resource: *r.req_resource(),
+                hop_caps: caps,
+                hop_not_before: *r.hop_not_before(),
+                hop_exp_s: *r.hop_exp_s(),
+                hop_scopes: scopes,
+                action_digest: r.action_digest(),
+                chain_digest: r.chain_digest(),
+            })?;
+            let decision = evaluate_action(&request);
+            Ok((decision.decision == DecisionKind::Allow, decision.reason))
+        }
+        EvalRequest::V2(r) => {
+            let mut caps = *r.hop_caps();
+            let mut includes = *r.hop_includes();
+            let mut ex_counts = *r.hop_exclude_counts();
+            let mut excludes = *r.hop_excludes();
+            // Filter leaf excludes to those still strictly inside `p.scope` (disjoint parent excludes
+            // are safely avoided when `p.scope` narrows away from them; overlapping ones are kept).
+            let orig_ex_cnt = ex_counts[i] as usize;
+            let mut narrowed_leaf_ex = Vec::new();
+            for cell in excludes[i].iter().take(orig_ex_cnt) {
+                let ex = cell.unwrap();
+                if p.scope.contains(&ex) && p.scope != ex {
+                    narrowed_leaf_ex.push(ex);
+                } else if ex.contains(&p.scope) {
+                    return Err(SdkError::ProposalExceedsAuthority);
+                }
+            }
+            validate_canonical_excludes(&p.scope, &narrowed_leaf_ex)
+                .map_err(|_| SdkError::ProposalExceedsAuthority)?;
+            for ancestor in 0..i.max(1) {
+                let anc_inc = includes[ancestor].unwrap();
+                let anc_ex: Vec<ResourceScope> = (0..ex_counts[ancestor] as usize)
+                    .map(|j| excludes[ancestor][j].unwrap())
+                    .collect();
+                if mask & !caps[ancestor] != 0
+                    || !carve_out_rule_contains(&anc_inc, &anc_ex, &p.scope, &narrowed_leaf_ex)
+                {
+                    return Err(SdkError::ProposalExceedsAuthority);
+                }
+            }
+            caps[i] = mask;
+            includes[i] = Some(p.scope);
+            ex_counts[i] = narrowed_leaf_ex.len() as u8;
+            excludes[i] = core::array::from_fn(|j| narrowed_leaf_ex.get(j).copied());
+            let request = EvaluateActionRequestV2::new(ActionRequestV2Fields {
+                hop_count: r.hop_count(),
+                hash_alg: r.hash_alg(),
+                req_namespace_id: r.req_namespace_id(),
+                state_revoked: r.state_revoked(),
+                now_unix_s: r.now_unix_s(),
+                state_seq: r.state_seq(),
+                action_seq: r.action_seq(),
+                requested_caps: r.requested_caps(),
+                req_cost: *r.req_cost(),
+                req_resource: *r.req_resource(),
+                hop_namespaces: *r.hop_namespaces(),
+                hop_caps: caps,
+                hop_not_before: *r.hop_not_before(),
+                hop_exp_s: *r.hop_exp_s(),
+                hop_includes: includes,
+                hop_exclude_counts: ex_counts,
+                hop_excludes: excludes,
+                hop_quota_active: *r.hop_quota_active(),
+                hop_quota_per_call: *r.hop_quota_per_call(),
+                hop_quota_total: *r.hop_quota_total(),
+                hop_quota_used: *r.hop_quota_used(),
+                action_digest: r.action_digest(),
+                chain_digest: r.chain_digest(),
+            })?;
+            let decision = evaluate_action_v2(&request);
+            Ok((decision.decision == DecisionKind::Allow, decision.reason))
         }
     }
-    caps[i] = mask;
-    scopes[i] = Some(p.scope);
-    let request = EvaluateActionRequestV1::new(ActionRequestFields {
-        hop_count: r.hop_count(),
-        hash_alg: r.hash_alg(),
-        now_unix_s: r.now_unix_s(),
-        state_seq: r.state_seq(),
-        state_revoked: r.state_revoked(),
-        action_seq: r.action_seq(),
-        requested_caps: r.requested_caps(),
-        req_resource: *r.req_resource(),
-        hop_caps: caps,
-        hop_not_before: *r.hop_not_before(),
-        hop_exp_s: *r.hop_exp_s(),
-        hop_scopes: scopes,
-        action_digest: r.action_digest(),
-        chain_digest: r.chain_digest(),
-    })?;
-    let decision = evaluate_action(&request);
-    Ok((decision.decision == DecisionKind::Allow, decision.reason))
 }
 
 impl Dataset<'_> {
@@ -265,6 +373,11 @@ impl Dataset<'_> {
             ));
         }
         let first = self.examples[0].action;
+        if first.namespace_id != NAMESPACE_FILESYSTEM {
+            return Err(SdkError::InvalidInput(
+                "non-filesystem namespace outside filesystem policy suggestion scope",
+            ));
+        }
         let expected = baseline(first);
         let mut demand = comparison::Demand::new();
         let mut excluded = BTreeMap::<_, Vec<u64>>::new();
@@ -276,7 +389,9 @@ impl Dataset<'_> {
                 ));
             }
             let reason = match a.progress {
-                _ if a.operation != operation => "different_operation",
+                _ if a.namespace_id != NAMESPACE_FILESYSTEM || a.operation != operation => {
+                    "different_operation"
+                }
                 Progress::Denied(_) => "denied",
                 Progress::Pending => "pending",
                 Progress::Claimed { .. } => "claimed",
@@ -284,6 +399,7 @@ impl Dataset<'_> {
                     ExecOutcome::Failed => "failed",
                     ExecOutcome::TimedOut => "timed_out",
                     ExecOutcome::NotExecuted => "cancelled",
+                    ExecOutcome::PreconditionFailed => "precondition_failed",
                     ExecOutcome::Unknown => "unknown",
                     ExecOutcome::Succeeded if !self.tasks[&e.task].completed => "incomplete_task",
                     ExecOutcome::Succeeded => {
@@ -308,7 +424,7 @@ impl Dataset<'_> {
         let proposal = Proposal {
             subject: self.subject.clone(),
             baseline: expected,
-            mask: first.request.hop_caps()[leaf(first)] & allowed_mask,
+            mask: leaf_caps(first) & allowed_mask,
             operation,
             scope,
         };
@@ -342,8 +458,7 @@ impl Dataset<'_> {
             if baseline(a) != p.baseline {
                 return Err(SdkError::BaselineChanged);
             }
-            wider |=
-                !a.leaf_scope().contains(&p.scope) || p.mask & !a.request.hop_caps()[leaf(a)] != 0;
+            wider |= !a.leaf_scope().contains(&p.scope) || p.mask & !leaf_caps(a) != 0;
             let result = if !include_writes && a.operation == CallOperation::WriteFile {
                 None
             } else {

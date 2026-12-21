@@ -45,7 +45,7 @@ pub fn evaluate_chain_fit(
     let mut all_contain = true;
     for hop in chain.hops() {
         mask &= hop.body().mask;
-        if !hop.body().scope.contains(target) {
+        if !capgate_protocol::carve_out_rule_matches(&hop.body().scope, hop.excludes(), target) {
             all_contain = false;
         }
     }

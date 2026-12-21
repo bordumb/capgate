@@ -1,10 +1,10 @@
 use super::CliResult;
 use capgate_protocol::{
-    CallOperation, CanonicalName, Deployment, EnforcementMode, MatchMode, ObjectId, ProfileId,
-    ResourceScope, SuiteId, parse_lower_hex,
+    CallOperation, CanonicalName, Deployment, EnforcementMode, MatchMode, NAMESPACE_FILESYSTEM,
+    ObjectId, ProfileId, QuotaLimit, ResourceScope, SuiteId, parse_lower_hex,
 };
 use capgate_runtime::{Artifact, ExportPaths, GatewayConfig, write_artifact};
-use capgate_sdk::GrantParams;
+use capgate_sdk::{GrantParams, GrantV2Params};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -142,6 +142,69 @@ impl ParsedArgs {
         })
     }
 
+    pub(super) fn grant_any(&self) -> CliResult<ParsedGrant> {
+        let ex_exact = self.multi("--exclude-exact");
+        let ex_prefix = self.multi("--exclude-prefix");
+        let quota_specs = self.multi("--quota");
+        if self.opt("--namespace").is_none()
+            && ex_exact.is_empty()
+            && ex_prefix.is_empty()
+            && quota_specs.is_empty()
+        {
+            return Ok(ParsedGrant::V1(self.grant()?));
+        }
+        let ns_u64 = self
+            .opt_number("--namespace")?
+            .unwrap_or(u64::from(NAMESPACE_FILESYSTEM));
+        let namespace_id = u16::try_from(ns_u64)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("--namespace must be in 1..=65535 (got {ns_u64})"))?;
+        let mode = parse_match_mode(self.req("--match")?)?;
+        let scope = parse_scope_for_ns(namespace_id, mode, self.req("--scope")?)?;
+        let mut excludes = Vec::with_capacity(ex_exact.len() + ex_prefix.len());
+        for raw in ex_exact {
+            excludes.push(parse_scope_for_ns(namespace_id, MatchMode::Exact, raw)?);
+        }
+        for raw in ex_prefix {
+            excludes.push(parse_scope_for_ns(
+                namespace_id,
+                MatchMode::PrefixSubtree,
+                raw,
+            )?);
+        }
+        let mut quotas = Vec::with_capacity(quota_specs.len());
+        for spec in quota_specs {
+            quotas.push(parse_quota_spec(spec)?);
+        }
+        let mask = match (self.opt("--mask"), self.opt("--ops")) {
+            (Some(_), Some(_)) => {
+                return Err("specify either --mask or --ops, not both".into());
+            }
+            (Some(raw), None) => parse_u64(raw, "--mask")?,
+            (None, Some(ops)) => {
+                if namespace_id != NAMESPACE_FILESYSTEM {
+                    return Err(
+                        "--ops applies only to --namespace 1; use --mask for external namespaces"
+                            .into(),
+                    );
+                }
+                CallOperation::parse_ops_mask(ops)?
+            }
+            (None, None) => return Err("missing required flag --mask (or --ops)".into()),
+        };
+        Ok(ParsedGrant::V2(GrantV2Params {
+            namespace_id,
+            scope,
+            excludes,
+            quotas,
+            mask,
+            can_delegate: self.has("--can-delegate"),
+            not_before: self.number("--not-before")?,
+            exp: self.number("--exp")?,
+        }))
+    }
+
     pub(super) fn write(&self, artifact: Artifact<'_>, inputs: &[&str]) -> CliResult<()> {
         let paths = inputs
             .iter()
@@ -234,4 +297,36 @@ fn parse_match_mode(s: &str) -> Result<MatchMode, String> {
 fn parse_u64(s: &str, label: &str) -> Result<u64, String> {
     s.parse::<u64>()
         .map_err(|_| format!("invalid integer for {label}: {s}"))
+}
+
+pub(super) enum ParsedGrant {
+    V1(GrantParams),
+    V2(GrantV2Params),
+}
+
+pub(super) fn parse_scope_for_ns(
+    namespace_id: u16,
+    mode: MatchMode,
+    raw: &str,
+) -> Result<ResourceScope, capgate_protocol::ProtocolError> {
+    if namespace_id == NAMESPACE_FILESYSTEM {
+        ResourceScope::parse_fs_cli(mode, raw)
+    } else {
+        ResourceScope::parse_resource(mode, raw)
+    }
+}
+
+fn parse_quota_spec(spec: &str) -> Result<QuotaLimit, String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "invalid --quota '{spec}': expected SLOT:MAX_PER_CALL:MAX_TOTAL"
+        ));
+    }
+    let slot_u64 = parse_u64(parts[0], "--quota slot")?;
+    let slot = u8::try_from(slot_u64)
+        .map_err(|_| format!("--quota slot out of range (0..=1): {slot_u64}"))?;
+    let max_per_call = parse_u64(parts[1], "--quota max_per_call")?;
+    let max_total = parse_u64(parts[2], "--quota max_total")?;
+    QuotaLimit::new(slot, max_per_call, max_total).map_err(|e| e.to_string())
 }

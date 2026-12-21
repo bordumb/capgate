@@ -77,7 +77,8 @@ fn select_session_chain(
         let mut contains = true;
         for hop in slot.chain.hops() {
             mask &= hop.body().mask;
-            if !hop.body().scope.contains(target) {
+            if !capgate_protocol::carve_out_rule_matches(&hop.body().scope, hop.excludes(), target)
+            {
                 contains = false;
             }
         }

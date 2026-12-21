@@ -6,13 +6,15 @@ use crate::{
     policy_digest, trust_digest, verify_domain,
 };
 use capgate_protocol::{
-    ActionRequestFields, ActionSubmission, AuthRecordBody, BackendId, CallOperation,
-    CanonicalDigest64, CheckpointRecordBody, DecisionKind, DelegationChain, Deployment,
-    DispatchRecordBody, DomainId, EncodedKey, EvaluateActionRequestV1, ExecOutcome, ExecRecordBody,
-    HOST_FLAGS_ENFORCED_ALL, MAX_HOPS, ObjectId, ParsedRecord, PolicyRecord, ProfileId,
-    ProtocolError, Reader, RecordDomain, RequestKind, RevokeRequestV1, RevokeSubmission, SuiteId,
-    ThresholdPublicKeyPayload, TrustBundle, TrustEntry, TrustRole, decode_envelope,
-    evaluate_action, verify_decision_response,
+    ActionRequestFields, ActionRequestV2Fields, ActionSubmission, AuthRecordBody, BackendId,
+    CallOperation, CanonicalDigest64, CheckpointRecordBody, DecisionKind, DelegationChain,
+    Deployment, DispatchRecordBody, DomainId, EncodedKey, EnvelopeKind, EvaluateActionRequestV1,
+    EvaluateActionRequestV2, ExecOutcome, ExecRecordBody, HOST_FLAGS_ENFORCED_ALL,
+    MAX_HOP_EXCLUDES, MAX_HOPS, MAX_QUOTA_SLOTS, NAMESPACE_FILESYSTEM, ObjectId, ParsedRecord,
+    ParsedSignedHop, PolicyRecord, ProfileId, ProtocolError, Reader, RecordDomain, RequestKind,
+    RevokeRequestV1, RevokeSubmission, SCHEMA_VERSION_V2, SuiteId, ThresholdPublicKeyPayload,
+    TrustBundle, TrustEntry, TrustRole, carve_out_rule_contains, decode_envelope,
+    derive_filesystem_cost, evaluate_action, evaluate_action_v2, verify_decision_response,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -327,6 +329,11 @@ pub fn verify_chain(
 
     for (i, hop_rec) in hops.iter().enumerate() {
         let h = hop_rec.body();
+        if hop_rec.is_v2() && epoch.policy.schema < SCHEMA_VERSION_V2 {
+            return Err(CryptoError::PolicyMismatch(
+                "v2 delegation hop requires policy schema >= 2",
+            ));
+        }
         if h.index as usize != i {
             return Err(CryptoError::InvalidDelegation("hop index mismatch"));
         }
@@ -491,6 +498,90 @@ impl VerifiedAction {
         })?;
         Ok(req.encode_envelope())
     }
+
+    /// Return `true` when this action uses `Hop.version == 2` or `AdapterCallV2`, requiring
+    /// `EvaluateActionRequestV2` (`EnvelopeKind::EvaluateActionV2 = 6`, Spec 0019 §2).
+    pub fn requires_v2_eval(&self) -> bool {
+        self.submission
+            .chain()
+            .hops()
+            .iter()
+            .any(ParsedSignedHop::is_v2)
+            || self.submission.action().call().adapter_v2().is_some()
+    }
+
+    /// Build the canonical `EvaluateActionRequestV2` CPGE bytes solely from this verified object
+    /// and adapter/state inputs.
+    pub fn build_eval_envelope_v2(
+        &self,
+        state_seq: u64,
+        state_revoked: bool,
+        req_cost: [u64; MAX_QUOTA_SLOTS],
+        hop_quota_used: [[u64; MAX_QUOTA_SLOTS]; MAX_HOPS],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let hops = self.submission.chain().hops();
+        let call = self.submission.action().call();
+        let mut hop_namespaces = [0u16; MAX_HOPS];
+        let mut hop_caps = [0u64; MAX_HOPS];
+        let mut hop_not_before = [0u64; MAX_HOPS];
+        let mut hop_exp_s = [0u64; MAX_HOPS];
+        let mut hop_includes = core::array::from_fn(|_| None);
+        let mut hop_exclude_counts = [0u8; MAX_HOPS];
+        let mut hop_excludes: [[Option<capgate_protocol::ResourceScope>; MAX_HOP_EXCLUDES];
+            MAX_HOPS] = core::array::from_fn(|_| core::array::from_fn(|_| None));
+        let mut hop_quota_active = [[false; MAX_QUOTA_SLOTS]; MAX_HOPS];
+        let mut hop_quota_per_call = [[0u64; MAX_QUOTA_SLOTS]; MAX_HOPS];
+        let mut hop_quota_total = [[0u64; MAX_QUOTA_SLOTS]; MAX_HOPS];
+        let mut masked_used = [[0u64; MAX_QUOTA_SLOTS]; MAX_HOPS];
+
+        for (i, hop_rec) in hops.iter().enumerate() {
+            let h = hop_rec.body();
+            hop_namespaces[i] = hop_rec.namespace_id();
+            hop_caps[i] = h.mask;
+            hop_not_before[i] = h.not_before;
+            hop_exp_s[i] = h.exp;
+            hop_includes[i] = Some(h.scope);
+            let exs = hop_rec.excludes();
+            hop_exclude_counts[i] = exs.len() as u8;
+            for (j, ex) in exs.iter().enumerate() {
+                hop_excludes[i][j] = Some(*ex);
+            }
+            for q in hop_rec.quotas() {
+                let s = q.slot_id() as usize;
+                hop_quota_active[i][s] = true;
+                hop_quota_per_call[i][s] = q.max_per_call();
+                hop_quota_total[i][s] = q.max_total();
+                masked_used[i][s] = hop_quota_used[i][s];
+            }
+        }
+
+        let req = EvaluateActionRequestV2::new(ActionRequestV2Fields {
+            hop_count: hops.len() as u8,
+            hash_alg: self.chain.leaf_key.suite.hash_alg(),
+            req_namespace_id: call.namespace_id(),
+            state_revoked,
+            now_unix_s: self.evaluated_at,
+            state_seq,
+            action_seq: self.submission.action().seq(),
+            requested_caps: call.requested_caps(),
+            req_cost,
+            req_resource: *call.resource(),
+            hop_namespaces,
+            hop_caps,
+            hop_not_before,
+            hop_exp_s,
+            hop_includes,
+            hop_exclude_counts,
+            hop_excludes,
+            hop_quota_active,
+            hop_quota_per_call,
+            hop_quota_total,
+            hop_quota_used: masked_used,
+            action_digest: self.action_digest,
+            chain_digest: self.chain.chain_digest,
+        })?;
+        Ok(req.encode_envelope())
+    }
 }
 
 pub fn check_freshness(now: u64, issued_at: u64, skew: u64) -> Result<(), CryptoError> {
@@ -520,6 +611,27 @@ pub fn verify_action_submission(
     }
     if a.call().schema() != epoch.policy.schema {
         return Err(CryptoError::PolicyMismatch("action call schema mismatch"));
+    }
+    if let Some(adapter) = a.call().adapter_v2() {
+        let expected_args = digest_slot(
+            chain.leaf_key.suite,
+            DomainId::CallArgs,
+            adapter.adapter_body(),
+        );
+        if adapter.args_digest() != expected_args.as_bytes() {
+            return Err(CryptoError::BindingMismatch(
+                "adapter call args_digest mismatch",
+            ));
+        }
+        if let Some(pre) = adapter.expected_pre_state()
+            && CanonicalDigest64::from_slot(
+                epoch.policy.profile.commitment_suite().hash_alg(),
+                *pre,
+            )
+            .is_none()
+        {
+            return Err(CryptoError::Protocol(ProtocolError::InvalidPadding));
+        }
     }
     if a.chain_id() != chain.chain_id {
         return Err(CryptoError::BindingMismatch("action chain_id mismatch"));
@@ -650,24 +762,7 @@ pub fn verify_revoke_submission(
         let entry = epoch.lookup_key(&prefix.root_kid, TrustRole::Root, now)?;
         (entry.key.clone(), true)
     } else if idx > 0 && o.issuer_kid == target_hop.parent_kid {
-        let mut eff_caps = hops[0].body().mask;
-        let mut max_nb = hops[0].body().not_before;
-        let mut min_exp = hops[0].body().exp;
-        let mut parent_scope = hops[0].body().scope;
-        for hop in &hops[1..idx] {
-            let h = hop.body();
-            if (h.mask & !eff_caps) != 0
-                || h.not_before < max_nb
-                || h.exp > min_exp
-                || !parent_scope.contains(&h.scope)
-            {
-                return Err(CryptoError::InvalidDelegation("issuing prefix escalates"));
-            }
-            eff_caps &= h.mask;
-            max_nb = h.not_before;
-            min_exp = h.exp;
-            parent_scope = h.scope;
-        }
+        let (max_nb, min_exp) = check_revoke_issuer_prefix(&hops[..idx])?;
         if !hops[idx - 1].body().can_delegate {
             return Err(CryptoError::InvalidDelegation("issuer lacks can_delegate"));
         }
@@ -710,6 +805,65 @@ pub fn verify_revoke_submission(
     })
 }
 
+fn check_revoke_issuer_prefix(hops: &[ParsedSignedHop]) -> Result<(u64, u64), CryptoError> {
+    let root_ns = hops[0].namespace_id();
+    let mut eff_caps = hops[0].body().mask;
+    let mut max_nb = hops[0].body().not_before;
+    let mut min_exp = hops[0].body().exp;
+    let mut parent_scope = hops[0].body().scope;
+    let mut parent_ex = hops[0].excludes();
+    let mut eff_quota: [Option<(u64, u64)>; MAX_QUOTA_SLOTS] = core::array::from_fn(|s| {
+        hops[0]
+            .v2_ext()
+            .and_then(|e| e.quota_for_slot(s as u8))
+            .map(|q| (q.max_per_call(), q.max_total()))
+    });
+    for hop in &hops[1..] {
+        let h = hop.body();
+        if hop.namespace_id() != root_ns
+            || (h.mask & !eff_caps) != 0
+            || h.not_before < max_nb
+            || h.exp > min_exp
+            || !carve_out_rule_contains(&parent_scope, parent_ex, &h.scope, hop.excludes())
+        {
+            return Err(CryptoError::InvalidDelegation("issuing prefix escalates"));
+        }
+        advance_prefix_quotas(&mut eff_quota, hop)?;
+        eff_caps &= h.mask;
+        max_nb = h.not_before;
+        min_exp = h.exp;
+        parent_scope = h.scope;
+        parent_ex = hop.excludes();
+    }
+    Ok((max_nb, min_exp))
+}
+
+fn advance_prefix_quotas(
+    eff_quota: &mut [Option<(u64, u64)>; MAX_QUOTA_SLOTS],
+    hop: &ParsedSignedHop,
+) -> Result<(), CryptoError> {
+    for (s, slot) in eff_quota.iter_mut().enumerate() {
+        let child_q = hop.v2_ext().and_then(|e| e.quota_for_slot(s as u8));
+        match (*slot, child_q) {
+            (Some((p_pc, p_tot)), Some(cq))
+                if cq.max_per_call() <= p_pc && cq.max_total() <= p_tot =>
+            {
+                *slot = Some((cq.max_per_call(), cq.max_total()));
+            }
+            (Some(_), _) => {
+                return Err(CryptoError::InvalidDelegation(
+                    "issuing prefix omits or expands ancestor quota",
+                ));
+            }
+            (None, Some(cq)) => {
+                *slot = Some((cq.max_per_call(), cq.max_total()));
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Sign a binary `Record = domain:u8 | Signed(gw_suite, domain, body)`.
 pub fn sign_log_record(
     gateway_key: &KeyPair,
@@ -725,6 +879,16 @@ pub fn sign_log_record(
 /// Compute `D(suite, 13, output)` for a `Succeeded` Exec record.
 pub fn compute_output_digest(suite: SuiteId, output_bytes: &[u8]) -> CanonicalDigest64 {
     digest_slot(suite, DomainId::Output, output_bytes)
+}
+
+/// Compute `D(profile.commitment_suite(), 18, state_bytes)` for `expected_pre_state` CAS and
+/// post-mutation `ExecRecordBody.effect_digest` commitments (Spec 0019 §2.D–E).
+pub fn compute_effect_digest(profile: ProfileId, state_bytes: &[u8]) -> CanonicalDigest64 {
+    digest_slot(
+        profile.commitment_suite(),
+        DomainId::EffectDigest,
+        state_bytes,
+    )
 }
 
 /// Encode canonical directory listing bytes per Spec 0001 §4.D.3:
@@ -791,7 +955,12 @@ pub struct AuditVerificationReport {
     pub failed_count: u64,
     pub not_executed_count: u64,
     pub unknown_count: u64,
+    pub precondition_failed_count: u64,
     pub verified_output_ids: BTreeSet<ObjectId>,
+    pub verified_effect_ids: BTreeSet<ObjectId>,
+    pub quota_settled: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
+    pub quota_reserved: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
+    pub quota_released: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
     pub pending_auth_ids: Vec<ObjectId>,
     pub checkpoints_verified: u64,
     pub anchored: bool,
@@ -824,6 +993,7 @@ pub struct VerifyOptions {
     /// `policy_digest` must match the unique active interval.
     pub effective_intervals: Option<Vec<EpochInterval>>,
     pub supplied_outputs: BTreeMap<ObjectId, Vec<u8>>,
+    pub supplied_effects: BTreeMap<ObjectId, Vec<u8>>,
 }
 
 /// Independently verify a complete genesis-to-head binary log against externally trusted history.

@@ -352,6 +352,16 @@ impl ReceiptBundle<'_> {
         requirements: VerificationRequirements,
         supplied_outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
     ) -> Result<VerifiedInputs, SdkError> {
+        self.verify_inputs_with_effects(deployment, requirements, supplied_outputs, BTreeMap::new())
+    }
+
+    pub(crate) fn verify_inputs_with_effects(
+        &self,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        supplied_outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+        supplied_effects: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+    ) -> Result<VerifiedInputs, SdkError> {
         let (records, journal) = read_source("audit.jsonl", self.jsonl, |file| {
             parse_canonical_jsonl(file)
         })?;
@@ -399,12 +409,17 @@ impl ReceiptBundle<'_> {
             .iter()
             .map(|(&k, v)| (k, Sha512::digest(v).into()))
             .collect();
+        let effects = supplied_effects
+            .iter()
+            .map(|(&k, v)| (k, Sha512::digest(v).into()))
+            .collect();
         let mut opts = VerifyOptions {
             strict_verdict: requirements.strict_verdict,
             require_anchor: requirements.require_anchor,
             require_final_anchor: requirements.require_final_anchor,
             effective_intervals: Some(intervals),
             supplied_outputs,
+            supplied_effects,
             ..Default::default()
         };
         let mut anchor = None;
@@ -444,6 +459,7 @@ impl ReceiptBundle<'_> {
                 anchor,
                 outputs,
                 inputs: BTreeMap::new(),
+                effects,
                 deployment: Sha512::digest(deployment.to_bytes()).into(),
                 windows: Sha512::digest(&windows).into(),
             },

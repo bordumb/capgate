@@ -44,12 +44,14 @@ capgate cosign assemble --intent PATH --share PATH ... --out PATH",
         "grant" => Some(
             "Usage: capgate grant --root-key PATH --child-pub PATH --audience NAME --workspace ID \
 --match <exact|prefix> --scope PATH (--mask MASK | --ops read_file,list_directory,write_file) \
---not-before SEC --exp SEC --out PATH [--can-delegate]",
+--not-before SEC --exp SEC --out PATH [--can-delegate] [--namespace ID] \
+[--exclude-exact PATH ...] [--exclude-prefix PATH ...] [--quota SLOT:PER_CALL:TOTAL ...]",
         ),
         "attenuate" => Some(
             "Usage: capgate attenuate --parent-key PATH --parent-chain PATH --child-pub PATH \
 --match <exact|prefix> --scope PATH (--mask MASK | --ops read_file,list_directory,write_file) \
---not-before SEC --exp SEC --out PATH [--can-delegate]",
+--not-before SEC --exp SEC --out PATH [--can-delegate] [--namespace ID] \
+[--exclude-exact PATH ...] [--exclude-prefix PATH ...] [--quota SLOT:PER_CALL:TOTAL ...]",
         ),
         "revoke" => Some(
             "Usage: capgate revoke --issuer-key PATH --target-chain PATH --index <0..7> --policy PATH \
@@ -72,8 +74,9 @@ Cooperative:  capgate mcp-proxy --audience NAME --workspace ID --state PATH --ga
         ),
         "sign-action" => Some(
             "Usage: capgate sign-action --chain PATH --leaf-key PATH --policy PATH --seq N \
---tool <read_file|list_directory|write_file> --path PATH --out PATH \
-[--content TEXT] [--offset BYTES --max-bytes BYTES] [--issued-at SEC]\n\
+(--tool <read_file|list_directory|write_file> | --op-bit <0..63>) --path PATH --out PATH \
+[--namespace ID] [--content TEXT | --body-file PATH | --offset BYTES --max-bytes BYTES] \
+[--expected-pre-state <absent|HEX64>] [--issued-at SEC]\n\
 Note: Only Allow increments stream seq; after a Deny receipt, reuse the same --seq on the next fresh action.",
         ),
         "submit" => Some(
@@ -91,13 +94,13 @@ Local store:  capgate submit-revoke --audience NAME --workspace ID --state PATH 
         "verify-receipt" => Some(
             "Usage: capgate verify-receipt --audience NAME --workspace ID --jsonl PATH --sidecar PATH \
 --trusted-history PATH --effective-intervals PATH [--anchor PATH] \
-[--require-anchor] [--require-final-anchor] [--strict-verdict] [--check-host-claim]",
+[--require-anchor] [--require-final-anchor] [--strict-verdict] [--check-host-claim] [--json]",
         ),
         "audit" => Some(
             "Usage: capgate audit explain INCIDENT --trust CUSTODY [--path PATH] [--operation TOOL] \
 [--receipt ID] [--operation-id ID] [--grant DIGEST] [--since SEC] [--until SEC] \
 [--output-for RECEIPT --output FILE] [--input-for RECEIPT --input FILE] \
-[--show-paths] [--require-final-anchor] [--json]",
+[--effect-for RECEIPT --effect FILE] [--show-paths] [--require-final-anchor] [--json]",
         ),
         "policy" => Some(
             "Usage:\n  \

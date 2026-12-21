@@ -20,6 +20,7 @@ use authorization::ParsedAction;
 use checkpoint::{commit_log_event, next_record_common};
 pub use error::{AttemptError, EpochError, ErrorCode, RuntimeError, SidecarError};
 use worker::{AuthJob, run_auth_job};
+pub mod adapter;
 pub mod classifier;
 pub mod executor;
 mod files;
@@ -30,6 +31,10 @@ pub mod state;
 #[cfg(unix)]
 pub mod transport;
 
+pub use adapter::{
+    AdapterExecOutcome, AdapterReconcileOutcome, QuotaPoolCounts, ResourceAdapter, StateBackend,
+    derive_idempotency_key,
+};
 pub use classifier::*;
 pub use executor::*;
 pub use ipc::*;
@@ -52,6 +57,7 @@ use capgate_protocol::{
     decode_envelope,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -81,6 +87,7 @@ pub struct Gateway {
     backend: EvaluatorBackend,
     gateway_key: Arc<KeyPair>,
     executor: WorkspaceExecutor,
+    adapters: BTreeMap<u16, Arc<dyn ResourceAdapter>>,
     clock: AnchoredClock,
     export_failed: bool,
     // Ordinary live events may accumulate until the next checkpoint. Reopened
@@ -127,6 +134,7 @@ impl Gateway {
             backend,
             gateway_key: Arc::new(gateway_key),
             executor,
+            adapters: BTreeMap::new(),
             clock,
             export_failed: halted,
             checkpoint_required_for_admission,
@@ -140,6 +148,27 @@ impl Gateway {
 
     pub fn store(&self) -> &StateStore {
         &self.store
+    }
+
+    /// Register a domain-blind [`ResourceAdapter`] for `namespace_id >= 2` (Spec 0019 §2.F).
+    pub fn register_adapter(
+        &mut self,
+        adapter: Arc<dyn ResourceAdapter>,
+    ) -> Result<(), RuntimeError> {
+        let ns = adapter.namespace_id();
+        if ns <= capgate_protocol::NAMESPACE_FILESYSTEM {
+            return Err(RuntimeError::Conflict(
+                "namespace_id 0 and 1 (filesystem) cannot be overridden by custom adapters",
+            ));
+        }
+        CanonicalName::parse(adapter.executor_id())?;
+        if self.adapters.contains_key(&ns) {
+            return Err(RuntimeError::Conflict(
+                "duplicate ResourceAdapter registered for namespace_id",
+            ));
+        }
+        self.adapters.insert(ns, adapter);
+        Ok(())
     }
 
     /// Public key of the gateway's active receipt signer (for mutual IPC authentication).

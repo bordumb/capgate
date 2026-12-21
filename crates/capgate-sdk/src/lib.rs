@@ -10,6 +10,7 @@ mod provisioning;
 pub mod threshold;
 mod verified_inputs;
 
+pub use capgate_crypto::compute_effect_digest;
 pub use evidence::{
     CustodyEpochInput, EventStreamVerificationReport, ReceiptBundle, VerificationRequirements,
     init_custody_dir, load_effective_intervals, pack_trusted_history, read_input,
@@ -24,15 +25,17 @@ pub use keyring::{
 pub use provisioning::Provisioning;
 pub use threshold::{
     ThresholdIntentKind, assemble_threshold_intent, build_threshold_public_key,
-    prepare_threshold_attenuation, prepare_threshold_revocation, prepare_threshold_root_grant,
-    public_key_id, sign_threshold_intent_share,
+    prepare_threshold_attenuation, prepare_threshold_attenuation_v2, prepare_threshold_revocation,
+    prepare_threshold_root_grant, prepare_threshold_root_grant_v2, public_key_id,
+    sign_threshold_intent_share,
 };
 
 use capgate_crypto::{CryptoError, KeyPair, digest_slot, random_object_id};
 use capgate_protocol::{
-    ActionBody, DecisionFrameV1, DecisionKind, DelegationChain, Deployment, DomainId, EncodedKey,
-    HopBody, PolicyRecord, ProtocolError, ResourceScope, RevokeOrderBody, ToolCallRecord,
-    TypedToolCall, Writer,
+    ActionBody, AdapterCallV2, DecisionFrameV1, DecisionKind, DelegationChain, Deployment,
+    DomainId, EncodedKey, HopBody, HopV2Ext, MAX_HOPS, MAX_QUOTA_SLOTS, NAMESPACE_FILESYSTEM,
+    ParsedSignedHop, PolicyRecord, ProtocolError, QuotaLimit, ResourceScope, RevokeOrderBody,
+    SuiteId, ToolCallRecord, TypedToolCall, Writer, carve_out_rule_contains,
 };
 use std::path::Path;
 
@@ -151,6 +154,103 @@ pub struct GrantParams {
     pub can_delegate: bool,
     pub not_before: u64,
     pub exp: u64,
+}
+
+/// Parameters for minting a schema-v2 (`Hop.version = 2`) root or attenuated delegation hop
+/// with domain-blind `namespace_id`, carve-out `excludes`, and subtree `quotas` (Spec 0019 §2.B–C).
+#[derive(Debug, Clone)]
+pub struct GrantV2Params {
+    pub namespace_id: u16,
+    pub scope: ResourceScope,
+    pub excludes: Vec<ResourceScope>,
+    pub quotas: Vec<QuotaLimit>,
+    pub mask: u64,
+    pub can_delegate: bool,
+    pub not_before: u64,
+    pub exp: u64,
+}
+
+impl GrantV2Params {
+    /// Canonicalize sort order of `excludes` and `quotas` and construct a validated [`HopV2Ext`].
+    pub fn canonical_v2_ext(&self) -> Result<HopV2Ext, SdkError> {
+        let mut excludes = self.excludes.clone();
+        excludes.sort_by(|a, b| {
+            (a.match_mode() as u8, a.path_bytes()).cmp(&(b.match_mode() as u8, b.path_bytes()))
+        });
+        let mut quotas = self.quotas.clone();
+        quotas.sort_by_key(|q| q.slot_id());
+        Ok(HopV2Ext::new(
+            &self.scope,
+            self.namespace_id,
+            excludes,
+            quotas,
+        )?)
+    }
+}
+
+pub(crate) struct ChildHopSpec<'a> {
+    pub namespace_id: u16,
+    pub mask: u64,
+    pub not_before: u64,
+    pub exp: u64,
+    pub scope: &'a ResourceScope,
+    pub excludes: &'a [ResourceScope],
+    pub quotas: &'a [QuotaLimit],
+}
+
+pub(crate) fn check_parent_to_child_narrowing(
+    ancestors: &[ParsedSignedHop],
+    child: &ChildHopSpec<'_>,
+) -> Result<(), SdkError> {
+    let last = ancestors
+        .last()
+        .ok_or(SdkError::InvalidInput("empty parent chain"))?;
+    let last_body = last.body();
+    if last.namespace_id() != child.namespace_id {
+        return Err(SdkError::InvalidInput(
+            "child grant namespace_id must match parent namespace_id",
+        ));
+    }
+    if (child.mask & !last_body.mask) != 0
+        || child.not_before < last_body.not_before
+        || child.exp > last_body.exp
+        || !carve_out_rule_contains(
+            &last_body.scope,
+            last.excludes(),
+            child.scope,
+            child.excludes,
+        )
+    {
+        return Err(SdkError::InvalidInput(
+            "child grant must strictly narrow parent mask, window, and scope",
+        ));
+    }
+    let mut eff_quota: [Option<(u64, u64)>; MAX_QUOTA_SLOTS] = [None; MAX_QUOTA_SLOTS];
+    for hop in ancestors {
+        for q in hop.quotas() {
+            let s = q.slot_id() as usize;
+            eff_quota[s] = match eff_quota[s] {
+                Some((pc, tot)) => Some((pc.min(q.max_per_call()), tot.min(q.max_total()))),
+                None => Some((q.max_per_call(), q.max_total())),
+            };
+        }
+    }
+    for (s, anc_bound) in eff_quota.iter().enumerate() {
+        let Some((p_pc, p_tot)) = *anc_bound else {
+            continue;
+        };
+        let Some(cq) = child.quotas.iter().find(|q| q.slot_id() as usize == s) else {
+            return Err(SdkError::InvalidInput(
+                "child grant cannot omit an ancestor quota slot",
+            ));
+        };
+        if cq.max_per_call() > p_pc || cq.max_total() > p_tot {
+            return Err(SdkError::InvalidInput(
+                "child grant quota must be <= parent max_per_call and max_total",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Write secret key material with owner-only `0600` permissions on Unix (never overwriting).
@@ -368,15 +468,18 @@ pub fn attenuate_grant(
             "parent key does not match chain leaf",
         ));
     }
-    if (params.mask & !last_body.mask) != 0
-        || params.not_before < last_body.not_before
-        || params.exp > last_body.exp
-        || !last_body.scope.contains(&params.scope)
-    {
-        return Err(SdkError::InvalidInput(
-            "child grant must strictly narrow parent mask, window, and scope",
-        ));
-    }
+    check_parent_to_child_narrowing(
+        parent_chain.hops(),
+        &ChildHopSpec {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            mask: params.mask,
+            not_before: params.not_before,
+            exp: params.exp,
+            scope: &params.scope,
+            excludes: &[],
+            quotas: &[],
+        },
+    )?;
     let next_index = last_body
         .index
         .checked_add(1)
@@ -418,6 +521,149 @@ pub fn attenuate_grant(
     let chain_bytes = DelegationChain::encode_from_signed(&raw_hops)?;
     let _ = DelegationChain::decode_exact(&chain_bytes)?;
     Ok(chain_bytes)
+}
+
+/// Mint a new single-hop schema-v2 root grant (`Hop.version = 2`, `index = 0`, Spec 0019 §2.B–C).
+pub fn mint_root_grant_v2(
+    root: &KeyPair,
+    child: &EncodedKey,
+    deployment: Deployment,
+    params: GrantV2Params,
+) -> Result<Vec<u8>, SdkError> {
+    if child.suite == SuiteId::ThresholdV1 && !params.can_delegate {
+        return Err(SdkError::InvalidInput(
+            "ThresholdV1 child hop requires --can-delegate (leaf ActionPoP requires a base suite)",
+        ));
+    }
+    let ext = params.canonical_v2_ext()?;
+    let body = HopBody {
+        chain_id: random_object_id()?,
+        index: 0,
+        revocation_id: random_object_id()?,
+        parent_kid: root.kid(),
+        parent_suite: root.suite(),
+        child: child.clone(),
+        deployment,
+        scope: params.scope,
+        mask: params.mask,
+        can_delegate: params.can_delegate,
+        not_before: params.not_before,
+        exp: params.exp,
+        previous: [0u8; 64],
+    };
+    let body_bytes = body.to_v2_bytes(&ext)?;
+    let sig = root.sign_domain(DomainId::RootGrant, &body_bytes)?;
+    let mut w = Writer::new();
+    w.write_blob(&body_bytes);
+    w.write_bytes(&sig);
+    let chain_bytes = DelegationChain::encode_from_signed(&[w.into_bytes()])?;
+    let _ = DelegationChain::decode_exact(&chain_bytes)?;
+    Ok(chain_bytes)
+}
+
+/// Attenuate an existing delegation chain by appending one schema-v2 (`Hop.version = 2`) child hop.
+pub fn attenuate_grant_v2(
+    parent_key: &KeyPair,
+    parent_chain_bytes: &[u8],
+    child: &EncodedKey,
+    params: GrantV2Params,
+) -> Result<Vec<u8>, SdkError> {
+    if child.suite == SuiteId::ThresholdV1 && !params.can_delegate {
+        return Err(SdkError::InvalidInput(
+            "ThresholdV1 child hop requires --can-delegate (leaf ActionPoP requires a base suite)",
+        ));
+    }
+    let ext = params.canonical_v2_ext()?;
+    let parent_chain = DelegationChain::decode_exact(parent_chain_bytes)?;
+    let last = parent_chain
+        .hops()
+        .last()
+        .ok_or(SdkError::InvalidInput("empty parent chain"))?;
+    let last_body = last.body();
+    if !last_body.can_delegate {
+        return Err(SdkError::InvalidInput("parent hop lacks can_delegate"));
+    }
+    if parent_key.kid() != capgate_crypto::key_id(&last_body.child) {
+        return Err(SdkError::InvalidInput(
+            "parent key does not match chain leaf",
+        ));
+    }
+    check_parent_to_child_narrowing(
+        parent_chain.hops(),
+        &ChildHopSpec {
+            namespace_id: ext.namespace_id(),
+            mask: params.mask,
+            not_before: params.not_before,
+            exp: params.exp,
+            scope: &params.scope,
+            excludes: ext.excludes(),
+            quotas: ext.quotas(),
+        },
+    )?;
+    let next_index = last_body
+        .index
+        .checked_add(1)
+        .ok_or(SdkError::InvalidInput("hop index overflow"))?;
+    if next_index as usize >= MAX_HOPS {
+        return Err(SdkError::InvalidInput("delegation chain exceeds 8 hops"));
+    }
+    let prev_digest = digest_slot(
+        last_body.parent_suite,
+        DomainId::HopDigest,
+        last.raw_signed(),
+    )
+    .into_bytes();
+    let body = HopBody {
+        chain_id: last_body.chain_id,
+        index: next_index,
+        revocation_id: random_object_id()?,
+        parent_kid: parent_key.kid(),
+        parent_suite: parent_key.suite(),
+        child: child.clone(),
+        deployment: last_body.deployment.clone(),
+        scope: params.scope,
+        mask: params.mask,
+        can_delegate: params.can_delegate,
+        not_before: params.not_before,
+        exp: params.exp,
+        previous: prev_digest,
+    };
+    let body_bytes = body.to_v2_bytes(&ext)?;
+    let sig = parent_key.sign_domain(DomainId::DelegationHop, &body_bytes)?;
+    let mut w = Writer::new();
+    w.write_blob(&body_bytes);
+    w.write_bytes(&sig);
+    let mut raw_hops: Vec<Vec<u8>> = parent_chain
+        .hops()
+        .iter()
+        .map(|h| h.raw_signed().to_vec())
+        .collect();
+    raw_hops.push(w.into_bytes());
+    let chain_bytes = DelegationChain::encode_from_signed(&raw_hops)?;
+    let _ = DelegationChain::decode_exact(&chain_bytes)?;
+    Ok(chain_bytes)
+}
+
+/// Construct a validated schema-v2 domain-blind [`TypedToolCall`] (`AdapterCallV2`, `tag = 0x10`),
+/// computing `args_digest = D(leaf_suite, DomainId::CallArgs, adapter_body)` automatically.
+pub fn build_adapter_call_v2(
+    leaf_suite: SuiteId,
+    namespace_id: u16,
+    op_bit: u8,
+    target: ResourceScope,
+    expected_pre_state: Option<[u8; 64]>,
+    adapter_body: Vec<u8>,
+) -> Result<TypedToolCall, SdkError> {
+    let args_digest = digest_slot(leaf_suite, DomainId::CallArgs, &adapter_body).into_bytes();
+    let adapter = AdapterCallV2::new(
+        namespace_id,
+        op_bit,
+        target,
+        expected_pre_state,
+        args_digest,
+        adapter_body,
+    )?;
+    Ok(TypedToolCall::new_adapter_v2(adapter)?)
 }
 
 /// Sign an `ActionSubmission` with the caller's leaf key.

@@ -606,7 +606,7 @@ fn format_committed_log_event(
                         c.recorded_at,
                         dec.decision,
                         dec.reason,
-                        json_str(act.call().operation().tool_name()),
+                        json_str(&act.call().operation_label()),
                         json_str(act.call().resource().path_str()),
                         to_hex(act.chain_id().as_bytes()),
                         to_hex(act.leaf_kid()),
@@ -652,8 +652,12 @@ fn format_committed_log_event(
                 return None;
             }
             let prev_hex = to_hex(&c.previous_record_hash);
+            let eff_suffix = exec
+                .effect_digest
+                .map(|eff| format!(",\"effect_digest\":\"{}\"", to_hex(&eff)))
+                .unwrap_or_default();
             Some(format!(
-                "{{\"kind\":\"exec\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"auth_receipt_id\":\"{}\",\"attempt_id\":\"{}\",\"executor_id\":{},\"started_at\":{},\"outcome\":\"{:?}\",\"output_digest\":\"{}\"}}\n",
+                "{{\"kind\":\"exec\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"auth_receipt_id\":\"{}\",\"attempt_id\":\"{}\",\"executor_id\":{},\"started_at\":{},\"outcome\":\"{:?}\",\"output_digest\":\"{}\"{eff_suffix}}}\n",
                 c.log_index,
                 c.recorded_at,
                 to_hex(exec.auth_receipt_id.as_bytes()),

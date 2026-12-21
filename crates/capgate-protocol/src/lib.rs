@@ -14,10 +14,16 @@ pub use wire::*;
 /// Fixed CPGE wire sizes from spec 0001 §4.B. Payload sizes exclude the header.
 pub const ENVELOPE_HEADER_BYTES: usize = 12;
 pub const ACTION_BYTES: usize = 1_584;
+pub const ACTION_V2_BYTES: usize = 6_224;
 pub const REVOKE_BYTES: usize = 160;
 pub const DECISION_BYTES: usize = 128;
 pub const SCOPE_BYTES: usize = 132;
 pub const MAX_HOPS: usize = 8;
+pub const MAX_HOP_EXCLUDES: usize = 4;
+pub const MAX_QUOTA_SLOTS: usize = 2;
+pub const HOP_VERSION_V2: u16 = 2;
+pub const ADAPTER_CALL_V2_TAG: u8 = 0x10;
+pub const NAMESPACE_FILESYSTEM: u16 = 1;
 pub const MAX_CHAIN_BYTES: usize = 128 * 1024;
 pub const MAX_CALL_BYTES: usize = 64 * 1024;
 pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
@@ -316,6 +322,8 @@ pub enum DomainId {
     BundleDigest = 15,
     OrderDigest = 16,
     ThresholdShare = 17,
+    EffectDigest = 18,
+    CallArgs = 19,
 }
 
 impl DomainId {
@@ -338,6 +346,8 @@ impl DomainId {
             15 => Some(Self::BundleDigest),
             16 => Some(Self::OrderDigest),
             17 => Some(Self::ThresholdShare),
+            18 => Some(Self::EffectDigest),
+            19 => Some(Self::CallArgs),
             _ => None,
         }
     }
@@ -497,6 +507,7 @@ pub enum ExecOutcome {
     TimedOut = 3,
     NotExecuted = 4,
     Unknown = 5,
+    PreconditionFailed = 6,
 }
 
 impl ExecOutcome {
@@ -507,6 +518,7 @@ impl ExecOutcome {
             3 => Some(Self::TimedOut),
             4 => Some(Self::NotExecuted),
             5 => Some(Self::Unknown),
+            6 => Some(Self::PreconditionFailed),
             _ => None,
         }
     }
@@ -550,6 +562,7 @@ pub enum EnvelopeKind {
     EvaluateActionV1 = 1,
     RevokeV1 = 2,
     DecisionV1 = 3,
+    EvaluateActionV2 = 6,
 }
 
 impl EnvelopeKind {
@@ -558,7 +571,8 @@ impl EnvelopeKind {
             1 => Some(Self::EvaluateActionV1),
             2 => Some(Self::RevokeV1),
             3 => Some(Self::DecisionV1),
-            // 4 (EvaluateRawChainV2) and 5 (ObligationsV2) are reserved in v1.
+            // 4 (EvaluateRawChainV2) and 5 (ObligationsV2) remain reserved per 0001/0002.
+            6 => Some(Self::EvaluateActionV2),
             _ => None,
         }
     }
@@ -568,6 +582,7 @@ impl EnvelopeKind {
             Self::EvaluateActionV1 => ACTION_BYTES,
             Self::RevokeV1 => REVOKE_BYTES,
             Self::DecisionV1 => DECISION_BYTES,
+            Self::EvaluateActionV2 => ACTION_V2_BYTES,
         }
     }
 }
@@ -606,6 +621,7 @@ pub enum ReasonCode {
     ResourceDenied = 7,
     Escalation = 8,
     RevocationApplied = 9,
+    QuotaExceeded = 10,
 }
 
 impl ReasonCode {
@@ -621,6 +637,7 @@ impl ReasonCode {
             7 => Some(Self::ResourceDenied),
             8 => Some(Self::Escalation),
             9 => Some(Self::RevocationApplied),
+            10 => Some(Self::QuotaExceeded),
             _ => None,
         }
     }
@@ -676,10 +693,11 @@ mod tests {
             assert_eq!(HashAlgId::from_u8(id).is_some(), matches!(id, 1..=2));
             assert_eq!(SuiteId::from_u8(id).is_some(), matches!(id, 1..=3 | 5));
             assert_eq!(ProfileId::from_u8(id).is_some(), matches!(id, 1..=3));
-            assert_eq!(DomainId::from_u8(id).is_some(), matches!(id, 1..=17));
-            assert_eq!(EnvelopeKind::from_u8(id).is_some(), matches!(id, 1..=3));
+            assert_eq!(DomainId::from_u8(id).is_some(), matches!(id, 1..=19));
+            assert_eq!(EnvelopeKind::from_u8(id).is_some(), matches!(id, 1..=3 | 6));
             assert_eq!(DecisionKind::from_u8(id).is_some(), matches!(id, 0..=2));
-            assert_eq!(ReasonCode::from_u8(id).is_some(), matches!(id, 0..=9));
+            assert_eq!(ReasonCode::from_u8(id).is_some(), matches!(id, 0..=10));
+            assert_eq!(ExecOutcome::from_u8(id).is_some(), matches!(id, 1..=6));
         }
     }
 

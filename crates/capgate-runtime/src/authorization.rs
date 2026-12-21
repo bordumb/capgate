@@ -69,20 +69,33 @@ impl Gateway {
             });
         };
 
-        let exec_result = invocation.execute_with_timeout_leased(
+        let exec_result = invocation.execute_v2_with_timeout_leased(
             &self.executor,
+            &self.adapters,
             DEFAULT_EXEC_TIMEOUT,
             self.store.lock_lease(),
         );
-        let (outcome, output) = match exec_result {
-            Ok(bytes) => (ExecOutcome::Succeeded, Some(bytes)),
-            Err(ExecutionTimeoutError::Failed(_)) => (ExecOutcome::Failed, None),
+        let (outcome, output, effect_digest) = match exec_result {
+            Ok(AdapterExecOutcome::Succeeded {
+                output,
+                effect_digest,
+            }) => (ExecOutcome::Succeeded, Some(output), effect_digest),
+            Ok(AdapterExecOutcome::PreconditionFailed {
+                observed_effect_digest,
+            }) => (
+                ExecOutcome::PreconditionFailed,
+                None,
+                observed_effect_digest,
+            ),
+            Ok(AdapterExecOutcome::ConfirmedNoEffect(_))
+            | Err(ExecutionTimeoutError::Failed(_)) => (ExecOutcome::Failed, None, None),
+            Ok(AdapterExecOutcome::Uncertain(_)) => (ExecOutcome::Unknown, None, None),
             Err(ExecutionTimeoutError::TimedOut(handle)) => {
                 self.inflight_worker = Some(handle);
-                (ExecOutcome::Unknown, None)
+                (ExecOutcome::Unknown, None, None)
             }
         };
-        self.record_exec_outcome_tx(auth_receipt_id, outcome, output.as_deref())
+        self.record_exec_outcome_tx(auth_receipt_id, outcome, output.as_deref(), effect_digest)
             .map_err(uncertain)?;
 
         Ok(ActionResult {
@@ -155,8 +168,33 @@ impl Gateway {
         let common = next_record_common(&tx, &epoch, gw_kid, now)?;
         let log_index = common.log_index;
         let auth_receipt_id = random_object_id()?;
+        let (req_cost, eval_req) = if verified.requires_v2_eval() {
+            let call = sub.action().call();
+            let ns = call.namespace_id();
+            let cost = if ns == capgate_protocol::NAMESPACE_FILESYSTEM {
+                capgate_protocol::derive_filesystem_cost(call)
+            } else {
+                let adapter = self.adapters.get(&ns).ok_or_else(|| {
+                    RuntimeError::Executor(format!("unregistered adapter namespace_id {ns}"))
+                })?;
+                adapter.derive_cost(call)?
+            };
+            let used = quotas::for_chain(&tx, &verified, None)?;
+            let env = verified.build_eval_envelope_v2(state_seq, state_revoked, cost, used)?;
+            (cost, env)
+        } else {
+            let ns = sub.action().call().namespace_id();
+            if ns != capgate_protocol::NAMESPACE_FILESYSTEM {
+                return Err(RuntimeError::Executor(format!(
+                    "unregistered adapter namespace_id {ns}"
+                )));
+            }
+            (
+                [0u64; capgate_protocol::MAX_QUOTA_SLOTS],
+                verified.build_eval_envelope(state_seq, state_revoked)?,
+            )
+        };
         let start = Instant::now();
-        let eval_req = verified.build_eval_envelope(state_seq, state_revoked)?;
         let job = AuthJob {
             backend: self.backend.clone(),
             signer: Arc::clone(&self.gateway_key),
@@ -180,6 +218,9 @@ impl Gateway {
             rec_hash.as_bytes(),
         )?;
         ownership::record_hops(&tx, sub.chain().hops())?;
+        if dec.decision == DecisionKind::Allow {
+            quotas::reserve(&tx, auth_receipt_id, &verified, req_cost)?;
+        }
         persist_action_state_rows(
             &tx,
             &sk,

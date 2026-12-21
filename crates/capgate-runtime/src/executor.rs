@@ -5,12 +5,17 @@
 //! Non-Linux hosts must explicitly select cooperative mode.
 
 use crate::RuntimeError;
-use capgate_crypto::encode_directory_output;
+use crate::adapter::{AdapterExecOutcome, ResourceAdapter, derive_idempotency_key};
+use capgate_crypto::{compute_effect_digest, encode_directory_output};
 use capgate_protocol::{
-    CallOperation, EnforcementMode, ObjectId, ReadSlice, TypedToolCall, encode_read_slice_output,
+    CallOperation, Deployment, EnforcementMode, MAX_QUOTA_SLOTS, NAMESPACE_FILESYSTEM, ObjectId,
+    ProfileId, ReadSlice, SCHEMA_VERSION_V2, TypedToolCall, derive_filesystem_cost,
+    encode_read_slice_output,
 };
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Maximum bytes read from a single `read_file` or `list_directory` execution (16 MiB).
 pub const MAX_EXEC_READ_BYTES: u64 = 16 * 1024 * 1024;
@@ -25,18 +30,27 @@ pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_
 pub struct AuthorizedInvocation {
     auth_receipt_id: ObjectId,
     attempt_id: ObjectId,
+    deployment: Deployment,
+    profile: ProfileId,
+    emit_effect_digest: bool,
     call: TypedToolCall,
 }
 
 impl AuthorizedInvocation {
-    pub(crate) fn new(
+    pub(crate) fn new_for_epoch(
         auth_receipt_id: ObjectId,
         attempt_id: ObjectId,
+        deployment: Deployment,
+        profile: ProfileId,
+        schema: u16,
         call: TypedToolCall,
     ) -> Self {
         Self {
             auth_receipt_id,
             attempt_id,
+            deployment,
+            profile,
+            emit_effect_digest: schema >= SCHEMA_VERSION_V2,
             call,
         }
     }
@@ -65,13 +79,88 @@ impl AuthorizedInvocation {
         self.execute_with_timeout_inner(executor, timeout, None)
     }
 
-    pub(crate) fn execute_with_timeout_leased(
+    pub(crate) fn execute_v2_with_timeout_leased(
         self,
         executor: &WorkspaceExecutor,
+        adapters: &BTreeMap<u16, Arc<dyn ResourceAdapter>>,
         timeout: std::time::Duration,
-        lock_lease: std::sync::Arc<std::fs::File>,
-    ) -> Result<Vec<u8>, ExecutionTimeoutError> {
-        self.execute_with_timeout_inner(executor, timeout, Some(lock_lease))
+        lock_lease: Arc<std::fs::File>,
+    ) -> Result<AdapterExecOutcome, ExecutionTimeoutError> {
+        let ns = self.call.namespace_id();
+        let profile = self.profile;
+        let emit_eff = self.emit_effect_digest;
+        let call = self.call;
+        if ns == NAMESPACE_FILESYSTEM {
+            let exec_clone = executor
+                .try_clone_handle()
+                .map_err(ExecutionTimeoutError::Failed)?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::Builder::new()
+                .name("capgate-exec".into())
+                .spawn(move || {
+                    let _lease = lock_lease;
+                    let res = exec_clone.run_call_v2(&call, profile, emit_eff);
+                    let _ = tx.send(res);
+                })
+                .map_err(|e| {
+                    ExecutionTimeoutError::Failed(RuntimeError::Executor(format!(
+                        "spawn executor worker: {e}"
+                    )))
+                })?;
+            match rx.recv_timeout(timeout) {
+                Ok(Ok(FilesystemExecOutcome::Succeeded {
+                    output,
+                    effect_digest,
+                })) => {
+                    let _ = handle.join();
+                    Ok(AdapterExecOutcome::Succeeded {
+                        output,
+                        effect_digest,
+                    })
+                }
+                Ok(Ok(FilesystemExecOutcome::PreconditionFailed {
+                    observed_effect_digest,
+                })) => {
+                    let _ = handle.join();
+                    Ok(AdapterExecOutcome::PreconditionFailed {
+                        observed_effect_digest: Some(observed_effect_digest),
+                    })
+                }
+                Ok(Err(e)) => {
+                    let _ = handle.join();
+                    Err(ExecutionTimeoutError::Failed(e))
+                }
+                Err(_) => Err(ExecutionTimeoutError::TimedOut(handle)),
+            }
+        } else {
+            let adapter = Arc::clone(adapters.get(&ns).ok_or_else(|| {
+                ExecutionTimeoutError::Failed(RuntimeError::Executor(format!(
+                    "unregistered adapter namespace_id {ns}"
+                )))
+            })?);
+            let idk =
+                derive_idempotency_key(&self.deployment, self.auth_receipt_id, self.attempt_id);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::Builder::new()
+                .name("capgate-adapter".into())
+                .spawn(move || {
+                    let _lease = lock_lease;
+                    let res = adapter.execute(&idk, &call, profile);
+                    let _ = tx.send(res);
+                })
+                .map_err(|e| {
+                    ExecutionTimeoutError::Failed(RuntimeError::Executor(format!(
+                        "spawn adapter worker: {e}"
+                    )))
+                })?;
+            match rx.recv_timeout(timeout) {
+                Ok(outcome) => {
+                    let _ = handle.join();
+                    Ok(outcome)
+                }
+                Err(_) => Err(ExecutionTimeoutError::TimedOut(handle)),
+            }
+        }
     }
 
     fn execute_with_timeout_inner(
@@ -117,6 +206,17 @@ impl AuthorizedInvocation {
 pub enum ExecutionTimeoutError {
     Failed(RuntimeError),
     TimedOut(std::thread::JoinHandle<()>),
+}
+
+#[derive(Debug)]
+pub(crate) enum FilesystemExecOutcome {
+    Succeeded {
+        output: Vec<u8>,
+        effect_digest: Option<[u8; 64]>,
+    },
+    PreconditionFailed {
+        observed_effect_digest: [u8; 64],
+    },
 }
 
 /// Pinned workspace root executor.
@@ -269,18 +369,42 @@ impl WorkspaceExecutor {
     }
 
     fn run_call(&self, call: &TypedToolCall) -> Result<Vec<u8>, RuntimeError> {
+        match self.run_call_v2(call, ProfileId::Default, false)? {
+            FilesystemExecOutcome::Succeeded { output, .. } => Ok(output),
+            FilesystemExecOutcome::PreconditionFailed { .. } => Err(RuntimeError::Executor(
+                "expected_pre_state CAS precondition failed".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn run_call_v2(
+        &self,
+        call: &TypedToolCall,
+        profile: ProfileId,
+        emit_effect_digest: bool,
+    ) -> Result<FilesystemExecOutcome, RuntimeError> {
+        if call.namespace_id() != NAMESPACE_FILESYSTEM {
+            return Err(RuntimeError::Executor(
+                "WorkspaceExecutor supports only namespace_id 1 (filesystem)".into(),
+            ));
+        }
         #[cfg(target_os = "linux")]
         {
-            self.run_call_linux_openat2(call)
+            self.run_call_linux_openat2(call, profile, emit_effect_digest)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            self.run_call_cooperative(call)
+            self.run_call_cooperative(call, profile, emit_effect_digest)
         }
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn run_call_cooperative(&self, call: &TypedToolCall) -> Result<Vec<u8>, RuntimeError> {
+    fn run_call_cooperative(
+        &self,
+        call: &TypedToolCall,
+        profile: ProfileId,
+        emit_effect_digest: bool,
+    ) -> Result<FilesystemExecOutcome, RuntimeError> {
         let mut current = self.root.clone();
         let components: Vec<&str> = call.resource().path_str().split('/').collect();
         for (i, comp) in components.iter().enumerate() {
@@ -311,11 +435,15 @@ impl WorkspaceExecutor {
                 }
                 let f = std::fs::File::open(&current)
                     .map_err(|e| RuntimeError::Executor(format!("open read: {e}")))?;
-                if let Some(slice) = call.read_slice() {
-                    read_slice_bounded(f, slice)
+                let output = if let Some(slice) = call.read_slice() {
+                    read_slice_bounded(f, slice)?
                 } else {
-                    read_bounded(f)
-                }
+                    read_bounded(f)?
+                };
+                Ok(FilesystemExecOutcome::Succeeded {
+                    output,
+                    effect_digest: None,
+                })
             }
             CallOperation::ListDirectory => {
                 let meta = std::fs::symlink_metadata(&current)
@@ -343,42 +471,25 @@ impl WorkspaceExecutor {
                         "directory listing exceeds MAX_EXEC_READ_BYTES".into(),
                     ));
                 }
-                Ok(encoded)
+                Ok(FilesystemExecOutcome::Succeeded {
+                    output: encoded,
+                    effect_digest: None,
+                })
             }
             CallOperation::WriteFile => {
-                use std::io::Write;
-                if let Ok(meta) = std::fs::symlink_metadata(&current) {
-                    if !meta.file_type().is_file() {
-                        return Err(RuntimeError::Executor(
-                            "write target is not an ordinary file".into(),
-                        ));
-                    }
-                    let mut f = std::fs::OpenOptions::new()
-                        .write(true)
-                        .truncate(true)
-                        .open(&current)
-                        .map_err(|e| RuntimeError::Executor(format!("open write: {e}")))?;
-                    f.write_all(call.content().as_bytes())
-                        .and_then(|_| f.sync_all())
-                        .map_err(|e| RuntimeError::Executor(format!("write: {e}")))?;
-                } else {
-                    let mut f = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&current)
-                        .map_err(|e| RuntimeError::Executor(format!("create_new: {e}")))?;
-                    f.write_all(call.content().as_bytes())
-                        .and_then(|_| f.sync_all())
-                        .map_err(|e| RuntimeError::Executor(format!("write: {e}")))?;
-                }
-                Ok(Vec::new())
+                write_cooperative_file(&current, call, profile, emit_effect_digest)
             }
         }
     }
 
     #[cfg(target_os = "linux")]
-    fn run_call_linux_openat2(&self, call: &TypedToolCall) -> Result<Vec<u8>, RuntimeError> {
-        use std::io::Write;
+    fn run_call_linux_openat2(
+        &self,
+        call: &TypedToolCall,
+        profile: ProfileId,
+        emit_effect_digest: bool,
+    ) -> Result<FilesystemExecOutcome, RuntimeError> {
+        use std::io::{Seek, SeekFrom, Write};
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
         #[repr(C)]
@@ -436,11 +547,15 @@ impl WorkspaceExecutor {
                     ));
                 }
                 let f = std::fs::File::from(fd);
-                if let Some(slice) = call.read_slice() {
-                    read_slice_bounded(f, slice)
+                let output = if let Some(slice) = call.read_slice() {
+                    read_slice_bounded(f, slice)?
                 } else {
-                    read_bounded(f)
-                }
+                    read_bounded(f)?
+                };
+                Ok(FilesystemExecOutcome::Succeeded {
+                    output,
+                    effect_digest: None,
+                })
             }
             CallOperation::ListDirectory => {
                 let fd = open_one((libc::O_RDONLY | libc::O_DIRECTORY) as u64, 0)
@@ -485,9 +600,89 @@ impl WorkspaceExecutor {
                         "directory listing exceeds MAX_EXEC_READ_BYTES".into(),
                     ));
                 }
-                Ok(encoded)
+                Ok(FilesystemExecOutcome::Succeeded {
+                    output: encoded,
+                    effect_digest: None,
+                })
             }
             CallOperation::WriteFile => {
+                let payload = call
+                    .write_bytes()
+                    .unwrap_or_else(|| call.content().as_bytes());
+                let post_effect = || {
+                    emit_effect_digest.then(|| compute_effect_digest(profile, payload).into_bytes())
+                };
+                if let Some(expected_pre) = call.expected_pre_state() {
+                    if *expected_pre == [0u8; 64] {
+                        match open_one(
+                            (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL) as u64,
+                            0o600,
+                        ) {
+                            Ok(fd) => {
+                                let mut f = std::fs::File::from(fd);
+                                f.write_all(payload)
+                                    .and_then(|_| f.sync_all())
+                                    .map_err(|e| RuntimeError::Executor(format!("write: {e}")))?;
+                                return Ok(FilesystemExecOutcome::Succeeded {
+                                    output: Vec::new(),
+                                    effect_digest: post_effect(),
+                                });
+                            }
+                            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                                let rfd = open_one(libc::O_RDONLY as u64, 0).map_err(|e2| {
+                                    RuntimeError::Executor(format!("openat2 cas stat: {e2}"))
+                                })?;
+                                if !is_reg(&rfd)? {
+                                    return Err(RuntimeError::Executor(
+                                        "write target is not an ordinary file".into(),
+                                    ));
+                                }
+                                let cur = read_bounded(std::fs::File::from(rfd))?;
+                                let obs = compute_effect_digest(profile, &cur).into_bytes();
+                                return Ok(FilesystemExecOutcome::PreconditionFailed {
+                                    observed_effect_digest: obs,
+                                });
+                            }
+                            Err(e) => {
+                                return Err(RuntimeError::Executor(format!("openat2 create: {e}")));
+                            }
+                        }
+                    }
+                    match open_one(libc::O_RDWR as u64, 0) {
+                        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                            return Ok(FilesystemExecOutcome::PreconditionFailed {
+                                observed_effect_digest: [0u8; 64],
+                            });
+                        }
+                        Err(e) => {
+                            return Err(RuntimeError::Executor(format!("openat2 cas rdwr: {e}")));
+                        }
+                        Ok(fd) => {
+                            if !is_reg(&fd)? {
+                                return Err(RuntimeError::Executor(
+                                    "write target is not an ordinary file".into(),
+                                ));
+                            }
+                            let mut f = std::fs::File::from(fd);
+                            let cur = read_bounded_ref(&f)?;
+                            let obs = compute_effect_digest(profile, &cur).into_bytes();
+                            if &obs != expected_pre {
+                                return Ok(FilesystemExecOutcome::PreconditionFailed {
+                                    observed_effect_digest: obs,
+                                });
+                            }
+                            f.set_len(0)
+                                .and_then(|()| f.seek(SeekFrom::Start(0)))
+                                .and_then(|_| f.write_all(payload))
+                                .and_then(|()| f.sync_all())
+                                .map_err(|e| RuntimeError::Executor(format!("cas write: {e}")))?;
+                            return Ok(FilesystemExecOutcome::Succeeded {
+                                output: Vec::new(),
+                                effect_digest: post_effect(),
+                            });
+                        }
+                    }
+                }
                 let fd = match open_one(
                     (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL) as u64,
                     0o600,
@@ -512,18 +707,216 @@ impl WorkspaceExecutor {
                     Err(e) => return Err(RuntimeError::Executor(format!("openat2 create: {e}"))),
                 };
                 let mut f = std::fs::File::from(fd);
-                f.write_all(call.content().as_bytes())
+                f.write_all(payload)
                     .and_then(|_| f.sync_all())
                     .map_err(|e| RuntimeError::Executor(format!("write: {e}")))?;
-                Ok(Vec::new())
+                Ok(FilesystemExecOutcome::Succeeded {
+                    output: Vec::new(),
+                    effect_digest: post_effect(),
+                })
             }
         }
     }
 }
 
+impl ResourceAdapter for WorkspaceExecutor {
+    fn namespace_id(&self) -> u16 {
+        NAMESPACE_FILESYSTEM
+    }
+
+    fn executor_id(&self) -> &str {
+        self.executor_id()
+    }
+
+    fn derive_cost(&self, call: &TypedToolCall) -> Result<[u64; MAX_QUOTA_SLOTS], RuntimeError> {
+        if call.namespace_id() != NAMESPACE_FILESYSTEM {
+            return Err(RuntimeError::Executor(
+                "WorkspaceExecutor supports only namespace_id 1".into(),
+            ));
+        }
+        Ok(derive_filesystem_cost(call))
+    }
+
+    fn execute(
+        &self,
+        _idempotency_key: &[u8; 32],
+        call: &TypedToolCall,
+        profile: ProfileId,
+    ) -> AdapterExecOutcome {
+        let emit_eff = call.schema() >= SCHEMA_VERSION_V2;
+        match self.run_call_v2(call, profile, emit_eff) {
+            Ok(FilesystemExecOutcome::Succeeded {
+                output,
+                effect_digest,
+            }) => AdapterExecOutcome::Succeeded {
+                output,
+                effect_digest,
+            },
+            Ok(FilesystemExecOutcome::PreconditionFailed {
+                observed_effect_digest,
+            }) => AdapterExecOutcome::PreconditionFailed {
+                observed_effect_digest: Some(observed_effect_digest),
+            },
+            Err(e) => AdapterExecOutcome::ConfirmedNoEffect(e),
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn write_cooperative_file(
+    current: &Path,
+    call: &TypedToolCall,
+    profile: ProfileId,
+    emit_effect_digest: bool,
+) -> Result<FilesystemExecOutcome, RuntimeError> {
+    use std::io::Write;
+    let payload = call
+        .write_bytes()
+        .unwrap_or_else(|| call.content().as_bytes());
+    let post_effect =
+        emit_effect_digest.then(|| compute_effect_digest(profile, payload).into_bytes());
+
+    if let Some(expected_pre) = call.expected_pre_state() {
+        return if *expected_pre == [0u8; 64] {
+            cas_create_cooperative(current, payload, profile, post_effect)
+        } else {
+            cas_swap_cooperative(current, expected_pre, payload, profile, post_effect)
+        };
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(current) {
+        if !meta.file_type().is_file() {
+            return Err(RuntimeError::Executor(
+                "write target is not an ordinary file".into(),
+            ));
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(current)
+            .map_err(|e| RuntimeError::Executor(format!("open write: {e}")))?;
+        f.write_all(payload)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| RuntimeError::Executor(format!("write: {e}")))?;
+    } else {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(current)
+            .map_err(|e| RuntimeError::Executor(format!("create_new: {e}")))?;
+        f.write_all(payload)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| RuntimeError::Executor(format!("write: {e}")))?;
+    }
+    Ok(FilesystemExecOutcome::Succeeded {
+        output: Vec::new(),
+        effect_digest: post_effect,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cas_create_cooperative(
+    current: &Path,
+    payload: &[u8],
+    profile: ProfileId,
+    post_effect: Option<[u8; 64]>,
+) -> Result<FilesystemExecOutcome, RuntimeError> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    match opts.open(current) {
+        Ok(mut f) => {
+            f.write_all(payload)
+                .and_then(|()| f.sync_all())
+                .map_err(|e| RuntimeError::Executor(format!("write: {e}")))?;
+            Ok(FilesystemExecOutcome::Succeeded {
+                output: Vec::new(),
+                effect_digest: post_effect,
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(current)
+                .map_err(|e2| RuntimeError::Executor(format!("stat: {e2}")))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(RuntimeError::Executor(
+                    "write target is not an ordinary file".into(),
+                ));
+            }
+            let rf = std::fs::File::open(current)
+                .map_err(|e2| RuntimeError::Executor(format!("open cas read: {e2}")))?;
+            let cur = read_bounded(rf)?;
+            Ok(FilesystemExecOutcome::PreconditionFailed {
+                observed_effect_digest: compute_effect_digest(profile, &cur).into_bytes(),
+            })
+        }
+        Err(e) => Err(RuntimeError::Executor(format!("create_new: {e}"))),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cas_swap_cooperative(
+    current: &Path,
+    expected_pre: &[u8; 64],
+    payload: &[u8],
+    profile: ProfileId,
+    post_effect: Option<[u8; 64]>,
+) -> Result<FilesystemExecOutcome, RuntimeError> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut f = match opts.open(current) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(FilesystemExecOutcome::PreconditionFailed {
+                observed_effect_digest: [0u8; 64],
+            });
+        }
+        Err(e) => return Err(RuntimeError::Executor(format!("open cas rdwr: {e}"))),
+        Ok(f) => f,
+    };
+    let meta = f
+        .metadata()
+        .map_err(|e| RuntimeError::Executor(format!("fstat cas: {e}")))?;
+    if !meta.file_type().is_file() {
+        return Err(RuntimeError::Executor(
+            "write target is not an ordinary file".into(),
+        ));
+    }
+    let cur = read_bounded_ref(&f)?;
+    let obs = compute_effect_digest(profile, &cur).into_bytes();
+    if &obs != expected_pre {
+        return Ok(FilesystemExecOutcome::PreconditionFailed {
+            observed_effect_digest: obs,
+        });
+    }
+    f.set_len(0)
+        .and_then(|()| f.seek(SeekFrom::Start(0)))
+        .and_then(|_| f.write_all(payload))
+        .and_then(|()| f.sync_all())
+        .map_err(|e| RuntimeError::Executor(format!("cas write: {e}")))?;
+    Ok(FilesystemExecOutcome::Succeeded {
+        output: Vec::new(),
+        effect_digest: post_effect,
+    })
+}
+
 fn read_bounded(file: std::fs::File) -> Result<Vec<u8>, RuntimeError> {
+    read_bounded_ref(&file)
+}
+
+fn read_bounded_ref(mut file: &std::fs::File) -> Result<Vec<u8>, RuntimeError> {
     let mut buf = Vec::new();
-    file.take(MAX_EXEC_READ_BYTES + 1)
+    (&mut file)
+        .take(MAX_EXEC_READ_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|e| RuntimeError::Executor(format!("read: {e}")))?;
     if buf.len() as u64 > MAX_EXEC_READ_BYTES {

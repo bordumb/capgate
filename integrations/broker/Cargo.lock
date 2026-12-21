@@ -52,6 +52,7 @@ dependencies = [
  "capgate-protocol",
  "ed25519-dalek",
  "getrandom",
+ "libc",
  "ml-dsa",
  "sha2",
  "zeroize",

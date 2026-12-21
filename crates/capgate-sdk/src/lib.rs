@@ -43,6 +43,10 @@ pub enum SdkError {
     UnmappedPrincipal {
         record: u64,
     },
+    EmptyTaskPartition {
+        partition: &'static str,
+        other_partition_tasks: usize,
+    },
     NoTaskEvidence,
     Io(std::io::Error),
     InvalidInput(&'static str),
@@ -90,6 +94,13 @@ impl core::fmt::Display for SdkError {
             Self::UnmappedPrincipal { record } => write!(
                 f,
                 "record {record}: unmapped or retired principal in selected task"
+            ),
+            Self::EmptyTaskPartition {
+                partition,
+                other_partition_tasks,
+            } => write!(
+                f,
+                "no {partition} tasks mapped for subject ({other_partition_tasks} tasks in opposite partition)"
             ),
             Self::NoTaskEvidence => f.write_str("task selection lacks evidence"),
             Self::Evidence(e) => write!(f, "{e}"),

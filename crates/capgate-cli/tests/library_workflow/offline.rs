@@ -563,7 +563,15 @@ fn subject_selection_does_not_hide_overlapping_tasks_in_other_roles() {
     fs::write(&path, text).unwrap();
     let result = f.report("suggest", SUGGEST);
     assert_eq!(result["suggestion"]["successful_operations"], 1);
-    f.reject("simulate", SIMULATE);
+    assert_eq!(result["partition"]["selected"], "training");
+    assert_eq!(result["partition"]["training_tasks"], 1);
+    assert_eq!(result["partition"]["held_out_tasks"], 0);
+    let sim_missing = f.invoke("simulate", SIMULATE);
+    assert!(!sim_missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&sim_missing.stderr)
+            .contains("no held-out tasks mapped for subject (1 tasks in opposite partition)")
+    );
 }
 
 #[test]

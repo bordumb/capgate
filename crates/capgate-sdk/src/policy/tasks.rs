@@ -1,4 +1,4 @@
-use super::{Dataset, Example, digest};
+use super::{Dataset, Example, PartitionSummary, digest};
 use crate::{SdkError, audit::Investigation};
 use capgate_protocol::{CanonicalName, parse_lower_hex, to_hex};
 use std::collections::{BTreeMap, BTreeSet};
@@ -113,16 +113,19 @@ impl<'a> Dataset<'a> {
             )));
         }
         let tasks = parse(mapping, audit, &subject)?;
+        let training_tasks = tasks.values().filter(|t| !t.held_out).count();
+        let held_out_tasks = tasks.values().filter(|t| t.held_out).count();
         let mut examples = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut outside = 0;
+        let mut unmapped_actions = 0;
+        let mut other_partition_actions = 0;
         for action in audit.actions() {
             let Some((_, t)) = tasks
                 .range(..=action.index)
                 .next_back()
                 .filter(|(_, t)| action.index <= t.last)
             else {
-                outside += 1;
+                unmapped_actions += 1;
                 continue;
             };
             if action.leaf != t.leaf || !(t.from..t.until).contains(&action.recorded_at) {
@@ -137,12 +140,30 @@ impl<'a> Dataset<'a> {
                     task: t.first,
                 });
             } else {
-                outside += 1;
+                other_partition_actions += 1;
             }
         }
-        if seen.len() != tasks.len() || examples.is_empty() {
+        if seen.len() != tasks.len() || tasks.is_empty() {
             return Err(SdkError::NoTaskEvidence);
         }
+        if examples.is_empty() {
+            return Err(SdkError::EmptyTaskPartition {
+                partition: if held_out { "held-out" } else { "training" },
+                other_partition_tasks: if held_out {
+                    training_tasks
+                } else {
+                    held_out_tasks
+                },
+            });
+        }
+        let partition = PartitionSummary {
+            held_out_selected: held_out,
+            training_tasks,
+            held_out_tasks,
+            selected_actions: examples.len(),
+            other_partition_actions,
+            unmapped_actions,
+        };
         Ok(Self {
             subject,
             tasks: tasks
@@ -150,7 +171,8 @@ impl<'a> Dataset<'a> {
                 .filter(|(_, t)| t.held_out == held_out)
                 .collect(),
             examples,
-            outside,
+            outside: unmapped_actions + other_partition_actions,
+            partition,
             mapping: digest(mapping.as_bytes()),
         })
     }

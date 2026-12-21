@@ -127,8 +127,12 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
     )?;
     let tasks=set.tasks().map(|t|json!({"session":t.session.as_str(),"variant":t.variant.as_str(),"range_inclusive":[t.first,t.last],
         "role_window":[t.from,t.until],"independent_pass":t.completed})).collect::<Vec<_>>();
+    let part = set.partition();
     let mut report = json!({"format":"capgate-policy-1","version":env!("CARGO_PKG_VERSION"),"inputs_sha512":audit::fingerprints(&audit),
-        "subject_mapping_sha512":set.mapping_digest(),"selection":tasks,"outside_selection":set.outside(),"policy_changed":false,
+        "subject_mapping_sha512":set.mapping_digest(),"selection":tasks,"outside_selection":set.outside(),
+        "partition":{"selected":part.selected_label(),"training_tasks":part.training_tasks,"held_out_tasks":part.held_out_tasks,
+            "selected_actions":part.selected_actions,"other_partition_actions":part.other_partition_actions,"unmapped_actions":part.unmapped_actions},
+        "policy_changed":false,
         "limits":"Only selected recorded tasks. Missing variants and future behavior unknown. Recheck authority and policy before use."});
     match candidate {
         Some(proposal) => simulate(&set, &p, &proposal, &mut report)?,

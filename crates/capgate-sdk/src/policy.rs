@@ -25,11 +25,32 @@ struct Example<'a> {
     action: &'a Action,
     task: u64,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionSummary {
+    pub held_out_selected: bool,
+    pub training_tasks: usize,
+    pub held_out_tasks: usize,
+    pub selected_actions: usize,
+    pub other_partition_actions: usize,
+    pub unmapped_actions: usize,
+}
+
+impl PartitionSummary {
+    pub const fn selected_label(&self) -> &'static str {
+        if self.held_out_selected {
+            "held-out"
+        } else {
+            "training"
+        }
+    }
+}
+
 pub struct Dataset<'a> {
     subject: CanonicalName,
     tasks: BTreeMap<u64, Task>,
     examples: Vec<Example<'a>>,
     outside: usize,
+    partition: PartitionSummary,
     mapping: String,
 }
 
@@ -222,6 +243,9 @@ impl Dataset<'_> {
     }
     pub fn outside(&self) -> usize {
         self.outside
+    }
+    pub fn partition(&self) -> PartitionSummary {
+        self.partition
     }
     pub fn mapping_digest(&self) -> &str {
         &self.mapping

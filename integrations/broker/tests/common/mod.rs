@@ -79,6 +79,7 @@ impl Lab {
             self.keys.copy("service").unwrap(),
             &self.target,
             &self.root.0.join("managed"),
+            &Policy::new(self.config()).unwrap(),
         )
         .unwrap()
     }

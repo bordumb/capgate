@@ -86,3 +86,39 @@ fn hybrid_request_and_issuance_use_durable_roles_only() {
     assert!(verify_channel_auth(&issuer, tag, &payload, &proof).is_err());
     assert_eq!(replay(&b).reviews_at_log_end[id], ReviewStatus::Issued);
 }
+
+#[test]
+fn publisher_must_match_policy_suite_and_cannot_share_hybrid_components() {
+    let lab = Lab::new();
+    let hybrid = || KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let mut cfg = lab.config();
+    cfg.keys
+        .insert("publisher".into(), hybrid().public_key().to_bytes());
+    assert!(matches!(Policy::new(cfg.clone()), Err(Error::Identity)));
+    cfg.signer = hybrid().public_key().to_bytes();
+    cfg.revocation_issuer = hybrid().public_key().to_bytes();
+    for actor in cfg.keys.values_mut() {
+        *actor = hybrid().public_key().to_bytes();
+    }
+    assert!(Policy::new(cfg.clone()).is_ok());
+    let issuer = hybrid().to_secret_bytes();
+    cfg.keys.insert(
+        "issuer".into(),
+        KeyPair::from_secret_bytes(&issuer)
+            .unwrap()
+            .public_key()
+            .to_bytes(),
+    );
+    for range in [1..33, 33..65] {
+        let mut mixed = hybrid().to_secret_bytes();
+        mixed[range.clone()].copy_from_slice(&issuer[range]);
+        cfg.keys.insert(
+            "publisher".into(),
+            KeyPair::from_secret_bytes(&mixed)
+                .unwrap()
+                .public_key()
+                .to_bytes(),
+        );
+        assert!(matches!(Policy::new(cfg.clone()), Err(Error::Identity)));
+    }
+}

@@ -126,7 +126,7 @@ impl Keys {
     }
 
     pub fn config(&self, start: u64, target: &Publication) -> Result<Config> {
-        require(target.issued_by(self.key("publisher")), Error::Identity)?;
+        target.verify_signature(&self.key("publisher").public_key())?;
         let until = start.checked_add(86400).ok_or(Error::Clock)?;
         let mut cfg = Config {
             deployment: "pilot".into(),
@@ -338,6 +338,7 @@ fn configure(
         keys.copy("service")?,
         &target,
         workspace,
+        &policy,
     )?;
     Broker::<TypedCall>::open(
         &path.join("broker.db"),

@@ -30,8 +30,10 @@ impl Fixture {
         service: KeyPair,
         target: &Publication,
         workspace: &Path,
+        policy: &Policy,
     ) -> Result<Self> {
         target.destination()?;
+        target.verify_publisher(policy)?;
         let mut store = Store::open(workspace).map_err(|_| Error::Storage)?;
         let workspace = workspace.canonicalize().map_err(|_| Error::Storage)?;
         let matches = store

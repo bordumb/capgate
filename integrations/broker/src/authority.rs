@@ -255,6 +255,7 @@ impl Policy {
     pub fn intent<C: Call>(&self, session: &str, deadline: u64, call: &C) -> Result<Intent> {
         let payload = String::from_utf8(encode(call)?).map_err(|_| Error::Invalid)?;
         require(payload.len() <= 64 * 1024, Error::Invalid)?;
+        call.verify_bindings(self)?;
         let terms = call.meter()?;
         terms.validate()?;
         Ok(Intent {
@@ -294,6 +295,11 @@ impl Terms {
 }
 
 pub trait Call: Serialize + DeserializeOwned {
+    /// Verify any external attestations against pinned policy on live use
+    /// and replay. Adapters without external bindings need no proof.
+    fn verify_bindings(&self, _: &Policy) -> Result<()> {
+        Ok(())
+    }
     /// Recomputed from the parsed typed operation on submit and independent replay.
     fn meter(&self) -> Result<Terms>;
 }

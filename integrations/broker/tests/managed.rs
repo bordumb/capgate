@@ -160,7 +160,7 @@ fn provider_rechecks_workspace_identity_decision_and_snapshot_bytes() {
 #[test]
 fn signed_mapping_rejects_changed_provenance_or_untrusted_publisher() {
     let lab = Lab::new();
-    let mut b = lab.open(true);
+    let b = lab.open(true);
     let service = lab.service();
     let trusted = lab.draft();
     let mut edited = trusted.clone();
@@ -168,14 +168,16 @@ fn signed_mapping_rejects_changed_provenance_or_untrusted_publisher() {
         panic!()
     };
     draft_call.target.expected_revision += 1;
-    assert_eq!(
-        TypedCall::parse(&serde_json::to_vec(&edited).unwrap()),
-        Err(Error::Identity)
-    );
+    assert_eq!(edited.verify_bindings(b.policy()), Err(Error::Identity));
     let contents = String::from_utf8(serde_json::to_vec(&trusted).unwrap()).unwrap();
     let changed = contents.replace(lab.target.origin.snapshot_digest(), &"0".repeat(128));
     assert_ne!(contents, changed);
-    assert_eq!(TypedCall::parse(changed.as_bytes()), Err(Error::Identity));
+    assert_eq!(
+        TypedCall::parse(changed.as_bytes())
+            .unwrap()
+            .verify_bindings(b.policy()),
+        Err(Error::Identity)
+    );
     let wrong = Publication::bind(
         &lab.root.0.join("managed"),
         DEMO_APPLY,
@@ -187,11 +189,21 @@ fn signed_mapping_rejects_changed_provenance_or_untrusted_publisher() {
         lab.keys.config(1000, &wrong),
         Err(Error::Identity)
     ));
-    let i = b.policy().intent("draft", 1500, &draft(&wrong)).unwrap();
-    assert_eq!(
-        b.request(i.request("q", "", lab.keys.key("alice")).unwrap()),
-        Err(Error::Scope)
-    );
+    // Even a resource string that matches a self-signed mapping cannot
+    // override the publisher key in the independently pinned policy.
+    let mut cfg = lab.config();
+    for role in ["mapped", "publish"] {
+        cfg.grants.get_mut(role).unwrap().resources = [wrong.destination().unwrap()].into();
+    }
+    let changed = Policy::new(cfg).unwrap();
+    assert!(matches!(
+        changed.intent("draft", 1500, &draft(&wrong)),
+        Err(Error::Identity)
+    ));
+    assert!(matches!(
+        b.policy().intent("draft", 1500, &draft(&wrong)),
+        Err(Error::Identity)
+    ));
     assert_eq!(service.confirmed_count().unwrap(), 0);
 }
 

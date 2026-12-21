@@ -129,7 +129,10 @@ The command accepts an existing applied decision only. It cannot apply
 a pending change. A dedicated publisher signs the editing workspace ID,
 session, decision request, review, accepted revision and full snapshot digest
 together with the service destination, visibility, branch and head. The
-policy pins the workspace and publisher key ID. Revoking that key blocks
+policy pins the workspace and the complete publisher key. The adapter
+resolves the key ID through the trusted publisher role on admission,
+provisioning and replay. A request cannot supply a public key or suite.
+The [hybrid role tests](tests/signatures.rs) cover key separation. Revoking that key blocks
 unclaimed publications. The disclosure reviewer sees the signed association
 and the entire outgoing text before deciding.
 

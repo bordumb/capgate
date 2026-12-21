@@ -47,6 +47,13 @@ impl TypedCall {
 }
 
 impl Call for TypedCall {
+    fn verify_bindings(&self, policy: &Policy) -> Result<()> {
+        if let Self::OpenDraft(d) = self {
+            d.target.verify_publisher(policy)?;
+        }
+        Ok(())
+    }
+
     fn meter(&self) -> Result<Terms> {
         match self {
             Self::OpenDraft(d) => {

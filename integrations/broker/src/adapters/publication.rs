@@ -1,7 +1,7 @@
 //! The publisher attests an association between an accepted editing generation
 //! and a preconfigured remote head. It never receives authority to open drafts.
 use super::*;
-use capgate_protocol::{Reader, parse_lower_hex};
+use capgate_protocol::parse_lower_hex;
 use capgate_session::review::{AcceptedHead, Store};
 use std::path::Path;
 
@@ -70,7 +70,7 @@ pub struct Publication {
     pub head: String,
     pub base: String,
     pub origin: Origin,
-    publisher: String,
+    publisher_kid: String,
     signature: String,
 }
 
@@ -110,7 +110,7 @@ impl Publication {
                     head: head.into(),
                     base: "main".into(),
                     origin: Origin::from_head(accepted),
-                    publisher: to_hex(&publisher.public_key().to_bytes()),
+                    publisher_kid: to_hex(&publisher.kid()),
                     signature: String::new(),
                 };
                 let proof = sign(publisher, MAPPING, &target.statement())?;
@@ -154,12 +154,7 @@ impl Publication {
         self.origin.validate()?;
         require(self.expected_revision > 1, Error::Invalid)?;
         commit(&self.head)?;
-        let bytes = parse_lower_hex(&self.publisher).map_err(|_| Error::Identity)?;
-        let mut reader = Reader::new(&bytes);
-        let pk = EncodedKey::decode(&mut reader).map_err(|_| Error::Identity)?;
-        reader.finish().map_err(|_| Error::Identity)?;
-        let signature = parse_lower_hex(&self.signature).map_err(|_| Error::Identity)?;
-        check(&pk, MAPPING, &self.statement(), &signature)?;
+        hex(&self.publisher_kid, 32)?;
         Ok(format!(
             "forge/{}/{}/{}/{}/{}/{}",
             self.provider,
@@ -167,12 +162,22 @@ impl Publication {
             self.repository,
             self.principal,
             self.origin.workspace,
-            to_hex(&key_id(&pk))
+            self.publisher_kid
         ))
     }
 
-    pub(crate) fn issued_by(&self, publisher: &KeyPair) -> bool {
-        self.publisher == to_hex(&publisher.public_key().to_bytes())
+    pub(crate) fn verify_publisher(&self, policy: &Policy) -> Result<()> {
+        let publisher = policy.keys.get("publisher").ok_or(Error::Identity)?;
+        self.verify_signature(publisher)
+    }
+
+    pub(crate) fn verify_signature(&self, publisher: &EncodedKey) -> Result<()> {
+        require(
+            self.publisher_kid == to_hex(&key_id(publisher)),
+            Error::Identity,
+        )?;
+        let signature = parse_lower_hex(&self.signature).map_err(|_| Error::Identity)?;
+        check(publisher, MAPPING, &self.statement(), &signature)
     }
 }
 

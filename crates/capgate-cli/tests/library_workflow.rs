@@ -19,6 +19,28 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// A concurrent fork can retain another test's flock until exec closes
+// CLOEXEC descriptors. Keep the fork/exec window out of provision and
+// close/reopen sequences. CLI processes still execute concurrently.
+static FORK_BOUNDARY: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn launch_cli(cmd: &mut std::process::Command) -> std::process::Output {
+    use std::process::Stdio;
+    let child = {
+        let _fork = FORK_BOUNDARY.write().unwrap_or_else(|err| err.into_inner());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    child.wait_with_output().unwrap()
+}
+
+fn reopening() -> std::sync::RwLockReadGuard<'static, ()> {
+    FORK_BOUNDARY.read().unwrap_or_else(|err| err.into_inner())
+}
+
 struct Fixture {
     dir: PathBuf,
     workspace: PathBuf,
@@ -79,6 +101,7 @@ impl Fixture {
         .unwrap();
         let state = dir.join("state.db");
         let gateway = dir.join("gateway");
+        let _provision = reopening();
         ProvisionFiles {
             policy: Some(&dir.join("policy")),
             trust: Some(&dir.join("trust")),
@@ -171,6 +194,7 @@ impl Fixture {
 #[test]
 fn public_workflow_and_independent_replay() {
     let f = Fixture::new();
+    let reopen = reopening();
     let mut config = f.config();
     let jsonl = f.dir.join("audit");
     let sidecar = f.dir.join("sidecar");
@@ -208,6 +232,7 @@ fn public_workflow_and_independent_replay() {
     );
 
     let cp = config.checkpoint(Some(&anchor), load_secret_key).unwrap();
+    drop(reopen);
     assert_eq!(
         fs::read_to_string(&anchor).unwrap(),
         format!("{} {}\n", cp.index, to_hex(&cp.hash))
@@ -269,6 +294,7 @@ fn public_workflow_and_independent_replay() {
 #[test]
 fn failed_export_retains_the_committed_action_and_outcome() {
     let f = Fixture::new();
+    let _reopen = reopening();
     let mut config = f.config();
     let jsonl = f.dir.join("audit");
     let sidecar = f.dir.join("sidecar");
@@ -297,6 +323,7 @@ fn failed_export_retains_the_committed_action_and_outcome() {
 #[test]
 fn invalid_exports_cannot_trigger_recovery() {
     let f = Fixture::new();
+    let _reopen = reopening();
     let mut config = f.config();
     let bytes = f.action(1, "src/data");
     {
@@ -332,6 +359,7 @@ fn invalid_exports_cannot_trigger_recovery() {
 #[test]
 fn mcp_session_uses_caller_signing_and_resumes_the_stream() {
     let f = Fixture::new();
+    let _reopen = reopening();
     let input = concat!(
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
         "\n",
@@ -368,22 +396,22 @@ fn same_signed_requests_match_cli_on_equivalent_state() {
     use std::process::Command;
     let f = Fixture::new();
     let run = |command: &str, args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_capgate"))
-            .current_dir(&f.dir)
-            .args([
-                command,
-                "--audience",
-                "consumer",
-                "--workspace",
-                &"41".repeat(16),
-                "--state",
-                "cli.db",
-                "--workspace-dir",
-                "workspace",
-            ])
-            .args(args)
-            .output()
-            .unwrap()
+        launch_cli(
+            Command::new(env!("CARGO_BIN_EXE_capgate"))
+                .current_dir(&f.dir)
+                .args([
+                    command,
+                    "--audience",
+                    "consumer",
+                    "--workspace",
+                    &"41".repeat(16),
+                    "--state",
+                    "cli.db",
+                    "--workspace-dir",
+                    "workspace",
+                ])
+                .args(args),
+        )
     };
     let provision = run(
         "provision",
@@ -424,9 +452,12 @@ fn same_signed_requests_match_cli_on_equivalent_state() {
         (RequestKind::Action, f.action(2, "src/data")),
     ] {
         write_artifact(&input, Artifact::Submission(&bytes), &[]).unwrap();
-        let report = config
-            .submit_file(kind, &input, load_secret_key, |_| {})
-            .unwrap();
+        let report = {
+            let _reopen = reopening();
+            config
+                .submit_file(kind, &input, load_secret_key, |_| {})
+                .unwrap()
+        };
         report.checkpoint.unwrap();
         report.export.unwrap();
         let receipt = report.receipt;

@@ -118,7 +118,7 @@ the deployment recommendation.
   surface its first divergence and a live isolated trial to show its impact.
 - [x] Include a wider edited candidate, a retired subject, a missing anchor
   and an unknown outcome. Require visible new allows or explicit uncertainty.
-- [ ] Compare simulated and actual first decisions on identical starting
+- [x] Compare simulated and actual first decisions on identical starting
   states. Deliberately use a string prefix instead of a component boundary
   in a test build. The comparison must catch `src/auth` matching `src/authz`.
 - [x] Confirm the offline run changes no grants, sequence numbers, logs or

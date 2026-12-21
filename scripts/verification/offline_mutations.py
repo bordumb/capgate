@@ -31,7 +31,7 @@ def exercise(tree, failures):
     failed = {line.split("::")[1].split()[0] for line in output.splitlines()
               if line.startswith("test offline::") and line.endswith(" ... FAILED")}
     if (result.returncode != expected or not failures.issubset(failed)
-            or "test result:" not in output or "0 passed" in output):
+            or "test result:" not in output or " ... ok" not in output):
         raise RuntimeError(output[-5000:])
     print("Detected " + ", ".join(sorted(failed)) if failed else "Unmodified controls passed")
 
@@ -60,7 +60,7 @@ def main():
                   && a.resource().path_str().starts_with(p.scope.path_str()) {
                   return Ok((true, ReasonCode::Ok));
                }""")
-        exercise(tree, {PREFIX})
+        exercise(tree, {PREFIX, "simulation_matches_the_live_candidate_on_identical_inputs"})
 
 
 if __name__ == "__main__":

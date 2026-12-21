@@ -51,10 +51,7 @@ impl Fixture {
         } else {
             cmd.args(["policy", mode, "--evidence", "incident"]);
         }
-        cmd.args(["--trust", "custody"])
-            .args(options)
-            .output()
-            .unwrap()
+        launch_cli(cmd.args(["--trust", "custody"]).args(options))
     }
     fn report(&self, mode: &str, options: &[&str]) -> Value {
         let output = self.invoke(mode, options);
@@ -530,4 +527,62 @@ fn unknown_outcome_does_not_count_as_demand() {
         report["suggestion"]["excluded_by_log_index"]["unknown"][0],
         4
     );
+}
+
+#[test]
+fn simulation_matches_the_live_candidate_on_identical_inputs() {
+    // A baseline that is already minimal lets us compare with the *same*
+    // authenticated decision (same keys, scope, clock, sequence and tombstones).
+    let f = Fixture::scoped(MatchMode::PrefixSubtree, "src/auth", 1);
+    let mut g = f.prepare();
+    for path in ["src/auth/a", "src/auth/b", "src/authz/cookie"] {
+        let file = f.workspace.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "fixture").unwrap();
+    }
+    for (seq, path) in [(1, "src/auth/a"), (2, "src/auth/b")] {
+        assert_eq!(
+            g.submit_action(&f.action(seq, path)).unwrap().outcome,
+            Some(ExecOutcome::Succeeded)
+        );
+    }
+    let sibling = g.submit_action(&f.action(3, "src/authz/cookie")).unwrap();
+    assert_eq!(sibling.decision.reason, ReasonCode::ResourceDenied);
+    let allowed = g.submit_action(&f.action(3, "src/auth/a")).unwrap();
+    assert_eq!(allowed.decision.decision, DecisionKind::Allow);
+    f.capture(&mut g, true);
+    f.tasks(6, 10);
+    drop(g);
+    let inventory = || {
+        fn walk(root: &std::path::Path, files: &mut std::collections::BTreeMap<PathBuf, String>) {
+            for entry in fs::read_dir(root).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, files);
+                } else {
+                    files.insert(
+                        path.clone(),
+                        capgate_sdk::policy::digest(&fs::read(path).unwrap()),
+                    );
+                }
+            }
+        }
+        let mut files = std::collections::BTreeMap::new();
+        walk(&f.dir, &mut files);
+        files
+    };
+    let before = inventory();
+    let suggested = f.report("suggest", &[SUGGEST, &["--show-paths"]].concat());
+    assert_eq!(suggested["suggestion"]["candidate_scope"], "src/auth");
+    let result = f.report("simulate", SIMULATE);
+    let sim = &result["simulation"];
+    assert_eq!(sim["same_allow"], 1);
+    assert_eq!(sim["same_deny"], 1);
+    assert_eq!(sim["first_divergence"], Value::Null);
+    let first = &sim["decisions"][0];
+    assert_eq!(first["receipt"], to_hex(sibling.auth_receipt_id.as_bytes()));
+    assert_eq!(first["hypothetical_reason"], first["recorded_reason"]);
+    let mut after = inventory();
+    assert!(after.remove(&f.dir.join("proposal.toml")).is_some());
+    assert_eq!(before, after);
 }

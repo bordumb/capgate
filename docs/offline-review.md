@@ -130,13 +130,16 @@ cargo test --release --locked -p capgate-cli --test library_workflow offline:: -
 python3 scripts/verification/offline_mutations.py
 ~~~
 
-All nine [offline tests](../crates/capgate-cli/tests/library_workflow/offline.rs)
+All ten [offline tests](../crates/capgate-cli/tests/library_workflow/offline.rs)
 passed on macOS ARM64 and Alpine Linux ARM64 kernel 6.18.60 in a local VM.
 They cover signed uncertainty, truncated prefixes, revocation outside
 the visible window, redaction, signatures, outputs, role retirement, new
 allows, a thousand denials, a listing and an exact retry. A separately
 issued grant reproduces the first changed decision under equivalent
 sequence and scope conditions. The trial uses separate keys and clocks.
+A second case replays an already minimal live candidate with identical
+inputs, checks the same receipt and denial reason, and compares every
+fixture file before and after review. Only the proposal is new.
 The [mutation checks](../scripts/verification/offline_mutations.py) passed
 on macOS. The controls succeeded before the suite detected false completion
 and string-prefix matching in disposable builds.
@@ -144,3 +147,10 @@ and string-prefix matching in disposable builds.
 Unfamiliar responder and policy-owner trials still need independent
 participants, measured decision times and recorded errors. The v1 reader
 accepts only v1 records. Other journals require their own verifiers.
+
+The Linux musl run also exposed a transient inherited lock between parallel
+tests that started a subprocess and reopened a gateway. The harness now
+keeps fork and exec outside other tests' provisioning and reopen steps.
+The [workflow tests](../crates/capgate-cli/tests/library_workflow.rs) passed
+eight consecutive Linux runs with twelve test threads and an additional
+run including the thousand-denial check. Production locking is unchanged.

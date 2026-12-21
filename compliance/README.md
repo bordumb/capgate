@@ -3,10 +3,18 @@
 ## Automated checks
 
 The [contribution workflow](../.github/workflows/compliance.yml) verifies the [inventory](cargo-licenses.csv) against the root
-`Cargo.lock`. Every registry entry includes the published license expression,
+`Cargo.lock`, and automatically refreshes `cargo-licenses.csv` on Dependabot pull
+requests whenever every updated dependency uses an already-approved license expression.
+Every registry entry includes the published license expression,
 the selected license terms and the archive SHA-256. This includes development
 and target-specific dependencies. An inventory entry does not establish that
 the dependency ships in a particular binary.
+
+In addition, [verify_release_bundle.py](../scripts/release/verify_release_bundle.py) runs on every
+packaged build in [ci.yml](../.github/workflows/ci.yml) and [release.yml](../.github/workflows/release.yml)
+to verify `SHA256SUMS`, bundled notices, bundled C SQLite attribution (`SQLite.txt`),
+OS dynamic-library linkage allowlists, archive credential/private-document absence,
+and deterministic `release-dossier.json` + CycloneDX 1.5 SBOM outputs.
 
 The [license checker](../scripts/compliance/check_licenses.py) accepts only reviewed
 expressions. For example, `r-efi` offers MIT as an alternative, while

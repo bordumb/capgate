@@ -3,11 +3,26 @@
   "version": "0.1.0",
   "license": "Apache-2.0",
   "type": "module",
-  "description": "Drop-in Node wrapper launching `capgate mcp-proxy` over stdio.",
-  "private": true,
-  "files": ["src/cli.mjs"],
+  "description": "Drop-in Node wrapper launching `capgate mcp-proxy` over stdio with bundled native binaries.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bordumb/capgate.git",
+    "directory": "packages/mcp-proxy"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "files": [
+    "src/cli.mjs"
+  ],
   "bin": {
     "capgate-mcp": "./src/cli.mjs"
+  },
+  "optionalDependencies": {
+    "@capgate/cli-darwin-arm64": "0.1.0",
+    "@capgate/cli-linux-arm64": "0.1.0",
+    "@capgate/cli-linux-x64": "0.1.0"
   },
   "engines": {
     "node": ">=22"

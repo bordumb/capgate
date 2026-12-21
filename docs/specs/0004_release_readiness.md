@@ -160,10 +160,16 @@ rollback of the complete host remain outside the evidence.
 
 To build locally, install stable Rust including rust-docs, Node 22+, Python
 3.12+ and a C compiler. Populate the Cargo cache with `cargo fetch --locked`,
-then run `python3 scripts/release/package_preview.py`. The output directory contains
-`SHA256SUMS`. Cross builds take `--target`, use the configured compiler and
+then run `python3 scripts/release/package_preview.py` followed by
+`python3 scripts/release/verify_release_bundle.py --preview-dir <dir> --out-dossier release-dossier.json --out-sbom sbom.cdx.json`.
+The output directory contains `SHA256SUMS`, the native CLI archive, the six workspace
+`.crate` archives, `@capgate/mcp`, and the matching `@capgate/cli-<os>-<cpu>` npm
+binary package. Cross builds take `--target`, use the configured compiler and
 linker and require target-side execution. For musl set `MUSL_COPYRIGHT` to
-the corresponding license file. The script never pushes, tags or publishes.
+the corresponding license file. The local script never pushes, tags or publishes;
+tagged or dispatched builds run through [release.yml](../../.github/workflows/release.yml)
+with GitHub OIDC provenance attestation, automated client acceptance in
+[ci.yml](../../.github/workflows/ci.yml), and protected `release` environment approval.
 Each source archive and CLI bundle must contain the exact project license.
 The CLI inventory records bundled SQLite separately from its Rust bindings.
 A preview built from a modified tree is marked as such in `build.json`.

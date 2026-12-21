@@ -1,0 +1,270 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish GitHub Release + registries (false = full multi-OS dry run only)'
+        required: false
+        default: false
+        type: boolean
+      publish_npm:
+        description: 'Publish @capgate/cli-* and @capgate/mcp to npm via OIDC Trusted Publisher'
+        required: false
+        default: true
+        type: boolean
+      publish_crates:
+        description: 'Publish Cargo workspace crates to crates.io via OIDC Trusted Publisher'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Validate synchronized manifests, licenses, specs, and vectors
+        id: meta
+        run: |
+          python3 scripts/verification/check_spec_status.py
+          python3 scripts/compliance/check_licenses.py
+          python3 scripts/release/test_release_automation.py
+          node scripts/verification/check_vectors.mjs
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            python3 scripts/release/prepare_release.py --check "${GITHUB_REF_NAME}"
+            tag="${GITHUB_REF_NAME}"
+            version="${tag#v}"
+            should_publish="true"
+          else
+            python3 scripts/release/prepare_release.py --check
+            version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+            tag="v${version}"
+            should_publish="${{ inputs.publish && 'true' || 'false' }}"
+            if [[ "$should_publish" == "true" && "${GITHUB_REF_NAME:-}" != "main" ]]; then
+              echo "error: workflow_dispatch with publish=true must run on main" >&2
+              exit 1
+            fi
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${should_publish}" >> "$GITHUB_OUTPUT"
+
+  build-bundles:
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-docs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo fetch --locked
+      - name: Package release artifacts and verify BOM, notices, linkage, and SBOM
+        run: |
+          python3 scripts/release/package_preview.py \
+            --target "${{ matrix.target }}" \
+            --channel release \
+            --out-dir dist/bundle
+          (cd dist/bundle && shasum -a 256 -c SHA256SUMS)
+          python3 scripts/release/verify_release_bundle.py \
+            --preview-dir dist/bundle \
+            --require-clean \
+            --expected-revision "$(git rev-parse HEAD)" \
+            --out-dossier "dist/bundle/release-dossier-${{ matrix.target }}.json" \
+            --out-sbom "dist/bundle/sbom-${{ matrix.target }}.cdx.json"
+      - name: Exercise packaged CLI session and Linux UID isolation
+        run: |
+          mkdir -p target/unpacked
+          tar -xzf dist/bundle/capgate-*.tar.gz -C target/unpacked
+          binary=$(realpath target/unpacked/capgate-*/capgate)
+          CAPGATE_BIN="$binary" python3 scripts/cli/test_client_session.py
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            timeout 120 docker run --rm --network none \
+              -v "$binary:/capgate:ro" -e CAPGATE_BIN=/capgate \
+              -v "$PWD/scripts/verification/test_linux_isolation.sh:/test.sh:ro" ubuntu:24.04 sh /test.sh
+          fi
+      - name: Run installed-client acceptance against the macOS release binary
+        if: matrix.os == 'macos-latest'
+        run: |
+          npm install -g @openai/codex@0.157.1 @anthropic-ai/claude-code@2.1.353
+          binary=$(realpath target/unpacked/capgate-*/capgate)
+          CAPGATE_BIN="$binary" python3 scripts/cli/client_acceptance.py codex claude
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.target }}
+          path: dist/bundle/*
+          if-no-files-found: error
+
+  consolidate-dry-run:
+    if: needs.preflight.outputs.should_publish != 'true'
+    needs: [preflight, build-bundles]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/raw
+          pattern: bundle-*
+          merge-multiple: false
+      - name: Assemble unified dry-run release directory and checksums
+        run: |
+          mkdir -p dist/release
+          for d in dist/raw/bundle-*; do
+            for f in "$d"/*; do
+              base="$(basename "$f")"
+              [[ "$base" == "SHA256SUMS" ]] && continue
+              [[ -e "dist/release/$base" ]] || cp "$f" "dist/release/$base"
+            done
+          done
+          (cd dist/release && sha256sum * > SHA256SUMS && sha512sum --ignore-missing * > SHA512SUMS)
+          ls -lh dist/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: capgate-${{ needs.preflight.outputs.tag }}-dry-run
+          path: dist/release/*
+          if-no-files-found: error
+
+  github-release:
+    if: needs.preflight.outputs.should_publish == 'true'
+    needs: [preflight, build-bundles]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/raw
+          pattern: bundle-*
+          merge-multiple: false
+      - name: Consolidate multi-platform release artifacts and checksums
+        run: |
+          mkdir -p dist/release
+          for d in dist/raw/bundle-*; do
+            for f in "$d"/*; do
+              base="$(basename "$f")"
+              [[ "$base" == "SHA256SUMS" ]] && continue
+              [[ -e "dist/release/$base" ]] || cp "$f" "dist/release/$base"
+            done
+          done
+          (
+            cd dist/release
+            sha256sum * > SHA256SUMS
+            sha512sum $(ls | grep -v '^SHA512SUMS$') > SHA512SUMS
+          )
+      - name: Attest SLSA build provenance via keyless GitHub OIDC
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/release/*.tar.gz
+            dist/release/*.tgz
+            dist/release/*.crate
+            dist/release/SHA256SUMS
+      - name: Create or upload GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${{ needs.preflight.outputs.tag }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/release/* --clobber
+          else
+            gh release create "$tag" dist/release/* \
+              --target "${GITHUB_SHA}" \
+              --title "Capgate ${tag}" \
+              --generate-notes
+          fi
+
+  publish-npm:
+    if: >-
+      needs.preflight.outputs.should_publish == 'true' &&
+      (github.event_name == 'push' || inputs.publish_npm)
+    needs: [preflight, build-bundles, github-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/raw
+          pattern: bundle-*
+          merge-multiple: false
+      - name: Upgrade npm for OIDC Trusted Publishing and publish @capgate/* packages
+        run: |
+          npm install -g npm@latest
+          npm --version
+          # Publish platform binary packages first so @capgate/mcp optionalDependencies resolve immediately.
+          for tgz in dist/raw/bundle-*/capgate-cli-*.tgz; do
+            echo "Publishing $(basename "$tgz")..."
+            npm publish "$tgz" --provenance --access public
+          done
+          mcp_tgz=$(ls dist/raw/bundle-*/capgate-mcp-*.tgz | head -n 1)
+          echo "Publishing $(basename "$mcp_tgz")..."
+          npm publish "$mcp_tgz" --provenance --access public
+
+  publish-crates:
+    if: >-
+      needs.preflight.outputs.should_publish == 'true' &&
+      (vars.CAPGATE_PUBLISH_CRATES == 'true' || inputs.publish_crates)
+    needs: [preflight, build-bundles, github-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - name: Publish workspace crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --workspace --locked

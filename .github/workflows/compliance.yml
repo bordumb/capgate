@@ -48,3 +48,28 @@ jobs:
             /scripts/compliance/test_compliance.py
       - run: python3 scripts/compliance/test_compliance.py
       - run: python3 scripts/compliance/check_licenses.py
+
+  sync-dependabot-licenses:
+    name: Auto-sync Dependabot license inventory
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+      - name: Refresh compliance/cargo-licenses.csv for already-approved license expressions
+        run: |
+          python3 scripts/compliance/check_licenses.py --write
+          if ! git diff --quiet -- compliance/cargo-licenses.csv; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add compliance/cargo-licenses.csv
+            git commit -s -m "chore(compliance): sync cargo-licenses.csv for dependency update"
+            git push
+          fi

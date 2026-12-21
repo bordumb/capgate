@@ -1,8 +1,31 @@
 #!/usr/bin/env node
 // Zero-dependency Node 22+ wrapper delegating MCP stdio strictly to `capgate mcp-proxy`.
 import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
 
-const bin = process.env.CAPGATE_BIN || 'capgate';
+const PLATFORM_PACKAGES = {
+  'darwin:arm64': '@capgate/cli-darwin-arm64/bin/capgate',
+  'linux:arm64': '@capgate/cli-linux-arm64/bin/capgate',
+  'linux:x64': '@capgate/cli-linux-x64/bin/capgate',
+};
+
+function resolveBinary() {
+  if (process.env.CAPGATE_BIN) {
+    return process.env.CAPGATE_BIN;
+  }
+  const pkgPath = PLATFORM_PACKAGES[`${process.platform}:${process.arch}`];
+  if (pkgPath) {
+    try {
+      const require = createRequire(import.meta.url);
+      return require.resolve(pkgPath);
+    } catch {
+      // Fall back to `capgate` on PATH when installed with --omit=optional or in a source checkout.
+    }
+  }
+  return 'capgate';
+}
+
+const bin = resolveBinary();
 const child = spawn(bin, ['mcp-proxy', ...process.argv.slice(2)], {
   stdio: ['inherit', 'inherit', 'inherit'],
 });

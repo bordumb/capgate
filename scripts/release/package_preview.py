@@ -1,4 +1,4 @@
-"""Build local preview artifacts. No publishing, tagging, credentials or registry writes."""
+"""Build local or release preview artifacts. No publishing, tagging, credentials or registry writes."""
 
 import argparse
 import csv
@@ -21,6 +21,13 @@ VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package
 ]
 LOCKED = ["--locked", "--offline"]
 
+# Map Rust target triples to npm platform binary subpackages consumed by `@capgate/mcp`.
+NPM_PLATFORMS = {
+    "aarch64-apple-darwin": ("darwin", "arm64"),
+    "aarch64-unknown-linux-gnu": ("linux", "arm64"),
+    "x86_64-unknown-linux-gnu": ("linux", "x64"),
+}
+
 
 def output(*args, cwd=ROOT):
     return subprocess.check_output(args, cwd=cwd, text=True).strip()
@@ -32,7 +39,7 @@ def digest(path):
 
 
 def check_license(archive, root):
-    # The manifest license field alone doesn't put a copy in a Cargo archive.
+    # The manifest license field alone doesn't put a copy in a Cargo or npm archive.
     with tarfile.open(archive) as package:
         path = f"{root}/LICENSE"
         entries = [entry for entry in package if entry.name == path]
@@ -126,30 +133,139 @@ def inventory(bundle, target):
         shutil.copy(os.environ["MUSL_COPYRIGHT"], notices / "musl-COPYRIGHT")
 
 
-def smoke(work, release, packed, adapter):
+def verify_mcp_manifest():
+    manifest = json.loads((ROOT / "packages/mcp-proxy/package.json").read_text())
+    if manifest.get("version") != VERSION:
+        raise ValueError(
+            f"@capgate/mcp version {manifest.get('version')!r} differs from workspace {VERSION!r}"
+        )
+    opt = manifest.get("optionalDependencies", {})
+    expected = {
+        f"@capgate/cli-{npm_os}-{npm_cpu}": VERSION
+        for npm_os, npm_cpu in NPM_PLATFORMS.values()
+    }
+    if opt != expected:
+        raise ValueError(
+            f"@capgate/mcp optionalDependencies {opt!r} must match {expected!r}"
+        )
+
+
+def pack_npm_platform(work, out, bundle, target):
+    platform = NPM_PLATFORMS.get(target)
+    if not platform:
+        return None
+    npm_os, npm_cpu = platform
+    pkg_dir = work / f"npm-cli-{npm_os}-{npm_cpu}"
+    bin_dir = pkg_dir / "bin"
+    bin_dir.mkdir(parents=True)
+    shutil.copy(bundle / "capgate", bin_dir / "capgate")
+    (bin_dir / "capgate").chmod(0o755)
+    for item in ("LICENSE", "README.md", "dependencies.csv", "build.json"):
+        shutil.copy(bundle / item, pkg_dir / item)
+    shutil.copytree(bundle / "notices", pkg_dir / "notices")
+    pkg_json = {
+        "name": f"@capgate/cli-{npm_os}-{npm_cpu}",
+        "version": VERSION,
+        "license": "Apache-2.0",
+        "description": f"Prebuilt native capgate CLI binary for {npm_os} {npm_cpu}.",
+        "os": [npm_os],
+        "cpu": [npm_cpu],
+        "repository": {
+            "type": "git",
+            "url": "git+https://github.com/bordumb/capgate.git",
+        },
+        "publishConfig": {
+            "access": "public",
+            "provenance": True,
+        },
+        "files": [
+            "bin/capgate",
+            "LICENSE",
+            "README.md",
+            "dependencies.csv",
+            "build.json",
+            "notices",
+        ],
+        "bin": {
+            "capgate": "./bin/capgate",
+        },
+    }
+    (pkg_dir / "package.json").write_text(json.dumps(pkg_json, indent=2) + "\n")
+    filename = output(
+        "npm",
+        "pack",
+        "--ignore-scripts",
+        "--offline",
+        "--silent",
+        "--pack-destination",
+        str(out),
+        cwd=pkg_dir,
+    )
+    archive = out / filename
+    check_license(archive, "package")
+    return archive
+
+
+def smoke(work, release, packed, adapter, platform_pkg):
     # No checkout-relative paths or inherited adapter overrides.
     clean = work / "smoke"
     clean.mkdir()
     shutil.copy(ROOT / "scripts/cli/demo.py", clean)
+    tarballs = [str(adapter)]
+    if platform_pkg is not None:
+        tarballs.insert(0, str(platform_pkg))
     subprocess.run(
         [
             "npm",
             "install",
             "--offline",
+            "--omit=optional",
             "--no-audit",
             "--no-fund",
             "--ignore-scripts",
-            adapter,
+            *tarballs,
         ],
         cwd=clean,
         check=True,
     )
-    for binary in (packed, release):
+    adapter_cli = str(clean / "node_modules/@capgate/mcp/src/cli.mjs")
+    binaries = [packed, release]
+    if platform_pkg is not None:
+        npm_os, npm_cpu = next(
+            pair
+            for pair in NPM_PLATFORMS.values()
+            if f"cli-{pair[0]}-{pair[1]}-" in platform_pkg.name
+        )
+        bundled_bin = (
+            clean / f"node_modules/@capgate/cli-{npm_os}-{npm_cpu}/bin/capgate"
+        )
+        if output(bundled_bin, "--version", cwd=clean) != "capgate " + VERSION:
+            raise ValueError("unexpected bundled npm CLI version")
+        # Prove @capgate/mcp resolves the bundled @capgate/cli-* binary with CAPGATE_BIN
+        # unset and no `capgate` binary on PATH.
+        node_dir = str(Path(shutil.which("node")).resolve().parent)
+        probe = subprocess.run(
+            ["node", adapter_cli, "--unknown-flag"],
+            cwd=clean,
+            env={"PATH": node_dir, "HOME": str(clean)},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if (
+            probe.returncode != 2
+            or "unknown or unexpected argument: --unknown-flag" not in probe.stderr
+        ):
+            raise ValueError(
+                f"bundled @capgate/mcp failed to resolve native binary: rc={probe.returncode} stderr={probe.stderr!r}"
+            )
+        binaries.insert(0, bundled_bin)
+    for binary in binaries:
         env = dict(
             PATH=os.environ["PATH"],
             HOME=str(clean),
             CAPGATE_BIN=str(binary),
-            CAPGATE_ADAPTER=str(clean / "node_modules/@capgate/mcp/src/cli.mjs"),
+            CAPGATE_ADAPTER=adapter_cli,
         )
         if output(binary, "--version", cwd=clean) != "capgate " + VERSION:
             raise ValueError("unexpected CLI version")
@@ -158,13 +274,16 @@ def smoke(work, release, packed, adapter):
         )
 
 
-def package(work, target, native):
+def package(work, target, native, channel, out_dir):
+    verify_mcp_manifest()
     out = work / "artifacts"
     out.mkdir()
     metadata = json.loads(
         output("cargo", "metadata", *LOCKED, "--no-deps", "--format-version", "1")
     )
     # Cargo may otherwise reuse same-version artifacts in target/package.
+    cargo_dir = None
+    adapter = None
     if native:
         cargo_dir = work / "cargo"
         subprocess.run(
@@ -193,7 +312,7 @@ def package(work, target, native):
             "--offline",
             "--silent",
             "--pack-destination",
-            out,
+            str(out),
             cwd=node,
         )
         adapter = out / filename
@@ -208,6 +327,7 @@ def package(work, target, native):
     bundle = work / f"capgate-{VERSION}-{target}"
     bundle.mkdir()
     shutil.copy(binary, bundle / "capgate")
+    (bundle / "capgate").chmod(0o755)
     shutil.copy(ROOT / "LICENSE", bundle)
     revision = output("git", "rev-parse", "HEAD")
     guide = (ROOT / "docs/operations.md").read_text()
@@ -223,25 +343,30 @@ def package(work, target, native):
         modified=bool(output("git", "status", "--porcelain")),
         cargo_lock_sha256=digest(ROOT / "Cargo.lock"),
         binary_sha256=digest(binary),
-        channel="local-preview",
+        channel=channel,
     )
     (bundle / "build.json").write_text(json.dumps(info, indent=2) + "\n")
     tarball = out / (bundle.name + ".tar.gz")
     with tarfile.open(tarball, "w:gz") as archive:
         archive.add(bundle, arcname=bundle.name)
     check_license(tarball, bundle.name)
+    platform_pkg = pack_npm_platform(work, out, bundle, target)
     with tarfile.open(tarball) as archive:
         archive.extractall(work / "unpacked", filter="data")
     extracted = work / "unpacked" / bundle.name / "capgate"
     if digest(extracted) != info["binary_sha256"]:
         raise ValueError("binary changed during packaging")
     if native:
-        smoke(work, extracted, cargo_dir / "debug/capgate", adapter)
+        smoke(work, extracted, cargo_dir / "debug/capgate", adapter, platform_pkg)
     hashes = "".join(f"{digest(f)}  {f.name}\n" for f in sorted(out.iterdir()))
     (out / "SHA256SUMS").write_text(hashes)
-    parent = ROOT / "target/preview"
-    parent.mkdir(parents=True, exist_ok=True)
-    destination = Path(tempfile.mkdtemp(prefix=target + "-", dir=parent))
+    if out_dir is not None:
+        destination = Path(out_dir).resolve()
+        destination.mkdir(parents=True, exist_ok=True)
+    else:
+        parent = ROOT / "target/preview"
+        parent.mkdir(parents=True, exist_ok=True)
+        destination = Path(tempfile.mkdtemp(prefix=target + "-", dir=parent))
     shutil.copytree(out, destination, dirs_exist_ok=True)
     print(destination)
 
@@ -258,9 +383,21 @@ if __name__ == "__main__":
         default=host,
         help="Cross builds package the CLI only. Test on the target separately.",
     )
+    parser.add_argument(
+        "--channel",
+        default="local-preview",
+        choices=("local-preview", "release"),
+        help="Build channel label recorded in build.json.",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default=None,
+        help="Optional explicit directory for packaged artifacts.",
+    )
     args = parser.parse_args()
     subprocess.run(
-        [sys.executable, ROOT / "scripts/compliance/check_licenses.py", "--offline"], check=True
+        [sys.executable, ROOT / "scripts/compliance/check_licenses.py", "--offline"],
+        check=True,
     )
     with tempfile.TemporaryDirectory(prefix="capgate-package-") as tmp:
-        package(Path(tmp), args.target, host == args.target)
+        package(Path(tmp), args.target, host == args.target, args.channel, args.out_dir)

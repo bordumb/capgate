@@ -46,6 +46,8 @@ jobs:
       - run: python3 scripts/verification/offline_mutations.py
       - run: node scripts/verification/check_vectors.mjs
       - run: node --check packages/mcp-proxy/src/cli.mjs
+      - run: python3 scripts/release/prepare_release.py --check
+      - run: python3 scripts/release/test_release_automation.py
       - run: python3 scripts/cli/test_client_model.py
       - run: cargo build --locked -p capgate-cli && python3 scripts/cli/demo.py
 
@@ -113,17 +115,18 @@ jobs:
         env:
           CAPGATE_TEST_NODE_PROXY: "1"
         run: cargo test --workspace --release --locked
-      - name: Check session policy and scoped access with the packaged CLI
+      - name: Check session policy, BOM dossier, and scoped access with the packaged CLI
         run: |
-          (cd target/preview/* && shasum -a 256 -c SHA256SUMS)
+          preview_dir=$(ls -d target/preview/*)
+          (cd "$preview_dir" && shasum -a 256 -c SHA256SUMS)
+          python3 scripts/release/verify_release_bundle.py \
+            --preview-dir "$preview_dir" \
+            --require-clean \
+            --expected-revision "$(git rev-parse HEAD)" \
+            --out-dossier target/release-dossier.json \
+            --out-sbom target/sbom.cdx.json
           mkdir -p target/unpacked
-          tar -xzf target/preview/*/capgate-*.tar.gz -C target/unpacked
-          python3 - <<'PYTHON'
-          import json, pathlib, subprocess
-          info = json.loads(next(pathlib.Path("target/unpacked").glob("*/build.json")).read_text())
-          if info["modified"] or info["revision"] != subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip():
-              raise SystemExit("Preview must come from the checked-out revision with a clean tree")
-          PYTHON
+          tar -xzf "$preview_dir"/capgate-*.tar.gz -C target/unpacked
           CAPGATE_BIN=$(realpath target/unpacked/capgate-*/capgate) python3 scripts/cli/test_client_session.py
       - name: Exercise Linux gateway with distinct caller and gateway accounts
         if: runner.os == 'Linux'
@@ -143,3 +146,25 @@ jobs:
           persist-credentials: false
       - run: apt-get update && apt-get install -y --no-install-recommends openssl
       - run: node scripts/verification/verify_openssl_interop.mjs --require-openssl35
+
+  client-acceptance:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned Codex and Claude Code CLIs
+        run: npm install -g @openai/codex@0.157.1 @anthropic-ai/claude-code@2.1.353
+      - name: Exercise deterministic native-tool and MCP client acceptance
+        run: |
+          cargo build --locked -p capgate-cli
+          python3 scripts/cli/test_client_session.py
+          python3 scripts/cli/client_acceptance.py codex claude

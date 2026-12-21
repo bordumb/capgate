@@ -263,3 +263,56 @@ fn invalid_meter_cannot_enter_through_constructor_or_policy_codec() {
         assert!(serde_json::from_value::<MeterBound>(json).is_err());
     }
 }
+
+#[test]
+fn threshold_counts_only_affirmative_votes_and_dependencies() {
+    let lab = Lab::new();
+    let mut b = lab.open(true);
+    let i = lab.request(&mut b, "cluster", "q", &restart(6));
+    let refusal = lab.vote(&b, "q", "owner", Decision::Deny);
+    for _ in 0..2 {
+        assert_eq!(b.decide(refusal.clone()), Ok(ReviewStatus::Pending));
+    }
+    assert_eq!(
+        b.decide(lab.vote(&b, "q", "owner", Decision::Approve)),
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        b.decide(lab.vote(&b, "q", "lead", Decision::Approve)),
+        Ok(ReviewStatus::Pending)
+    );
+    b.revoke(lab.order(&b, Revocation::Key("owner".into())))
+        .unwrap();
+    assert_eq!(
+        b.decide(lab.vote(&b, "q", "backup", Decision::Approve)),
+        Ok(ReviewStatus::Approved)
+    );
+    lab.install(&mut b, "q");
+    let mut f = lab.service();
+    let reply = b.submit(lab.sign(&i, "ok", 1, Some("q")), &mut f).unwrap();
+    assert_eq!(reply.status, Status::Succeeded);
+    assert_eq!(replay(&b).totals.unwrap()["emergency"].settled(), 6);
+}
+
+#[test]
+fn threshold_denial_becomes_final_when_quorum_is_impossible() {
+    let lab = Lab::new();
+    let mut b = lab.open(true);
+    lab.request(&mut b, "cluster", "q", &restart(6));
+    assert_eq!(
+        b.decide(lab.vote(&b, "q", "owner", Decision::Deny)),
+        Ok(ReviewStatus::Pending)
+    );
+    assert_eq!(
+        b.decide(lab.vote(&b, "q", "lead", Decision::Deny)),
+        Ok(ReviewStatus::Denied)
+    );
+    assert_eq!(
+        b.decide(lab.vote(&b, "q", "backup", Decision::Approve)),
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        replay(&b).reviews_at_log_end["cluster:q"],
+        ReviewStatus::Denied
+    );
+}

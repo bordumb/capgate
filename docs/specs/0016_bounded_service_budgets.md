@@ -163,6 +163,10 @@ ambient I/O:
    deadline. Require $k$ valid signatures from distinct authorized approver
    keys, enforce a durable revocation dependency on both the session grant and
    each approver, and debit the approvers' designated ancestor pool on `Tx1`.
+   Count only affirmative decisions. A refusal consumes that reviewer's
+   vote and ends a pending request when the remaining eligible reviewers
+   can no longer reach the threshold. For a sole reviewer, refusal ends
+   the request immediately.
 
 ### 3.3 The three-function adapter contract
 

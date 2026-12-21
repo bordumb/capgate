@@ -208,8 +208,8 @@ impl State {
         Ok(())
     }
     fn review_authority(&self, p: &Policy, a: &Approval, now: u64) -> Result<()> {
-        for voter in a.votes.keys() {
-            self.live(Revocation::Key(voter.clone()))?;
+        for vote in a.votes.values().filter(|v| v.decision == Decision::Approve) {
+            self.live(Revocation::Key(vote.voter.clone()))?;
         }
         self.check_review(p, &a.request, now)
     }
@@ -311,10 +311,26 @@ impl State {
                     Error::Conflict,
                 )?;
                 require(route.reviewers.contains(&v.voter), Error::Identity)?;
-                if d == Decision::Deny {
-                    ReviewStatus::Denied
-                } else if a.votes.len() + 1 == route.threshold as usize {
+                let approvals = a
+                    .votes
+                    .values()
+                    .filter(|v| v.decision == Decision::Approve)
+                    .count()
+                    + usize::from(d == Decision::Approve);
+                let available = route
+                    .reviewers
+                    .iter()
+                    .filter(|who| {
+                        *who != &v.voter
+                            && !a.votes.contains_key(*who)
+                            && !self.revoked.contains(&Revocation::Key((*who).clone()))
+                    })
+                    .count();
+                let threshold = usize::from(route.threshold);
+                if approvals >= threshold {
                     ReviewStatus::Approved
+                } else if approvals + available < threshold {
+                    ReviewStatus::Denied
                 } else {
                     ReviewStatus::Pending
                 }

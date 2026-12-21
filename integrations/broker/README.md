@@ -84,7 +84,9 @@ The [read-only projection](src/journal/inspection.rs) backs `inspect` and
 key or recovering pending or claimed attempts. A live result can change
 after that snapshot. The first access has no side effect on the approval queue. A request has a
 ten-minute deadline in this CLI. Delivery consumes that time. A reviewer
-can deny instead, and the requester can cancel. Issuance and installation
+can decline, and the requester can cancel. In the two-of-three routes each
+reviewer gets one vote. One refusal leaves both other reviewers able to
+approve. A second refusal ends the request. Issuance and installation
 are independently durable. Retry installation after interruption. Status
 `Used` for a one-shot approval means consumed at authorization. Inspect
 the separate operation result before concluding that an effect happened.

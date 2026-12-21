@@ -199,7 +199,11 @@ from the typed call. There is no cost flag.
   named grant nodes, resources, role keys, deadlines and route. All keys
   use the same suite as the pinned host, with disjoint component keys.
   The demo uses Ed25519 compatibility keys. The grant tree is configured
-  out of band. Each supplementary issuance independently signs the complete
+  out of band. Persistent signatures use a dedicated broker transcript.
+  Previous pilot records signed with the IPC transcript fail verification.
+  [Hybrid role tests](tests/signatures.rs) check rejection in both directions
+  and independently verify an actual request and supplemental issuance.
+  Each supplementary issuance independently signs the complete
   request, origin, issuing pool and threshold decisions. This pilot issues
   no v1 delegation or CPGE frame.
 - [State](src/state.rs) orders revocation, approval, authorization and

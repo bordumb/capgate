@@ -350,7 +350,7 @@ impl<C: Call> Broker<C> {
         }
         let body = self.state.issue_body(&self.policy, id)?;
         let signature = issuer
-            .sign_channel_auth(ISSUE, &body)
+            .sign_broker_record(ISSUE, &body)
             .map_err(|_| Error::Identity)?;
         self.append(Event::Issue {
             request: id.to_owned(),

@@ -339,7 +339,7 @@ impl State {
         require(a.state == ReviewStatus::Issuing, Error::Conflict)?;
         let issuer = p.issuer(&a.request.intent.session)?;
         let key = p.keys.get(issuer).ok_or(Error::Identity)?;
-        verify_channel_auth(key, ISSUE, &self.issue_body(p, id)?, signature)
+        verify_broker_record(key, ISSUE, &self.issue_body(p, id)?, signature)
             .map_err(|_| Error::Identity)?;
         self.approvals.get_mut(id).ok_or(Error::NotFound)?.state = ReviewStatus::Issued;
         Ok(())

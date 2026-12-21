@@ -7,7 +7,7 @@ mod revocation;
 mod state;
 
 pub use authority::*;
-use capgate_crypto::{KeyPair, key_id, raw_sha512, verify_channel_auth};
+use capgate_crypto::{KeyPair, key_id, raw_sha512, verify_broker_record};
 use capgate_protocol::{CanonicalName, EncodedKey, to_hex};
 pub use journal::*;
 pub use ledger::*;
@@ -81,11 +81,11 @@ const ISSUE: &[u8] = b"capgate/lab/broker/1/supplement";
 const RECEIPT: &[u8] = b"capgate/lab/broker/1/receipt";
 
 fn sign(k: &KeyPair, domain: &[u8], body: &impl Serialize) -> Result<Vec<u8>> {
-    k.sign_channel_auth(domain, &encode(body)?)
+    k.sign_broker_record(domain, &encode(body)?)
         .map_err(|_| Error::Identity)
 }
 fn check(k: &EncodedKey, domain: &[u8], body: &impl Serialize, sig: &[u8]) -> Result<()> {
-    verify_channel_auth(k, domain, &encode(body)?, sig).map_err(|_| Error::Identity)
+    verify_broker_record(k, domain, &encode(body)?, sig).map_err(|_| Error::Identity)
 }
 pub mod pilot;
 

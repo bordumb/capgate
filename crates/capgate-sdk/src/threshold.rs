@@ -272,69 +272,24 @@ pub fn prepare_threshold_attenuation_v2(
     child: &EncodedKey,
     params: GrantV2Params,
 ) -> Result<Vec<u8>, SdkError> {
-    if child.suite == SuiteId::ThresholdV1 && !params.can_delegate {
-        return Err(SdkError::InvalidInput(
-            "ThresholdV1 child hop requires --can-delegate (leaf ActionPoP requires a base suite)",
-        ));
-    }
     let _ = decode_canonical_threshold_key(threshold_parent_pub)?;
-    let ext = params.canonical_v2_ext()?;
     let parent_chain = DelegationChain::decode_exact(parent_chain_bytes)?;
     let last = parent_chain
         .hops()
         .last()
         .ok_or(SdkError::InvalidInput("empty parent chain"))?;
-    let last_body = last.body();
-    if !last_body.can_delegate {
-        return Err(SdkError::InvalidInput("parent hop lacks can_delegate"));
-    }
-    if &last_body.child != threshold_parent_pub {
+    if &last.body().child != threshold_parent_pub {
         return Err(SdkError::InvalidInput(
             "threshold parent public key does not match parent chain leaf",
         ));
     }
-    check_parent_to_child_narrowing(
-        parent_chain.hops(),
-        &ChildHopSpec {
-            namespace_id: ext.namespace_id(),
-            mask: params.mask,
-            not_before: params.not_before,
-            exp: params.exp,
-            scope: &params.scope,
-            excludes: ext.excludes(),
-            quotas: ext.quotas(),
-        },
+    let body_bytes = crate::build_attenuated_v2_hop_bytes(
+        &parent_chain,
+        key_id(threshold_parent_pub),
+        SuiteId::ThresholdV1,
+        child,
+        params,
     )?;
-    let next_index = last_body
-        .index
-        .checked_add(1)
-        .ok_or(SdkError::InvalidInput("hop index overflow"))?;
-    if next_index as usize >= MAX_HOPS {
-        return Err(SdkError::InvalidInput("delegation chain exceeds 8 hops"));
-    }
-    let prev_digest = digest_slot(
-        last_body.parent_suite,
-        DomainId::HopDigest,
-        last.raw_signed(),
-    )
-    .into_bytes();
-    let body = HopBody {
-        chain_id: last_body.chain_id,
-        index: next_index,
-        revocation_id: random_object_id()?,
-        parent_kid: key_id(threshold_parent_pub),
-        parent_suite: SuiteId::ThresholdV1,
-        child: child.clone(),
-        deployment: last_body.deployment.clone(),
-        scope: params.scope,
-        mask: params.mask,
-        can_delegate: params.can_delegate,
-        not_before: params.not_before,
-        exp: params.exp,
-        previous: prev_digest,
-    };
-    let body_bytes = body.to_v2_bytes(&ext)?;
-    let _ = HopBody::decode_any_exact(&body_bytes)?;
     Ok(ParsedThresholdIntent {
         kind: ThresholdIntentKind::Attenuation,
         threshold_key: threshold_parent_pub.clone(),

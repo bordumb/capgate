@@ -116,6 +116,13 @@ struct DispatchClaim {
     at: u64,
     executor: CanonicalName,
 }
+struct UnresolvedAttempt {
+    verified: VerifiedAction,
+    reserved_cost: [u64; MAX_QUOTA_SLOTS],
+    attempt: ObjectId,
+    executor: CanonicalName,
+    prior_outcome: ExecOutcome,
+}
 
 #[derive(Default)]
 struct Replay {
@@ -128,6 +135,8 @@ struct Replay {
     used_receipt_ids: BTreeSet<ObjectId>,
     used_attempt_ids: BTreeSet<ObjectId>,
     pending: BTreeMap<ObjectId, PendingAllow>,
+    unresolved: BTreeMap<ObjectId, UnresolvedAttempt>,
+    quota_meta: BTreeMap<TombstoneKey, MeteredHopMeta>,
     quota_settled: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
     quota_reserved: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
     quota_released: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
@@ -145,6 +154,7 @@ struct Replay {
     not_executed_count: u64,
     unknown_count: u64,
     precondition_failed_count: u64,
+    reconciled_count: u64,
 }
 
 pub(super) fn verify_log_inner(
@@ -176,9 +186,10 @@ pub(super) fn verify_log_inner(
         *current = Some(index);
         let record = chain.authenticate(raw, index, deployment, &trust)?;
         match record.domain {
-            RecordDomain::Auth => replay.authorize(&record, &mut trust)?,
+            RecordDomain::Auth => replay.authorize(&record, &mut trust, options)?,
             RecordDomain::Dispatch => replay.dispatch(&record, &mut trust)?,
             RecordDomain::Exec => replay.execute(&record, options)?,
+            RecordDomain::Reconcile => replay.reconcile(&record, options)?,
             RecordDomain::Checkpoint => replay.checkpoint(&record, options)?,
         }
     }
@@ -191,6 +202,7 @@ impl Replay {
         &mut self,
         record: &AuthenticatedRecord<'_>,
         trust: &mut ReplayHistory<'_>,
+        options: &VerifyOptions,
     ) -> Result<(), CryptoError> {
         let expected_index = record.common.log_index;
         let auth = AuthRecordBody::decode_exact(&record.body)?;
@@ -213,7 +225,7 @@ impl Replay {
         ));
 
         match auth.request_kind {
-            RequestKind::Action => self.action(&auth, record.epoch, trust),
+            RequestKind::Action => self.action(&auth, record.epoch, trust, options),
             RequestKind::Revoke => self.revoke(&auth, record.epoch, trust),
         }
     }
@@ -242,69 +254,110 @@ impl Replay {
         auth: &AuthRecordBody,
         epoch: &ValidatedEpoch,
         trust: &mut ReplayHistory<'_>,
+        options: &VerifyOptions,
     ) -> Result<(), CryptoError> {
-        let common = &auth.common;
-        let expected_index = common.log_index;
+        let expected_index = auth.common.log_index;
         let sub = ActionSubmission::decode_exact(&auth.evidence)?;
-        let verified = verify_action_submission(&sub, epoch, common.recorded_at)?;
+        let verified = verify_action_submission(&sub, epoch, auth.common.recorded_at)?;
         trust.check_action(&verified, epoch)?;
         let root_key = (verified.chain().root_kid, verified.chain().chain_id);
-        let hop0_bytes = sub.chain().hops()[0].raw_signed();
-        self.bind_root(root_key, hop0_bytes, expected_index, "for lineage")?;
-        let aid_key = (verified.stream().clone(), sub.action().action_id());
-        if !self.action_ids.insert(aid_key) {
+        self.bind_root(
+            root_key,
+            sub.chain().hops()[0].raw_signed(),
+            expected_index,
+            "for lineage",
+        )?;
+        if !self
+            .action_ids
+            .insert((verified.stream().clone(), sub.action().action_id()))
+        {
             return Err(CryptoError::LogVerificationFailed(format!(
                 "record {expected_index}: duplicate accepted action_id"
             )));
         }
-        let state_seq = *self.streams.get(verified.stream()).unwrap_or(&0);
-        let state_revoked = verified
-            .chain()
-            .tombstones
-            .iter()
-            .any(|t| self.tombstones.contains(t));
-        let (req_cost, expected_req) = if verified.requires_v2_eval() {
-            let call = sub.action().call();
-            let cost = if call.namespace_id() == NAMESPACE_FILESYSTEM {
-                derive_filesystem_cost(call)
-            } else {
-                let (kind, rp) = decode_envelope(&auth.eval_request)?;
-                if kind != EnvelopeKind::EvaluateActionV2 {
-                    return Err(CryptoError::ReconstructedRequestMismatch {
-                        record: expected_index,
-                    });
-                }
-                let sent_v2 = EvaluateActionRequestV2::decode_exact(rp)?;
-                let c = *sent_v2.req_cost();
-                self.host_assertions.push(format!(
-                    "record {expected_index}: adapter_cost ns={} cost=[{}, {}]",
-                    call.namespace_id(),
-                    c[0],
-                    c[1]
-                ));
-                c
-            };
-            let used = self.hop_quota_used(&verified, None, expected_index)?;
-            let env = verified.build_eval_envelope_v2(state_seq, state_revoked, cost, used)?;
-            (cost, env)
-        } else {
-            (
-                [0u64; MAX_QUOTA_SLOTS],
-                verified.build_eval_envelope(state_seq, state_revoked)?,
-            )
-        };
+        let (req_cost, expected_req) =
+            self.reconstruct_action_eval_req(auth, &verified, expected_index, options)?;
         if auth.eval_request != expected_req {
             return Err(CryptoError::ReconstructedRequestMismatch {
                 record: expected_index,
             });
         }
         let dec = verify_decision_response(&auth.eval_request, &auth.decision)?;
+        self.apply_action_decision(auth.receipt_id, verified, req_cost, &dec, expected_index)
+    }
+
+    fn reconstruct_action_eval_req(
+        &mut self,
+        auth: &AuthRecordBody,
+        verified: &VerifiedAction,
+        expected_index: u64,
+        options: &VerifyOptions,
+    ) -> Result<([u64; MAX_QUOTA_SLOTS], Vec<u8>), CryptoError> {
+        let state_seq = *self.streams.get(verified.stream()).unwrap_or(&0);
+        let state_revoked = verified
+            .chain()
+            .tombstones
+            .iter()
+            .any(|t| self.tombstones.contains(t));
+        if !verified.requires_v2_eval() {
+            return Ok((
+                [0u64; MAX_QUOTA_SLOTS],
+                verified.build_eval_envelope(state_seq, state_revoked)?,
+            ));
+        }
+        let call = verified.submission().action().call();
+        let cost = self.resolve_v2_call_cost(auth, call, expected_index, options)?;
+        let used = self.hop_quota_used(verified, None, expected_index)?;
+        let env = verified.build_eval_envelope_v2(state_seq, state_revoked, cost, used)?;
+        Ok((cost, env))
+    }
+
+    fn resolve_v2_call_cost(
+        &mut self,
+        auth: &AuthRecordBody,
+        call: &TypedToolCall,
+        expected_index: u64,
+        options: &VerifyOptions,
+    ) -> Result<[u64; MAX_QUOTA_SLOTS], CryptoError> {
+        let ns = call.namespace_id();
+        if ns == NAMESPACE_FILESYSTEM {
+            return Ok(derive_filesystem_cost(call));
+        }
+        if let Some(verifier) = options.adapter_cost_verifiers.get(&ns) {
+            return verifier(call).map_err(|msg| {
+                CryptoError::LogVerificationFailed(format!(
+                    "record {expected_index}: adapter_cost verifier failed for ns={ns}: {msg}"
+                ))
+            });
+        }
+        let (kind, rp) = decode_envelope(&auth.eval_request)?;
+        if kind != EnvelopeKind::EvaluateActionV2 {
+            return Err(CryptoError::ReconstructedRequestMismatch {
+                record: expected_index,
+            });
+        }
+        let c = *EvaluateActionRequestV2::decode_exact(rp)?.req_cost();
+        self.host_assertions.push(format!(
+            "record {expected_index}: adapter_cost ns={ns} cost=[{}, {}]",
+            c[0], c[1]
+        ));
+        Ok(c)
+    }
+
+    fn apply_action_decision(
+        &mut self,
+        receipt_id: ObjectId,
+        verified: VerifiedAction,
+        req_cost: [u64; MAX_QUOTA_SLOTS],
+        dec: &capgate_protocol::DecisionFrameV1,
+        expected_index: u64,
+    ) -> Result<(), CryptoError> {
         match dec.decision {
             DecisionKind::Allow => {
                 self.reserve_quota(&verified, req_cost, expected_index)?;
                 self.streams.insert(verified.stream().clone(), dec.next_seq);
                 self.pending.insert(
-                    auth.receipt_id,
+                    receipt_id,
                     PendingAllow {
                         verified,
                         reserved_cost: req_cost,
@@ -380,63 +433,14 @@ impl Replay {
     ) -> Result<(), CryptoError> {
         let common = &record.common;
         let expected_index = common.log_index;
-        let epoch = record.epoch;
         let d = DispatchRecordBody::decode_exact(&record.body)?;
-        let (reserved_cost, prev_seq) = {
-            let entry = self.pending.get(&d.auth_receipt_id).ok_or_else(|| {
-                CryptoError::LogVerificationFailed(format!(
-                    "record {expected_index}: Dispatch without pending ALLOW"
-                ))
-            })?;
-            if entry.dispatched.is_some() {
-                return Err(CryptoError::LogVerificationFailed(format!(
-                    "record {expected_index}: duplicate Dispatch for auth"
-                )));
-            }
-            if !self.used_attempt_ids.insert(d.attempt_id) {
-                return Err(CryptoError::LogVerificationFailed(format!(
-                    "record {expected_index}: duplicate attempt_id"
-                )));
-            }
-            let disp_verified =
-                verify_action_submission(entry.verified.submission(), epoch, common.recorded_at)?;
-            trust.check_action(&disp_verified, epoch)?;
-            if entry
-                .verified
-                .chain()
-                .tombstones
-                .iter()
-                .any(|t| self.tombstones.contains(t))
-            {
-                return Err(CryptoError::LogVerificationFailed(format!(
-                    "record {expected_index}: Dispatch after target was revoked"
-                )));
-            }
-            let reserved_cost = entry.reserved_cost;
-            let prev_seq = entry.verified.submission().action().seq() - 1;
-            let disp_dec = if disp_verified.requires_v2_eval() {
-                let used =
-                    self.hop_quota_used(&disp_verified, Some(reserved_cost), expected_index)?;
-                let disp_req =
-                    disp_verified.build_eval_envelope_v2(prev_seq, false, reserved_cost, used)?;
-                let (_, rp) = decode_envelope(&disp_req)?;
-                let eval_req = EvaluateActionRequestV2::decode_exact(rp)?;
-                evaluate_action_v2(&eval_req)
-            } else {
-                let disp_req = disp_verified.build_eval_envelope(prev_seq, false)?;
-                let (_, rp) = decode_envelope(&disp_req)?;
-                let eval_req = EvaluateActionRequestV1::decode_exact(rp)?;
-                evaluate_action(&eval_req)
-            };
-            if disp_dec.decision != DecisionKind::Allow {
-                return Err(CryptoError::LogVerificationFailed(format!(
-                    "record {expected_index}: Dispatch no longer eligible ({:?})",
-                    disp_dec.reason
-                )));
-            }
-            (reserved_cost, prev_seq)
-        };
-        let _ = (reserved_cost, prev_seq);
+        self.verify_dispatch_eligibility(
+            &d,
+            record.epoch,
+            common.recorded_at,
+            expected_index,
+            trust,
+        )?;
         let entry = self.pending.get_mut(&d.auth_receipt_id).ok_or_else(|| {
             CryptoError::LogVerificationFailed(format!(
                 "record {expected_index}: Dispatch without pending ALLOW"
@@ -450,19 +454,139 @@ impl Replay {
         Ok(())
     }
 
+    fn verify_dispatch_eligibility(
+        &mut self,
+        d: &DispatchRecordBody,
+        epoch: &ValidatedEpoch,
+        recorded_at: u64,
+        expected_index: u64,
+        trust: &mut ReplayHistory<'_>,
+    ) -> Result<(), CryptoError> {
+        let entry = self.pending.get(&d.auth_receipt_id).ok_or_else(|| {
+            CryptoError::LogVerificationFailed(format!(
+                "record {expected_index}: Dispatch without pending ALLOW"
+            ))
+        })?;
+        if entry.dispatched.is_some() {
+            return Err(CryptoError::LogVerificationFailed(format!(
+                "record {expected_index}: duplicate Dispatch for auth"
+            )));
+        }
+        if !self.used_attempt_ids.insert(d.attempt_id) {
+            return Err(CryptoError::LogVerificationFailed(format!(
+                "record {expected_index}: duplicate attempt_id"
+            )));
+        }
+        let disp_verified =
+            verify_action_submission(entry.verified.submission(), epoch, recorded_at)?;
+        trust.check_action(&disp_verified, epoch)?;
+        if entry
+            .verified
+            .chain()
+            .tombstones
+            .iter()
+            .any(|t| self.tombstones.contains(t))
+        {
+            return Err(CryptoError::LogVerificationFailed(format!(
+                "record {expected_index}: Dispatch after target was revoked"
+            )));
+        }
+        let disp_dec =
+            self.eval_dispatch_decision(&disp_verified, entry.reserved_cost, expected_index)?;
+        if disp_dec.decision != DecisionKind::Allow {
+            return Err(CryptoError::LogVerificationFailed(format!(
+                "record {expected_index}: Dispatch no longer eligible ({:?})",
+                disp_dec.reason
+            )));
+        }
+        Ok(())
+    }
+
+    fn eval_dispatch_decision(
+        &self,
+        disp_verified: &VerifiedAction,
+        reserved_cost: [u64; MAX_QUOTA_SLOTS],
+        expected_index: u64,
+    ) -> Result<capgate_protocol::DecisionFrameV1, CryptoError> {
+        let prev_seq = disp_verified.submission().action().seq() - 1;
+        if disp_verified.requires_v2_eval() {
+            let used = self.hop_quota_used(disp_verified, Some(reserved_cost), expected_index)?;
+            let disp_req =
+                disp_verified.build_eval_envelope_v2(prev_seq, false, reserved_cost, used)?;
+            let (_, rp) = decode_envelope(&disp_req)?;
+            Ok(evaluate_action_v2(&EvaluateActionRequestV2::decode_exact(
+                rp,
+            )?))
+        } else {
+            let disp_req = disp_verified.build_eval_envelope(prev_seq, false)?;
+            let (_, rp) = decode_envelope(&disp_req)?;
+            Ok(evaluate_action(&EvaluateActionRequestV1::decode_exact(rp)?))
+        }
+    }
+
     fn execute(
         &mut self,
         record: &AuthenticatedRecord<'_>,
         options: &VerifyOptions,
     ) -> Result<(), CryptoError> {
-        let common = &record.common;
-        let expected_index = common.log_index;
-        let signer_suite = record.signer_suite;
+        let expected_index = record.common.log_index;
         let e = ExecRecordBody::decode_exact(&record.body)?;
-        if CanonicalDigest64::from_slot(signer_suite.hash_alg(), e.output_digest).is_none() {
+        self.verify_effect_slot(
+            e.auth_receipt_id,
+            e.output_digest,
+            e.effect_digest,
+            matches!(e.outcome, ExecOutcome::Unknown | ExecOutcome::TimedOut),
+            record,
+            options,
+        )?;
+        let entry = self.pending.remove(&e.auth_receipt_id).ok_or_else(|| {
+            CryptoError::LogVerificationFailed(format!(
+                "record {expected_index}: Exec without pending ALLOW"
+            ))
+        })?;
+        match (entry.dispatched, e.outcome) {
+            (None, ExecOutcome::NotExecuted) => {
+                if !self.used_attempt_ids.insert(e.attempt_id) {
+                    return Err(CryptoError::LogVerificationFailed(format!(
+                        "record {expected_index}: duplicate attempt_id on NotExecuted"
+                    )));
+                }
+                self.release_quota(&entry.verified, entry.reserved_cost, expected_index)?;
+                self.not_executed_count += 1;
+            }
+            (Some(claim), outcome) if outcome != ExecOutcome::NotExecuted => {
+                self.apply_claimed_exec(
+                    &e,
+                    entry.verified,
+                    entry.reserved_cost,
+                    claim,
+                    record.signer_suite,
+                    options,
+                )?;
+            }
+            _ => {
+                return Err(CryptoError::LogVerificationFailed(format!(
+                    "record {expected_index}: invalid Dispatch/Exec pairing"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_effect_slot(
+        &mut self,
+        auth_receipt_id: ObjectId,
+        output_digest: [u8; 64],
+        effect_digest: Option<[u8; 64]>,
+        may_reconcile_later: bool,
+        record: &AuthenticatedRecord<'_>,
+        options: &VerifyOptions,
+    ) -> Result<(), CryptoError> {
+        let expected_index = record.common.log_index;
+        if CanonicalDigest64::from_slot(record.signer_suite.hash_alg(), output_digest).is_none() {
             return Err(CryptoError::Protocol(ProtocolError::InvalidPadding));
         }
-        if let Some(eff) = e.effect_digest {
+        if let Some(eff) = effect_digest {
             if record.epoch.policy().schema < SCHEMA_VERSION_V2 {
                 return Err(CryptoError::LogVerificationFailed(format!(
                     "record {expected_index}: effect_digest requires policy schema >= 2"
@@ -481,93 +605,187 @@ impl Replay {
                 capgate_protocol::to_hex(&eff)
             ));
         }
-        if let Some(supplied_eff) = options.supplied_effects.get(&e.auth_receipt_id) {
-            let Some(committed_eff) = e.effect_digest else {
-                return Err(CryptoError::UnmatchedEffect(e.auth_receipt_id));
-            };
-            let computed = compute_effect_digest(record.epoch.policy().profile, supplied_eff);
-            if committed_eff != *computed.as_bytes() {
-                return Err(CryptoError::LogVerificationFailed(format!(
-                    "record {expected_index}: supplied effect digest mismatch"
-                )));
-            }
-            self.verified_effect_ids.insert(e.auth_receipt_id);
-        }
-        let entry = self.pending.remove(&e.auth_receipt_id).ok_or_else(|| {
-            CryptoError::LogVerificationFailed(format!(
-                "record {expected_index}: Exec without pending ALLOW"
-            ))
-        })?;
-        match (entry.dispatched, e.outcome) {
-            (None, ExecOutcome::NotExecuted) => {
-                if !self.used_attempt_ids.insert(e.attempt_id) {
+        if let Some(supplied_eff) = options.supplied_effects.get(&auth_receipt_id) {
+            if let Some(committed_eff) = effect_digest {
+                let computed = compute_effect_digest(record.epoch.policy().profile, supplied_eff);
+                if committed_eff != *computed.as_bytes() {
                     return Err(CryptoError::LogVerificationFailed(format!(
-                        "record {expected_index}: duplicate attempt_id on NotExecuted"
+                        "record {expected_index}: supplied effect digest mismatch"
                     )));
                 }
-                self.release_quota(&entry.verified, entry.reserved_cost, expected_index)?;
-                self.not_executed_count += 1;
+                self.verified_effect_ids.insert(auth_receipt_id);
+            } else if !may_reconcile_later {
+                return Err(CryptoError::UnmatchedEffect(auth_receipt_id));
             }
-            (Some(claim), outcome) if outcome != ExecOutcome::NotExecuted => {
-                if e.attempt_id != claim.attempt
-                    || e.started_at != claim.at
-                    || e.executor_id != claim.executor
+        }
+        Ok(())
+    }
+
+    fn apply_claimed_exec(
+        &mut self,
+        e: &ExecRecordBody,
+        verified: VerifiedAction,
+        reserved_cost: [u64; MAX_QUOTA_SLOTS],
+        claim: DispatchClaim,
+        signer_suite: SuiteId,
+        options: &VerifyOptions,
+    ) -> Result<(), CryptoError> {
+        let expected_index = e.common.log_index;
+        if e.attempt_id != claim.attempt
+            || e.started_at != claim.at
+            || e.executor_id != claim.executor
+        {
+            return Err(CryptoError::LogVerificationFailed(format!(
+                "record {expected_index}: Exec fields mismatch Dispatch"
+            )));
+        }
+        match e.outcome {
+            ExecOutcome::Succeeded => {
+                self.verify_output_digest(
+                    e.auth_receipt_id,
+                    &e.output_digest,
+                    expected_index,
+                    verified.submission().action().call(),
+                    signer_suite,
+                    options,
+                )?;
+                self.settle_quota(&verified, reserved_cost, expected_index)?;
+                self.succeeded_count += 1;
+            }
+            ExecOutcome::PreconditionFailed => {
+                if verified
+                    .submission()
+                    .action()
+                    .call()
+                    .expected_pre_state()
+                    .is_none()
                 {
                     return Err(CryptoError::LogVerificationFailed(format!(
-                        "record {expected_index}: Exec fields mismatch Dispatch"
+                        "record {expected_index}: PreconditionFailed requires expected_pre_state on call"
                     )));
                 }
-                match outcome {
-                    ExecOutcome::Succeeded => {
-                        self.verify_output(
-                            &e,
-                            entry.verified.submission().action().call(),
-                            signer_suite,
-                            options,
-                        )?;
-                        self.settle_quota(&entry.verified, entry.reserved_cost, expected_index)?;
-                        self.succeeded_count += 1;
-                    }
-                    ExecOutcome::PreconditionFailed => {
-                        if entry
-                            .verified
-                            .submission()
-                            .action()
-                            .call()
-                            .expected_pre_state()
-                            .is_none()
-                        {
-                            return Err(CryptoError::LogVerificationFailed(format!(
-                                "record {expected_index}: PreconditionFailed requires expected_pre_state on call"
-                            )));
-                        }
-                        self.release_quota(&entry.verified, entry.reserved_cost, expected_index)?;
-                        self.precondition_failed_count += 1;
-                    }
-                    ExecOutcome::Failed | ExecOutcome::TimedOut => self.failed_count += 1,
-                    ExecOutcome::Unknown => self.unknown_count += 1,
-                    ExecOutcome::NotExecuted => unreachable!(),
-                }
+                self.release_quota(&verified, reserved_cost, expected_index)?;
+                self.precondition_failed_count += 1;
             }
-            _ => {
+            ExecOutcome::Failed => {
+                self.release_quota(&verified, reserved_cost, expected_index)?;
+                self.failed_count += 1;
+            }
+            ExecOutcome::TimedOut | ExecOutcome::Unknown => {
+                if e.outcome == ExecOutcome::TimedOut {
+                    self.failed_count += 1;
+                } else {
+                    self.unknown_count += 1;
+                }
+                self.unresolved.insert(
+                    e.auth_receipt_id,
+                    UnresolvedAttempt {
+                        verified,
+                        reserved_cost,
+                        attempt: claim.attempt,
+                        executor: claim.executor,
+                        prior_outcome: e.outcome,
+                    },
+                );
+            }
+            ExecOutcome::NotExecuted => {
                 return Err(CryptoError::LogVerificationFailed(format!(
-                    "record {expected_index}: invalid Dispatch/Exec pairing"
+                    "record {expected_index}: invalid NotExecuted on claimed attempt"
                 )));
             }
         }
         Ok(())
     }
 
-    fn verify_output(
+    fn reconcile(
         &mut self,
-        e: &ExecRecordBody,
+        record: &AuthenticatedRecord<'_>,
+        options: &VerifyOptions,
+    ) -> Result<(), CryptoError> {
+        let expected_index = record.common.log_index;
+        if record.epoch.policy().schema < SCHEMA_VERSION_V2 {
+            return Err(CryptoError::LogVerificationFailed(format!(
+                "record {expected_index}: Reconcile record requires policy schema >= 2"
+            )));
+        }
+        let rec = ReconcileRecordBody::decode_exact(&record.body)?;
+        self.verify_effect_slot(
+            rec.auth_receipt_id(),
+            *rec.output_digest(),
+            rec.effect_digest().copied(),
+            false,
+            record,
+            options,
+        )?;
+        let unres = self.unresolved.remove(&rec.auth_receipt_id()).ok_or_else(|| {
+            CryptoError::LogVerificationFailed(format!(
+                "record {expected_index}: Reconcile without prior unresolved Unknown/TimedOut Exec"
+            ))
+        })?;
+        if rec.attempt_id() != unres.attempt || rec.executor_id() != &unres.executor {
+            return Err(CryptoError::LogVerificationFailed(format!(
+                "record {expected_index}: Reconcile attempt/executor mismatch"
+            )));
+        }
+        self.apply_reconciled_outcome(&rec, unres, expected_index, record.signer_suite, options)
+    }
+
+    fn apply_reconciled_outcome(
+        &mut self,
+        rec: &ReconcileRecordBody,
+        unres: UnresolvedAttempt,
+        expected_index: u64,
+        signer_suite: SuiteId,
+        options: &VerifyOptions,
+    ) -> Result<(), CryptoError> {
+        self.host_assertions.push(format!(
+            "record {expected_index}: reconcile outcome={:?}",
+            rec.resolved_outcome()
+        ));
+        if unres.prior_outcome == ExecOutcome::Unknown {
+            self.unknown_count = self.unknown_count.saturating_sub(1);
+        } else {
+            self.failed_count = self.failed_count.saturating_sub(1);
+        }
+        match rec.resolved_outcome() {
+            ExecOutcome::Succeeded => {
+                let call = unres.verified.submission().action().call();
+                self.verify_output_digest(
+                    rec.auth_receipt_id(),
+                    rec.output_digest(),
+                    expected_index,
+                    call,
+                    signer_suite,
+                    options,
+                )?;
+                self.settle_quota(&unres.verified, unres.reserved_cost, expected_index)?;
+                self.succeeded_count += 1;
+            }
+            ExecOutcome::Failed => {
+                self.release_quota(&unres.verified, unres.reserved_cost, expected_index)?;
+                self.failed_count += 1;
+            }
+            _ => {
+                return Err(CryptoError::LogVerificationFailed(format!(
+                    "record {expected_index}: invalid Reconcile outcome"
+                )));
+            }
+        }
+        self.reconciled_count += 1;
+        Ok(())
+    }
+
+    fn verify_output_digest(
+        &mut self,
+        auth_receipt_id: ObjectId,
+        output_digest: &[u8; 64],
+        expected_index: u64,
         call: &TypedToolCall,
         signer_suite: SuiteId,
         options: &VerifyOptions,
     ) -> Result<(), CryptoError> {
         const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
-        let expected_index = e.common.log_index;
-        let output = options.supplied_outputs.get(&e.auth_receipt_id);
+        let output = options.supplied_outputs.get(&auth_receipt_id);
         match call.operation_opt() {
             Some(CallOperation::WriteFile) => {
                 if output.is_some() {
@@ -576,7 +794,7 @@ impl Replay {
                     )));
                 }
                 let empty_hash = compute_output_digest(signer_suite, &[]);
-                if e.output_digest != *empty_hash.as_bytes() {
+                if output_digest != empty_hash.as_bytes() {
                     return Err(CryptoError::LogVerificationFailed(format!(
                         "record {expected_index}: write success must hash empty bytes"
                     )));
@@ -604,12 +822,12 @@ impl Replay {
         }
         if let Some(bytes) = output {
             let expected = compute_output_digest(signer_suite, bytes);
-            if e.output_digest != *expected.as_bytes() {
+            if output_digest != expected.as_bytes() {
                 return Err(CryptoError::LogVerificationFailed(format!(
                     "record {expected_index}: supplied output digest mismatch"
                 )));
             }
-            self.verified_output_ids.insert(e.auth_receipt_id);
+            self.verified_output_ids.insert(auth_receipt_id);
         }
         Ok(())
     }
@@ -703,8 +921,10 @@ impl Replay {
             not_executed_count: self.not_executed_count,
             unknown_count: self.unknown_count,
             precondition_failed_count: self.precondition_failed_count,
+            reconciled_count: self.reconciled_count,
             verified_output_ids: self.verified_output_ids,
             verified_effect_ids: self.verified_effect_ids,
+            quota_meta: self.quota_meta,
             quota_settled: self.quota_settled,
             quota_reserved: self.quota_reserved,
             quota_released: self.quota_released,
@@ -762,9 +982,25 @@ impl Replay {
             if hop_rec.quotas().is_empty() {
                 continue;
             }
+            let tk = verified.chain().tombstones[i].clone();
+            self.quota_meta.entry(tk.clone()).or_insert_with(|| {
+                let mut max_per_call = [None; MAX_QUOTA_SLOTS];
+                let mut ceiling = [None; MAX_QUOTA_SLOTS];
+                for q in hop_rec.quotas() {
+                    let s = q.slot_id() as usize;
+                    max_per_call[s] = Some(q.max_per_call());
+                    ceiling[s] = Some(q.max_total());
+                }
+                MeteredHopMeta {
+                    namespace_id: hop_rec.namespace_id(),
+                    hop_index: hop_rec.body().index,
+                    max_per_call,
+                    ceiling,
+                }
+            });
             let entry = self
                 .quota_reserved
-                .entry(verified.chain().tombstones[i].clone())
+                .entry(tk)
                 .or_insert([0; MAX_QUOTA_SLOTS]);
             for q in hop_rec.quotas() {
                 let s = q.slot_id() as usize;

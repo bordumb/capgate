@@ -1569,43 +1569,10 @@ impl AdapterCallV2 {
             ));
         }
         if namespace_id == NAMESPACE_FILESYSTEM {
-            match op_bit {
-                0 => {
-                    if expected_pre_state.is_some() {
-                        return Err(ProtocolError::InvalidPolicy(
-                            "filesystem read cannot carry expected_pre_state",
-                        ));
-                    }
-                    if !adapter_body.is_empty() {
-                        let _ = ReadSlice::decode_exact(&adapter_body)?;
-                    }
-                }
-                1 => {
-                    if expected_pre_state.is_some() || !adapter_body.is_empty() {
-                        return Err(ProtocolError::InvalidPolicy(
-                            "filesystem list_directory requires empty body and no expected_pre_state",
-                        ));
-                    }
-                }
-                2 => {}
-                _ => {
-                    return Err(ProtocolError::InvalidEnum {
-                        field: "filesystem.op_bit",
-                        value: op_bit,
-                    });
-                }
-            }
+            validate_filesystem_adapter_v2(op_bit, expected_pre_state.is_some(), &adapter_body)?;
         }
-        let wire_len = 2
-            + 1
-            + 2
-            + 1
-            + SCOPE_BYTES
-            + 1
-            + usize::from(expected_pre_state.is_some()) * 64
-            + 64
-            + 4
-            + adapter_body.len();
+        let pre_bytes = usize::from(expected_pre_state.is_some()) * 64;
+        let wire_len = 2 + 1 + 2 + 1 + SCOPE_BYTES + 1 + pre_bytes + 64 + 4 + adapter_body.len();
         if wire_len > MAX_CALL_BYTES {
             return Err(ProtocolError::LengthOutOfBounds {
                 field: "call",
@@ -1684,6 +1651,39 @@ impl AdapterCallV2 {
             args_digest,
             adapter_body,
         )
+    }
+}
+
+fn validate_filesystem_adapter_v2(
+    op_bit: u8,
+    has_pre_state: bool,
+    adapter_body: &[u8],
+) -> Result<(), ProtocolError> {
+    match op_bit {
+        0 => {
+            if has_pre_state {
+                return Err(ProtocolError::InvalidPolicy(
+                    "filesystem read cannot carry expected_pre_state",
+                ));
+            }
+            if !adapter_body.is_empty() {
+                let _ = ReadSlice::decode_exact(adapter_body)?;
+            }
+            Ok(())
+        }
+        1 => {
+            if has_pre_state || !adapter_body.is_empty() {
+                return Err(ProtocolError::InvalidPolicy(
+                    "filesystem list_directory requires empty body and no expected_pre_state",
+                ));
+            }
+            Ok(())
+        }
+        2 => Ok(()),
+        _ => Err(ProtocolError::InvalidEnum {
+            field: "filesystem.op_bit",
+            value: op_bit,
+        }),
     }
 }
 
@@ -1809,7 +1809,9 @@ impl TypedToolCall {
     pub const fn requested_caps(&self) -> u64 {
         match &self.kind {
             ToolKind::AdapterV2(a) => 1u64 << a.op_bit(),
-            _ => self.operation().required_mask(),
+            ToolKind::Read | ToolKind::ReadSlice(_) => CallOperation::ReadFile.required_mask(),
+            ToolKind::List => CallOperation::ListDirectory.required_mask(),
+            ToolKind::Write(_) => CallOperation::WriteFile.required_mask(),
         }
     }
 
@@ -1854,19 +1856,6 @@ impl TypedToolCall {
             std::borrow::Cow::Owned(format!("ns{}:op{}", a.namespace_id(), a.op_bit()))
         } else {
             std::borrow::Cow::Borrowed("read_file")
-        }
-    }
-
-    pub const fn operation(&self) -> CallOperation {
-        match &self.kind {
-            ToolKind::Read | ToolKind::ReadSlice(_) => CallOperation::ReadFile,
-            ToolKind::List => CallOperation::ListDirectory,
-            ToolKind::Write(_) => CallOperation::WriteFile,
-            ToolKind::AdapterV2(a) => match a.op_bit() {
-                1 => CallOperation::ListDirectory,
-                2 => CallOperation::WriteFile,
-                _ => CallOperation::ReadFile,
-            },
         }
     }
 
@@ -1932,17 +1921,45 @@ impl TypedToolCall {
             ToolKind::ReadSlice(slice) => {
                 let mut w = Writer::with_capacity(CALL_HEADER_BYTES + ReadSlice::WIRE_BYTES);
                 let raw = slice.to_bytes();
-                encode_call(&mut w, self.schema, self.operation(), &self.resource, &raw);
-                w.into_bytes()
-            }
-            _ => {
-                let mut w = Writer::with_capacity(CALL_HEADER_BYTES + self.content_len());
                 encode_call(
                     &mut w,
                     self.schema,
-                    self.operation(),
+                    CallOperation::ReadFile,
                     &self.resource,
-                    self.content().as_bytes(),
+                    &raw,
+                );
+                w.into_bytes()
+            }
+            ToolKind::Read => {
+                let mut w = Writer::with_capacity(CALL_HEADER_BYTES);
+                encode_call(
+                    &mut w,
+                    self.schema,
+                    CallOperation::ReadFile,
+                    &self.resource,
+                    &[],
+                );
+                w.into_bytes()
+            }
+            ToolKind::List => {
+                let mut w = Writer::with_capacity(CALL_HEADER_BYTES);
+                encode_call(
+                    &mut w,
+                    self.schema,
+                    CallOperation::ListDirectory,
+                    &self.resource,
+                    &[],
+                );
+                w.into_bytes()
+            }
+            ToolKind::Write(text) => {
+                let mut w = Writer::with_capacity(CALL_HEADER_BYTES + text.len());
+                encode_call(
+                    &mut w,
+                    self.schema,
+                    CallOperation::WriteFile,
+                    &self.resource,
+                    text.as_bytes(),
                 );
                 w.into_bytes()
             }
@@ -2070,27 +2087,32 @@ impl TryFrom<ToolCallRecord> for TypedToolCall {
     }
 }
 
-impl From<TypedToolCall> for ToolCallRecord {
-    fn from(call: TypedToolCall) -> Self {
-        let schema = call.schema;
-        let operation = call.operation();
-        Self {
-            schema,
+impl TryFrom<TypedToolCall> for ToolCallRecord {
+    type Error = ProtocolError;
+    fn try_from(call: TypedToolCall) -> Result<Self, ProtocolError> {
+        let (operation, content) = match call.kind {
+            ToolKind::Read => (CallOperation::ReadFile, Vec::new()),
+            ToolKind::ReadSlice(slice) => (CallOperation::ReadFile, slice.to_bytes().to_vec()),
+            ToolKind::List => (CallOperation::ListDirectory, Vec::new()),
+            ToolKind::Write(text) => (CallOperation::WriteFile, text.into_bytes()),
+            ToolKind::AdapterV2(_) => {
+                return Err(ProtocolError::InvalidEnvelope(
+                    "ToolCallRecord supports only legacy filesystem calls, not AdapterCallV2",
+                ));
+            }
+        };
+        Ok(Self {
+            schema: call.schema,
             operation,
             resource: call.resource,
-            content: match call.kind {
-                ToolKind::Write(text) => text.into_bytes(),
-                ToolKind::ReadSlice(slice) => slice.to_bytes().to_vec(),
-                ToolKind::Read | ToolKind::List => Vec::new(),
-                ToolKind::AdapterV2(a) => a.adapter_body,
-            },
-        }
+            content,
+        })
     }
 }
 
 impl ToolCallRecord {
     pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        TypedToolCall::decode_exact(bytes).map(Into::into)
+        TypedToolCall::decode_exact(bytes)?.try_into()
     }
 
     pub fn encode(&self, w: &mut Writer) {
@@ -2776,6 +2798,138 @@ impl CheckpointRecordBody {
         self.common.encode(w);
         w.write_u64(self.record_count);
         w.write_bytes(&self.head_record_hash);
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        self.encode(&mut w);
+        w.into_bytes()
+    }
+}
+
+/// Post-`Unknown` / `TimedOut` idempotent reconciliation record (`RecordDomain::Reconcile = 20`,
+/// `Policy.schema >= 2`, Spec 0016 §3.3, Spec 0019 §2.C).
+///
+/// Preserves Spec 0001 §4.D.3's rule that only one terminal `Exec` record is legal per `ALLOW`
+/// while recording authoritative post-crash or post-timeout provider settlement (`Succeeded`) or
+/// zero-effect confirmation (`Failed` = `ConfirmedNoEffect`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileRecordBody {
+    common: RecordCommon,
+    auth_receipt_id: ObjectId,
+    attempt_id: ObjectId,
+    executor_id: CanonicalName,
+    resolved_outcome: ExecOutcome,
+    output_digest: [u8; 64],
+    effect_digest: Option<[u8; 64]>,
+}
+
+impl ReconcileRecordBody {
+    pub fn new(
+        common: RecordCommon,
+        auth_receipt_id: ObjectId,
+        attempt_id: ObjectId,
+        executor_id: CanonicalName,
+        resolved_outcome: ExecOutcome,
+        output_digest: [u8; 64],
+        effect_digest: Option<[u8; 64]>,
+    ) -> Result<Self, ProtocolError> {
+        if !matches!(
+            resolved_outcome,
+            ExecOutcome::Succeeded | ExecOutcome::Failed
+        ) {
+            return Err(ProtocolError::InvalidPolicy(
+                "reconcile resolved_outcome must be Succeeded or Failed (ConfirmedNoEffect)",
+            ));
+        }
+        if resolved_outcome != ExecOutcome::Succeeded {
+            if output_digest != [0; 64] {
+                return Err(ProtocolError::NonZeroReserved);
+            }
+            if effect_digest.is_some() {
+                return Err(ProtocolError::InvalidPolicy(
+                    "reconcile effect_digest is permitted only on Succeeded resolution",
+                ));
+            }
+        }
+        Ok(Self {
+            common,
+            auth_receipt_id,
+            attempt_id,
+            executor_id,
+            resolved_outcome,
+            output_digest,
+            effect_digest,
+        })
+    }
+
+    pub const fn common(&self) -> &RecordCommon {
+        &self.common
+    }
+    pub const fn auth_receipt_id(&self) -> ObjectId {
+        self.auth_receipt_id
+    }
+    pub const fn attempt_id(&self) -> ObjectId {
+        self.attempt_id
+    }
+    pub const fn executor_id(&self) -> &CanonicalName {
+        &self.executor_id
+    }
+    pub const fn resolved_outcome(&self) -> ExecOutcome {
+        self.resolved_outcome
+    }
+    pub const fn output_digest(&self) -> &[u8; 64] {
+        &self.output_digest
+    }
+    pub const fn effect_digest(&self) -> Option<&[u8; 64]> {
+        self.effect_digest.as_ref()
+    }
+
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(bytes);
+        let common = RecordCommon::decode(&mut r)?;
+        let auth_receipt_id = ObjectId::decode(&mut r)?;
+        let attempt_id = ObjectId::decode(&mut r)?;
+        let executor_id = CanonicalName::decode(&mut r)?;
+        let outcome_raw = r.read_u8()?;
+        let resolved_outcome =
+            ExecOutcome::from_u8(outcome_raw).ok_or(ProtocolError::InvalidEnum {
+                field: "reconcile.resolved_outcome",
+                value: outcome_raw,
+            })?;
+        let output_digest = r.read_array::<64>()?;
+        let effect_digest = if r.remaining() == 0 {
+            None
+        } else {
+            let tag = r.read_u8()?;
+            if tag != 1 {
+                return Err(ProtocolError::NonZeroReserved);
+            }
+            Some(r.read_array::<64>()?)
+        };
+        r.finish()?;
+        Self::new(
+            common,
+            auth_receipt_id,
+            attempt_id,
+            executor_id,
+            resolved_outcome,
+            output_digest,
+            effect_digest,
+        )
+    }
+
+    pub fn encode(&self, w: &mut Writer) {
+        self.common.encode(w);
+        self.auth_receipt_id.encode(w);
+        self.attempt_id.encode(w);
+        self.executor_id.encode(w);
+        w.write_u8(self.resolved_outcome as u8);
+        w.write_bytes(&self.output_digest);
+        if let Some(eff) = &self.effect_digest {
+            w.write_u8(1);
+            w.write_bytes(eff);
+        }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {

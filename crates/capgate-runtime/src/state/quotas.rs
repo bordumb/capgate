@@ -11,13 +11,13 @@ use capgate_crypto::{TombstoneKey, VerifiedAction};
 use capgate_protocol::{
     ActionSubmission, AuthRecordBody, DecisionFrameV1, DecisionKind, Deployment, EnvelopeKind,
     EvaluateActionRequestV2, ExecOutcome, ExecRecordBody, MAX_HOPS, MAX_QUOTA_SLOTS, ObjectId,
-    ParsedRecord, Reader, RecordDomain, RequestKind, Writer, decode_envelope,
+    ParsedRecord, Reader, ReconcileRecordBody, RecordDomain, RequestKind, Writer, decode_envelope,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::BTreeMap;
 
 type HopQuotaEntry = (Vec<u8>, u8);
-type ReceiptReservation = (Vec<HopQuotaEntry>, [u64; MAX_QUOTA_SLOTS]);
+type ReceiptReservation = (Vec<HopQuotaEntry>, [u64; MAX_QUOTA_SLOTS], bool);
 
 fn storage(e: rusqlite::Error) -> RuntimeError {
     RuntimeError::State(format!("quota pools: {e}"))
@@ -149,7 +149,8 @@ fn create_tables(conn: &Connection) -> Result<(), RuntimeError> {
          CREATE TEMP TABLE quota_receipts (
              auth_receipt_id BLOB PRIMARY KEY,
              entries_blob BLOB NOT NULL,
-             cost BLOB NOT NULL CHECK(length(cost) = 16)
+             cost BLOB NOT NULL CHECK(length(cost) = 16),
+             locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0, 1))
          ) WITHOUT ROWID;",
     )
     .map_err(storage)
@@ -175,6 +176,9 @@ pub(super) fn rebuild(conn: &Connection, deployment: &Deployment) -> Result<(), 
             RecordDomain::Exec => {
                 rebuild_exec_row(&body, &mut pools, &mut active_receipts)?;
             }
+            RecordDomain::Reconcile => {
+                rebuild_reconcile_row(&body, &mut pools, &mut active_receipts)?;
+            }
             RecordDomain::Dispatch | RecordDomain::Checkpoint => {}
         }
     }
@@ -182,12 +186,17 @@ pub(super) fn rebuild(conn: &Connection, deployment: &Deployment) -> Result<(), 
     for (tk, counts) in &pools {
         write_pool_row(conn, tk, counts)?;
     }
-    for (receipt_id, (entries, cost)) in &active_receipts {
+    for (receipt_id, (entries, cost, locked)) in &active_receipts {
         let blob = encode_entries(entries);
         let cost_blob = encode_pair(*cost);
         conn.execute(
-            "INSERT INTO temp.quota_receipts (auth_receipt_id, entries_blob, cost) VALUES (?1, ?2, ?3)",
-            params![receipt_id.as_bytes().as_slice(), blob, cost_blob.as_slice()],
+            "INSERT INTO temp.quota_receipts (auth_receipt_id, entries_blob, cost, locked) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                receipt_id.as_bytes().as_slice(),
+                blob,
+                cost_blob.as_slice(),
+                i64::from(*locked),
+            ],
         )
         .map_err(storage)?;
     }
@@ -232,7 +241,7 @@ fn rebuild_auth_row(
         apply_reserve(pools.entry(tk.clone()).or_default(), mask, cost)?;
         entries.push((tk, mask));
     }
-    active_receipts.insert(auth.receipt_id, (entries, cost));
+    active_receipts.insert(auth.receipt_id, (entries, cost, false));
     Ok(())
 }
 
@@ -242,7 +251,13 @@ fn rebuild_exec_row(
     active_receipts: &mut BTreeMap<ObjectId, ReceiptReservation>,
 ) -> Result<(), RuntimeError> {
     let exec = ExecRecordBody::decode_exact(body)?;
-    let Some((entries, cost)) = active_receipts.remove(&exec.auth_receipt_id) else {
+    if matches!(exec.outcome, ExecOutcome::TimedOut | ExecOutcome::Unknown) {
+        if let Some(entry) = active_receipts.get_mut(&exec.auth_receipt_id) {
+            entry.2 = true;
+        }
+        return Ok(());
+    }
+    let Some((entries, cost, _)) = active_receipts.remove(&exec.auth_receipt_id) else {
         return Ok(());
     };
     for (tk, mask) in entries {
@@ -251,10 +266,41 @@ fn rebuild_exec_row(
             .ok_or_else(|| RuntimeError::State("missing quota pool on exec replay".into()))?;
         match exec.outcome {
             ExecOutcome::Succeeded => apply_settle(pool, mask, cost)?,
-            ExecOutcome::NotExecuted | ExecOutcome::PreconditionFailed => {
+            ExecOutcome::NotExecuted | ExecOutcome::PreconditionFailed | ExecOutcome::Failed => {
                 apply_release(pool, mask, cost)?;
             }
-            ExecOutcome::Failed | ExecOutcome::TimedOut | ExecOutcome::Unknown => {}
+            ExecOutcome::TimedOut | ExecOutcome::Unknown => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+fn rebuild_reconcile_row(
+    body: &[u8],
+    pools: &mut BTreeMap<Vec<u8>, QuotaPoolCounts>,
+    active_receipts: &mut BTreeMap<ObjectId, ReceiptReservation>,
+) -> Result<(), RuntimeError> {
+    let rec = ReconcileRecordBody::decode_exact(body)?;
+    let Some((entries, cost, locked)) = active_receipts.remove(&rec.auth_receipt_id()) else {
+        return Ok(());
+    };
+    if !locked {
+        return Err(RuntimeError::State(
+            "reconcile record targets a receipt that was not locked as Unknown/TimedOut".into(),
+        ));
+    }
+    for (tk, mask) in entries {
+        let pool = pools
+            .get_mut(&tk)
+            .ok_or_else(|| RuntimeError::State("missing quota pool on reconcile replay".into()))?;
+        match rec.resolved_outcome() {
+            ExecOutcome::Succeeded => apply_settle(pool, mask, cost)?,
+            ExecOutcome::Failed => apply_release(pool, mask, cost)?,
+            _ => {
+                return Err(RuntimeError::State(
+                    "invalid resolved_outcome in Reconcile record".into(),
+                ));
+            }
         }
     }
     Ok(())
@@ -393,10 +439,12 @@ pub(crate) fn reserved_for_receipt(
     }
 }
 
+type ReceiptQuotaEntry = (Vec<HopQuotaEntry>, [u64; MAX_QUOTA_SLOTS]);
+
 fn take_receipt_entry(
     tx: &Transaction<'_>,
     auth_receipt_id: ObjectId,
-) -> Result<Option<ReceiptReservation>, RuntimeError> {
+) -> Result<Option<ReceiptQuotaEntry>, RuntimeError> {
     let row: Option<(Vec<u8>, Vec<u8>)> = tx
         .query_row(
             "SELECT entries_blob, cost FROM temp.quota_receipts WHERE auth_receipt_id = ?1",
@@ -419,7 +467,7 @@ fn take_receipt_entry(
     )))
 }
 
-/// Convert active reservation for `auth_receipt_id` into `settled` (`ExecOutcome::Succeeded`).
+/// Convert active or reconciled reservation for `auth_receipt_id` into `settled` (`ExecOutcome::Succeeded`).
 pub(crate) fn settle(tx: &Transaction<'_>, auth_receipt_id: ObjectId) -> Result<(), RuntimeError> {
     let Some((entries, cost)) = take_receipt_entry(tx, auth_receipt_id)? else {
         return Ok(());
@@ -432,7 +480,8 @@ pub(crate) fn settle(tx: &Transaction<'_>, auth_receipt_id: ObjectId) -> Result<
     Ok(())
 }
 
-/// Release active reservation for `auth_receipt_id` into `released` (`NotExecuted | PreconditionFailed`).
+/// Release active or reconciled reservation for `auth_receipt_id` into `released`
+/// (`NotExecuted | PreconditionFailed | Failed`).
 pub(crate) fn release(tx: &Transaction<'_>, auth_receipt_id: ObjectId) -> Result<(), RuntimeError> {
     let Some((entries, cost)) = take_receipt_entry(tx, auth_receipt_id)? else {
         return Ok(());
@@ -445,11 +494,16 @@ pub(crate) fn release(tx: &Transaction<'_>, auth_receipt_id: ObjectId) -> Result
     Ok(())
 }
 
-/// Finalize an `Unknown`, `Failed`, or `TimedOut` receipt while keeping its `reserved` units locked.
+/// Mark an `Unknown` or `TimedOut` receipt reservation as locked in `temp.quota_receipts` so its
+/// `reserved` units remain held until a post-uncertainty `RecordDomain::Reconcile` settles or releases them.
 pub(crate) fn lock_terminal(
     tx: &Transaction<'_>,
     auth_receipt_id: ObjectId,
 ) -> Result<(), RuntimeError> {
-    let _ = take_receipt_entry(tx, auth_receipt_id)?;
+    tx.execute(
+        "UPDATE temp.quota_receipts SET locked = 1 WHERE auth_receipt_id = ?1",
+        params![auth_receipt_id.as_bytes().as_slice()],
+    )
+    .map_err(storage)?;
     Ok(())
 }

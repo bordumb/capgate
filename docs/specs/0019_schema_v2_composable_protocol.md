@@ -14,7 +14,7 @@ Extending `capgate-protocol` with tool-specific enums for every new adapter woul
 
 ### A. Domain-blind call header and opaque adapter body
 
-Assign `DomainId::EffectDigest = 18` and `DomainId::CallArgs = 19` (following `DomainId::ThresholdShare = 17` in [Spec 0018](0018_threshold_quorum_keys.md)), and add `ScopeKind::ResourcePath = 2` (canonical slash-separated `[A-Za-z0-9._-]+` segments disjoint from `ScopeKind::FsPath = 1`).
+Assign `DomainId::EffectDigest = 18`, `DomainId::CallArgs = 19`, and `DomainId::Reconcile = 20` (`RecordDomain::Reconcile = 20`, following `DomainId::ThresholdShare = 17` in [Spec 0018](0018_threshold_quorum_keys.md)), and add `ScopeKind::ResourcePath = 2` (canonical slash-separated `[A-Za-z0-9._-]+` segments disjoint from `ScopeKind::FsPath = 1`).
 
 Under `schema = 2`, `Call` permits legacy filesystem operations `1..=3` (including 12-byte `ReadSlice` on `ReadFile`) and the domain-blind adapter envelope (`tag = 0x10`):
 
@@ -53,7 +53,12 @@ HopV2Ext = namespace_id:u16(>0)
 - If an ancestor constrains `slot_id`, every descendant hop MUST constrain `slot_id` with `child.max_per_call <= parent.max_per_call` and `child.max_total <= parent.max_total` (`Escalation` on omission or expansion).
 - Adapters derive `cost[slot]: u64` deterministically from the validated call; callers never supply cost flags ([Spec 0016 §2](0016_bounded_service_budgets.md#2-work-backwards-from-the-ways-quotas-lie)). For `namespace_id = 1`, `slot 0` counts operations (`1`) and `slot 1` counts payload bytes (`write` byte length or `read_slice.max_bytes`, `0` for `list_directory` and unbounded `read_file` metadata checks).
 - Fixed-width `EvaluateActionRequestV2` (`EnvelopeKind::EvaluateActionV2 = 6`, `ACTION_V2_BYTES = 6,224`, leaving CPGE kinds `4` and `5` reserved for [Spec 0002 Stage 2](0002_rattle_migration.md#stage-2--raw-chains-and-sha-512384)) checks for every active hop `i` and constrained slot `s`: `cost[s] <= max_per_call[i][s]` and `checked_add(spent_plus_reserved[i][s], cost[s]) <= max_total[i][s]`, returning `Deny(ReasonCode::QuotaExceeded = 10)` on overflow.
-- Runtime and offline replay key quota pools by `TombstoneKey(hop)`: `Allow` reserves `cost` across all metered hops in `Tx1`; `NotExecuted` and `PreconditionFailed` release the reservation (zero external effect); `Succeeded` settles it; `Unknown`, `Failed`, and `TimedOut` hold the reservation until reconciled.
+- Runtime and offline replay key quota pools by `TombstoneKey(hop)`:
+  - `Allow` reserves `cost` across all metered hops in `Tx1`.
+  - `NotExecuted`, `PreconditionFailed`, and `Failed` (`ConfirmedNoEffect`: pre-mutation validation or pre-flight failure before any external write/effect) release the reservation so zero-effect failures cannot burn ancestor budgets.
+  - `Succeeded` settles the reservation.
+  - `Unknown` (including worker panics or post-mutation uncertainty) and `TimedOut` hold the reservation locked until resolved by appending at most one signed `RecordDomain::Reconcile = 20` record (`Reconcile = Common | auth_receipt_id:id | attempt_id:id | executor_id:name | resolved_outcome:u8 | output_digest:b64 | has_effect:u8 | [effect_digest:b64]`), where `resolved_outcome = Succeeded` settles the locked reservation and `resolved_outcome = Failed` (`ConfirmedNoEffect`) releases it (`ProviderConflict` and `StillUncertain` leave the reservation locked).
+- Offline cost verification is explicitly two-tiered: `namespace_id = 1` recomputes `cost` purely from the signed call; for `namespace_id >= 2`, `VerifyOptions::adapter_cost_verifiers` / `ReceiptBundle::verify_with_cost_verifiers` enforces deterministic caller-free cost schedules and rejects mismatches, while verifiers run without an adapter cost callback record `req_cost` under `host_assertions` rather than silently claiming independent cost verification. `capgate verify-receipt --json` reports per-grant `quota_pools` (`grant`, `chain_id`, `hop_index`, `namespace_id`, `settled`, `unresolved_reserved`, `released`, `max_per_call`, `ceiling`) and sets `quota_completeness_certified = true` only when `--require-final-anchor` holds with zero unanchored suffix records.
 
 ### D. Optimistic compare-and-swap (`expected_pre_state`)
 
@@ -69,8 +74,8 @@ HopV2Ext = namespace_id:u16(>0)
 
 `capgate-runtime` exposes two domain-blind traits so non-filesystem connectors and multi-replica fleet state backends compose without modifying `capgate-protocol`:
 
-1. `ResourceAdapter` — `namespace_id(&self) -> u16`, `executor_id(&self) -> &str`, deterministic `derive_cost(&self, call: &TypedToolCall) -> Result<[u64; 2], RuntimeError>`, `execute(&self, idempotency_key: &[u8; 32], call: &TypedToolCall, profile: ProfileId) -> AdapterExecOutcome` (enforcing `expected_pre_state` CAS atomically), and `reconcile(&self, idempotency_key: &[u8; 32]) -> Result<AdapterReconcileOutcome, RuntimeError>`.
-2. `StateBackend` — transactional gateway state interface implemented in core by single-node embedded SQLite (`StateStore`).
+1. `ResourceAdapter` — `namespace_id(&self) -> u16`, `executor_id(&self) -> &str`, deterministic `derive_cost(&self, call: &TypedToolCall) -> Result<[u64; 2], RuntimeError>`, `execute(&self, idempotency_key: &[u8; 32], call: &TypedToolCall, profile: ProfileId) -> AdapterExecOutcome` (enforcing `expected_pre_state` CAS atomically and separating `ConfirmedNoEffect` from `Uncertain`), and `reconcile(&self, idempotency_key: &[u8; 32], call: &TypedToolCall, profile: ProfileId) -> Result<AdapterReconcileOutcome, RuntimeError>` (`Succeeded`, `ConfirmedNoEffect`, `StillUncertain`, `ProviderConflict`).
+2. `StateBackend` & `StateWriteTx` — real transactional gateway state seam (`Gateway<S: StateBackend = StateStore>`) decoupling authorization, dispatch claim, outcome recording, reconciliation, revocation, recovery, and event streaming from embedded SQLite (`StateStore`) so multi-replica serialized fleet backends compose without touching `capgate-protocol` or `Gateway` business logic.
 
 ## 3. Two-adapter composition check
 

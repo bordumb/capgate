@@ -17,7 +17,9 @@ mod revocation;
 mod worker;
 
 use authorization::ParsedAction;
-use checkpoint::{commit_log_event, next_record_common};
+use checkpoint::{
+    maybe_auto_checkpoint_in_tx, next_record_common_from_head, sample_and_verify_head,
+};
 pub use error::{AttemptError, EpochError, ErrorCode, RuntimeError, SidecarError};
 use worker::{AuthJob, run_auth_job};
 pub mod adapter;
@@ -32,7 +34,9 @@ pub mod state;
 pub mod transport;
 
 pub use adapter::{
-    AdapterExecOutcome, AdapterReconcileOutcome, QuotaPoolCounts, ResourceAdapter, StateBackend,
+    ActionTxCommit, ActionTxPrep, AdapterExecOutcome, AdapterReconcileOutcome, AttemptTxCommit,
+    BackendAdmissionState, QuotaPoolCounts, ResourceAdapter, RevokePrep, RevokeStage, StateBackend,
+    StateWriteTx, StoredAttempt, StoredAttemptState, TrustSnapshot, TxCommitKind, TxHeadContext,
     derive_idempotency_key,
 };
 pub use classifier::*;
@@ -51,12 +55,11 @@ use capgate_crypto::{
     verify_action_submission, verify_revoke_submission,
 };
 use capgate_protocol::{
-    ActionSubmission, AuthRecordBody, CanonicalName, CheckpointRecordBody, DecisionFrameV1,
-    DecisionKind, Deployment, DispatchRecordBody, ExecOutcome, ExecRecordBody, ObjectId,
-    ProtocolError, RecordCommon, RecordDomain, RequestKind, RevokeSubmission, TrustRole,
-    decode_envelope,
+    ActionSubmission, AuthRecordBody, CanonicalDigest64, CanonicalName, CheckpointRecordBody,
+    DecisionFrameV1, DecisionKind, Deployment, DispatchRecordBody, ExecOutcome, ExecRecordBody,
+    ObjectId, ProtocolError, ReconcileRecordBody, RecordCommon, RecordDomain, RequestKind,
+    RevokeSubmission, SCHEMA_VERSION_V2, TrustRole, decode_envelope,
 };
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
@@ -81,9 +84,10 @@ pub struct ActionResult {
     pub output: Option<Vec<u8>>,
 }
 
-/// Stateful single-writer Capgate gateway with private fields to enforce invariants.
-pub struct Gateway {
-    store: StateStore,
+/// Stateful Capgate gateway generic over a transactional [`StateBackend`] (defaulting to
+/// embedded single-writer SQLite [`StateStore`]).
+pub struct Gateway<S: StateBackend = StateStore> {
+    store: S,
     backend: EvaluatorBackend,
     gateway_key: Arc<KeyPair>,
     executor: WorkspaceExecutor,
@@ -96,9 +100,32 @@ pub struct Gateway {
     inflight_worker: Option<std::thread::JoinHandle<()>>,
 }
 
-impl Gateway {
+impl Gateway<StateStore> {
     pub fn new(
         store: StateStore,
+        backend: EvaluatorBackend,
+        gateway_key: KeyPair,
+        executor: WorkspaceExecutor,
+        clock: AnchoredClock,
+    ) -> Result<Self, RuntimeError> {
+        #[cfg(unix)]
+        if store.workspace_binding()?.is_none() {
+            return Err(RuntimeError::Conflict(
+                "state store is missing provisioned workspace root binding",
+            ));
+        }
+        let mut gw = Self::with_backend(store, backend, gateway_key, executor, clock)?;
+        if gw.export_failed {
+            gw.reconcile_stored_alias_pins()?;
+        }
+        Ok(gw)
+    }
+}
+
+impl<S: StateBackend> Gateway<S> {
+    /// Construct a gateway backed by any transactional [`StateBackend`] implementation.
+    pub fn with_backend(
+        store: S,
         backend: EvaluatorBackend,
         gateway_key: KeyPair,
         executor: WorkspaceExecutor,
@@ -110,44 +137,42 @@ impl Gateway {
                 "executor mode does not match pinned policy mode",
             ));
         }
+        let admission = store.admission_state()?;
         #[cfg(unix)]
-        {
-            let expected_ws = store.workspace_binding()?.ok_or(RuntimeError::Conflict(
-                "state store is missing provisioned workspace root binding",
-            ))?;
+        if let Some(expected_ws) = admission.workspace_binding {
             let actual_ws = executor.root_identity()?;
             if actual_ws != expected_ws {
                 return Err(RuntimeError::WorkspaceChanged);
             }
-            // Also verify the live pathname so rename+replacement between open() and Gateway::new() fails closed on Linux.
             executor.verify_live_root_path(expected_ws)?;
-            ensure_not_inside_workspace_identity(store.db_path(), expected_ws)?;
+            if let Some(db_path) = store.local_db_path() {
+                ensure_not_inside_workspace_identity(db_path, expected_ws)?;
+            }
         }
-        ensure_outside_workspace_dir(store.db_path(), executor.root_path())?;
-        let halted = store.is_export_halted()?;
-        // Derive admission debt from EITHER explicit checkpoint_debt OR any uncheckpointed tail
-        // (closes upgraded legacy DBs where required=0 after a double failure, P1-5f).
+        if let Some(db_path) = store.local_db_path() {
+            ensure_outside_workspace_dir(db_path, executor.root_path())?;
+        }
         let checkpoint_required_for_admission =
-            store.is_checkpoint_required()? || store.non_checkpoint_since_last()? > 0;
-        let mut gw = Self {
+            admission.checkpoint_required || admission.non_checkpoint_since_last > 0;
+        Ok(Self {
             store,
             backend,
             gateway_key: Arc::new(gateway_key),
             executor,
             adapters: BTreeMap::new(),
             clock,
-            export_failed: halted,
+            export_failed: admission.export_halted,
             checkpoint_required_for_admission,
             inflight_worker: None,
-        };
-        if halted {
-            gw.reconcile_stored_alias_pins()?;
-        }
-        Ok(gw)
+        })
     }
 
-    pub fn store(&self) -> &StateStore {
+    pub fn store(&self) -> &S {
         &self.store
+    }
+
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
     }
 
     /// Register a domain-blind [`ResourceAdapter`] for `namespace_id >= 2` (Spec 0019 §2.F).
@@ -176,9 +201,22 @@ impl Gateway {
         self.gateway_key.public_key()
     }
 
-    /// Verify a candidate path (e.g. a Unix socket) is outside the active workspace and store files.
+    /// Verify active policy epoch, clock monotonicity, and receipt signer authority for an IPC handshake.
+    pub(crate) fn verify_channel_epoch(
+        &self,
+    ) -> Result<(capgate_crypto::ValidatedEpoch, u64), RuntimeError> {
+        let epoch = self.store.current_epoch()?;
+        let now = self
+            .clock
+            .sample_checked(self.store.clock_high_water()?, epoch.policy().skew)?;
+        self.store
+            .verify_live_signer_at(&epoch, self.gateway_key.kid(), now)?;
+        Ok((epoch, now))
+    }
+
+    /// Verify a candidate path (e.g. a Unix socket) is outside the active workspace and backend files.
     pub(crate) fn validate_socket_path(&self, socket_path: &Path) -> Result<(), RuntimeError> {
-        self.store.ensure_not_store_path(socket_path)?;
+        self.store.ensure_not_backend_path(socket_path)?;
         self.ensure_workspace_unmoved_and_outside(&[socket_path])?;
         Ok(())
     }
@@ -197,39 +235,43 @@ impl Gateway {
     }
 
     fn ensure_workspace_unmoved_and_outside(&self, targets: &[&Path]) -> Result<(), RuntimeError> {
+        let admission = self.store.admission_state()?;
         #[cfg(unix)]
-        {
-            let expected_ws = self
-                .store
-                .workspace_binding()?
-                .ok_or(RuntimeError::Conflict(
-                    "state store is missing provisioned workspace root binding",
-                ))?;
+        if let Some(expected_ws) = admission.workspace_binding {
             let actual_ws = self.executor.root_identity()?;
             if actual_ws != expected_ws {
                 return Err(RuntimeError::WorkspaceChanged);
             }
-            // On Linux, root_identity() fstats the pinned FD; also verify the live pathname!
             self.executor.verify_live_root_path(expected_ws)?;
             for t in targets {
                 ensure_not_inside_workspace_identity(t, expected_ws)?;
             }
         }
+        let _ = admission;
         for t in targets {
             ensure_outside_workspace_dir(t, self.executor.root_path())?;
         }
         Ok(())
     }
 
+    fn check_store_and_workspace(&self) -> Result<BackendAdmissionState, RuntimeError> {
+        if let Some(db_path) = self.store.local_db_path() {
+            self.ensure_workspace_unmoved_and_outside(&[db_path])?;
+        } else {
+            self.ensure_workspace_unmoved_and_outside(&[])?;
+        }
+        self.store.admission_state()
+    }
+
     fn ensure_admitting(&self) -> Result<(), RuntimeError> {
-        self.ensure_workspace_unmoved_and_outside(&[self.store.db_path()])?;
-        if self.export_failed || self.store.is_export_halted()? {
+        let admission = self.check_store_and_workspace()?;
+        if self.export_failed || admission.export_halted {
             return Err(RuntimeError::AuditHalted);
         }
         if self.checkpoint_required_for_admission {
             return Err(RuntimeError::CheckpointRequired);
         }
-        if self.store.has_incomplete_attempts()? {
+        if admission.has_incomplete_attempts {
             return Err(RuntimeError::PendingAttempts);
         }
         Ok(())
@@ -248,6 +290,7 @@ impl Gateway {
         self.finalize_checkpoint_or_halt()
     }
 }
+
 pub(crate) fn root_binding_key(
     deployment: &Deployment,
     root_kid: &[u8; 32],

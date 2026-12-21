@@ -1,7 +1,7 @@
 //! Atomic log commits, checkpoint intervals and durable admission debt.
 use super::*;
 
-impl Gateway {
+impl<S: StateBackend> Gateway<S> {
     /// Block admission until a signed checkpoint commits, independently of exports.
     pub fn persist_checkpoint_halt(&mut self) -> Result<(), RuntimeError> {
         self.checkpoint_required_for_admission = true;
@@ -43,28 +43,21 @@ impl Gateway {
 
     /// Append a signed `AuditCheckpoint` committing the current log head.
     pub fn append_checkpoint(&mut self) -> Result<(u64, [u8; 64]), RuntimeError> {
-        let gw_kid = self.gateway_key.kid();
-        let tx = self
-            .store
-            .conn_mut()
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-
-        let epoch = load_current_epoch(&tx)?;
-
-        let hwm = load_clock_hwm(&tx)?;
-        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
-        ensure_epoch_active_at(&tx, epoch.policy().epoch, now)?;
-        epoch.lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
-        trust::check_signer(&tx, gw_kid, now)?;
-
-        let checkpoint = append_checkpoint_in_tx(&tx, &self.gateway_key, &epoch, now)?;
-        #[cfg(test)]
-        recovery_tests::boundary("checkpoint");
-        tx.commit()
-            .map_err(|e| RuntimeError::State(e.to_string()))?;
-        #[cfg(test)]
-        recovery_tests::boundary("checkpointed");
+        let gw_key = Arc::clone(&self.gateway_key);
+        let clock = self.clock.clone();
+        let gw_kid = gw_key.kid();
+        let checkpoint = self.store.with_write_tx(TxCommitKind::Checkpoint, |tx| {
+            let ctx = tx.head_context(gw_kid, None)?;
+            let now = sample_and_verify_head(&clock, &ctx, gw_kid)?;
+            build_and_commit_checkpoint(
+                tx,
+                &gw_key,
+                &ctx.epoch,
+                ctx.prev_log_index,
+                ctx.prev_record_hash,
+                now,
+            )
+        })?;
         self.checkpoint_required_for_admission = false;
         Ok(checkpoint)
     }
@@ -76,55 +69,72 @@ impl Gateway {
         Ok(())
     }
 }
-pub(super) fn next_record_common(
-    tx: &rusqlite::Transaction<'_>,
-    epoch: &capgate_crypto::ValidatedEpoch,
+
+pub(super) fn sample_and_verify_head(
+    clock: &AnchoredClock,
+    ctx: &TxHeadContext,
+    gw_kid: [u8; 32],
+) -> Result<u64, RuntimeError> {
+    let now = clock.sample_checked(ctx.clock_hwm, ctx.epoch.policy().skew)?;
+    if now < ctx.active_window.0 || now >= ctx.active_window.1 {
+        return Err(RuntimeError::Epoch(EpochError::InactiveCurrent));
+    }
+    ctx.epoch
+        .lookup_key(&gw_kid, TrustRole::ReceiptSigner, now)?;
+    ensure_not_retroactively_revoked(&ctx.trust.revoked, &gw_kid, now)?;
+    Ok(now)
+}
+
+pub(super) fn next_record_common_from_head(
+    ctx: &TxHeadContext,
     signer_kid: [u8; 32],
     recorded_at: u64,
 ) -> Result<RecordCommon, RuntimeError> {
-    let (prev_idx, previous_record_hash) = log_head(tx)?;
-    let log_index = prev_idx
+    let log_index = ctx
+        .prev_log_index
         .checked_add(1)
         .ok_or_else(|| RuntimeError::State("log_index overflow".into()))?;
     Ok(RecordCommon {
-        deployment: epoch.policy().deployment.clone(),
+        deployment: ctx.epoch.policy().deployment.clone(),
         log_index,
         recorded_at,
-        policy_digest: *epoch.policy_digest().as_bytes(),
+        policy_digest: *ctx.epoch.policy_digest().as_bytes(),
         signer_kid,
-        previous_record_hash,
+        previous_record_hash: ctx.prev_record_hash,
     })
 }
 
-/// Commit a log event and any checkpoint due with it. The result reports whether
-/// the committed head is a checkpoint, so recovery can update admission atomically.
-pub(super) fn commit_log_event(
-    tx: rusqlite::Transaction<'_>,
+pub(super) fn maybe_auto_checkpoint_in_tx(
+    tx: &mut dyn StateWriteTx,
     gateway_key: &KeyPair,
     epoch: &capgate_crypto::ValidatedEpoch,
+    non_checkpoint_after_event: u64,
+    prev_log_index: u64,
+    prev_record_hash: [u8; 64],
     now: u64,
 ) -> Result<bool, RuntimeError> {
-    let checkpointed = non_checkpoint_since_last_tx(&tx)? >= AUTO_CHECKPOINT_INTERVAL;
-    if checkpointed {
-        append_checkpoint_in_tx(&tx, gateway_key, epoch, now)?;
+    if non_checkpoint_after_event >= AUTO_CHECKPOINT_INTERVAL {
+        build_and_commit_checkpoint(
+            tx,
+            gateway_key,
+            epoch,
+            prev_log_index,
+            prev_record_hash,
+            now,
+        )?;
+        return Ok(true);
     }
-    #[cfg(test)]
-    recovery_tests::boundary("before");
-    tx.commit()
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
-    #[cfg(test)]
-    recovery_tests::boundary("after");
-    Ok(checkpointed)
+    Ok(false)
 }
 
-pub(super) fn append_checkpoint_in_tx(
-    tx: &rusqlite::Transaction<'_>,
+fn build_and_commit_checkpoint(
+    tx: &mut dyn StateWriteTx,
     gateway_key: &KeyPair,
     epoch: &capgate_crypto::ValidatedEpoch,
+    prev_idx: u64,
+    prev_hash: [u8; 64],
     now: u64,
 ) -> Result<(u64, [u8; 64]), RuntimeError> {
-    let gw_kid = gateway_key.kid();
-    let (prev_idx, prev_hash) = log_head(tx)?;
     let log_index = prev_idx
         .checked_add(1)
         .ok_or_else(|| RuntimeError::State("log_index overflow".into()))?;
@@ -134,7 +144,7 @@ pub(super) fn append_checkpoint_in_tx(
             log_index,
             recorded_at: now,
             policy_digest: *epoch.policy_digest().as_bytes(),
-            signer_kid: gw_kid,
+            signer_kid: gateway_key.kid(),
             previous_record_hash: prev_hash,
         },
         record_count: prev_idx,
@@ -142,17 +152,6 @@ pub(super) fn append_checkpoint_in_tx(
     }
     .to_bytes();
     let (rec_bytes, rec_hash) = sign_log_record(gateway_key, RecordDomain::Checkpoint, &body)?;
-    insert_log_row(
-        tx,
-        log_index,
-        RecordDomain::Checkpoint,
-        &rec_bytes,
-        rec_hash.as_bytes(),
-    )?;
-    tx.execute(
-        "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
-        params![now as i64],
-    )
-    .map_err(|e| RuntimeError::State(e.to_string()))?;
+    tx.commit_checkpoint(log_index, &rec_bytes, rec_hash.as_bytes(), now)?;
     Ok((log_index, rec_hash.into_bytes()))
 }

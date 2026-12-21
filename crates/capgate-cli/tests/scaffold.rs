@@ -699,9 +699,16 @@ fn cli_schema_v2_carve_out_quota_cas_and_audit_effect_workflow() {
     assert!(vr_out.status.success());
     let vr_json: serde_json::Value = serde_json::from_slice(&vr_out.stdout).unwrap();
     assert_eq!(
-        vr_json["quota_totals"]["settled"],
+        vr_json["quota_completeness_certified"],
+        serde_json::json!(true)
+    );
+    let pools = vr_json["quota_pools"].as_array().unwrap();
+    assert_eq!(pools.len(), 1);
+    assert_eq!(
+        pools[0]["settled"],
         serde_json::json!([1, raw_payload.len()])
     );
+    assert_eq!(pools[0]["ceiling"], serde_json::json!([2, 32]));
 
     let explain_out = capgate()
         .args([

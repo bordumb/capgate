@@ -1,6 +1,6 @@
 # Spec 0010 — Independent audit and incident reconstruction
 
-**Status** In progress. Offline v1 and `schema = 2` ([Spec 0019](0019_schema_v2_composable_protocol.md)) reconstruction, subtree quota replay, post-mutation `--effect-for` verification, and operator collection are implemented. Independent responder timing and cross-version incident review remain open.
+**Status** In progress. Offline v1 and `schema = 2` ([Spec 0019](0019_schema_v2_composable_protocol.md)) reconstruction, subtree quota replay (including `RecordDomain::Reconcile = 20` settlement/release and per-grant `quota_pools` reporting), post-mutation `--effect-for` verification, and operator collection are implemented. Independent responder timing and cross-version incident review remain open.
 
 **Evidence** See the [offline guide and trials](../offline-review.md), [signed integration cases](../../crates/capgate-cli/tests/library_workflow/offline.rs), [`schema = 2` effect and quota replay tests](../../crates/capgate-cli/tests/library_workflow.rs), and [negative controls](../../scripts/verification/offline_mutations.py).
 

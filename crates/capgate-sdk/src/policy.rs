@@ -107,55 +107,17 @@ impl Proposal {
     }
 
     pub fn parse_with_options(text: &str, include_writes: bool) -> Result<Self, SdkError> {
-        let bad = || SdkError::InvalidInput("expected canonical format 2 proposal");
         let mut lines = text.split_terminator('\n');
         if lines.next() != Some("format = 2") {
-            return Err(bad());
+            return Err(bad_proposal());
         }
-        let mut field = |name: &str| {
-            lines
-                .next()
-                .and_then(|l| {
-                    l.strip_prefix(name)?
-                        .strip_prefix(" = \"")?
-                        .strip_suffix('"')
-                })
-                .ok_or_else(bad)
-        };
-        let subject = CanonicalName::parse(field("subject")?)?;
-        let baseline = field("baseline")?.to_owned();
+        let subject = CanonicalName::parse(next_proposal_field(&mut lines, "subject")?)?;
+        let baseline = next_proposal_field(&mut lines, "baseline")?.to_owned();
         if capgate_protocol::parse_lower_hex(&baseline)?.len() != 64 {
-            return Err(bad());
+            return Err(bad_proposal());
         }
-        let operation = CallOperation::from_tool_name(field("operation")?).ok_or_else(bad)?;
-        if !include_writes && operation == CallOperation::WriteFile {
-            return Err(bad());
-        }
-        let allowed_mask = if include_writes {
-            ALL_V1_OPS
-        } else {
-            READ_LIST
-        };
-        let mask = field("leaf_mask")?.parse::<u64>().map_err(|_| bad())?;
-        if mask & operation.required_mask() == 0 || mask & !allowed_mask != 0 {
-            return Err(bad());
-        }
-        let kind = field("kind")?
-            .parse::<u8>()
-            .ok()
-            .and_then(capgate_protocol::ScopeKind::from_u8)
-            .ok_or_else(bad)?;
-        let mode = match field("match")? {
-            "exact" => MatchMode::Exact,
-            "prefix" => MatchMode::PrefixSubtree,
-            _ => return Err(bad()),
-        };
-        let scope = match kind {
-            capgate_protocol::ScopeKind::FsPath => ResourceScope::parse_fs(mode, field("scope")?)?,
-            capgate_protocol::ScopeKind::ResourcePath => {
-                ResourceScope::parse_resource(mode, field("scope")?)?
-            }
-        };
+        let (operation, mask) = parse_proposal_operation_and_mask(&mut lines, include_writes)?;
+        let scope = parse_proposal_scope(&mut lines)?;
         let p = Self {
             subject,
             baseline,
@@ -164,10 +126,73 @@ impl Proposal {
             scope,
         };
         if p.encode() != text {
-            return Err(bad());
+            return Err(bad_proposal());
         }
         Ok(p)
     }
+}
+
+fn bad_proposal() -> SdkError {
+    SdkError::InvalidInput("expected canonical format 2 proposal")
+}
+
+fn next_proposal_field<'a>(
+    lines: &mut core::str::SplitTerminator<'a, char>,
+    name: &str,
+) -> Result<&'a str, SdkError> {
+    lines
+        .next()
+        .and_then(|l| {
+            l.strip_prefix(name)?
+                .strip_prefix(" = \"")?
+                .strip_suffix('"')
+        })
+        .ok_or_else(bad_proposal)
+}
+
+fn parse_proposal_operation_and_mask<'a>(
+    lines: &mut core::str::SplitTerminator<'a, char>,
+    include_writes: bool,
+) -> Result<(CallOperation, u64), SdkError> {
+    let operation = CallOperation::from_tool_name(next_proposal_field(lines, "operation")?)
+        .ok_or_else(bad_proposal)?;
+    if !include_writes && operation == CallOperation::WriteFile {
+        return Err(bad_proposal());
+    }
+    let allowed_mask = if include_writes {
+        ALL_V1_OPS
+    } else {
+        READ_LIST
+    };
+    let mask = next_proposal_field(lines, "leaf_mask")?
+        .parse::<u64>()
+        .map_err(|_| bad_proposal())?;
+    if mask & operation.required_mask() == 0 || mask & !allowed_mask != 0 {
+        return Err(bad_proposal());
+    }
+    Ok((operation, mask))
+}
+
+fn parse_proposal_scope<'a>(
+    lines: &mut core::str::SplitTerminator<'a, char>,
+) -> Result<ResourceScope, SdkError> {
+    let kind = next_proposal_field(lines, "kind")?
+        .parse::<u8>()
+        .ok()
+        .and_then(capgate_protocol::ScopeKind::from_u8)
+        .ok_or_else(bad_proposal)?;
+    let mode = match next_proposal_field(lines, "match")? {
+        "exact" => MatchMode::Exact,
+        "prefix" => MatchMode::PrefixSubtree,
+        _ => return Err(bad_proposal()),
+    };
+    let raw_scope = next_proposal_field(lines, "scope")?;
+    Ok(match kind {
+        capgate_protocol::ScopeKind::FsPath => ResourceScope::parse_fs(mode, raw_scope)?,
+        capgate_protocol::ScopeKind::ResourcePath => {
+            ResourceScope::parse_resource(mode, raw_scope)?
+        }
+    })
 }
 
 pub struct Suggestion {
@@ -248,101 +273,130 @@ fn baseline(a: &Action) -> String {
 
 fn hypothetical(a: &Action, p: &Proposal) -> Result<(bool, ReasonCode), SdkError> {
     let i = leaf(a);
-    let mask = p.mask;
     match &a.request {
-        EvalRequest::V1(r) => {
-            let mut caps = *r.hop_caps();
-            let mut scopes = *r.hop_scopes();
-            // A single-hop chain has no authenticated wider issuer scope.
-            for ancestor in 0..i.max(1) {
-                if mask & !caps[ancestor] != 0 || !scopes[ancestor].unwrap().contains(&p.scope) {
-                    return Err(SdkError::ProposalExceedsAuthority);
-                }
-            }
-            caps[i] = mask;
-            scopes[i] = Some(p.scope);
-            let request = EvaluateActionRequestV1::new(ActionRequestFields {
-                hop_count: r.hop_count(),
-                hash_alg: r.hash_alg(),
-                now_unix_s: r.now_unix_s(),
-                state_seq: r.state_seq(),
-                state_revoked: r.state_revoked(),
-                action_seq: r.action_seq(),
-                requested_caps: r.requested_caps(),
-                req_resource: *r.req_resource(),
-                hop_caps: caps,
-                hop_not_before: *r.hop_not_before(),
-                hop_exp_s: *r.hop_exp_s(),
-                hop_scopes: scopes,
-                action_digest: r.action_digest(),
-                chain_digest: r.chain_digest(),
-            })?;
-            let decision = evaluate_action(&request);
-            Ok((decision.decision == DecisionKind::Allow, decision.reason))
-        }
-        EvalRequest::V2(r) => {
-            let mut caps = *r.hop_caps();
-            let mut includes = *r.hop_includes();
-            let mut ex_counts = *r.hop_exclude_counts();
-            let mut excludes = *r.hop_excludes();
-            // Filter leaf excludes to those still strictly inside `p.scope` (disjoint parent excludes
-            // are safely avoided when `p.scope` narrows away from them; overlapping ones are kept).
-            let orig_ex_cnt = ex_counts[i] as usize;
-            let mut narrowed_leaf_ex = Vec::new();
-            for cell in excludes[i].iter().take(orig_ex_cnt) {
-                let ex = cell.unwrap();
-                if p.scope.contains(&ex) && p.scope != ex {
-                    narrowed_leaf_ex.push(ex);
-                } else if ex.contains(&p.scope) {
-                    return Err(SdkError::ProposalExceedsAuthority);
-                }
-            }
-            validate_canonical_excludes(&p.scope, &narrowed_leaf_ex)
-                .map_err(|_| SdkError::ProposalExceedsAuthority)?;
-            for ancestor in 0..i.max(1) {
-                let anc_inc = includes[ancestor].unwrap();
-                let anc_ex: Vec<ResourceScope> = (0..ex_counts[ancestor] as usize)
-                    .map(|j| excludes[ancestor][j].unwrap())
-                    .collect();
-                if mask & !caps[ancestor] != 0
-                    || !carve_out_rule_contains(&anc_inc, &anc_ex, &p.scope, &narrowed_leaf_ex)
-                {
-                    return Err(SdkError::ProposalExceedsAuthority);
-                }
-            }
-            caps[i] = mask;
-            includes[i] = Some(p.scope);
-            ex_counts[i] = narrowed_leaf_ex.len() as u8;
-            excludes[i] = core::array::from_fn(|j| narrowed_leaf_ex.get(j).copied());
-            let request = EvaluateActionRequestV2::new(ActionRequestV2Fields {
-                hop_count: r.hop_count(),
-                hash_alg: r.hash_alg(),
-                req_namespace_id: r.req_namespace_id(),
-                state_revoked: r.state_revoked(),
-                now_unix_s: r.now_unix_s(),
-                state_seq: r.state_seq(),
-                action_seq: r.action_seq(),
-                requested_caps: r.requested_caps(),
-                req_cost: *r.req_cost(),
-                req_resource: *r.req_resource(),
-                hop_namespaces: *r.hop_namespaces(),
-                hop_caps: caps,
-                hop_not_before: *r.hop_not_before(),
-                hop_exp_s: *r.hop_exp_s(),
-                hop_includes: includes,
-                hop_exclude_counts: ex_counts,
-                hop_excludes: excludes,
-                hop_quota_active: *r.hop_quota_active(),
-                hop_quota_per_call: *r.hop_quota_per_call(),
-                hop_quota_total: *r.hop_quota_total(),
-                hop_quota_used: *r.hop_quota_used(),
-                action_digest: r.action_digest(),
-                chain_digest: r.chain_digest(),
-            })?;
-            let decision = evaluate_action_v2(&request);
-            Ok((decision.decision == DecisionKind::Allow, decision.reason))
+        EvalRequest::V1(r) => hypothetical_v1(a, r, p),
+        EvalRequest::V2(r) => hypothetical_v2(r, i, p),
+    }
+}
+
+fn hypothetical_v1(
+    a: &Action,
+    r: &EvaluateActionRequestV1,
+    p: &Proposal,
+) -> Result<(bool, ReasonCode), SdkError> {
+    let i = leaf(a);
+    let mut caps = *r.hop_caps();
+    let mut scopes = *r.hop_scopes();
+    for ancestor in 0..i.max(1) {
+        let anc_scope = scopes[ancestor].ok_or(SdkError::ProposalExceedsAuthority)?;
+        if p.mask & !caps[ancestor] != 0 || !anc_scope.contains(&p.scope) {
+            return Err(SdkError::ProposalExceedsAuthority);
         }
     }
+    caps[i] = p.mask;
+    scopes[i] = Some(p.scope);
+    let request = EvaluateActionRequestV1::new(ActionRequestFields {
+        hop_count: r.hop_count(),
+        hash_alg: r.hash_alg(),
+        now_unix_s: r.now_unix_s(),
+        state_seq: r.state_seq(),
+        state_revoked: r.state_revoked(),
+        action_seq: r.action_seq(),
+        requested_caps: r.requested_caps(),
+        req_resource: *r.req_resource(),
+        hop_caps: caps,
+        hop_not_before: *r.hop_not_before(),
+        hop_exp_s: *r.hop_exp_s(),
+        hop_scopes: scopes,
+        action_digest: r.action_digest(),
+        chain_digest: r.chain_digest(),
+    })?;
+    let decision = evaluate_action(&request);
+    Ok((decision.decision == DecisionKind::Allow, decision.reason))
+}
+
+fn hypothetical_v2(
+    r: &EvaluateActionRequestV2,
+    i: usize,
+    p: &Proposal,
+) -> Result<(bool, ReasonCode), SdkError> {
+    let mut caps = *r.hop_caps();
+    let mut includes = *r.hop_includes();
+    let mut ex_counts = *r.hop_exclude_counts();
+    let mut excludes = *r.hop_excludes();
+    let narrowed_leaf_ex = narrow_leaf_excludes_v2(&p.scope, &excludes[i], ex_counts[i] as usize)?;
+    verify_ancestors_contain_v2(r, i, p, &narrowed_leaf_ex)?;
+    caps[i] = p.mask;
+    includes[i] = Some(p.scope);
+    ex_counts[i] = narrowed_leaf_ex.len() as u8;
+    excludes[i] = core::array::from_fn(|j| narrowed_leaf_ex.get(j).copied());
+    let request = EvaluateActionRequestV2::new(ActionRequestV2Fields {
+        hop_count: r.hop_count(),
+        hash_alg: r.hash_alg(),
+        req_namespace_id: r.req_namespace_id(),
+        state_revoked: r.state_revoked(),
+        now_unix_s: r.now_unix_s(),
+        state_seq: r.state_seq(),
+        action_seq: r.action_seq(),
+        requested_caps: r.requested_caps(),
+        req_cost: *r.req_cost(),
+        req_resource: *r.req_resource(),
+        hop_namespaces: *r.hop_namespaces(),
+        hop_caps: caps,
+        hop_not_before: *r.hop_not_before(),
+        hop_exp_s: *r.hop_exp_s(),
+        hop_includes: includes,
+        hop_exclude_counts: ex_counts,
+        hop_excludes: excludes,
+        hop_quota_active: *r.hop_quota_active(),
+        hop_quota_per_call: *r.hop_quota_per_call(),
+        hop_quota_total: *r.hop_quota_total(),
+        hop_quota_used: *r.hop_quota_used(),
+        action_digest: r.action_digest(),
+        chain_digest: r.chain_digest(),
+    })?;
+    let decision = evaluate_action_v2(&request);
+    Ok((decision.decision == DecisionKind::Allow, decision.reason))
+}
+
+fn narrow_leaf_excludes_v2(
+    scope: &ResourceScope,
+    leaf_excludes: &[Option<ResourceScope>],
+    orig_ex_cnt: usize,
+) -> Result<Vec<ResourceScope>, SdkError> {
+    let mut narrowed = Vec::new();
+    for cell in leaf_excludes.iter().take(orig_ex_cnt) {
+        let ex = cell.ok_or(SdkError::ProposalExceedsAuthority)?;
+        if scope.contains(&ex) && scope != &ex {
+            narrowed.push(ex);
+        } else if ex.contains(scope) {
+            return Err(SdkError::ProposalExceedsAuthority);
+        }
+    }
+    validate_canonical_excludes(scope, &narrowed)
+        .map_err(|_| SdkError::ProposalExceedsAuthority)?;
+    Ok(narrowed)
+}
+
+fn verify_ancestors_contain_v2(
+    r: &EvaluateActionRequestV2,
+    i: usize,
+    p: &Proposal,
+    narrowed_leaf_ex: &[ResourceScope],
+) -> Result<(), SdkError> {
+    for ancestor in 0..i.max(1) {
+        let anc_inc = r.hop_includes()[ancestor].ok_or(SdkError::ProposalExceedsAuthority)?;
+        let mut anc_ex = Vec::with_capacity(r.hop_exclude_counts()[ancestor] as usize);
+        for j in 0..r.hop_exclude_counts()[ancestor] as usize {
+            anc_ex.push(r.hop_excludes()[ancestor][j].ok_or(SdkError::ProposalExceedsAuthority)?);
+        }
+        if p.mask & !r.hop_caps()[ancestor] != 0
+            || !carve_out_rule_contains(&anc_inc, &anc_ex, &p.scope, narrowed_leaf_ex)
+        {
+            return Err(SdkError::ProposalExceedsAuthority);
+        }
+    }
+    Ok(())
 }
 
 impl Dataset<'_> {
@@ -389,26 +443,30 @@ impl Dataset<'_> {
                 ));
             }
             let reason = match a.progress {
-                _ if a.namespace_id != NAMESPACE_FILESYSTEM || a.operation != operation => {
+                _ if a.namespace_id != NAMESPACE_FILESYSTEM || a.operation != Some(operation) => {
                     "different_operation"
                 }
                 Progress::Denied(_) => "denied",
                 Progress::Pending => "pending",
                 Progress::Claimed { .. } => "claimed",
-                Progress::Reported { outcome, .. } => match outcome {
-                    ExecOutcome::Failed => "failed",
-                    ExecOutcome::TimedOut => "timed_out",
-                    ExecOutcome::NotExecuted => "cancelled",
-                    ExecOutcome::PreconditionFailed => "precondition_failed",
-                    ExecOutcome::Unknown => "unknown",
-                    ExecOutcome::Succeeded if !self.tasks[&e.task].completed => "incomplete_task",
-                    ExecOutcome::Succeeded => {
-                        if demand.record((a.chain, a.leaf, a.operation_id), *a.resource()) {
-                            continue;
+                Progress::Reported { outcome, .. } | Progress::Reconciled { outcome, .. } => {
+                    match outcome {
+                        ExecOutcome::Failed => "failed",
+                        ExecOutcome::TimedOut => "timed_out",
+                        ExecOutcome::NotExecuted => "cancelled",
+                        ExecOutcome::PreconditionFailed => "precondition_failed",
+                        ExecOutcome::Unknown => "unknown",
+                        ExecOutcome::Succeeded if !self.tasks[&e.task].completed => {
+                            "incomplete_task"
                         }
-                        "retry"
+                        ExecOutcome::Succeeded => {
+                            if demand.record((a.chain, a.leaf, a.operation_id), *a.resource()) {
+                                continue;
+                            }
+                            "retry"
+                        }
                     }
-                },
+                }
             };
             excluded.entry(reason).or_default().push(a.index);
         }
@@ -459,7 +517,7 @@ impl Dataset<'_> {
                 return Err(SdkError::BaselineChanged);
             }
             wider |= !a.leaf_scope().contains(&p.scope) || p.mask & !leaf_caps(a) != 0;
-            let result = if !include_writes && a.operation == CallOperation::WriteFile {
+            let result = if !include_writes && a.operation == Some(CallOperation::WriteFile) {
                 None
             } else {
                 Some(hypothetical(a, p)?)

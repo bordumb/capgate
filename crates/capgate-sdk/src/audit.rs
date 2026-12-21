@@ -7,7 +7,8 @@ use capgate_protocol::{
     ActionSubmission, AuthRecordBody, CallOperation, DecisionFrameV1, DecisionKind, Deployment,
     DispatchRecordBody, EnvelopeKind, EvaluateActionRequestV1, EvaluateActionRequestV2,
     ExecOutcome, ExecRecordBody, NAMESPACE_FILESYSTEM, ObjectId, ParsedRecord, ReasonCode,
-    RecordDomain, RequestKind, ResourceScope, RevokeSubmission, decode_envelope,
+    ReconcileRecordBody, RecordDomain, RequestKind, ResourceScope, RevokeSubmission,
+    decode_envelope,
 };
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,17 +68,7 @@ impl ReceiptBundle<'_> {
 pub type GrantId = [u8; 64];
 
 fn grant_id(deployment: &Deployment, root: [u8; 32], hop: &capgate_protocol::HopBody) -> GrantId {
-    let key = TombstoneKey::from_hop(deployment, root, hop);
-    Sha512::new()
-        .chain_update(b"capgate/audit/grant/v1\0")
-        .chain_update(key.deployment_bytes)
-        .chain_update(key.root_kid)
-        .chain_update(key.chain_id.as_bytes())
-        .chain_update(key.parent_kid)
-        .chain_update(key.previous)
-        .chain_update(key.revocation_id.as_bytes())
-        .finalize()
-        .into()
+    TombstoneKey::from_hop(deployment, root, hop).grant_id()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +80,12 @@ pub enum Progress {
         attempt: ObjectId,
     },
     Reported {
+        index: u64,
+        attempt: ObjectId,
+        outcome: ExecOutcome,
+        output_verified: bool,
+    },
+    Reconciled {
         index: u64,
         attempt: ObjectId,
         outcome: ExecOutcome,
@@ -110,7 +107,8 @@ pub struct Action {
     pub leaf: [u8; 32],
     pub chain: ObjectId,
     pub namespace_id: u16,
-    pub operation: CallOperation,
+    pub operation: Option<CallOperation>,
+    pub requested_caps: u64,
     pub operation_label: String,
     pub grants: Vec<GrantId>,
     pub progress: Progress,
@@ -189,6 +187,12 @@ pub enum EventKind {
         receipt: ObjectId,
         attempt: ObjectId,
         outcome: ExecOutcome,
+        output_verified: bool,
+    },
+    Reconcile {
+        receipt: ObjectId,
+        attempt: ObjectId,
+        resolved_outcome: ExecOutcome,
         output_verified: bool,
     },
     Revocation {
@@ -270,60 +274,46 @@ impl Investigation {
         }
         let in_range =
             |at| query.since.is_none_or(|t| at >= t) && query.until.is_none_or(|t| at < t);
+        let (receipts, grants) = self.collect_matching_receipts_and_grants(query, &in_range);
+        let no_action_filter =
+            query.resource.is_none() && query.operation.is_none() && query.operation_id.is_none();
+        Ok(self
+            .events
+            .iter()
+            .filter(|event| {
+                event_included_in_timeline(
+                    event,
+                    query,
+                    &receipts,
+                    &grants,
+                    no_action_filter,
+                    &in_range,
+                )
+            })
+            .collect())
+    }
+
+    fn collect_matching_receipts_and_grants(
+        &self,
+        query: &Query,
+        in_range: &dyn Fn(u64) -> bool,
+    ) -> (BTreeSet<ObjectId>, BTreeSet<GrantId>) {
         let mut receipts = BTreeSet::new();
         let mut grants = BTreeSet::new();
         for event in &self.events {
             if !in_range(event.recorded_at) {
                 continue;
             }
-            let id = match event.kind {
-                EventKind::Authorization(id)
-                | EventKind::Dispatch { receipt: id, .. }
-                | EventKind::Outcome { receipt: id, .. } => id,
-                _ => continue,
+            let Some(id) = event_action_receipt(&event.kind) else {
+                continue;
             };
             let action = &self.actions[&id];
-            if query.receipt.is_none_or(|r| r == id)
-                && query
-                    .operation_id
-                    .is_none_or(|id| id == action.operation_id)
-                && query.grant.is_none_or(|g| action.grants.contains(&g))
-                && query
-                    .resource
-                    .as_ref()
-                    .is_none_or(|scope| scope.contains(action.resource()))
-                && query.operation.is_none_or(|op| {
-                    action.namespace_id == NAMESPACE_FILESYSTEM && op == action.operation
-                })
-            {
+            if action_matches_query(action, id, query) {
                 receipts.insert(id);
                 grants.extend(action.grants.iter().copied());
             }
         }
-        let no_action_filter =
-            query.resource.is_none() && query.operation.is_none() && query.operation_id.is_none();
-        Ok(self
-            .events
-            .iter()
-            .filter(|event| match event.kind {
-                EventKind::Authorization(id)
-                | EventKind::Dispatch { receipt: id, .. }
-                | EventKind::Outcome { receipt: id, .. } => receipts.contains(&id),
-                EventKind::Revocation { receipt, grant, .. } => {
-                    grants.contains(&grant)
-                        || (no_action_filter
-                            && in_range(event.recorded_at)
-                            && query.grant.is_none_or(|g| g == grant)
-                            && query.receipt.is_none_or(|r| r == receipt))
-                }
-                EventKind::Checkpoint => {
-                    no_action_filter
-                        && query.receipt.is_none()
-                        && query.grant.is_none()
-                        && in_range(event.recorded_at)
-                }
-            })
-            .collect())
+        (receipts, grants)
     }
 
     pub(crate) fn from_verified_with_inputs(
@@ -344,46 +334,8 @@ impl Investigation {
             let (domain, body, _) = ParsedRecord::peek_header(&raw)?;
             let common = ParsedRecord::peek_common(&body)?;
             let index = common.log_index;
-            let kind = match domain {
-                RecordDomain::Auth => audit.authorization(
-                    deployment,
-                    AuthRecordBody::decode_exact(&body)?,
-                    supplied_inputs,
-                )?,
-                RecordDomain::Dispatch => {
-                    let claim = DispatchRecordBody::decode_exact(&body)?;
-                    let (receipt, attempt) = (claim.auth_receipt_id, claim.attempt_id);
-                    audit.set_progress(receipt, Progress::Claimed { index, attempt })?;
-                    EventKind::Dispatch { receipt, attempt }
-                }
-                RecordDomain::Exec => {
-                    let exec = ExecRecordBody::decode_exact(&body)?;
-                    let (receipt, attempt, outcome) =
-                        (exec.auth_receipt_id, exec.attempt_id, exec.outcome);
-                    let output_verified = audit.report.verified_output_ids.contains(&receipt);
-                    let effect_verified = audit.report.verified_effect_ids.contains(&receipt);
-                    if let Some(act) = audit.actions.get_mut(&receipt) {
-                        act.effect_digest = exec.effect_digest;
-                        act.effect_verified = effect_verified;
-                    }
-                    audit.set_progress(
-                        receipt,
-                        Progress::Reported {
-                            index,
-                            attempt,
-                            outcome,
-                            output_verified,
-                        },
-                    )?;
-                    EventKind::Outcome {
-                        receipt,
-                        attempt,
-                        outcome,
-                        output_verified,
-                    }
-                }
-                RecordDomain::Checkpoint => EventKind::Checkpoint,
-            };
+            let kind =
+                audit.decode_record_event(deployment, domain, &body, index, supplied_inputs)?;
             audit.events.push(Event {
                 index,
                 recorded_at: common.recorded_at,
@@ -398,6 +350,98 @@ impl Investigation {
             ));
         }
         Ok(audit)
+    }
+
+    fn decode_record_event(
+        &mut self,
+        deployment: &Deployment,
+        domain: RecordDomain,
+        body: &[u8],
+        index: u64,
+        supplied_inputs: &BTreeMap<ObjectId, Vec<u8>>,
+    ) -> Result<EventKind, SdkError> {
+        match domain {
+            RecordDomain::Auth => self.authorization(
+                deployment,
+                AuthRecordBody::decode_exact(body)?,
+                supplied_inputs,
+            ),
+            RecordDomain::Dispatch => {
+                let claim = DispatchRecordBody::decode_exact(body)?;
+                let (receipt, attempt) = (claim.auth_receipt_id, claim.attempt_id);
+                self.set_progress(receipt, Progress::Claimed { index, attempt })?;
+                Ok(EventKind::Dispatch { receipt, attempt })
+            }
+            RecordDomain::Exec => {
+                self.record_exec_event(ExecRecordBody::decode_exact(body)?, index)
+            }
+            RecordDomain::Reconcile => {
+                self.record_reconcile_event(ReconcileRecordBody::decode_exact(body)?, index)
+            }
+            RecordDomain::Checkpoint => Ok(EventKind::Checkpoint),
+        }
+    }
+
+    fn record_exec_event(
+        &mut self,
+        exec: ExecRecordBody,
+        index: u64,
+    ) -> Result<EventKind, SdkError> {
+        let (receipt, attempt, outcome) = (exec.auth_receipt_id, exec.attempt_id, exec.outcome);
+        let output_verified = self.report.verified_output_ids.contains(&receipt);
+        let effect_verified = self.report.verified_effect_ids.contains(&receipt);
+        if let Some(act) = self.actions.get_mut(&receipt) {
+            act.effect_digest = exec.effect_digest;
+            act.effect_verified = effect_verified;
+        }
+        self.set_progress(
+            receipt,
+            Progress::Reported {
+                index,
+                attempt,
+                outcome,
+                output_verified,
+            },
+        )?;
+        Ok(EventKind::Outcome {
+            receipt,
+            attempt,
+            outcome,
+            output_verified,
+        })
+    }
+
+    fn record_reconcile_event(
+        &mut self,
+        rec: ReconcileRecordBody,
+        index: u64,
+    ) -> Result<EventKind, SdkError> {
+        let receipt = rec.auth_receipt_id();
+        let attempt = rec.attempt_id();
+        let resolved_outcome = rec.resolved_outcome();
+        let output_verified = self.report.verified_output_ids.contains(&receipt);
+        let effect_verified = self.report.verified_effect_ids.contains(&receipt);
+        if let Some(act) = self.actions.get_mut(&receipt)
+            && rec.effect_digest().is_some()
+        {
+            act.effect_digest = rec.effect_digest().copied();
+            act.effect_verified = effect_verified;
+        }
+        self.set_progress(
+            receipt,
+            Progress::Reconciled {
+                index,
+                attempt,
+                outcome: resolved_outcome,
+                output_verified,
+            },
+        )?;
+        Ok(EventKind::Reconcile {
+            receipt,
+            attempt,
+            resolved_outcome,
+            output_verified,
+        })
     }
 
     fn set_progress(&mut self, receipt: ObjectId, progress: Progress) -> Result<(), SdkError> {
@@ -494,7 +538,8 @@ impl Investigation {
                 leaf: *sub.action().leaf_kid(),
                 chain: sub.action().chain_id(),
                 namespace_id: call.namespace_id(),
-                operation: call.operation(),
+                operation: call.operation_opt(),
+                requested_caps: call.requested_caps(),
                 operation_label: call.operation_label().into_owned(),
                 grants,
                 progress,
@@ -512,5 +557,59 @@ impl Investigation {
         );
         self.raw_submissions.insert(receipt, auth.evidence);
         Ok(EventKind::Authorization(receipt))
+    }
+}
+
+fn event_action_receipt(kind: &EventKind) -> Option<ObjectId> {
+    match *kind {
+        EventKind::Authorization(id)
+        | EventKind::Dispatch { receipt: id, .. }
+        | EventKind::Outcome { receipt: id, .. }
+        | EventKind::Reconcile { receipt: id, .. } => Some(id),
+        EventKind::Revocation { .. } | EventKind::Checkpoint => None,
+    }
+}
+
+fn action_matches_query(action: &Action, id: ObjectId, query: &Query) -> bool {
+    query.receipt.is_none_or(|r| r == id)
+        && query
+            .operation_id
+            .is_none_or(|oid| oid == action.operation_id)
+        && query.grant.is_none_or(|g| action.grants.contains(&g))
+        && query
+            .resource
+            .as_ref()
+            .is_none_or(|scope| scope.contains(action.resource()))
+        && query.operation.is_none_or(|op| {
+            action.namespace_id == NAMESPACE_FILESYSTEM && action.operation == Some(op)
+        })
+}
+
+fn event_included_in_timeline(
+    event: &Event,
+    query: &Query,
+    receipts: &BTreeSet<ObjectId>,
+    grants: &BTreeSet<GrantId>,
+    no_action_filter: bool,
+    in_range: &dyn Fn(u64) -> bool,
+) -> bool {
+    if let Some(id) = event_action_receipt(&event.kind) {
+        return receipts.contains(&id);
+    }
+    match event.kind {
+        EventKind::Revocation { receipt, grant, .. } => {
+            grants.contains(&grant)
+                || (no_action_filter
+                    && in_range(event.recorded_at)
+                    && query.grant.is_none_or(|g| g == grant)
+                    && query.receipt.is_none_or(|r| r == receipt))
+        }
+        EventKind::Checkpoint => {
+            no_action_filter
+                && query.receipt.is_none()
+                && query.grant.is_none()
+                && in_range(event.recorded_at)
+        }
+        _ => false,
     }
 }

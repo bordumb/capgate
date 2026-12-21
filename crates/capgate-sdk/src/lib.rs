@@ -10,7 +10,9 @@ mod provisioning;
 pub mod threshold;
 mod verified_inputs;
 
-pub use capgate_crypto::compute_effect_digest;
+pub use capgate_crypto::{
+    AdapterCostVerifier, AuditVerificationReport, KeyPair, compute_effect_digest,
+};
 pub use evidence::{
     CustodyEpochInput, EventStreamVerificationReport, ReceiptBundle, VerificationRequirements,
     init_custody_dir, load_effective_intervals, pack_trusted_history, read_input,
@@ -20,7 +22,7 @@ pub use evidence::{
 pub use ipc::{CallerActionResult, CallerClient, CallerPublicationReport, IpcClientError};
 pub use keyring::{
     CapabilityKeyring, KeyringError, MAX_KEYRING_CHAINS, evaluate_chain_fit,
-    select_unambiguous_chain,
+    evaluate_chain_fit_for_ns, select_unambiguous_chain, select_unambiguous_chain_for_caps,
 };
 pub use provisioning::Provisioning;
 pub use threshold::{
@@ -30,7 +32,7 @@ pub use threshold::{
     sign_threshold_intent_share,
 };
 
-use capgate_crypto::{CryptoError, KeyPair, digest_slot, random_object_id};
+use capgate_crypto::{CryptoError, digest_slot, random_object_id};
 use capgate_protocol::{
     ActionBody, AdapterCallV2, DecisionFrameV1, DecisionKind, DelegationChain, Deployment,
     DomainId, EncodedKey, HopBody, HopV2Ext, MAX_HOPS, MAX_QUOTA_SLOTS, NAMESPACE_FILESYSTEM,
@@ -561,10 +563,10 @@ pub fn mint_root_grant_v2(
     Ok(chain_bytes)
 }
 
-/// Attenuate an existing delegation chain by appending one schema-v2 (`Hop.version = 2`) child hop.
-pub fn attenuate_grant_v2(
-    parent_key: &KeyPair,
-    parent_chain_bytes: &[u8],
+pub(crate) fn build_attenuated_v2_hop_bytes(
+    parent_chain: &DelegationChain,
+    parent_kid: [u8; 32],
+    parent_suite: SuiteId,
     child: &EncodedKey,
     params: GrantV2Params,
 ) -> Result<Vec<u8>, SdkError> {
@@ -574,7 +576,6 @@ pub fn attenuate_grant_v2(
         ));
     }
     let ext = params.canonical_v2_ext()?;
-    let parent_chain = DelegationChain::decode_exact(parent_chain_bytes)?;
     let last = parent_chain
         .hops()
         .last()
@@ -583,30 +584,21 @@ pub fn attenuate_grant_v2(
     if !last_body.can_delegate {
         return Err(SdkError::InvalidInput("parent hop lacks can_delegate"));
     }
-    if parent_key.kid() != capgate_crypto::key_id(&last_body.child) {
-        return Err(SdkError::InvalidInput(
-            "parent key does not match chain leaf",
-        ));
-    }
-    check_parent_to_child_narrowing(
-        parent_chain.hops(),
-        &ChildHopSpec {
-            namespace_id: ext.namespace_id(),
-            mask: params.mask,
-            not_before: params.not_before,
-            exp: params.exp,
-            scope: &params.scope,
-            excludes: ext.excludes(),
-            quotas: ext.quotas(),
-        },
-    )?;
+    let spec = ChildHopSpec {
+        namespace_id: ext.namespace_id(),
+        mask: params.mask,
+        not_before: params.not_before,
+        exp: params.exp,
+        scope: &params.scope,
+        excludes: ext.excludes(),
+        quotas: ext.quotas(),
+    };
+    check_parent_to_child_narrowing(parent_chain.hops(), &spec)?;
     let next_index = last_body
         .index
         .checked_add(1)
-        .ok_or(SdkError::InvalidInput("hop index overflow"))?;
-    if next_index as usize >= MAX_HOPS {
-        return Err(SdkError::InvalidInput("delegation chain exceeds 8 hops"));
-    }
+        .filter(|&idx| (idx as usize) < MAX_HOPS)
+        .ok_or(SdkError::InvalidInput("delegation chain exceeds 8 hops"))?;
     let prev_digest = digest_slot(
         last_body.parent_suite,
         DomainId::HopDigest,
@@ -617,8 +609,8 @@ pub fn attenuate_grant_v2(
         chain_id: last_body.chain_id,
         index: next_index,
         revocation_id: random_object_id()?,
-        parent_kid: parent_key.kid(),
-        parent_suite: parent_key.suite(),
+        parent_kid,
+        parent_suite,
         child: child.clone(),
         deployment: last_body.deployment.clone(),
         scope: params.scope,
@@ -629,6 +621,34 @@ pub fn attenuate_grant_v2(
         previous: prev_digest,
     };
     let body_bytes = body.to_v2_bytes(&ext)?;
+    let _ = HopBody::decode_any_exact(&body_bytes)?;
+    Ok(body_bytes)
+}
+
+/// Attenuate an existing delegation chain by appending one schema-v2 (`Hop.version = 2`) child hop.
+pub fn attenuate_grant_v2(
+    parent_key: &KeyPair,
+    parent_chain_bytes: &[u8],
+    child: &EncodedKey,
+    params: GrantV2Params,
+) -> Result<Vec<u8>, SdkError> {
+    let parent_chain = DelegationChain::decode_exact(parent_chain_bytes)?;
+    let last = parent_chain
+        .hops()
+        .last()
+        .ok_or(SdkError::InvalidInput("empty parent chain"))?;
+    if parent_key.kid() != capgate_crypto::key_id(&last.body().child) {
+        return Err(SdkError::InvalidInput(
+            "parent key does not match chain leaf",
+        ));
+    }
+    let body_bytes = build_attenuated_v2_hop_bytes(
+        &parent_chain,
+        parent_key.kid(),
+        parent_key.suite(),
+        child,
+        params,
+    )?;
     let sig = parent_key.sign_domain(DomainId::DelegationHop, &body_bytes)?;
     let mut w = Writer::new();
     w.write_blob(&body_bytes);

@@ -99,7 +99,7 @@ impl Sequence {
 
 impl Adapter {
     fn submit_call(&mut self, call: TypedToolCall) -> Result<Vec<u8>, Fault> {
-        let operation = call.operation();
+        let operation = call.operation_opt().ok_or(Fault::Denied)?;
         let next = self.sequence.begin()?;
         let mut client = GatewayClient::connect(&self.endpoint, &self.gateway, &self.leaf)
             .map_err(|_| Fault::Unavailable)?;

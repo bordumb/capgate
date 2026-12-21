@@ -27,7 +27,11 @@ enum Phase {
     Pending,
     Claimed(Claim),
     NotExecuted(ObjectId),
-    Completed(Claim),
+    Completed {
+        claim: Claim,
+        outcome: ExecOutcome,
+        reconciled: bool,
+    },
 }
 
 #[derive(Default)]
@@ -158,7 +162,11 @@ impl<'a> Projections<'a> {
                         "exec record disagrees with claimed dispatch metadata".into(),
                     ));
                 }
-                Phase::Completed(completed)
+                Phase::Completed {
+                    claim: completed,
+                    outcome: exec.outcome,
+                    reconciled: false,
+                }
             }
             _ => {
                 return Err(RuntimeError::State(
@@ -167,6 +175,39 @@ impl<'a> Projections<'a> {
             }
         };
         Ok(())
+    }
+
+    pub(super) fn reconcile_attempt(
+        &mut self,
+        rec: &capgate_protocol::ReconcileRecordBody,
+    ) -> Result<(), RuntimeError> {
+        let attempt = self
+            .attempts
+            .get_mut(&rec.auth_receipt_id())
+            .ok_or_else(|| {
+                RuntimeError::State("reconcile references unknown ALLOW receipt".into())
+            })?;
+        match &mut attempt.phase {
+            Phase::Completed {
+                claim,
+                outcome,
+                reconciled,
+            } if !*reconciled
+                && matches!(*outcome, ExecOutcome::Unknown | ExecOutcome::TimedOut) =>
+            {
+                if claim.attempt != rec.attempt_id() || &claim.executor != rec.executor_id() {
+                    return Err(RuntimeError::State(
+                        "reconcile record disagrees with claimed dispatch metadata".into(),
+                    ));
+                }
+                *outcome = rec.resolved_outcome();
+                *reconciled = true;
+                Ok(())
+            }
+            _ => Err(RuntimeError::State(
+                "invalid or duplicate reconcile transition in log".into(),
+            )),
+        }
     }
 
     // Each checked row consumes one expected key. Unexpected, duplicate and
@@ -346,7 +387,7 @@ impl ExpectedAttempt {
             Phase::Pending => ("PENDING", None, None),
             Phase::Claimed(c) => ("CLAIMED", Some(c.attempt), Some(c)),
             Phase::NotExecuted(id) => ("TERMINAL", Some(*id), None),
-            Phase::Completed(c) => ("TERMINAL", Some(c.attempt), Some(c)),
+            Phase::Completed { claim: c, .. } => ("TERMINAL", Some(c.attempt), Some(c)),
         };
         if signed_id.is_some_and(|expected| expected != id) {
             return Err(RuntimeError::State(

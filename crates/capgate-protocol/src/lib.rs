@@ -324,6 +324,7 @@ pub enum DomainId {
     ThresholdShare = 17,
     EffectDigest = 18,
     CallArgs = 19,
+    Reconcile = 20,
 }
 
 impl DomainId {
@@ -348,6 +349,7 @@ impl DomainId {
             17 => Some(Self::ThresholdShare),
             18 => Some(Self::EffectDigest),
             19 => Some(Self::CallArgs),
+            20 => Some(Self::Reconcile),
             _ => None,
         }
     }
@@ -532,6 +534,7 @@ pub enum RecordDomain {
     Exec = 7,
     Checkpoint = 8,
     Dispatch = 14,
+    Reconcile = 20,
 }
 
 impl RecordDomain {
@@ -541,6 +544,7 @@ impl RecordDomain {
             7 => Some(Self::Exec),
             8 => Some(Self::Checkpoint),
             14 => Some(Self::Dispatch),
+            20 => Some(Self::Reconcile),
             _ => None,
         }
     }
@@ -551,6 +555,7 @@ impl RecordDomain {
             Self::Exec => DomainId::ExecReceipt,
             Self::Checkpoint => DomainId::AuditCheckpoint,
             Self::Dispatch => DomainId::Dispatch,
+            Self::Reconcile => DomainId::Reconcile,
         }
     }
 }
@@ -693,7 +698,11 @@ mod tests {
             assert_eq!(HashAlgId::from_u8(id).is_some(), matches!(id, 1..=2));
             assert_eq!(SuiteId::from_u8(id).is_some(), matches!(id, 1..=3 | 5));
             assert_eq!(ProfileId::from_u8(id).is_some(), matches!(id, 1..=3));
-            assert_eq!(DomainId::from_u8(id).is_some(), matches!(id, 1..=19));
+            assert_eq!(DomainId::from_u8(id).is_some(), matches!(id, 1..=20));
+            assert_eq!(
+                RecordDomain::from_u8(id).is_some(),
+                matches!(id, 6..=8 | 14 | 20)
+            );
             assert_eq!(EnvelopeKind::from_u8(id).is_some(), matches!(id, 1..=3 | 6));
             assert_eq!(DecisionKind::from_u8(id).is_some(), matches!(id, 0..=2));
             assert_eq!(ReasonCode::from_u8(id).is_some(), matches!(id, 0..=10));

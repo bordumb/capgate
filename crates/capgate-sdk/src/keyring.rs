@@ -36,25 +36,36 @@ impl core::fmt::Display for KeyringError {
 
 impl std::error::Error for KeyringError {}
 
-/// Compute `(effective_mask, all_hops_contain_target, leaf_specificity)` for `chain` against `target`.
+/// Compute `(effective_mask, all_hops_contain_target, leaf_specificity)` for `chain` against `target`
+/// in the filesystem namespace (`namespace_id == 1`).
 pub fn evaluate_chain_fit(
     chain: &DelegationChain,
+    target: &ResourceScope,
+) -> (u64, bool, (bool, usize)) {
+    evaluate_chain_fit_for_ns(chain, capgate_protocol::NAMESPACE_FILESYSTEM, target)
+}
+
+/// Compute `(effective_mask, all_hops_match_ns_and_target, leaf_specificity)` for `chain` against
+/// `(namespace_id, target)`.
+pub fn evaluate_chain_fit_for_ns(
+    chain: &DelegationChain,
+    namespace_id: u16,
     target: &ResourceScope,
 ) -> (u64, bool, (bool, usize)) {
     let mut mask = u64::MAX;
     let mut all_contain = true;
     for hop in chain.hops() {
         mask &= hop.body().mask;
-        if !capgate_protocol::carve_out_rule_matches(&hop.body().scope, hop.excludes(), target) {
+        if hop.namespace_id() != namespace_id
+            || !capgate_protocol::carve_out_rule_matches(&hop.body().scope, hop.excludes(), target)
+        {
             all_contain = false;
         }
     }
-    let leaf_scope = &chain
-        .hops()
-        .last()
-        .expect("validated non-empty chain")
-        .body()
-        .scope;
+    let Some(leaf) = chain.hops().last() else {
+        return (0, false, (false, 0));
+    };
+    let leaf_scope = &leaf.body().scope;
     let specificity = (
         leaf_scope.match_mode() == MatchMode::Exact,
         leaf_scope.path_str().len(),
@@ -71,18 +82,38 @@ pub fn select_unambiguous_chain(
     op: CallOperation,
     target: &ResourceScope,
 ) -> Result<usize, KeyringError> {
+    select_unambiguous_chain_for_caps(
+        chains,
+        exclusions,
+        capgate_protocol::NAMESPACE_FILESYSTEM,
+        op.required_mask(),
+        target,
+    )
+}
+
+/// Domain-blind chain selector over `(namespace_id, requested_caps, target)` supporting both
+/// filesystem (`namespace_id == 1`) and `AdapterCallV2` (`namespace_id >= 2`) tool calls.
+pub fn select_unambiguous_chain_for_caps(
+    chains: &[DelegationChain],
+    exclusions: &[ResourceScope],
+    namespace_id: u16,
+    requested_caps: u64,
+    target: &ResourceScope,
+) -> Result<usize, KeyringError> {
     if exclusions.iter().any(|ex| ex.contains(target)) {
         return Err(KeyringError::ExcludedByLocalPolicy);
+    }
+    if chains.is_empty() || requested_caps == 0 {
+        return Err(KeyringError::NoMatchingChain);
     }
     if chains.len() == 1 {
         return Ok(0);
     }
-    let req_bit = op.required_mask();
     let mut best: Option<(usize, (bool, usize))> = None;
     let mut tied = false;
     for (idx, chain) in chains.iter().enumerate() {
-        let (mask, contains, spec) = evaluate_chain_fit(chain, target);
-        if !contains || (mask & req_bit) == 0 {
+        let (mask, contains, spec) = evaluate_chain_fit_for_ns(chain, namespace_id, target);
+        if !contains || (mask & requested_caps) != requested_caps {
             continue;
         }
         match best {
@@ -188,10 +219,11 @@ impl<'a> CapabilityKeyring<'a> {
         issued_at: u64,
         call: TypedToolCall,
     ) -> Result<(usize, Vec<u8>), SdkError> {
-        let idx = select_unambiguous_chain(
+        let idx = select_unambiguous_chain_for_caps(
             &self.chains_snapshot,
             &self.exclusions,
-            call.operation(),
+            call.namespace_id(),
+            call.requested_caps(),
             call.resource(),
         )
         .map_err(|e| match e {

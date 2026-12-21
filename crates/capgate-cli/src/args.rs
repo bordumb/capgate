@@ -173,26 +173,11 @@ impl ParsedArgs {
                 raw,
             )?);
         }
-        let mut quotas = Vec::with_capacity(quota_specs.len());
-        for spec in quota_specs {
-            quotas.push(parse_quota_spec(spec)?);
-        }
-        let mask = match (self.opt("--mask"), self.opt("--ops")) {
-            (Some(_), Some(_)) => {
-                return Err("specify either --mask or --ops, not both".into());
-            }
-            (Some(raw), None) => parse_u64(raw, "--mask")?,
-            (None, Some(ops)) => {
-                if namespace_id != NAMESPACE_FILESYSTEM {
-                    return Err(
-                        "--ops applies only to --namespace 1; use --mask for external namespaces"
-                            .into(),
-                    );
-                }
-                CallOperation::parse_ops_mask(ops)?
-            }
-            (None, None) => return Err("missing required flag --mask (or --ops)".into()),
-        };
+        let quotas = quota_specs
+            .iter()
+            .map(|spec| parse_quota_spec(spec))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mask = self.parse_v2_grant_mask(namespace_id)?;
         Ok(ParsedGrant::V2(GrantV2Params {
             namespace_id,
             scope,
@@ -203,6 +188,23 @@ impl ParsedArgs {
             not_before: self.number("--not-before")?,
             exp: self.number("--exp")?,
         }))
+    }
+
+    fn parse_v2_grant_mask(&self, namespace_id: u16) -> CliResult<u64> {
+        match (self.opt("--mask"), self.opt("--ops")) {
+            (Some(_), Some(_)) => Err("specify either --mask or --ops, not both".into()),
+            (Some(raw), None) => Ok(parse_u64(raw, "--mask")?),
+            (None, Some(ops)) => {
+                if namespace_id != NAMESPACE_FILESYSTEM {
+                    return Err(
+                        "--ops applies only to --namespace 1; use --mask for external namespaces"
+                            .into(),
+                    );
+                }
+                Ok(CallOperation::parse_ops_mask(ops)?)
+            }
+            (None, None) => Err("missing required flag --mask (or --ops)".into()),
+        }
     }
 
     pub(super) fn write(&self, artifact: Artifact<'_>, inputs: &[&str]) -> CliResult<()> {

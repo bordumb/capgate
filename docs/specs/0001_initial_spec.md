@@ -63,7 +63,8 @@ T = "capgate/v1" | s:u8 | d:u8 | 11:u32 | C(d) | len(P):u64 | P
 5 Revocation     6 AuthReceipt     7 ExecReceipt      8 AuditCheckpoint
 9 HopDigest     10 ChainDigest    11 PolicyDigest    12 RecordDigest
 13 Output       14 Dispatch       15 BundleDigest    16 OrderDigest
-17 ThresholdShare
+17 ThresholdShare                 18 EffectDigest    19 CallArgs
+20 Reconcile
 ```
 
 `D(s,d,P)` is the 64-byte slot for the suite hash of T. Hash ID 1 stores all 64 SHA-512 bytes. ID 2 stores 48 SHA-384 bytes followed by exactly 16 zeros. Enforce this on input using `CanonicalDigest64`. An enclosing suite or expected request selects the algorithm. Never infer it from trailing zeros. `kid(K)` is the first 32 bytes of `D(K.suite,1,K)`. Reject ambiguous key IDs.
@@ -142,6 +143,7 @@ Message = Header | payload[payload_len]
 | 2 RevokeV1 | request | 160 | 172 |
 | 3 DecisionV1 | response | 128 | 140 |
 | 4 EvaluateRawChainV2, 5 ObligationsV2 | reserved, reject in v1 | See 0002 | — |
+| 6 EvaluateActionV2 | request (`Policy.schema = 2`, [Spec 0019](0019_schema_v2_composable_protocol.md)) | 6224 | 6236 |
 
 Header size is 12, envelope version 1. Maximum payload is 262144 bytes. Check direction, exact version, kind, length and reserved bytes before reading a payload. Read/write until complete, retry interrupted operations under the same deadline, fail on zero progress or truncated input. One request and one reply per process in v1. Close stdin after the request, require EOF without trailing bytes, exactly one canonical reply and exit 0 before accepting it. Framing errors, unexpected EOF, timeout, signal or transport failure terminate the exchange with nonzero status or a supervisor error. Never dispatch, reuse a reply or fall back on failure.
 
@@ -151,7 +153,7 @@ Header size is 12, envelope version 1. Maximum payload is 262144 bytes. Check di
 Scope = kind:u8 | match_mode:u8 | len:u16 | pattern:b128
 ```
 
-A 132-byte active Scope has kind 1 (FsPath), match_mode 1 (Exact) or 2 (PrefixSubtree), 1–128 bytes of path followed by all zeros. Reserve HttpOrigin (2) and ToolName (3) and reject them until they have their own classifiers and containment laws. Use root-relative slash-separated ASCII components of `[A-Za-z0-9._-]+` with case-sensitive byte comparisons. Reject empty components, `.`, `..`, NUL, absolute paths, leading/trailing slashes, backslashes, escapes outside this alphabet and Unicode aliases. No implicit root grant. A CLI may remove one leading `./` before constructing a scope. Signed, wire and MCP paths must already be canonical.
+A 132-byte active Scope has kind 1 (`FsPath`, or kind 2 `ResourcePath` under `Policy.schema = 2` per [Spec 0019](0019_schema_v2_composable_protocol.md)), match_mode 1 (Exact) or 2 (PrefixSubtree), 1–128 bytes of path followed by all zeros. Reserve kinds `3..=255` and reject them until they have their own classifiers and containment laws. Use root-relative slash-separated ASCII components of `[A-Za-z0-9._-]+` with case-sensitive byte comparisons. Reject empty components, `.`, `..`, NUL, absolute paths, leading/trailing slashes, backslashes, escapes outside this alphabet and Unicode aliases. No implicit root grant. A CLI may remove one leading `./` before constructing a filesystem scope. Signed, wire and MCP paths must already be canonical.
 
 Containment requires equal kind. Exact contains only an identical Exact. PrefixSubtree contains either mode at the same path or a descendant starting with the entire parent path followed by slash. Thus `src/auth` excludes `src/auth2`. Requested scopes are Exact. Each signed hop has one scope and one nonzero mask within `KNOWN_CAPS_MASK = 0x07`. No glob, union or deny syntax. Every valid descendant must narrow all ancestors.
 
@@ -197,7 +199,8 @@ DecisionFrameV1 (fixed 128 bytes, little-endian):
   [6..7]     decision       = u8 (0 = DENY, 1 = ALLOW, 2 = REVOKED_ACK)
   [7..8]     reason_code    = u8 (0 = OK, 1 = MALFORMED, 2 = REVOKED, 3 = REPLAY,
                                   4 = NOT_YET_VALID, 5 = EXPIRED, 6 = CAP_DENIED,
-                                  7 = RESOURCE_DENIED, 8 = ESCALATION, 9 = REVOCATION_APPLIED)
+                                  7 = RESOURCE_DENIED, 8 = ESCALATION, 9 = REVOCATION_APPLIED,
+                                  10 = QUOTA_EXCEEDED under Policy.schema = 2 per Spec 0019)
   [8..16]    next_seq       = u64
   [16..17]   next_revoked   = u8 (0 or 1)
   [17..24]   reserved_zero  = [0u8; 7]
@@ -310,9 +313,9 @@ Checkpoint = Common | record_count:u64 | head_record_hash:b64
 Record = domain:u8 | Signed(gateway_suite,domain,body)
 ```
 
-- Domains 6, 14, 7 and 8 select Auth, Dispatch, Exec and Checkpoint respectively. Auth evidence is the **entire** Submission (kind 1) or RevokeSubmission (kind 2). Protect the bundle as sensitive data including write contents. Use unique receipt and attempt IDs. Allocate the attempt ID when reserving the pending row. Require exactly one matching Dispatch before any claimed outcome, none for NotExecuted. Neither DENY nor REVOKED_ACK permits a Dispatch or Exec. Only one terminal Exec is legal per ALLOW. Match receipt, attempt and executor IDs exactly between Dispatch and Exec. All related records use the original authorization's deployment. Sign each event with the then-current trusted policy and receipt key. Policy change cancels pending dispatch.
+- Domains 6, 14, 7 and 8 select Auth, Dispatch, Exec and Checkpoint respectively (and domain 20 selects `Reconcile` under `Policy.schema = 2` per [Spec 0019 §2.C](0019_schema_v2_composable_protocol.md#c-monotonic-subtree-quota-slots-and-reservation-accounting)). Auth evidence is the **entire** Submission (kind 1) or RevokeSubmission (kind 2). Protect the bundle as sensitive data including write contents. Use unique receipt and attempt IDs. Allocate the attempt ID when reserving the pending row. Require exactly one matching Dispatch before any claimed outcome, none for NotExecuted. Neither DENY nor REVOKED_ACK permits a Dispatch or Exec. Only one terminal Exec is legal per ALLOW. Match receipt, attempt and executor IDs exactly between Dispatch and Exec. All related records use the original authorization's deployment. Sign each event with the then-current trusted policy and receipt key. Policy change cancels pending dispatch.
 - Backend 1 reference-rust requires zero ELF hashes and flags. Backend 2 verified-rattle-elf requires the authenticated artifact digests and flags for seccomp, Landlock and tracer observation (bits 0, 1, 2 all set, no others). These are signed host assertions. v1 accepts only the one-shot protocol. No successful verified receipt after a bad exit.
-- Outcomes are 1 Succeeded, 2 Failed, 3 TimedOut, 4 NotExecuted, 5 Unknown. Use Dispatch time as started_at for claimed attempts, zero otherwise. Completion time is recorded_at. For success use `D(gateway_suite,13,output)` over exact read bytes, empty bytes for write success, or a u32 entry count followed by bytewise sorted, unique blob-encoded immediate component names for a directory. Fail on unrepresentable entries. Other outcomes require a zero slot. Output verification requires the actual output bytes. A signed result remains a host assertion.
+- Outcomes are 1 Succeeded, 2 Failed, 3 TimedOut, 4 NotExecuted, 5 Unknown (plus 6 PreconditionFailed and optional `1u8 | effect_digest:b64` trailer under `Policy.schema = 2` per [Spec 0019 §§2.D–E](0019_schema_v2_composable_protocol.md#d-optimistic-compare-and-swap-expected_pre_state)). Use Dispatch time as started_at for claimed attempts, zero otherwise. Completion time is recorded_at. For success use `D(gateway_suite,13,output)` over exact read bytes, empty bytes for write success, or a u32 entry count followed by bytewise sorted, unique blob-encoded immediate component names for a directory. Fail on unrepresentable entries. Other outcomes require a zero slot. Output verification requires the actual output bytes. A signed result remains a host assertion.
 - The first previous hash is zero, then `D(previous_signer_suite,12,previous_Record)` over the complete preceding signed record. A checkpoint commits the immediately preceding index and hash (zero at genesis), participates in the chain and has its own next index. Append on clean shutdown and at least every 1024 non-checkpoint events. Export a copy to an independent append-only sink for truncation coverage. Only a separately trusted checkpoint can anchor that coverage.
 - Bundle records are binary blobs in log order. JSONL export uses exactly `{"record":"<lowercase hex of Record>"}` and LF per line, no whitespace or extra fields. Cap each binary Record at 262144 bytes. Bundle all referenced Policy and Trust bytes in a sidecar of repeated `blob(Policy) | blob(Trust)` sorted by epoch with no duplicates. Verifier trust comes from separately pinned history. Reject missing objects. Never trust sender-provided policy or keys by themselves.
 

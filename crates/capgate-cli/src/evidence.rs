@@ -47,37 +47,7 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
         },
     )?;
     if p.has("--json") {
-        fn sum_slots<K>(map: &std::collections::BTreeMap<K, [u64; 2]>) -> [u64; 2] {
-            map.values().fold([0u64, 0u64], |acc, v| {
-                [acc[0].saturating_add(v[0]), acc[1].saturating_add(v[1])]
-            })
-        }
-        let out = json!({
-            "verified": true,
-            "records": report.record_count,
-            "allowed": report.allowed_count,
-            "denied": report.denied_count,
-            "revoked": report.revoked_count,
-            "succeeded": report.succeeded_count,
-            "failed": report.failed_count,
-            "not_executed": report.not_executed_count,
-            "unknown": report.unknown_count,
-            "precondition_failed": report.precondition_failed_count,
-            "pending": report.pending_auth_ids.len(),
-            "verified_outputs": report.verified_output_ids.len(),
-            "verified_effects": report.verified_effect_ids.len(),
-            "checkpoints": report.checkpoints_verified,
-            "anchored": report.anchored,
-            "unanchored_suffix": report.unanchored_suffix_records,
-            "backends": report.backends_seen,
-            "head": to_hex(&report.head_hash),
-            "quota_totals": {
-                "settled": sum_slots(&report.quota_settled),
-                "unresolved_reserved": sum_slots(&report.quota_reserved),
-                "released": sum_slots(&report.quota_released),
-                "metered_hops": report.quota_settled.len().max(report.quota_reserved.len()).max(report.quota_released.len()),
-            }
-        });
+        let out = format_verify_receipt_json(&report, p.has("--require-final-anchor"));
         println!("{out}");
         return Ok(());
     }
@@ -100,4 +70,52 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
         to_hex(&report.head_hash)
     );
     Ok(())
+}
+
+fn format_verify_receipt_json(
+    report: &capgate_sdk::AuditVerificationReport,
+    require_final_anchor: bool,
+) -> serde_json::Value {
+    let quota_pools: Vec<serde_json::Value> = report
+        .quota_meta
+        .iter()
+        .map(|(tk, meta)| {
+            json!({
+                "grant": to_hex(&tk.grant_id()),
+                "chain_id": to_hex(tk.chain_id.as_bytes()),
+                "hop_index": meta.hop_index,
+                "namespace_id": meta.namespace_id,
+                "settled": report.quota_settled.get(tk).copied().unwrap_or([0; 2]),
+                "unresolved_reserved": report.quota_reserved.get(tk).copied().unwrap_or([0; 2]),
+                "released": report.quota_released.get(tk).copied().unwrap_or([0; 2]),
+                "max_per_call": meta.max_per_call,
+                "ceiling": meta.ceiling,
+            })
+        })
+        .collect();
+    json!({
+        "verified": true,
+        "records": report.record_count,
+        "allowed": report.allowed_count,
+        "denied": report.denied_count,
+        "revoked": report.revoked_count,
+        "succeeded": report.succeeded_count,
+        "failed": report.failed_count,
+        "not_executed": report.not_executed_count,
+        "unknown": report.unknown_count,
+        "precondition_failed": report.precondition_failed_count,
+        "reconciled": report.reconciled_count,
+        "pending": report.pending_auth_ids.len(),
+        "verified_outputs": report.verified_output_ids.len(),
+        "verified_effects": report.verified_effect_ids.len(),
+        "checkpoints": report.checkpoints_verified,
+        "anchored": report.anchored,
+        "unanchored_suffix": report.unanchored_suffix_records,
+        "quota_completeness_certified": require_final_anchor
+            && report.anchored
+            && report.unanchored_suffix_records == 0,
+        "backends": report.backends_seen,
+        "head": to_hex(&report.head_hash),
+        "quota_pools": quota_pools,
+    })
 }

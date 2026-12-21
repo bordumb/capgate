@@ -72,6 +72,18 @@ pub fn encode_envelope(kind: EnvelopeKind, payload: &[u8]) -> Result<Vec<u8>, Pr
     Ok(out)
 }
 
+fn encode_fixed_envelope<const N: usize>(kind: EnvelopeKind, payload: &[u8; N]) -> Vec<u8> {
+    debug_assert_eq!(N, kind.payload_len());
+    let header = EnvelopeHeader {
+        kind,
+        payload_len: N,
+    };
+    let mut out = Vec::with_capacity(ENVELOPE_HEADER_BYTES + N);
+    out.extend_from_slice(&header.encode());
+    out.extend_from_slice(payload);
+    out
+}
+
 /// Decode a complete CPGE message with exact length and zero trailing bytes.
 pub fn decode_envelope(bytes: &[u8]) -> Result<(EnvelopeKind, &[u8]), ProtocolError> {
     if bytes.len() < ENVELOPE_HEADER_BYTES {
@@ -150,28 +162,7 @@ impl EvaluateActionRequestV1 {
                 "v1 req_resource must be Exact FsPath",
             ));
         }
-        for i in 0..MAX_HOPS {
-            if i < active {
-                if fields.hop_caps[i] == 0 || (fields.hop_caps[i] & !KNOWN_CAPS_MASK) != 0 {
-                    return Err(ProtocolError::InvalidMask);
-                }
-                if fields.hop_exp_s[i] <= fields.hop_not_before[i] {
-                    return Err(ProtocolError::InvalidWindow);
-                }
-                let Some(s) = fields.hop_scopes[i] else {
-                    return Err(ProtocolError::InvalidScope("missing active hop scope"));
-                };
-                if s.kind() != ScopeKind::FsPath {
-                    return Err(ProtocolError::InvalidScope("v1 hop scope must be FsPath"));
-                }
-            } else if fields.hop_caps[i] != 0
-                || fields.hop_not_before[i] != 0
-                || fields.hop_exp_s[i] != 0
-                || fields.hop_scopes[i].is_some()
-            {
-                return Err(ProtocolError::NonZeroReserved);
-            }
-        }
+        validate_v1_hops(&fields, active)?;
         if fields.action_digest.algorithm() != fields.hash_alg
             || fields.chain_digest.algorithm() != fields.hash_alg
         {
@@ -354,10 +345,34 @@ impl EvaluateActionRequestV1 {
     }
 
     pub fn encode_envelope(&self) -> Vec<u8> {
-        let payload = self.encode_payload();
-        encode_envelope(EnvelopeKind::EvaluateActionV1, &payload)
-            .expect("EvaluateActionRequestV1 has fixed valid size")
+        encode_fixed_envelope(EnvelopeKind::EvaluateActionV1, &self.encode_payload())
     }
+}
+
+fn validate_v1_hops(fields: &ActionRequestFields, active: usize) -> Result<(), ProtocolError> {
+    for i in 0..MAX_HOPS {
+        if i < active {
+            if fields.hop_caps[i] == 0 || (fields.hop_caps[i] & !KNOWN_CAPS_MASK) != 0 {
+                return Err(ProtocolError::InvalidMask);
+            }
+            if fields.hop_exp_s[i] <= fields.hop_not_before[i] {
+                return Err(ProtocolError::InvalidWindow);
+            }
+            let Some(s) = fields.hop_scopes[i] else {
+                return Err(ProtocolError::InvalidScope("missing active hop scope"));
+            };
+            if s.kind() != ScopeKind::FsPath {
+                return Err(ProtocolError::InvalidScope("v1 hop scope must be FsPath"));
+            }
+        } else if fields.hop_caps[i] != 0
+            || fields.hop_not_before[i] != 0
+            || fields.hop_exp_s[i] != 0
+            || fields.hop_scopes[i].is_some()
+        {
+            return Err(ProtocolError::NonZeroReserved);
+        }
+    }
+    Ok(())
 }
 
 /// Validated inputs for constructing an [`EvaluateActionRequestV2`] (`EnvelopeKind::EvaluateActionV2 = 6`).
@@ -545,14 +560,7 @@ impl EvaluateActionRequestV2 {
         self.chain_digest
     }
 
-    pub fn decode_exact(payload: &[u8]) -> Result<Self, ProtocolError> {
-        if payload.len() != ACTION_V2_BYTES {
-            return Err(ProtocolError::LengthOutOfBounds {
-                field: "EvaluateActionRequestV2",
-                len: payload.len(),
-            });
-        }
-        let mut r = Reader::new(payload);
+    fn decode_v2_header(r: &mut Reader<'_>) -> Result<(u8, HashAlgId, u16, bool), ProtocolError> {
         if &r.read_array::<4>()? != CPG2_MAGIC {
             return Err(ProtocolError::InvalidMagic);
         }
@@ -573,6 +581,19 @@ impl EvaluateActionRequestV2 {
         let req_namespace_id = r.read_u16()?;
         let state_revoked = r.read_bool()?;
         r.read_zeros(5)?;
+        Ok((hop_count, hash_alg, req_namespace_id, state_revoked))
+    }
+
+    pub fn decode_exact(payload: &[u8]) -> Result<Self, ProtocolError> {
+        if payload.len() != ACTION_V2_BYTES {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "EvaluateActionRequestV2",
+                len: payload.len(),
+            });
+        }
+        let mut r = Reader::new(payload);
+        let (hop_count, hash_alg, req_namespace_id, state_revoked) =
+            Self::decode_v2_header(&mut r)?;
         let now_unix_s = r.read_u64()?;
         let state_seq = r.read_u64()?;
         let action_seq = r.read_u64()?;
@@ -580,83 +601,13 @@ impl EvaluateActionRequestV2 {
         let req_cost = [r.read_u64()?, r.read_u64()?];
         let req_resource = ResourceScope::decode(&mut r)?;
         r.read_zeros(4)?;
-
-        let mut hop_namespaces = [0u16; MAX_HOPS];
-        for slot in &mut hop_namespaces {
-            *slot = r.read_u16()?;
-        }
-        let mut hop_caps = [0u64; MAX_HOPS];
-        for slot in &mut hop_caps {
-            *slot = r.read_u64()?;
-        }
-        let mut hop_not_before = [0u64; MAX_HOPS];
-        for slot in &mut hop_not_before {
-            *slot = r.read_u64()?;
-        }
-        let mut hop_exp_s = [0u64; MAX_HOPS];
-        for slot in &mut hop_exp_s {
-            *slot = r.read_u64()?;
-        }
-        let mut hop_includes: [Option<ResourceScope>; MAX_HOPS] = core::array::from_fn(|_| None);
-        for (i, slot) in hop_includes.iter_mut().enumerate() {
-            if i < active {
-                *slot = Some(ResourceScope::decode(&mut r)?);
-            } else {
-                r.read_zeros(SCOPE_BYTES)?;
-            }
-        }
-        let mut hop_exclude_counts = [0u8; MAX_HOPS];
-        for slot in &mut hop_exclude_counts {
-            *slot = r.read_u8()?;
-        }
-        let mut hop_excludes: [[Option<ResourceScope>; MAX_HOP_EXCLUDES]; MAX_HOPS] =
-            core::array::from_fn(|_| core::array::from_fn(|_| None));
-        for (i, row) in hop_excludes.iter_mut().enumerate() {
-            let ex_cnt = hop_exclude_counts[i] as usize;
-            if (i >= active && ex_cnt != 0) || ex_cnt > MAX_HOP_EXCLUDES {
-                return Err(ProtocolError::LengthOutOfBounds {
-                    field: "hop_exclude_counts",
-                    len: ex_cnt,
-                });
-            }
-            for (j, cell) in row.iter_mut().enumerate() {
-                if i < active && j < ex_cnt {
-                    *cell = Some(ResourceScope::decode(&mut r)?);
-                } else {
-                    r.read_zeros(SCOPE_BYTES)?;
-                }
-            }
-        }
-        let mut hop_quota_active = [[false; MAX_QUOTA_SLOTS]; MAX_HOPS];
-        for row in &mut hop_quota_active {
-            for cell in row {
-                *cell = r.read_bool()?;
-            }
-        }
-        let mut hop_quota_per_call = [[0u64; MAX_QUOTA_SLOTS]; MAX_HOPS];
-        for row in &mut hop_quota_per_call {
-            for cell in row {
-                *cell = r.read_u64()?;
-            }
-        }
-        let mut hop_quota_total = [[0u64; MAX_QUOTA_SLOTS]; MAX_HOPS];
-        for row in &mut hop_quota_total {
-            for cell in row {
-                *cell = r.read_u64()?;
-            }
-        }
-        let mut hop_quota_used = [[0u64; MAX_QUOTA_SLOTS]; MAX_HOPS];
-        for row in &mut hop_quota_used {
-            for cell in row {
-                *cell = r.read_u64()?;
-            }
-        }
+        let hops = decode_v2_hop_arrays(&mut r, hop_count as usize)?;
+        let quotas = decode_v2_quota_arrays(&mut r)?;
         let action_digest = CanonicalDigest64::from_slot(hash_alg, r.read_array::<64>()?)
             .ok_or(ProtocolError::InvalidPadding)?;
         let chain_digest = CanonicalDigest64::from_slot(hash_alg, r.read_array::<64>()?)
             .ok_or(ProtocolError::InvalidPadding)?;
         r.finish()?;
-
         Self::new(ActionRequestV2Fields {
             hop_count,
             hash_alg,
@@ -668,17 +619,17 @@ impl EvaluateActionRequestV2 {
             requested_caps,
             req_cost,
             req_resource,
-            hop_namespaces,
-            hop_caps,
-            hop_not_before,
-            hop_exp_s,
-            hop_includes,
-            hop_exclude_counts,
-            hop_excludes,
-            hop_quota_active,
-            hop_quota_per_call,
-            hop_quota_total,
-            hop_quota_used,
+            hop_namespaces: hops.namespaces,
+            hop_caps: hops.caps,
+            hop_not_before: hops.not_before,
+            hop_exp_s: hops.exp_s,
+            hop_includes: hops.includes,
+            hop_exclude_counts: hops.exclude_counts,
+            hop_excludes: hops.excludes,
+            hop_quota_active: quotas.active,
+            hop_quota_per_call: quotas.per_call,
+            hop_quota_total: quotas.total,
+            hop_quota_used: quotas.used,
             action_digest,
             chain_digest,
         })
@@ -702,6 +653,17 @@ impl EvaluateActionRequestV2 {
         }
         self.req_resource.encode(&mut w);
         w.write_zeros(4);
+        self.encode_v2_hops(&mut w);
+        self.encode_v2_quotas(&mut w);
+        w.write_bytes(self.action_digest.as_bytes());
+        w.write_bytes(self.chain_digest.as_bytes());
+        let bytes = w.into_bytes();
+        let mut out = [0u8; ACTION_V2_BYTES];
+        out.copy_from_slice(&bytes);
+        out
+    }
+
+    fn encode_v2_hops(&self, w: &mut Writer) {
         for &ns in &self.hop_namespaces {
             w.write_u16(ns);
         }
@@ -716,7 +678,7 @@ impl EvaluateActionRequestV2 {
         }
         for inc in &self.hop_includes {
             match inc {
-                Some(s) => s.encode(&mut w),
+                Some(s) => s.encode(w),
                 None => w.write_zeros(SCOPE_BYTES),
             }
         }
@@ -726,11 +688,14 @@ impl EvaluateActionRequestV2 {
         for row in &self.hop_excludes {
             for ex in row {
                 match ex {
-                    Some(s) => s.encode(&mut w),
+                    Some(s) => s.encode(w),
                     None => w.write_zeros(SCOPE_BYTES),
                 }
             }
         }
+    }
+
+    fn encode_v2_quotas(&self, w: &mut Writer) {
         for row in &self.hop_quota_active {
             for &act in row {
                 w.write_bool(act);
@@ -751,19 +716,125 @@ impl EvaluateActionRequestV2 {
                 w.write_u64(v);
             }
         }
-        w.write_bytes(self.action_digest.as_bytes());
-        w.write_bytes(self.chain_digest.as_bytes());
-        let bytes = w.into_bytes();
-        let mut out = [0u8; ACTION_V2_BYTES];
-        out.copy_from_slice(&bytes);
-        out
     }
 
     pub fn encode_envelope(&self) -> Vec<u8> {
-        let payload = self.encode_payload();
-        encode_envelope(EnvelopeKind::EvaluateActionV2, &payload)
-            .expect("EvaluateActionRequestV2 has fixed valid size")
+        encode_fixed_envelope(EnvelopeKind::EvaluateActionV2, &self.encode_payload())
     }
+}
+
+struct DecodedV2Hops {
+    namespaces: [u16; MAX_HOPS],
+    caps: [u64; MAX_HOPS],
+    not_before: [u64; MAX_HOPS],
+    exp_s: [u64; MAX_HOPS],
+    includes: [Option<ResourceScope>; MAX_HOPS],
+    exclude_counts: [u8; MAX_HOPS],
+    excludes: [[Option<ResourceScope>; MAX_HOP_EXCLUDES]; MAX_HOPS],
+}
+
+fn decode_v2_hop_arrays(r: &mut Reader<'_>, active: usize) -> Result<DecodedV2Hops, ProtocolError> {
+    let mut namespaces = [0u16; MAX_HOPS];
+    for slot in &mut namespaces {
+        *slot = r.read_u16()?;
+    }
+    let mut caps = [0u64; MAX_HOPS];
+    for slot in &mut caps {
+        *slot = r.read_u64()?;
+    }
+    let mut not_before = [0u64; MAX_HOPS];
+    for slot in &mut not_before {
+        *slot = r.read_u64()?;
+    }
+    let mut exp_s = [0u64; MAX_HOPS];
+    for slot in &mut exp_s {
+        *slot = r.read_u64()?;
+    }
+    let mut includes: [Option<ResourceScope>; MAX_HOPS] = core::array::from_fn(|_| None);
+    for (i, slot) in includes.iter_mut().enumerate() {
+        if i < active {
+            *slot = Some(ResourceScope::decode(r)?);
+        } else {
+            r.read_zeros(SCOPE_BYTES)?;
+        }
+    }
+    let mut exclude_counts = [0u8; MAX_HOPS];
+    for slot in &mut exclude_counts {
+        *slot = r.read_u8()?;
+    }
+    let excludes = decode_v2_excludes(r, active, &exclude_counts)?;
+    Ok(DecodedV2Hops {
+        namespaces,
+        caps,
+        not_before,
+        exp_s,
+        includes,
+        exclude_counts,
+        excludes,
+    })
+}
+
+fn decode_v2_excludes(
+    r: &mut Reader<'_>,
+    active: usize,
+    exclude_counts: &[u8; MAX_HOPS],
+) -> Result<[[Option<ResourceScope>; MAX_HOP_EXCLUDES]; MAX_HOPS], ProtocolError> {
+    let mut excludes: [[Option<ResourceScope>; MAX_HOP_EXCLUDES]; MAX_HOPS] =
+        core::array::from_fn(|_| core::array::from_fn(|_| None));
+    for (i, row) in excludes.iter_mut().enumerate() {
+        let ex_cnt = exclude_counts[i] as usize;
+        if (i >= active && ex_cnt != 0) || ex_cnt > MAX_HOP_EXCLUDES {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "hop_exclude_counts",
+                len: ex_cnt,
+            });
+        }
+        for (j, cell) in row.iter_mut().enumerate() {
+            if i < active && j < ex_cnt {
+                *cell = Some(ResourceScope::decode(r)?);
+            } else {
+                r.read_zeros(SCOPE_BYTES)?;
+            }
+        }
+    }
+    Ok(excludes)
+}
+
+struct DecodedV2Quotas {
+    active: [[bool; MAX_QUOTA_SLOTS]; MAX_HOPS],
+    per_call: [[u64; MAX_QUOTA_SLOTS]; MAX_HOPS],
+    total: [[u64; MAX_QUOTA_SLOTS]; MAX_HOPS],
+    used: [[u64; MAX_QUOTA_SLOTS]; MAX_HOPS],
+}
+
+fn decode_v2_quota_arrays(r: &mut Reader<'_>) -> Result<DecodedV2Quotas, ProtocolError> {
+    let mut active = [[false; MAX_QUOTA_SLOTS]; MAX_HOPS];
+    for row in &mut active {
+        for cell in row {
+            *cell = r.read_bool()?;
+        }
+    }
+    let per_call = read_u64_quota_grid(r)?;
+    let total = read_u64_quota_grid(r)?;
+    let used = read_u64_quota_grid(r)?;
+    Ok(DecodedV2Quotas {
+        active,
+        per_call,
+        total,
+        used,
+    })
+}
+
+fn read_u64_quota_grid(
+    r: &mut Reader<'_>,
+) -> Result<[[u64; MAX_QUOTA_SLOTS]; MAX_HOPS], ProtocolError> {
+    let mut grid = [[0u64; MAX_QUOTA_SLOTS]; MAX_HOPS];
+    for row in &mut grid {
+        for cell in row {
+            *cell = r.read_u64()?;
+        }
+    }
+    Ok(grid)
 }
 
 fn validate_v2_hops(fields: &ActionRequestV2Fields, active: usize) -> Result<(), ProtocolError> {
@@ -972,9 +1043,7 @@ impl RevokeRequestV1 {
     }
 
     pub fn encode_envelope(&self) -> Vec<u8> {
-        let payload = self.encode_payload();
-        encode_envelope(EnvelopeKind::RevokeV1, &payload)
-            .expect("RevokeRequestV1 has fixed valid size")
+        encode_fixed_envelope(EnvelopeKind::RevokeV1, &self.encode_payload())
     }
 }
 
@@ -1137,7 +1206,6 @@ impl DecisionFrameV1 {
     }
 
     pub fn encode_envelope(&self) -> Vec<u8> {
-        encode_envelope(EnvelopeKind::DecisionV1, &self.encode_payload())
-            .expect("DecisionFrameV1 has fixed valid size")
+        encode_fixed_envelope(EnvelopeKind::DecisionV1, &self.encode_payload())
     }
 }

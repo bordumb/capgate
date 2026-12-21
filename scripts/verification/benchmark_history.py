@@ -40,13 +40,17 @@ def instrument(tree: Path) -> None:
     # source counters cannot see. The feature is enabled only in this archive.
     manifest = tree / "crates/capgate-runtime/Cargo.toml"
     manifest.write_text(manifest.read_text().replace('["bundled"]', '["bundled", "trace"]'))
+    with (tree / "crates/capgate-runtime/src/state.rs").open("a") as st_file:
+        st_file.write(
+            "\nimpl StateStore { pub(crate) fn bench_conn_mut(&mut self) -> &mut Connection { &mut self.conn } }\n"
+        )
     with (tree / "crates/capgate-runtime/src/lib.rs").open("a") as lib:
         lib.write(r"""
 pub static SCAN_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 impl Gateway {
     pub fn trace_scans(&mut self) {
         use rusqlite::trace::{TraceEvent, TraceEventCodes};
-        self.store.conn_mut().trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE,
+        self.store.bench_conn_mut().trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE,
             Some(|event: TraceEvent<'_>| {
                 if let TraceEvent::Profile(stmt, _) = event {
                     let steps = stmt.get_status(rusqlite::StatementStatus::FullscanStep);
@@ -61,10 +65,14 @@ impl Gateway {
 
     test = tree / "crates/capgate-cli/tests/library_workflow.rs"
     fixture = test.read_text()
-    if fixture.count("exp: now + 600,") != 1:
+    scoped_start = fixture.index("fn scoped(")
+    scoped_end = fixture.index("let parent =", scoped_start)
+    if fixture[scoped_start:scoped_end].count("exp: now + 600,") != 1:
         raise ValueError("review the fixture lifetime before benchmarking")
     test.write_text(
-        fixture.replace("exp: now + 600,", "exp: now + 7200,")
+        fixture[:scoped_start]
+        + fixture[scoped_start:scoped_end].replace("exp: now + 600,", "exp: now + 7200,", 1)
+        + fixture[scoped_end:]
         + "\n" + (HERE / "gateway_history.rs").read_text()
     )
 

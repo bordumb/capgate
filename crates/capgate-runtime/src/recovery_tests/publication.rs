@@ -195,7 +195,7 @@ fn sign(
         seq,
         ObjectId::from_bytes([4; 16])?,
         grant.not_before + 30,
-        call.into(),
+        call.try_into()?,
     ))
 }
 

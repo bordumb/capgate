@@ -129,32 +129,7 @@ pub(super) fn fingerprints(a: &Investigation) -> Value {
 fn event_row(a: &Investigation, e: &Event, paths: bool) -> Value {
     let mut row = match e.kind {
         EventKind::Checkpoint => json!({"kind":"checkpoint","summary":"Signed checkpoint"}),
-        EventKind::Authorization(receipt) => {
-            let x = a.action(receipt).expect("verified action");
-            let status = match x.progress {
-                Progress::Denied(_) => "denied",
-                Progress::Pending => "pending at supplied head, no dispatch recorded",
-                Progress::Claimed { .. } => "claimed without outcome, reconcile before retry",
-                Progress::Reported { .. } => "see reported outcome",
-            };
-            let op = x.operation_label.as_str();
-            let location = if paths {
-                format!(" {}", x.resource().path_str())
-            } else {
-                String::new()
-            };
-            let summary = format!(
-                "{op}{location} {:?} {:?} · {status} · receipt {}",
-                x.decision,
-                x.reason,
-                id(receipt)
-            );
-            json!({"kind":"authorization","summary":summary,"receipt":id(receipt),"operation_id":id(x.operation_id),
-                "namespace_id":x.namespace_id,"operation":op,"decision":format!("{:?}",x.decision),"reason":format!("{:?}",x.reason),
-                "status":status,"path":paths.then(|| x.resource().path_str()),"grants":x.grants.iter().map(|g|to_hex(g)).collect::<Vec<_>>(),
-                "policy":to_hex(&x.policy),"prior_sequence":x.prior_sequence(),"previously_revoked":x.previously_revoked(),
-                "verified_supplied_input":x.input_verified})
-        }
+        EventKind::Authorization(receipt) => format_authorization_row(a, receipt, paths),
         EventKind::Dispatch { receipt, attempt } => {
             json!({"kind":"dispatch","receipt":id(receipt),"attempt":id(attempt),
             "summary":format!("Dispatch claimed · attempt {} · receipt {}",id(attempt),id(receipt))})
@@ -164,38 +139,13 @@ fn event_row(a: &Investigation, e: &Event, paths: bool) -> Value {
             attempt,
             outcome,
             output_verified,
-        } => {
-            let act = a.action(receipt).unwrap();
-            let output = match outcome {
-                ExecOutcome::Unknown | ExecOutcome::TimedOut => "reconcile before retry",
-                ExecOutcome::NotExecuted => "reported cancellation",
-                ExecOutcome::PreconditionFailed => {
-                    "reported CAS precondition conflict, zero target mutation"
-                }
-                ExecOutcome::Failed => "reported failure",
-                ExecOutcome::Succeeded
-                    if act.namespace_id == NAMESPACE_FILESYSTEM
-                        && act.operation == CallOperation::WriteFile =>
-                {
-                    if act.effect_verified {
-                        "empty write output, supplied post-write effect matches signed host assertion"
-                    } else if act.effect_digest.is_some() {
-                        "empty write output, host effect digest recorded (unverified)"
-                    } else {
-                        "empty write output, storage unverified"
-                    }
-                }
-                ExecOutcome::Succeeded if output_verified => "supplied bytes match",
-                ExecOutcome::Succeeded => "output bytes unavailable",
-            };
-            let mut out_val = json!({"kind":"outcome","receipt":id(receipt),"attempt":id(attempt),"outcome":format!("{outcome:?}"),
-                "verified_supplied_output":output_verified,"verified_supplied_effect":act.effect_verified,
-                "summary":format!("Reported {outcome:?} · {output} · attempt {}",id(attempt))});
-            if let Some(eff) = act.effect_digest() {
-                out_val["signed_host_effect_digest"] = json!(to_hex(eff));
-            }
-            out_val
-        }
+        } => format_outcome_row(a, receipt, attempt, outcome, output_verified),
+        EventKind::Reconcile {
+            receipt,
+            attempt,
+            resolved_outcome,
+            output_verified,
+        } => format_reconcile_row(a, receipt, attempt, resolved_outcome, output_verified),
         EventKind::Revocation {
             receipt,
             order,
@@ -210,6 +160,130 @@ fn event_row(a: &Investigation, e: &Event, paths: bool) -> Value {
     row["covered"] = json!(e.covered);
     row["record_sha512"] = json!(to_hex(&e.record_sha512));
     row
+}
+
+fn format_authorization_row(a: &Investigation, receipt: ObjectId, paths: bool) -> Value {
+    let x = a.action(receipt).expect("verified action");
+    let status = match x.progress {
+        Progress::Denied(_) => "denied",
+        Progress::Pending => "pending at supplied head, no dispatch recorded",
+        Progress::Claimed { .. } => "claimed without outcome, reconcile before retry",
+        Progress::Reported { .. } => "see reported outcome",
+        Progress::Reconciled { .. } => "reconciled after uncertain execution",
+    };
+    let op = x.operation_label.as_str();
+    let location = if paths {
+        format!(" {}", x.resource().path_str())
+    } else {
+        String::new()
+    };
+    let summary = format!(
+        "{op}{location} {:?} {:?} · {status} · receipt {}",
+        x.decision,
+        x.reason,
+        id(receipt)
+    );
+    json!({
+        "kind":"authorization",
+        "summary":summary,
+        "receipt":id(receipt),
+        "operation_id":id(x.operation_id),
+        "namespace_id":x.namespace_id,
+        "operation":op,
+        "requested_caps":x.requested_caps,
+        "decision":format!("{:?}",x.decision),
+        "reason":format!("{:?}",x.reason),
+        "status":status,
+        "path":paths.then(|| x.resource().path_str()),
+        "grants":x.grants.iter().map(|g| to_hex(g)).collect::<Vec<_>>(),
+        "policy":to_hex(&x.policy),
+        "prior_sequence":x.prior_sequence(),
+        "previously_revoked":x.previously_revoked(),
+        "verified_supplied_input":x.input_verified,
+    })
+}
+
+fn format_outcome_row(
+    a: &Investigation,
+    receipt: ObjectId,
+    attempt: ObjectId,
+    outcome: ExecOutcome,
+    output_verified: bool,
+) -> Value {
+    let act = a.action(receipt).expect("verified action");
+    let detail = describe_outcome_detail(act, outcome, output_verified);
+    let mut out_val = json!({
+        "kind":"outcome",
+        "receipt":id(receipt),
+        "attempt":id(attempt),
+        "outcome":format!("{outcome:?}"),
+        "verified_supplied_output":output_verified,
+        "verified_supplied_effect":act.effect_verified,
+        "summary":format!("Reported {outcome:?} · {detail} · attempt {}", id(attempt)),
+    });
+    if let Some(eff) = act.effect_digest() {
+        out_val["signed_host_effect_digest"] = json!(to_hex(eff));
+    }
+    out_val
+}
+
+fn format_reconcile_row(
+    a: &Investigation,
+    receipt: ObjectId,
+    attempt: ObjectId,
+    resolved_outcome: ExecOutcome,
+    output_verified: bool,
+) -> Value {
+    let act = a.action(receipt).expect("verified action");
+    let detail = describe_outcome_detail(act, resolved_outcome, output_verified);
+    let mut out_val = json!({
+        "kind":"reconcile",
+        "receipt":id(receipt),
+        "attempt":id(attempt),
+        "resolved_outcome":format!("{resolved_outcome:?}"),
+        "verified_supplied_output":output_verified,
+        "verified_supplied_effect":act.effect_verified,
+        "summary":format!("Reconciled {resolved_outcome:?} · {detail} · attempt {}", id(attempt)),
+    });
+    if let Some(eff) = act.effect_digest() {
+        out_val["signed_host_effect_digest"] = json!(to_hex(eff));
+    }
+    out_val
+}
+
+fn describe_outcome_detail(
+    act: &capgate_sdk::audit::Action,
+    outcome: ExecOutcome,
+    output_verified: bool,
+) -> &'static str {
+    match outcome {
+        ExecOutcome::Unknown | ExecOutcome::TimedOut => "reconcile before retry",
+        ExecOutcome::NotExecuted => "reported cancellation",
+        ExecOutcome::PreconditionFailed => {
+            "reported CAS precondition conflict, zero target mutation"
+        }
+        ExecOutcome::Failed => "reported confirmed zero effect / failure",
+        ExecOutcome::Succeeded
+            if act.namespace_id == NAMESPACE_FILESYSTEM
+                && act.operation == Some(CallOperation::WriteFile) =>
+        {
+            if act.effect_verified {
+                "empty write output, supplied post-write effect matches signed host assertion"
+            } else if act.effect_digest.is_some() {
+                "empty write output, host effect digest recorded (unverified)"
+            } else {
+                "empty write output, storage unverified"
+            }
+        }
+        ExecOutcome::Succeeded if act.effect_verified => {
+            "supplied post-mutation effect matches signed adapter assertion"
+        }
+        ExecOutcome::Succeeded if output_verified => "supplied bytes match",
+        ExecOutcome::Succeeded if act.effect_digest.is_some() => {
+            "adapter effect digest recorded (unverified)"
+        }
+        ExecOutcome::Succeeded => "output bytes unavailable",
+    }
 }
 
 fn explain(a: &Investigation, q: &Query, paths: bool, strict: bool) -> CliResult<Value> {
@@ -266,8 +340,8 @@ fn explain(a: &Investigation, q: &Query, paths: bool, strict: bool) -> CliResult
         "unanchored_suffix":r.unanchored_suffix_records,"signed_backend_ids":r.backends_seen,"host_verified":false,"executable_verified":false,
         "pending":a.actions().filter(|x|x.progress==Progress::Pending).count(),
         "claimed_without_outcome":a.actions().filter(|x|matches!(x.progress,Progress::Claimed{..})).count(),
-        "unknown":r.unknown_count,"precondition_failed":r.precondition_failed_count,"timed_out":a.actions().filter(|x|matches!(x.progress,Progress::Reported{outcome:ExecOutcome::TimedOut,..})).count(),"outputs_verified":r.verified_output_ids.len(),"inputs_verified":a.verified_input_ids().len(),"effects_verified":a.verified_effect_ids().len(),
-        "successful_reads_or_lists_without_output":a.actions().filter(|x|x.namespace_id==NAMESPACE_FILESYSTEM && x.operation!=CallOperation::WriteFile && matches!(x.progress,Progress::Reported{outcome:ExecOutcome::Succeeded,output_verified:false,..})).count()},
+        "unknown":r.unknown_count,"reconciled":r.reconciled_count,"precondition_failed":r.precondition_failed_count,"timed_out":a.actions().filter(|x|matches!(x.progress,Progress::Reported{outcome:ExecOutcome::TimedOut,..})).count(),"outputs_verified":r.verified_output_ids.len(),"inputs_verified":a.verified_input_ids().len(),"effects_verified":a.verified_effect_ids().len(),
+        "successful_reads_or_lists_without_output":a.actions().filter(|x|x.namespace_id==NAMESPACE_FILESYSTEM && x.operation!=Some(CallOperation::WriteFile) && matches!(x.progress,Progress::Reported{outcome:ExecOutcome::Succeeded,output_verified:false,..}|Progress::Reconciled{outcome:ExecOutcome::Succeeded,output_verified:false,..})).count()},
         "limits":"An earlier dispatch may complete after revocation. Storage, delivery, identity and effects outside this log remain unverified. Empty results are inconclusive.",
         "timeline":timeline}),
     )

@@ -3,6 +3,7 @@
 
 pub(crate) mod attempts;
 pub use attempts::{AttemptPhase, IncompleteAttempt};
+mod backend;
 mod epochs;
 mod exports;
 mod log;
@@ -350,6 +351,7 @@ impl StateStore {
     pub(crate) fn db_path(&self) -> &Path {
         &self.db_path
     }
+    #[cfg(test)]
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }
@@ -374,43 +376,6 @@ impl StateStore {
         tombstone: &TombstoneKey,
     ) -> Result<crate::adapter::QuotaPoolCounts, RuntimeError> {
         quotas::usage(&self.conn, tombstone)
-    }
-}
-
-impl crate::adapter::StateBackend for StateStore {
-    fn current_epoch(&self) -> Result<ValidatedEpoch, RuntimeError> {
-        self.current_epoch()
-    }
-
-    fn clock_high_water(&self) -> Result<u64, RuntimeError> {
-        self.clock_high_water()
-    }
-
-    fn incomplete_attempts(&self) -> Result<Vec<IncompleteAttempt>, RuntimeError> {
-        self.incomplete_attempts()
-    }
-
-    fn next_seq_for_stream(
-        &self,
-        chain_bytes: &[u8],
-        leaf_kid: &[u8; 32],
-    ) -> Result<u64, RuntimeError> {
-        self.next_seq_for_stream(chain_bytes, leaf_kid)
-    }
-
-    fn quota_usage(
-        &self,
-        tombstone: &TombstoneKey,
-    ) -> Result<crate::adapter::QuotaPoolCounts, RuntimeError> {
-        self.quota_usage(tombstone)
-    }
-
-    fn current_log_index(&self) -> Result<u64, RuntimeError> {
-        self.current_log_index()
-    }
-
-    fn load_log_records(&self) -> Result<Vec<Vec<u8>>, RuntimeError> {
-        self.load_log_records()
     }
 }
 /// Reject symlinks, non-regular files, and multiply-linked (hard-linked) DB files, and lock a

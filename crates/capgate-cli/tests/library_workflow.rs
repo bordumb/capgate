@@ -1704,7 +1704,7 @@ fn schema_v2_carve_outs_subtree_quotas_cas_and_effect_commitments() {
             mask: 5, // read_file (1) + write_file (4)
             can_delegate: true,
             not_before: now - 60,
-            exp: now + 600,
+            exp: now + 900,
         },
     )
     .unwrap();
@@ -2208,6 +2208,330 @@ fn schema_v2_two_domain_resource_adapter_composition_and_unknown_quota_lock() {
             .host_assertions
             .iter()
             .any(|s| s.contains("adapter_cost ns=2 cost=[1, 30]"))
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn schema_v2_reconcile_attempt_panic_lock_and_cost_verifier_audit() {
+    use capgate_protocol::QuotaLimit;
+    use capgate_runtime::{
+        AdapterExecOutcome, AdapterReconcileOutcome, ResourceAdapter, RuntimeError, StateBackend,
+    };
+    use capgate_sdk::{
+        AdapterCostVerifier, GrantV2Params, audit::EventKind, build_adapter_call_v2,
+        compute_effect_digest, mint_root_grant_v2,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Copy)]
+    enum FaultMode {
+        PreFlightReject,
+        WorkerPanic,
+        UncertainDrop,
+        Normal,
+    }
+
+    struct ReconcilableBrokerAdapter {
+        exec_mode: Mutex<FaultMode>,
+        reconcile_reply: Mutex<AdapterReconcileOutcome>,
+    }
+
+    impl ResourceAdapter for ReconcilableBrokerAdapter {
+        fn namespace_id(&self) -> u16 {
+            2
+        }
+
+        fn executor_id(&self) -> &str {
+            "mock-reconcilable-broker"
+        }
+
+        fn derive_cost(&self, call: &TypedToolCall) -> Result<[u64; 2], RuntimeError> {
+            let body = call
+                .adapter_v2()
+                .ok_or(RuntimeError::Executor("expected AdapterCallV2".into()))?
+                .adapter_body();
+            let raw: [u8; 8] = body
+                .try_into()
+                .map_err(|_| RuntimeError::Executor("expected 8-byte units".into()))?;
+            Ok([1, u64::from_le_bytes(raw)])
+        }
+
+        fn execute(
+            &self,
+            _idempotency_key: &[u8; 32],
+            _call: &TypedToolCall,
+            profile: ProfileId,
+        ) -> AdapterExecOutcome {
+            let mode = *self.exec_mode.lock().unwrap();
+            match mode {
+                FaultMode::PreFlightReject => AdapterExecOutcome::ConfirmedNoEffect(
+                    RuntimeError::Executor("pre-dispatch validation rejected zero-effect".into()),
+                ),
+                FaultMode::WorkerPanic => panic!("simulated adapter worker panic mid-flight"),
+                FaultMode::UncertainDrop => AdapterExecOutcome::Uncertain(RuntimeError::Executor(
+                    "upstream reply lost".into(),
+                )),
+                FaultMode::Normal => {
+                    let out = b"normal-ok".to_vec();
+                    let eff = compute_effect_digest(profile, &out).into_bytes();
+                    AdapterExecOutcome::Succeeded {
+                        output: out,
+                        effect_digest: Some(eff),
+                    }
+                }
+            }
+        }
+
+        fn reconcile(
+            &self,
+            _idempotency_key: &[u8; 32],
+            _call: &TypedToolCall,
+            _profile: ProfileId,
+        ) -> Result<AdapterReconcileOutcome, RuntimeError> {
+            Ok(self.reconcile_reply.lock().unwrap().clone())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "cg-v2-rec-{}",
+        &to_hex(random_object_id().unwrap().as_bytes())[..12]
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("ws")).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let root = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let gw_kp = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let leaf = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    capgate_sdk::save_secret_key(&dir.join("gw.key"), &gw_kp).unwrap();
+
+    let deployment = Deployment {
+        audience: CanonicalName::parse("v2.reconcile").unwrap(),
+        workspace: ObjectId::from_bytes([0x9e; 16]).unwrap(),
+    };
+    let epoch = capgate_sdk::Provisioning {
+        deployment: deployment.clone(),
+        profile: ProfileId::Ed25519Compat,
+        mode: EnforcementMode::Cooperative,
+        epoch: 1,
+        ttl_limit: 86_400,
+        skew: 30,
+        root: root.public_key(),
+        gateway: gw_kp.public_key(),
+        valid_from: now - 300,
+        valid_until: now + 3600,
+    }
+    .build_with_schema(SCHEMA_VERSION_V2)
+    .unwrap();
+
+    let state = dir.join("state.db");
+    let jsonl = dir.join("audit.jsonl");
+    let sidecar = dir.join("sidecar.bin");
+    let anchor = dir.join("anchor.txt");
+    let custody = dir.join("custody");
+
+    let guard = reopening();
+    capgate_runtime::ProvisionFiles::default()
+        .provision(&state, &dir.join("ws"), &epoch, now - 300, now + 3600)
+        .unwrap();
+
+    let chain_raw = mint_root_grant_v2(
+        &root,
+        &leaf.public_key(),
+        deployment.clone(),
+        GrantV2Params {
+            namespace_id: 2,
+            scope: ResourceScope::parse_resource(MatchMode::PrefixSubtree, "payments/payouts")
+                .unwrap(),
+            excludes: vec![],
+            quotas: vec![
+                QuotaLimit::new(0, 1, 10).unwrap(),
+                QuotaLimit::new(1, 80, 100).unwrap(),
+            ],
+            mask: 1 << 1,
+            can_delegate: false,
+            not_before: now - 30,
+            exp: now + 300,
+        },
+    )
+    .unwrap();
+    let chain = capgate_protocol::DelegationChain::decode_exact(&chain_raw).unwrap();
+    let root_tk =
+        capgate_crypto::TombstoneKey::from_hop(&deployment, root.kid(), chain.hops()[0].body());
+
+    let cfg = GatewayConfig {
+        deployment: deployment.clone(),
+        state: &state,
+        gateway_key: &dir.join("gw.key"),
+        workspace: &dir.join("ws"),
+        exports: Some(ExportPaths {
+            jsonl: &jsonl,
+            sidecar: &sidecar,
+        }),
+    };
+    let mut gw = cfg.open(load_secret_key).unwrap();
+    let adapter = Arc::new(ReconcilableBrokerAdapter {
+        exec_mode: Mutex::new(FaultMode::PreFlightReject),
+        reconcile_reply: Mutex::new(AdapterReconcileOutcome::StillUncertain),
+    });
+    gw.register_adapter(adapter.clone()).unwrap();
+    let target =
+        ResourceScope::parse_resource(MatchMode::Exact, "payments/payouts/transfer").unwrap();
+    let mk_sub = |seq: u64, units: u64| {
+        let call = build_adapter_call_v2(
+            leaf.suite(),
+            2,
+            1,
+            target,
+            None,
+            units.to_le_bytes().to_vec(),
+        )
+        .unwrap();
+        sign_typed_action(&chain, &leaf, epoch.policy(), seq, now, call).unwrap()
+    };
+
+    // 1. Pre-flight ConfirmedNoEffect (`ExecOutcome::Failed`) RELEASES its 60-unit reservation!
+    let r1 = gw.submit_action(&mk_sub(1, 60)).unwrap();
+    assert_eq!(r1.outcome, Some(ExecOutcome::Failed));
+    let c1 = StateBackend::quota_usage(gw.store(), &root_tk).unwrap();
+    assert_eq!(c1.settled, [0, 0]);
+    assert_eq!(c1.reserved, [0, 0]);
+    assert_eq!(c1.released, [1, 60]);
+
+    // 2. Worker panic maps to `ExecOutcome::Unknown` and LOCKS its 60-unit reservation!
+    *adapter.exec_mode.lock().unwrap() = FaultMode::WorkerPanic;
+    let r2 = gw.submit_action(&mk_sub(2, 60)).unwrap();
+    assert_eq!(r2.outcome, Some(ExecOutcome::Unknown));
+    let c2 = StateBackend::quota_usage(gw.store(), &root_tk).unwrap();
+    assert_eq!(c2.reserved, [1, 60]);
+
+    // 2a. `ProviderConflict` keeps `r2`'s 60-unit reservation locked; a 50-unit call is still denied (`60 + 50 > 100`).
+    *adapter.reconcile_reply.lock().unwrap() = AdapterReconcileOutcome::ProviderConflict;
+    assert_eq!(
+        gw.reconcile_attempt(r2.auth_receipt_id).unwrap(),
+        AdapterReconcileOutcome::ProviderConflict
+    );
+    *adapter.exec_mode.lock().unwrap() = FaultMode::Normal;
+    let r_blocked = gw.submit_action(&mk_sub(3, 50)).unwrap();
+    assert_eq!(r_blocked.decision.decision, DecisionKind::Deny);
+    assert_eq!(r_blocked.decision.reason, ReasonCode::QuotaExceeded);
+
+    // 2b. Reconciling `r2` as `ConfirmedNoEffect` appends `RecordDomain::Reconcile(Failed)` and RELEASES the 60 units!
+    *adapter.reconcile_reply.lock().unwrap() = AdapterReconcileOutcome::ConfirmedNoEffect;
+    assert_eq!(
+        gw.reconcile_attempt(r2.auth_receipt_id).unwrap(),
+        AdapterReconcileOutcome::ConfirmedNoEffect
+    );
+    assert!(gw.reconcile_attempt(r2.auth_receipt_id).is_err());
+    let c2_rel = StateBackend::quota_usage(gw.store(), &root_tk).unwrap();
+    assert_eq!(c2_rel.reserved, [0, 0]);
+    assert_eq!(c2_rel.released, [2, 120]);
+
+    // 3. Now an uncertain 70-unit call (`seq = 3`, since `r_blocked` was denied and didn't advance seq!)
+    //    locks 70 units, and reconciling as `Succeeded` SETTLES those 70 units with output + effect digests!
+    *adapter.exec_mode.lock().unwrap() = FaultMode::UncertainDrop;
+    let r3 = gw.submit_action(&mk_sub(3, 70)).unwrap();
+    assert_eq!(r3.outcome, Some(ExecOutcome::Unknown));
+    let rec_out = b"settled-transfer-70".to_vec();
+    let rec_out_dig = capgate_crypto::compute_output_digest(gw_kp.suite(), &rec_out).into_bytes();
+    let rec_eff_bytes = b"ledger-post-state-70".to_vec();
+    let rec_eff_dig = compute_effect_digest(ProfileId::Ed25519Compat, &rec_eff_bytes).into_bytes();
+    *adapter.reconcile_reply.lock().unwrap() = AdapterReconcileOutcome::Succeeded {
+        output_digest: rec_out_dig,
+        effect_digest: Some(rec_eff_dig),
+    };
+    let rec_res = gw.reconcile_attempt(r3.auth_receipt_id).unwrap();
+    assert!(matches!(rec_res, AdapterReconcileOutcome::Succeeded { .. }));
+    drop(gw);
+
+    // Reopen SQLite (running full `verify_log_consistency` + `quotas::rebuild` over `Reconcile` records) and checkpoint!
+    cfg.checkpoint(Some(&anchor), load_secret_key).unwrap();
+    let reopened = StateStore::open_existing(&state, &deployment).unwrap();
+    let final_q = reopened.quota_usage(&root_tk).unwrap();
+    assert_eq!(final_q.settled, [1, 70]);
+    assert_eq!(final_q.reserved, [0, 0]);
+    assert_eq!(final_q.released, [2, 120]);
+    drop(reopened);
+    drop(guard);
+
+    // 4. Offline verification with deterministic `AdapterCostVerifier`: matching verifier passes, tampered verifier fails!
+    capgate_sdk::init_custody_dir(
+        &deployment,
+        &[capgate_sdk::CustodyEpochInput {
+            policy_bytes: epoch.policy_bytes(),
+            trust_bytes: epoch.trust_bytes(),
+            valid_from: now - 300,
+            valid_until: now + 3600,
+        }],
+        Some(&anchor),
+        &custody,
+    )
+    .unwrap();
+    let bundle = ReceiptBundle {
+        jsonl: &jsonl,
+        sidecar: &sidecar,
+        trusted_history: &custody.join("history.bin"),
+        effective_intervals: &custody.join("intervals.txt"),
+        anchor: Some(&custody.join("anchor")),
+    };
+    let reqs = VerificationRequirements {
+        require_anchor: true,
+        require_final_anchor: true,
+        ..Default::default()
+    };
+    let exact_verifier: AdapterCostVerifier = Arc::new(|call| {
+        let raw: [u8; 8] = call
+            .adapter_v2()
+            .ok_or("missing AdapterCallV2")?
+            .adapter_body()
+            .try_into()
+            .map_err(|_| "bad body len")?;
+        Ok([1, u64::from_le_bytes(raw)])
+    });
+    let rep = bundle
+        .verify_with_cost_verifiers(&deployment, reqs, BTreeMap::from([(2u16, exact_verifier)]))
+        .unwrap();
+    assert_eq!(rep.reconciled_count, 2);
+    assert_eq!(rep.succeeded_count, 1);
+    assert_eq!(rep.failed_count, 2);
+    assert_eq!(rep.unknown_count, 0);
+    assert!(
+        !rep.host_assertions
+            .iter()
+            .any(|s| s.contains("adapter_cost"))
+    );
+    assert_eq!(rep.quota_settled.get(&root_tk).copied(), Some([1, 70]));
+    assert_eq!(rep.quota_reserved.get(&root_tk).copied(), Some([0, 0]));
+    assert_eq!(rep.quota_released.get(&root_tk).copied(), Some([2, 120]));
+
+    let wrong_verifier: AdapterCostVerifier = Arc::new(|_| Ok([1, 999]));
+    assert!(
+        bundle
+            .verify_with_cost_verifiers(&deployment, reqs, BTreeMap::from([(2u16, wrong_verifier)]))
+            .is_err()
+    );
+
+    let inv = bundle
+        .investigate_with_effects(
+            &deployment,
+            reqs,
+            BTreeMap::from([(r3.auth_receipt_id, rec_out)]),
+            BTreeMap::new(),
+            BTreeMap::from([(r3.auth_receipt_id, rec_eff_bytes)]),
+        )
+        .unwrap();
+    assert!(inv.verified_effect_ids().contains(&r3.auth_receipt_id));
+    let tl = inv.timeline(&Default::default()).unwrap();
+    assert_eq!(
+        tl.iter()
+            .filter(|e| matches!(e.kind, EventKind::Reconcile { .. }))
+            .count(),
+        2
     );
     let _ = fs::remove_dir_all(&dir);
 }

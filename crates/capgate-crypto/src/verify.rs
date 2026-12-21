@@ -11,10 +11,11 @@ use capgate_protocol::{
     Deployment, DispatchRecordBody, DomainId, EncodedKey, EnvelopeKind, EvaluateActionRequestV1,
     EvaluateActionRequestV2, ExecOutcome, ExecRecordBody, HOST_FLAGS_ENFORCED_ALL,
     MAX_HOP_EXCLUDES, MAX_HOPS, MAX_QUOTA_SLOTS, NAMESPACE_FILESYSTEM, ObjectId, ParsedRecord,
-    ParsedSignedHop, PolicyRecord, ProfileId, ProtocolError, Reader, RecordDomain, RequestKind,
-    RevokeRequestV1, RevokeSubmission, SCHEMA_VERSION_V2, SuiteId, ThresholdPublicKeyPayload,
-    TrustBundle, TrustEntry, TrustRole, carve_out_rule_contains, decode_envelope,
-    derive_filesystem_cost, evaluate_action, evaluate_action_v2, verify_decision_response,
+    ParsedSignedHop, PolicyRecord, ProfileId, ProtocolError, Reader, ReconcileRecordBody,
+    RecordDomain, RequestKind, RevokeRequestV1, RevokeSubmission, SCHEMA_VERSION_V2, SuiteId,
+    ThresholdPublicKeyPayload, TrustBundle, TrustEntry, TrustRole, carve_out_rule_contains,
+    decode_envelope, derive_filesystem_cost, evaluate_action, evaluate_action_v2,
+    verify_decision_response,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -262,6 +263,21 @@ impl TombstoneKey {
             revocation_id: hop.revocation_id,
         }
     }
+
+    /// Deterministic 64-byte audit grant identifier matching `capgate_sdk::audit::GrantId`.
+    pub fn grant_id(&self) -> [u8; 64] {
+        use sha2::{Digest, Sha512};
+        Sha512::new()
+            .chain_update(b"capgate/audit/grant/v1\0")
+            .chain_update(&self.deployment_bytes)
+            .chain_update(self.root_kid)
+            .chain_update(self.chain_id.as_bytes())
+            .chain_update(self.parent_kid)
+            .chain_update(self.previous)
+            .chain_update(self.revocation_id.as_bytes())
+            .finalize()
+            .into()
+    }
 }
 
 /// Unique key identifying a leaf replay sequence stream (§4.D.2, Spec 0017).
@@ -487,7 +503,7 @@ impl VerifiedAction {
             state_seq,
             state_revoked,
             action_seq: self.submission.action().seq(),
-            requested_caps: self.submission.action().call().operation().required_mask(),
+            requested_caps: self.submission.action().call().requested_caps(),
             req_resource: *self.submission.action().call().resource(),
             hop_caps,
             hop_not_before,
@@ -521,41 +537,7 @@ impl VerifiedAction {
     ) -> Result<Vec<u8>, CryptoError> {
         let hops = self.submission.chain().hops();
         let call = self.submission.action().call();
-        let mut hop_namespaces = [0u16; MAX_HOPS];
-        let mut hop_caps = [0u64; MAX_HOPS];
-        let mut hop_not_before = [0u64; MAX_HOPS];
-        let mut hop_exp_s = [0u64; MAX_HOPS];
-        let mut hop_includes = core::array::from_fn(|_| None);
-        let mut hop_exclude_counts = [0u8; MAX_HOPS];
-        let mut hop_excludes: [[Option<capgate_protocol::ResourceScope>; MAX_HOP_EXCLUDES];
-            MAX_HOPS] = core::array::from_fn(|_| core::array::from_fn(|_| None));
-        let mut hop_quota_active = [[false; MAX_QUOTA_SLOTS]; MAX_HOPS];
-        let mut hop_quota_per_call = [[0u64; MAX_QUOTA_SLOTS]; MAX_HOPS];
-        let mut hop_quota_total = [[0u64; MAX_QUOTA_SLOTS]; MAX_HOPS];
-        let mut masked_used = [[0u64; MAX_QUOTA_SLOTS]; MAX_HOPS];
-
-        for (i, hop_rec) in hops.iter().enumerate() {
-            let h = hop_rec.body();
-            hop_namespaces[i] = hop_rec.namespace_id();
-            hop_caps[i] = h.mask;
-            hop_not_before[i] = h.not_before;
-            hop_exp_s[i] = h.exp;
-            hop_includes[i] = Some(h.scope);
-            let exs = hop_rec.excludes();
-            hop_exclude_counts[i] = exs.len() as u8;
-            for (j, ex) in exs.iter().enumerate() {
-                hop_excludes[i][j] = Some(*ex);
-            }
-            for q in hop_rec.quotas() {
-                let s = q.slot_id() as usize;
-                hop_quota_active[i][s] = true;
-                hop_quota_per_call[i][s] = q.max_per_call();
-                hop_quota_total[i][s] = q.max_total();
-                masked_used[i][s] = hop_quota_used[i][s];
-            }
-        }
-
-        let req = EvaluateActionRequestV2::new(ActionRequestV2Fields {
+        let mut fields = ActionRequestV2Fields {
             hop_count: hops.len() as u8,
             hash_alg: self.chain.leaf_key.suite.hash_alg(),
             req_namespace_id: call.namespace_id(),
@@ -566,21 +548,49 @@ impl VerifiedAction {
             requested_caps: call.requested_caps(),
             req_cost,
             req_resource: *call.resource(),
-            hop_namespaces,
-            hop_caps,
-            hop_not_before,
-            hop_exp_s,
-            hop_includes,
-            hop_exclude_counts,
-            hop_excludes,
-            hop_quota_active,
-            hop_quota_per_call,
-            hop_quota_total,
-            hop_quota_used: masked_used,
+            hop_namespaces: [0; MAX_HOPS],
+            hop_caps: [0; MAX_HOPS],
+            hop_not_before: [0; MAX_HOPS],
+            hop_exp_s: [0; MAX_HOPS],
+            hop_includes: core::array::from_fn(|_| None),
+            hop_exclude_counts: [0; MAX_HOPS],
+            hop_excludes: [[None; MAX_HOP_EXCLUDES]; MAX_HOPS],
+            hop_quota_active: [[false; MAX_QUOTA_SLOTS]; MAX_HOPS],
+            hop_quota_per_call: [[0; MAX_QUOTA_SLOTS]; MAX_HOPS],
+            hop_quota_total: [[0; MAX_QUOTA_SLOTS]; MAX_HOPS],
+            hop_quota_used: [[0; MAX_QUOTA_SLOTS]; MAX_HOPS],
             action_digest: self.action_digest,
             chain_digest: self.chain.chain_digest,
-        })?;
-        Ok(req.encode_envelope())
+        };
+        populate_v2_hop_fields(&mut fields, hops, &hop_quota_used);
+        Ok(EvaluateActionRequestV2::new(fields)?.encode_envelope())
+    }
+}
+
+fn populate_v2_hop_fields(
+    fields: &mut ActionRequestV2Fields,
+    hops: &[ParsedSignedHop],
+    hop_quota_used: &[[u64; MAX_QUOTA_SLOTS]; MAX_HOPS],
+) {
+    for (i, hop_rec) in hops.iter().enumerate() {
+        let h = hop_rec.body();
+        fields.hop_namespaces[i] = hop_rec.namespace_id();
+        fields.hop_caps[i] = h.mask;
+        fields.hop_not_before[i] = h.not_before;
+        fields.hop_exp_s[i] = h.exp;
+        fields.hop_includes[i] = Some(h.scope);
+        let exs = hop_rec.excludes();
+        fields.hop_exclude_counts[i] = exs.len() as u8;
+        for (j, ex) in exs.iter().enumerate() {
+            fields.hop_excludes[i][j] = Some(*ex);
+        }
+        for q in hop_rec.quotas() {
+            let s = q.slot_id() as usize;
+            fields.hop_quota_active[i][s] = true;
+            fields.hop_quota_per_call[i][s] = q.max_per_call();
+            fields.hop_quota_total[i][s] = q.max_total();
+            fields.hop_quota_used[i][s] = hop_quota_used[i][s];
+        }
     }
 }
 
@@ -602,7 +612,40 @@ pub fn verify_action_submission(
     if !chain.leaf_key.suite.is_base_suite() {
         return Err(CryptoError::KeyRoleMismatch);
     }
-    let a = sub.action();
+    check_action_bindings(sub.action(), &chain, epoch)?;
+    check_freshness(now, sub.action().issued_at(), epoch.policy.skew)?;
+    verify_domain(
+        &chain.leaf_key,
+        DomainId::ActionPoP,
+        sub.action_bytes(),
+        sub.signature(),
+    )?;
+    let action_digest = digest_slot(
+        chain.leaf_key.suite,
+        DomainId::ActionPoP,
+        sub.action_bytes(),
+    );
+    let stream = StreamKey {
+        deployment_bytes: epoch.policy.deployment.to_bytes(),
+        root_kid: chain.root_kid,
+        chain_id: chain.chain_id,
+        terminal_hop_digest: chain.terminal_hop_digest,
+        leaf_kid: chain.leaf_kid,
+    };
+    Ok(VerifiedAction {
+        submission: sub.clone(),
+        evaluated_at: now,
+        chain,
+        stream,
+        action_digest,
+    })
+}
+
+fn check_action_bindings(
+    a: &capgate_protocol::ActionBody,
+    chain: &VerifiedChain,
+    epoch: &ValidatedEpoch,
+) -> Result<(), CryptoError> {
     if a.deployment() != &epoch.policy.deployment {
         return Err(CryptoError::BindingMismatch("action deployment mismatch"));
     }
@@ -642,32 +685,7 @@ pub fn verify_action_submission(
     if a.leaf_kid() != &chain.leaf_kid {
         return Err(CryptoError::BindingMismatch("action leaf_kid mismatch"));
     }
-    check_freshness(now, a.issued_at(), epoch.policy.skew)?;
-    verify_domain(
-        &chain.leaf_key,
-        DomainId::ActionPoP,
-        sub.action_bytes(),
-        sub.signature(),
-    )?;
-    let action_digest = digest_slot(
-        chain.leaf_key.suite,
-        DomainId::ActionPoP,
-        sub.action_bytes(),
-    );
-    let stream = StreamKey {
-        deployment_bytes: epoch.policy.deployment.to_bytes(),
-        root_kid: chain.root_kid,
-        chain_id: chain.chain_id,
-        terminal_hop_digest: chain.terminal_hop_digest,
-        leaf_kid: chain.leaf_kid,
-    };
-    Ok(VerifiedAction {
-        submission: sub.clone(),
-        evaluated_at: now,
-        chain,
-        stream,
-        action_digest,
-    })
+    Ok(())
 }
 
 /// Opaque, freshly verified `RevokeSubmission` owning its exact signed bytes and evaluation time.
@@ -943,6 +961,23 @@ fn validate_directory_output_bytes(bytes: &[u8]) -> Result<(), ProtocolError> {
 mod history;
 mod replay;
 
+/// Metadata describing an authenticated metered hop observed during offline log replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeteredHopMeta {
+    pub namespace_id: u16,
+    pub hop_index: u8,
+    pub max_per_call: [Option<u64>; MAX_QUOTA_SLOTS],
+    pub ceiling: [Option<u64>; MAX_QUOTA_SLOTS],
+}
+
+/// Optional deterministic offline cost verifier for a non-filesystem `namespace_id >= 2`
+/// (`Spec 0016 §4`, `Spec 0019 §2.C`).
+pub type AdapterCostVerifier = std::sync::Arc<
+    dyn Fn(&capgate_protocol::TypedToolCall) -> Result<[u64; MAX_QUOTA_SLOTS], String>
+        + Send
+        + Sync,
+>;
+
 /// Summary report returned by offline log verification (Spec 0001 §4.E).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditVerificationReport {
@@ -956,8 +991,10 @@ pub struct AuditVerificationReport {
     pub not_executed_count: u64,
     pub unknown_count: u64,
     pub precondition_failed_count: u64,
+    pub reconciled_count: u64,
     pub verified_output_ids: BTreeSet<ObjectId>,
     pub verified_effect_ids: BTreeSet<ObjectId>,
+    pub quota_meta: BTreeMap<TombstoneKey, MeteredHopMeta>,
     pub quota_settled: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
     pub quota_reserved: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
     pub quota_released: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
@@ -979,7 +1016,7 @@ pub struct EpochInterval {
 }
 
 /// Options for offline genesis-to-head log verification.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct VerifyOptions {
     /// Fail closed until independently verified Stage 1 release manifest evidence is supplied.
     pub strict_verdict: bool,
@@ -994,6 +1031,29 @@ pub struct VerifyOptions {
     pub effective_intervals: Option<Vec<EpochInterval>>,
     pub supplied_outputs: BTreeMap<ObjectId, Vec<u8>>,
     pub supplied_effects: BTreeMap<ObjectId, Vec<u8>>,
+    /// Optional per-namespace (`namespace_id >= 2`) deterministic cost verifiers. When registered,
+    /// offline replay recomputes `cost` directly from `TypedToolCall` and rejects gateway cost
+    /// tampering; when absent, `req_cost` is classified explicitly under `host_assertions`.
+    pub adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
+}
+
+impl core::fmt::Debug for VerifyOptions {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VerifyOptions")
+            .field("strict_verdict", &self.strict_verdict)
+            .field("expected_checkpoint_index", &self.expected_checkpoint_index)
+            .field("expected_checkpoint_hash", &self.expected_checkpoint_hash)
+            .field("require_anchor", &self.require_anchor)
+            .field("require_final_anchor", &self.require_final_anchor)
+            .field("effective_intervals", &self.effective_intervals)
+            .field("supplied_outputs", &self.supplied_outputs.len())
+            .field("supplied_effects", &self.supplied_effects.len())
+            .field(
+                "adapter_cost_verifier_namespaces",
+                &self.adapter_cost_verifiers.keys().collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 /// Independently verify a complete genesis-to-head binary log against externally trusted history.

@@ -13,6 +13,8 @@ mod ipc_source_tests;
 pub(crate) mod linux_sys;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod overlay;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod revocation;
 pub(crate) mod setup;
 #[cfg(target_os = "linux")]
 mod startup_check;
@@ -34,6 +36,8 @@ use self::channel::{
 use self::control::{ControlEndpointGuard, RunningControlServer};
 #[cfg(target_os = "linux")]
 use self::ipc_source::{KeyringGatewaySource, SourceConnectParams};
+#[cfg(target_os = "linux")]
+use self::revocation::SessionRevocationTracker;
 use self::setup::SessionSetup;
 #[cfg(target_os = "linux")]
 use self::setup::passed_env::SealGuard;
@@ -399,7 +403,12 @@ fn run_enforced_supervisor_threads(
         _ => None,
     };
     let (mut channel, liveness) = channel.unzip();
-    let mut embedded_running = embedded_gw.map(|gateway| gateway.spawn_serve_thread(liveness));
+    let revocation_tracker = embedded_gw
+        .as_ref()
+        .map(|_| Arc::new(SessionRevocationTracker::default()));
+    let mut embedded_running = embedded_gw.map(|gateway| {
+        gateway.spawn_serve_thread(liveness, revocation_tracker.as_ref().map(Arc::clone))
+    });
     let session_id = prepared.session_id;
     let seal = Arc::new(SealGuard::new(req.setup.passed.clone(), || {
         prepared
@@ -413,6 +422,7 @@ fn run_enforced_supervisor_threads(
         (gw_pub, gw_sock, req.now),
         prepared,
         req.changes == SessionChangesMode::Review,
+        revocation_tracker,
     )?;
     let mut ctl_srv = RunningControlServer::spawn(
         ctl_guard,
@@ -487,15 +497,19 @@ fn init_enforced_vfs_engine(
     (gateway_pub, gateway_socket, now): (EncodedKey, PathBuf, u64),
     prepared: PreparedEnforcedSession,
     review_overlay: bool,
+    revocation: Option<Arc<SessionRevocationTracker>>,
 ) -> Result<Arc<std::sync::Mutex<EnforcedVfsEngine>>, String> {
-    let source = KeyringGatewaySource::connect_primary(SourceConnectParams {
-        leaf_key,
-        primary_chain,
-        epoch: epoch.clone(),
-        gateway_pub,
-        gateway_socket,
-        now,
-    })?;
+    let source = KeyringGatewaySource::connect_primary_with_revocation(
+        SourceConnectParams {
+            leaf_key,
+            primary_chain,
+            epoch: epoch.clone(),
+            gateway_pub,
+            gateway_socket,
+            now,
+        },
+        revocation,
+    )?;
     let engine = EnforcedVfsEngine::new(VfsInitParams {
         source,
         base_snapshot: prepared.base_snapshot,
@@ -773,7 +787,11 @@ impl PreparedEmbeddedGateway {
         &self.sock_path
     }
 
-    fn spawn_serve_thread(self, mut liveness: Option<LivenessGuard>) -> EmbeddedGatewayGuard {
+    fn spawn_serve_thread(
+        self,
+        mut liveness: Option<LivenessGuard>,
+        revocation: Option<Arc<SessionRevocationTracker>>,
+    ) -> EmbeddedGatewayGuard {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let Self {
@@ -789,7 +807,13 @@ impl PreparedEmbeddedGateway {
                 if let Some(guard) = &mut liveness {
                     guard.check(gateway.store());
                 }
+                if let Some(tracker) = &revocation {
+                    tracker.sync_from_store(gateway.store());
+                }
             });
+            if let Some(tracker) = &revocation {
+                tracker.mark_halted();
+            }
             drop(liveness);
             gateway
                 .settle_after_serving(export_paths(exports.as_ref()), served)

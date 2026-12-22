@@ -192,7 +192,7 @@ pub(crate) fn finish_session<T>(
     let publication = if matches!(operation, Err(RuntimeError::CommittedExport { .. })) {
         Ok(None)
     } else {
-        export(gw, paths)
+        export_full(gw, paths)
     };
     match (operation, checkpoint, publication) {
         (Ok(value), Ok(()), Ok(_)) => Ok(value),
@@ -234,7 +234,7 @@ impl Gateway {
         &mut self,
         paths: Option<ExportPaths<'_>>,
     ) -> Result<(), RuntimeError> {
-        preflight(self, paths)?;
+        preflight_full(self, paths)?;
         self.recover_incomplete()?;
         admit_requests(self, paths, Startup::Listener)
     }
@@ -312,7 +312,7 @@ impl GatewayConfig<'_> {
             gateway.register_adapter(adapter)?;
         }
         // A bad destination must never trigger recovery that mutates the log.
-        preflight(&mut gateway, self.exports)?;
+        preflight_full(&mut gateway, self.exports)?;
         gateway.recover_incomplete()?;
         Ok(gateway)
     }
@@ -605,12 +605,32 @@ pub(crate) fn preflight(
     Ok(())
 }
 
+pub(crate) fn preflight_full(
+    gw: &mut Gateway,
+    paths: Option<ExportPaths<'_>>,
+) -> Result<(), RuntimeError> {
+    if let Some(paths) = paths {
+        gw.preflight_exports_full_or_halt(paths.jsonl, paths.sidecar)
+            .map_err(|e| RuntimeError::ExportPreflight(Box::new(e)))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn export(
     gw: &mut Gateway,
     paths: Option<ExportPaths<'_>>,
 ) -> Result<Option<u64>, RuntimeError> {
     paths
         .map(|p| gw.export_bundle(p.jsonl, p.sidecar))
+        .transpose()
+}
+
+pub(crate) fn export_full(
+    gw: &mut Gateway,
+    paths: Option<ExportPaths<'_>>,
+) -> Result<Option<u64>, RuntimeError> {
+    paths
+        .map(|p| gw.export_bundle_full(p.jsonl, p.sidecar))
         .transpose()
 }
 
@@ -628,7 +648,7 @@ fn publish_checkpoint_and_anchor(
         exports_published,
         source: Box::new(source),
     };
-    export(gw, paths).map_err(|e| failed(false, e))?;
+    export_full(gw, paths).map_err(|e| failed(false, e))?;
     // Never unlink a committed export if a later anchor publication fails.
     reserved.release_cleanup("export jsonl");
     reserved.release_cleanup("export sidecar");

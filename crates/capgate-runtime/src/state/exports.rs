@@ -3,8 +3,10 @@ use super::*;
 use crate::SidecarError;
 
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     sync::Arc,
@@ -14,10 +16,12 @@ use std::{
 /// through SQLite's data_version. No projection survives a reopen.
 #[derive(Default)]
 pub(super) struct ExportCache {
-    prefix: Cell<Option<VerifiedPrefix>>,
+    prefix: RefCell<Option<VerifiedPrefix>>,
     sidecar: RefCell<Option<(i64, Arc<[u8]>)>>,
     #[cfg(test)]
     compared_rows: Cell<u64>,
+    #[cfg(test)]
+    full_scans: Cell<u64>,
 }
 
 impl ExportCache {
@@ -26,36 +30,90 @@ impl ExportCache {
     }
 }
 
-#[derive(Clone, Copy)]
-struct VerifiedPrefix {
-    version: i64,
-    count: u64,
-    bytes: u64,
-    digest: [u8; 32],
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(not(unix))]
+type FileIdentity = ();
+
+fn file_identity(meta: &std::fs::Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+    }
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+struct VerifiedPrefix {
+    version: i64,
+    file_id: FileIdentity,
+    count: u64,
+    bytes: u64,
+    last_line_offset: u64,
+    last_line_digest: [u8; 32],
+    last_full_scan_bytes: u64,
+    running_hash: Sha256,
+}
+
+impl VerifiedPrefix {
+    fn full_digest(&self) -> [u8; 32] {
+        self.running_hash.clone().finalize().into()
+    }
+}
+
 struct Cursor {
     count: u64,
     bytes: u64,
+    last_line_offset: u64,
+    last_line_digest: [u8; 32],
+    last_full_scan_bytes: u64,
     hash: Sha256,
     torn: usize,
 }
 
+impl Default for Cursor {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            bytes: 0,
+            last_line_offset: 0,
+            last_line_digest: [0u8; 32],
+            last_full_scan_bytes: 0,
+            hash: Sha256::new(),
+            torn: 0,
+        }
+    }
+}
+
 impl Cursor {
     fn complete(&mut self, line: &[u8]) {
+        self.last_line_offset = self.bytes;
+        self.last_line_digest = Sha256::digest(line).into();
         self.hash.update(line);
         self.count += 1;
         self.bytes += line.len() as u64;
         self.torn = 0;
     }
 
-    fn verified(&self, version: i64) -> VerifiedPrefix {
+    fn verified(&self, version: i64, file_id: FileIdentity, full_scanned: bool) -> VerifiedPrefix {
+        let last_full_scan_bytes = if full_scanned || self.last_full_scan_bytes == 0 {
+            self.bytes
+        } else {
+            self.last_full_scan_bytes
+        };
         VerifiedPrefix {
             version,
+            file_id,
             count: self.count,
             bytes: self.bytes,
-            digest: self.hash.clone().finalize().into(),
+            last_line_offset: self.last_line_offset,
+            last_line_digest: self.last_line_digest,
+            last_full_scan_bytes,
+            running_hash: self.hash.clone(),
         }
     }
 }
@@ -73,12 +131,56 @@ impl From<RuntimeError> for ExportPreflightError {
     }
 }
 
-// Never trust a filename, length or modification time. Re-read the external
-// prefix on each check. A mismatch requires comparison from genesis, since
-// a shorter copy or a different legitimate prefix can still be repaired.
-fn resume(file: &mut File, cached: Option<VerifiedPrefix>) -> Result<Cursor, RuntimeError> {
-    let mut cursor = Cursor::default();
-    if let Some(prefix) = cached {
+/// Fast incremental anchor check (`Spec 0035 §3.1`): when inode, version, length, and
+/// size-doubling bounds hold, seek to the last verified complete line and confirm its digest.
+fn try_resume_incremental(
+    file: &mut File,
+    file_id: FileIdentity,
+    file_len: u64,
+    cached: &VerifiedPrefix,
+) -> Result<Option<Cursor>, RuntimeError> {
+    if cached.file_id != file_id || cached.bytes == 0 || file_len < cached.bytes {
+        return Ok(None);
+    }
+    let doubling_threshold = cached.last_full_scan_bytes.saturating_mul(2);
+    if cached.last_full_scan_bytes == 0 || file_len >= doubling_threshold {
+        return Ok(None);
+    }
+    let anchor_len = usize::try_from(cached.bytes - cached.last_line_offset).ok();
+    let Some(anchor_len) = anchor_len.filter(|&n| n > 0 && n <= 16 * 1024 * 1024) else {
+        return Ok(None);
+    };
+    file.seek(SeekFrom::Start(cached.last_line_offset))
+        .map_err(file_error)?;
+    let mut anchor = vec![0u8; anchor_len];
+    if file.read_exact(&mut anchor).is_err() {
+        file.rewind().map_err(file_error)?;
+        return Ok(None);
+    }
+    let digest: [u8; 32] = Sha256::digest(&anchor).into();
+    if digest != cached.last_line_digest {
+        file.rewind().map_err(file_error)?;
+        return Ok(None);
+    }
+    Ok(Some(Cursor {
+        count: cached.count,
+        bytes: cached.bytes,
+        last_line_offset: cached.last_line_offset,
+        last_line_digest: cached.last_line_digest,
+        last_full_scan_bytes: cached.last_full_scan_bytes,
+        hash: cached.running_hash.clone(),
+        torn: 0,
+    }))
+}
+
+/// Full byte-0 scan: verify every byte in `0..cached.bytes` against `cached.full_digest()`,
+/// rewinding to byte `0` for row-by-row comparison if any byte diverged.
+fn resume_full(file: &mut File, cached: Option<&VerifiedPrefix>) -> Result<Cursor, RuntimeError> {
+    file.rewind().map_err(file_error)?;
+    if let Some(prefix) = cached
+        && prefix.bytes > 0
+    {
+        let mut hasher = Sha256::new();
         let mut input = file.take(prefix.bytes);
         let mut buf = [0u8; 32768];
         while input.limit() > 0 {
@@ -86,12 +188,19 @@ fn resume(file: &mut File, cached: Option<VerifiedPrefix>) -> Result<Cursor, Run
             if n == 0 {
                 break;
             }
-            cursor.hash.update(&buf[..n]);
+            hasher.update(&buf[..n]);
         }
-        if input.limit() == 0 && cursor.hash.clone().finalize().as_slice() == prefix.digest {
-            cursor.bytes = prefix.bytes;
-            cursor.count = prefix.count;
-            return Ok(cursor);
+        let actual: [u8; 32] = hasher.finalize().into();
+        if input.limit() == 0 && actual == prefix.full_digest() {
+            return Ok(Cursor {
+                count: prefix.count,
+                bytes: prefix.bytes,
+                last_line_offset: prefix.last_line_offset,
+                last_line_digest: prefix.last_line_digest,
+                last_full_scan_bytes: prefix.bytes,
+                hash: prefix.running_hash.clone(),
+                torn: 0,
+            });
         }
         file.rewind().map_err(file_error)?;
     }
@@ -125,10 +234,31 @@ impl StateStore {
         &self,
         file: &mut File,
         version: i64,
-    ) -> Result<Cursor, ExportPreflightError> {
+        mode: ExportVerifyMode,
+    ) -> Result<(Cursor, FileIdentity, bool), ExportPreflightError> {
         const MAX_LINE: usize = 16 * 1024 * 1024;
-        let cached = self.exports.prefix.get().filter(|p| p.version == version);
-        let mut cursor = resume(file, cached)?;
+        let meta = file.metadata().map_err(file_error)?;
+        let file_id = file_identity(&meta);
+        let file_len = meta.len();
+        let cached = self
+            .exports
+            .prefix
+            .borrow()
+            .as_ref()
+            .filter(|p| p.version == version)
+            .cloned();
+        let (mut cursor, full_scanned) = if mode == ExportVerifyMode::Incremental
+            && let Some(ref pref) = cached
+            && let Some(inc) = try_resume_incremental(file, file_id, file_len, pref)?
+        {
+            (inc, false)
+        } else {
+            #[cfg(test)]
+            self.exports
+                .full_scans
+                .set(self.exports.full_scans.get() + 1);
+            (resume_full(file, cached.as_ref())?, true)
+        };
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();
         let mut stmt = self.conn.prepare(LOG_SUFFIX).map_err(storage)?;
@@ -181,8 +311,10 @@ impl StateStore {
                 return Err(mismatch(audit_like));
             }
         }
-        self.exports.prefix.set(Some(cursor.verified(version)));
-        Ok(cursor)
+        self.exports
+            .prefix
+            .replace(Some(cursor.verified(version, file_id, full_scanned)));
+        Ok((cursor, file_id, full_scanned))
     }
 
     /// Preflight JSONL destination before dispatch/recovery: verify parent is a directory,
@@ -193,6 +325,7 @@ impl StateStore {
     pub(crate) fn preflight_jsonl_export(
         &self,
         canon_export: &Path,
+        mode: ExportVerifyMode,
     ) -> Result<(), ExportPreflightError> {
         let parent = canon_export.parent().unwrap_or_else(|| Path::new("."));
         let pmeta = std::fs::symlink_metadata(parent).map_err(|e| {
@@ -212,7 +345,7 @@ impl StateStore {
                 .map_err(RuntimeError::Filesystem)?,
         }
         let mut file = open_private_regular_checked(canon_export, false)?;
-        self.compare_prefix(&mut file, self.projection_version()?)?;
+        self.compare_prefix(&mut file, self.projection_version()?, mode)?;
         Ok(())
     }
 
@@ -302,7 +435,11 @@ impl StateStore {
     /// existing file lines without buffering the full log (P1-8), repairing only a torn final line
     /// via seek+append, and fsyncing both file and parent dir.
     /// Private to force callers through `Gateway`, which enforces workspace boundaries and halt pins.
-    pub(crate) fn sync_jsonl_export(&mut self, export_path: &Path) -> Result<u64, RuntimeError> {
+    pub(crate) fn sync_jsonl_export(
+        &mut self,
+        export_path: &Path,
+        mode: ExportVerifyMode,
+    ) -> Result<u64, RuntimeError> {
         self.ensure_not_store_path(export_path)?;
         let canon_export = canonical_export_path(export_path)?;
         self.ensure_not_store_path(&canon_export)?;
@@ -322,8 +459,8 @@ impl StateStore {
         };
         let mut file = open_private_regular_checked(&canon_export, create)?;
         let version = self.projection_version()?;
-        let mut cursor = self
-            .compare_prefix(&mut file, version)
+        let (mut cursor, file_id, full_scanned) = self
+            .compare_prefix(&mut file, version, mode)
             .map_err(ExportPreflightError::into_runtime)?;
         file.seek(SeekFrom::Start(cursor.bytes + cursor.torn as u64))
             .map_err(file_error)?;
@@ -339,7 +476,9 @@ impl StateStore {
         file.sync_all()
             .and_then(|()| sync_dir_fsync(export_parent))
             .map_err(file_error)?;
-        self.exports.prefix.set(Some(cursor.verified(version)));
+        self.exports
+            .prefix
+            .replace(Some(cursor.verified(version, file_id, full_scanned)));
         Ok(cursor.count)
     }
 
@@ -566,5 +705,89 @@ mod tests {
         assert_eq!(gw.store().exports.compared_rows.get(), 3);
         drop(gw);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn incremental_export_skips_full_scans_until_size_doubles_or_session_end() {
+        with_export(|gw, log, side| {
+            let initial_scans = gw.store().exports.full_scans.get();
+            assert_eq!(initial_scans, 1);
+            // Small live append stays below 2x size -> zero additional full scans!
+            gw.append_checkpoint().unwrap();
+            gw.preflight_exports_or_halt(log, side).unwrap();
+            gw.export_bundle(log, side).unwrap();
+            assert_eq!(gw.store().exports.full_scans.get(), initial_scans);
+            assert_eq!(gw.store().exports.compared_rows.get(), 0);
+            // Force size doubling -> automatic full byte-0 scan triggers.
+            let start_len = fs::metadata(log).unwrap().len();
+            while fs::metadata(log).unwrap().len() < start_len * 2 {
+                gw.append_checkpoint().unwrap();
+                gw.export_bundle(log, side).unwrap();
+            }
+            // One more incremental check observes file_len >= 2 * last_full_scan_bytes.
+            gw.preflight_exports_or_halt(log, side).unwrap();
+            let after_doubling = gw.store().exports.full_scans.get();
+            assert!(after_doubling > initial_scans);
+            // Session end (`export_bundle_full`) always performs a full byte-0 scan.
+            gw.export_bundle_full(log, side).unwrap();
+            assert_eq!(gw.store().exports.full_scans.get(), after_doubling + 1);
+        });
+    }
+
+    #[test]
+    fn incremental_export_catches_in_place_tail_edit_and_inode_swap_immediately() {
+        // 1. Same-length in-place edit on the last line (same inode) must fail closed immediately.
+        with_export(|gw, log, side| {
+            let mut raw = fs::read(log).unwrap();
+            let pos = raw.len() - 4;
+            raw[pos] = if raw[pos] == b'0' { b'1' } else { b'0' };
+            fs::write(log, &raw).unwrap();
+            assert!(gw.preflight_exports_or_halt(log, side).is_err());
+            assert!(gw.store().is_export_halted().unwrap());
+        });
+        // 2. Truncation + garbage on the same inode fails closed immediately.
+        with_export(|gw, log, side| {
+            let mut raw = fs::read(log).unwrap();
+            raw.truncate(raw.len() - 10);
+            raw.extend_from_slice(b"corrupted!\n");
+            fs::write(log, &raw).unwrap();
+            assert!(gw.preflight_exports_or_halt(log, side).is_err());
+            assert!(gw.store().is_export_halted().unwrap());
+        });
+    }
+
+    #[test]
+    fn mid_file_byte_edit_is_caught_at_session_end_and_size_doubling() {
+        // Caught at session end (`export_bundle_full`).
+        with_export(|gw, log, side| {
+            let mut raw = fs::read(log).unwrap();
+            // Flip a hex byte inside record #1 (first line), leaving the last line untouched.
+            let pos = 14;
+            raw[pos] = if raw[pos] == b'0' { b'1' } else { b'0' };
+            fs::write(log, &raw).unwrap();
+            assert!(gw.export_bundle_full(log, side).is_err());
+            assert!(gw.store().is_export_halted().unwrap());
+        });
+        // Caught automatically at 2x size doubling during incremental exports.
+        with_export(|gw, log, side| {
+            let start_len = fs::metadata(log).unwrap().len();
+            let mut raw = fs::read(log).unwrap();
+            let pos = 14;
+            raw[pos] = if raw[pos] == b'0' { b'1' } else { b'0' };
+            fs::write(log, &raw).unwrap();
+            let mut caught = false;
+            for _ in 0..32 {
+                gw.append_checkpoint().unwrap();
+                if gw.export_bundle(log, side).is_err() {
+                    caught = true;
+                    break;
+                }
+                if fs::metadata(log).unwrap().len() >= start_len * 3 {
+                    break;
+                }
+            }
+            assert!(caught, "mid-file edit must be caught on 2x size doubling");
+            assert!(gw.store().is_export_halted().unwrap());
+        });
     }
 }

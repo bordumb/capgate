@@ -2,10 +2,11 @@
 //! routing, `Policy.schema = 2` `ReadSlice` support, automatic expiry/revocation route eviction,
 //! and `Hop.version = 3` `TombstoneDependency` tethering checks (`Spec 0026 §3.2–3.3.1`).
 
+use super::revocation::SessionRevocationTracker;
 use super::types::{MAX_VFS_READ_FILE_BYTES, VfsFault};
 use capgate_protocol::{
-    CallOperation, DecisionKind, DelegationChain, EncodedKey, ExecOutcome, MatchMode,
-    NAMESPACE_FILESYSTEM, PolicyRecord, ReadSlice, Reader, ReasonCode, ResourceScope,
+    CallOperation, DecisionKind, DelegationChain, EncodedKey, ExecOutcome, MAX_READ_SLICE_BYTES,
+    MatchMode, NAMESPACE_FILESYSTEM, PolicyRecord, ReadSlice, Reader, ReasonCode, ResourceScope,
     SCHEMA_VERSION_V2, TombstoneDependency, TypedToolCall, decode_read_slice_output,
 };
 use capgate_runtime::{GatewayClient, PublishedSubmission, RuntimeError};
@@ -14,6 +15,7 @@ use capgate_sdk::{
     select_unambiguous_chain_at, sign_typed_action, terminal_hop_digest, verify_chain,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SequenceHint {
@@ -47,8 +49,17 @@ struct KeyringRoute {
     chain: DelegationChain,
     hop_digest: [u8; 64],
     min_exp: u64,
+    has_quotas: bool,
     sequence: SequenceHint,
     evicted: bool,
+}
+
+/// Result of authorizing a file open once over the gateway (`Spec 0035 §3.2`).
+pub(crate) struct AuthorizedFileOpen {
+    pub route_idx: usize,
+    pub total_size: u64,
+    pub cached_prefix: Option<Arc<[u8]>>,
+    pub tree_changed: bool,
 }
 
 /// Out-of-namespace caller IPC adapter mediating every non-synthetic VFS operation through
@@ -61,6 +72,7 @@ pub(crate) struct KeyringGatewaySource {
     primary_required_deps: Vec<TombstoneDependency>,
     primary_min_exp: u64,
     routes: Vec<KeyringRoute>,
+    revocation: Option<Arc<SessionRevocationTracker>>,
 }
 
 pub(crate) struct SourceConnectParams {
@@ -73,28 +85,50 @@ pub(crate) struct SourceConnectParams {
 }
 
 impl KeyringGatewaySource {
+    #[cfg(test)]
     pub fn connect_primary(p: SourceConnectParams) -> Result<Self, String> {
+        Self::connect_primary_with_revocation(p, None)
+    }
+
+    pub fn connect_primary_with_revocation(
+        p: SourceConnectParams,
+        revocation: Option<Arc<SessionRevocationTracker>>,
+    ) -> Result<Self, String> {
         let verified = verify_chain(&p.primary_chain, &p.epoch, p.now)
             .map_err(|e| format!("primary session grant rejected: {e}"))?;
         if verified.leaf_key != p.leaf_key.public_key() {
             return Err("supplied --leaf-key does not match primary session grant leaf".into());
         }
+        let primary_tombstones = verified.revocation_tombstones().to_vec();
         let (req_deps, min_exp) = extract_chain_dependencies(
             &[(p.primary_chain.raw(), None)],
             &p.epoch.policy().deployment,
         )
         .map_err(|e| format!("extract primary dependencies: {e}"))?;
-        let next_seq = connect_and_query_seq(
+        if let Some(ref tracker) = revocation {
+            tracker.watch_route(0, primary_tombstones);
+        }
+        let next_seq = match connect_and_query_seq(
             &p.gateway_socket,
             &p.gateway_pub,
             &p.leaf_key,
             p.epoch.policy(),
             p.primary_chain.raw(),
-        )?;
+        ) {
+            Ok(seq) => seq,
+            Err(err) => {
+                if let Some(ref tracker) = revocation {
+                    tracker.unwatch_route(0);
+                }
+                return Err(err);
+            }
+        };
+        let primary_has_quotas = chain_has_quotas(&p.primary_chain);
         let primary_route = KeyringRoute {
             hop_digest: terminal_hop_digest(&p.primary_chain),
             chain: p.primary_chain,
             min_exp,
+            has_quotas: primary_has_quotas,
             sequence: SequenceHint::Ready(next_seq),
             evicted: false,
         };
@@ -106,7 +140,114 @@ impl KeyringGatewaySource {
             primary_required_deps: req_deps,
             primary_min_exp: min_exp,
             routes: vec![primary_route],
+            revocation,
         })
+    }
+
+    pub fn has_live_tracker(&self) -> bool {
+        self.revocation.is_some()
+    }
+
+    pub fn revocation_epoch(&self) -> u64 {
+        self.revocation.as_ref().map_or(0, |t| t.epoch())
+    }
+
+    pub fn route_has_quotas(&self, route_idx: usize) -> bool {
+        self.routes.get(route_idx).is_none_or(|r| r.has_quotas)
+    }
+
+    /// Synchronize revoked routes from the embedded tracker. Returns `Err(VfsFault::Denied)`
+    /// immediately if the primary route is revoked or the gateway halted; otherwise evicts any
+    /// revoked supplemental routes and returns `Ok(tree_changed)`.
+    pub fn sync_revoked_routes(&mut self) -> Result<bool, VfsFault> {
+        let Some(ref tracker) = self.revocation else {
+            return Ok(false);
+        };
+        if !tracker.is_route_live(0) {
+            return Err(VfsFault::Denied);
+        }
+        let mut changed = false;
+        for (idx, route) in self.routes.iter_mut().enumerate().skip(1) {
+            if !route.evicted && !tracker.is_route_live(idx) {
+                route.evicted = true;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Synchronous zero-window liveness check for an embedded unmetered session route.
+    /// Returns `None` on external `--socket` sessions or metered routes so the gateway
+    /// enforces split-custody liveness and exact operation/byte quotas synchronously.
+    pub fn check_route_live_fast(
+        &mut self,
+        route_idx: usize,
+        now: u64,
+    ) -> Option<Result<bool, VfsFault>> {
+        let tracker = self.revocation.as_ref()?;
+        let route = self.routes.get_mut(route_idx)?;
+        if route.has_quotas {
+            return None;
+        }
+        if route.evicted || now >= route.min_exp || !tracker.is_route_live(route_idx) {
+            if route_idx > 0 && !route.evicted {
+                route.evicted = true;
+            }
+            return Some(Err(VfsFault::Denied));
+        }
+        Some(Ok(false))
+    }
+
+    /// Resolve the authorizing active route for `(op, target)` and check zero-window liveness.
+    /// Returns `None` on external sockets or metered routes so synchronous IPC enforces quotas.
+    pub fn check_path_live_fast(
+        &mut self,
+        op: CallOperation,
+        target: &ResourceScope,
+        now: u64,
+    ) -> Option<Result<(usize, bool), VfsFault>> {
+        let tracker = self.revocation.as_ref()?.clone();
+        let tree_changed = self.evict_expired(now);
+        let route_idx = self.select_active_route(op, target, now)?;
+        let route = &mut self.routes[route_idx];
+        if route.has_quotas {
+            return None;
+        }
+        if route.evicted || now >= route.min_exp || !tracker.is_route_live(route_idx) {
+            if route_idx > 0 && !route.evicted {
+                route.evicted = true;
+            }
+            return Some(Err(VfsFault::Denied));
+        }
+        Some(Ok((route_idx, tree_changed)))
+    }
+
+    fn select_active_route(
+        &self,
+        op: CallOperation,
+        target: &ResourceScope,
+        now: u64,
+    ) -> Option<usize> {
+        let active_indices: Vec<usize> = self
+            .routes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| (!r.evicted).then_some(i))
+            .collect();
+        let active_chains: Vec<DelegationChain> = active_indices
+            .iter()
+            .map(|&i| self.routes[i].chain.clone())
+            .collect();
+        select_unambiguous_chain_at(
+            &active_chains,
+            &[],
+            NAMESPACE_FILESYSTEM,
+            op.required_mask(),
+            target,
+            Some(now),
+        )
+        .ok()
+        .map(|pos| active_indices[pos])
     }
 
     /// Evict expired supplemental routes (`route_idx > 0`); returns `true` if the active set changed.
@@ -156,7 +297,7 @@ impl KeyringGatewaySource {
         }
         let chain = DelegationChain::decode_exact(chain_bytes)
             .map_err(|e| format!("invalid supplemental chain encoding: {e}"))?;
-        validate_supplemental_tether(self, &chain, now)?;
+        let supp_tombstones = validate_supplemental_tether(self, &chain, now)?;
         let digest = terminal_hop_digest(&chain);
         if self
             .routes
@@ -166,22 +307,36 @@ impl KeyringGatewaySource {
             return Err("duplicate supplemental grant already installed in session keyring".into());
         }
         verify_no_route_ambiguity_on_install(self, &chain, now)?;
-        let start_seq = connect_and_query_seq(
+        let route_idx = self.routes.len();
+        if let Some(ref tracker) = self.revocation {
+            tracker.watch_route(route_idx, supp_tombstones);
+        }
+        let start_seq = match connect_and_query_seq(
             &self.gateway_socket,
             &self.gateway_pub,
             &self.leaf_key,
             self.epoch.policy(),
             chain.raw(),
-        )?;
+        ) {
+            Ok(seq) => seq,
+            Err(err) => {
+                if let Some(ref tracker) = self.revocation {
+                    tracker.unwatch_route(route_idx);
+                }
+                return Err(err);
+            }
+        };
         let min_exp = chain_min_exp(&chain);
+        let has_quotas = chain_has_quotas(&chain);
         self.routes.push(KeyringRoute {
             chain,
             hop_digest: digest,
             min_exp,
+            has_quotas,
             sequence: SequenceHint::Ready(start_seq),
             evicted: false,
         });
-        Ok(self.routes.len() - 1)
+        Ok(route_idx)
     }
 
     pub fn fetch_dir_listing(
@@ -205,6 +360,38 @@ impl KeyringGatewaySource {
         Ok((names, tree_changed || evicted_now))
     }
 
+    /// Authorize a file open once over `GatewayServer` IPC, returning the authorizing route and
+    /// initial verified file bytes (`<= MAX_READ_SLICE_BYTES`) so subsequent `read` calls on an
+    /// embedded session need only check zero-window revocation/expiry (`Spec 0035 §3.2`).
+    pub fn authorize_file_open(
+        &mut self,
+        file_scope: ResourceScope,
+        expected_size: u64,
+        now: u64,
+    ) -> Result<AuthorizedFileOpen, VfsFault> {
+        let tree_changed = self.evict_expired(now);
+        let route_idx = self.select_route_or_primary(CallOperation::ReadFile, &file_scope, now)?;
+        let metered = self.route_has_quotas(route_idx);
+        let want = if metered {
+            0
+        } else {
+            expected_size
+                .min(u64::from(MAX_READ_SLICE_BYTES))
+                .try_into()
+                .unwrap_or(MAX_READ_SLICE_BYTES)
+        };
+        let slice = ReadSlice::new(0, want).map_err(|_| VfsFault::Invalid)?;
+        let (total_size, bytes, evicted_now) =
+            self.fetch_range_on_route(route_idx, file_scope, slice, now)?;
+        let cached_prefix = (!metered && self.has_live_tracker()).then(|| bytes.into());
+        Ok(AuthorizedFileOpen {
+            route_idx,
+            total_size,
+            cached_prefix,
+            tree_changed: tree_changed || evicted_now,
+        })
+    }
+
     pub fn fetch_file_range(
         &mut self,
         file_scope: ResourceScope,
@@ -213,6 +400,18 @@ impl KeyringGatewaySource {
     ) -> Result<(u64, Vec<u8>, bool), VfsFault> {
         let tree_changed = self.evict_expired(now);
         let route_idx = self.select_route_or_primary(CallOperation::ReadFile, &file_scope, now)?;
+        let (total, out, evicted_now) =
+            self.fetch_range_on_route(route_idx, file_scope, slice, now)?;
+        Ok((total, out, tree_changed || evicted_now))
+    }
+
+    fn fetch_range_on_route(
+        &mut self,
+        route_idx: usize,
+        file_scope: ResourceScope,
+        slice: ReadSlice,
+        now: u64,
+    ) -> Result<(u64, Vec<u8>, bool), VfsFault> {
         if self.epoch.policy().schema == SCHEMA_VERSION_V2 {
             let call =
                 TypedToolCall::new_read_slice(file_scope, slice).map_err(|_| VfsFault::Invalid)?;
@@ -221,7 +420,7 @@ impl KeyringGatewaySource {
             let (total_size, bytes) =
                 decode_read_slice_output(&raw, slice, MAX_VFS_READ_FILE_BYTES)
                     .map_err(|_| VfsFault::Invalid)?;
-            return Ok((total_size, bytes.to_vec(), tree_changed || evicted_now));
+            return Ok((total_size, bytes.to_vec(), evicted_now));
         }
         let call = TypedToolCall::new_with_schema(
             self.epoch.policy().schema,
@@ -243,7 +442,7 @@ impl KeyringGatewaySource {
             let start = slice.offset() as usize;
             bytes[start..start + want].to_vec()
         };
-        Ok((total, out, tree_changed || evicted_now))
+        Ok((total, out, evicted_now))
     }
 
     /// Re-verify primary grant liveness over `GatewayServer` IPC before private-overlay or
@@ -356,12 +555,13 @@ fn validate_supplemental_tether(
     src: &KeyringGatewaySource,
     chain: &DelegationChain,
     now: u64,
-) -> Result<(), String> {
+) -> Result<Vec<capgate_sdk::TombstoneKey>, String> {
     let verified = verify_chain(chain, &src.epoch, now)
         .map_err(|e| format!("supplemental chain verification failed: {e}"))?;
     if verified.leaf_key != src.leaf_key.public_key() {
         return Err("supplemental chain leaf key disagrees with session leaf key".into());
     }
+    let tombstones = verified.revocation_tombstones().to_vec();
     let leaf = chain
         .hops()
         .last()
@@ -400,7 +600,7 @@ fn validate_supplemental_tether(
     if chain_min_exp(chain) > src.primary_min_exp {
         return Err("supplemental chain expiry exceeds primary session grant expiry".into());
     }
-    Ok(())
+    Ok(tombstones)
 }
 
 fn verify_no_route_ambiguity_on_install(
@@ -511,4 +711,8 @@ fn decode_dir_listing_blob(raw: &[u8]) -> Result<Vec<String>, VfsFault> {
     }
     r.finish().map_err(|_| VfsFault::Invalid)?;
     Ok(names)
+}
+
+fn chain_has_quotas(chain: &DelegationChain) -> bool {
+    chain.hops().iter().any(|h| !h.quotas().is_empty())
 }

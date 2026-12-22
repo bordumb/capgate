@@ -14,8 +14,10 @@
 //!   and unlinks only its own `(dev, ino)` socket on drop.
 
 use crate::{
-    ActionResult, ExportPaths, Gateway, PublishedSubmission, RuntimeError, StateBackend,
-    operations::submit_and_publish,
+    ActionResult, DomainSigner, ExportPaths, Gateway, PublishedSubmission, RuntimeError,
+    StateBackend,
+    authorization::PreparedAction,
+    operations::{export, preflight, submit_and_publish},
 };
 use capgate_crypto::ipc_wire::{
     ExpectedPolicy, IPC_HANDSHAKE_TIMEOUT as HANDSHAKE_TIMEOUT, IPC_MAGIC,
@@ -36,8 +38,85 @@ use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Instant;
+
+const MAX_CONCURRENT_IPC_WORKERS: usize = 32;
+
+struct WorkerLimiter {
+    active: Mutex<usize>,
+    released: Condvar,
+    limit: usize,
+}
+
+impl WorkerLimiter {
+    fn new(limit: usize) -> Self {
+        Self {
+            active: Mutex::new(0),
+            released: Condvar::new(),
+            limit,
+        }
+    }
+
+    fn acquire(&self) -> WorkerPermit<'_> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= self.limit {
+            active = self
+                .released
+                .wait(active)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        WorkerPermit(self)
+    }
+}
+
+struct WorkerPermit<'a>(&'a WorkerLimiter);
+
+impl Drop for WorkerPermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self.0.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        self.0.released.notify_one();
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct WorkerTestFlags {
+    #[cfg(test)]
+    drop_reply: bool,
+    #[cfg(test)]
+    legacy: bool,
+    #[cfg(test)]
+    break_export: bool,
+}
+
+impl WorkerTestFlags {
+    fn capture() -> Self {
+        Self {
+            #[cfg(test)]
+            drop_reply: crate::recovery_tests::publication::DROP_REPLY.get(),
+            #[cfg(test)]
+            legacy: crate::recovery_tests::publication::LEGACY.get(),
+            #[cfg(test)]
+            break_export: crate::recovery_tests::publication::BREAK_EXPORT.replace(false),
+        }
+    }
+
+    fn apply_on_worker(self) {
+        #[cfg(test)]
+        {
+            crate::recovery_tests::publication::DROP_REPLY.set(self.drop_reply);
+            crate::recovery_tests::publication::LEGACY.set(self.legacy);
+            if self.break_export {
+                crate::recovery_tests::publication::BREAK_EXPORT.set(true);
+            }
+        }
+    }
+}
 
 /// Optional paired JSONL + sidecar export targets synchronized by `GatewayServer` after commits.
 #[derive(Debug, Clone)]
@@ -326,8 +405,10 @@ impl GatewayServer {
                 .listener
                 .accept()
                 .map_err(|e| RuntimeError::State(format!("accept unix connection: {e}")))?;
-            if let Ok(true) =
-                self.exchange_with(&mut stream, gateway, |gw, is_action, peer, pay| {
+            if let Ok(true) = self.exchange_with(
+                &mut stream,
+                gateway,
+                |gw, is_action, peer, pay| {
                     let receipt = if is_action {
                         gw.submit_action_as(peer, pay)?
                     } else {
@@ -337,14 +418,16 @@ impl GatewayServer {
                         receipt,
                         export: Ok(None),
                     })
-                })
-            {
+                },
+                |_| {},
+            ) {
                 handled += 1;
             }
         }
     }
 
-    /// Serve incoming authenticated client connections sequentially.
+    /// Serve incoming authenticated client connections concurrently using a bounded worker pool
+    /// and three-phase non-blocking adapter execution (`Spec 0035 §3.3`).
     /// When `max_requests` is `Some(n)`, stops cleanly after processing `n` authenticated requests
     /// (not counting failed handshakes). When `None`, runs until listener error.
     pub fn serve(
@@ -352,21 +435,70 @@ impl GatewayServer {
         gateway: &mut Gateway,
         max_requests: Option<u64>,
     ) -> Result<u64, RuntimeError> {
-        let mut handled: u64 = 0;
-        loop {
-            if let Some(limit) = max_requests
-                && handled >= limit
-            {
-                return Ok(handled);
+        let signer = gateway.gateway_signer();
+        let gw_mutex = Mutex::new(gateway);
+        let claimed = AtomicU64::new(0);
+        let handled = AtomicU64::new(0);
+        let limiter = WorkerLimiter::new(MAX_CONCURRENT_IPC_WORKERS);
+        let test_flags = WorkerTestFlags::capture();
+        self.listener.set_nonblocking(true).map_err(ipc_io)?;
+
+        let ctx = ConcurrentServeCtx {
+            gw_mutex: &gw_mutex,
+            signer: &signer,
+            limiter: &limiter,
+            claimed: &claimed,
+            handled: &handled,
+            max_requests,
+            test_flags,
+        };
+        let result = std::thread::scope(|scope| -> Result<(), RuntimeError> {
+            loop {
+                if limit_reached(max_requests, &claimed) {
+                    return Ok(());
+                }
+                if !poll_listener_readable(&self.listener, 10)? {
+                    continue;
+                }
+                self.accept_ready_connections(scope, &ctx)?;
             }
-            let (mut stream, _) = self
-                .listener
-                .accept()
-                .map_err(|e| RuntimeError::State(format!("accept unix connection: {e}")))?;
-            // A closed or invalid handshake never counts as a request. The
-            // stream is dropped after one exchange, including on any error.
-            if let Ok(true) = self.exchange(&mut stream, gateway) {
-                handled += 1;
+        });
+        result?;
+        Ok(handled.load(Ordering::Acquire))
+    }
+
+    fn accept_ready_connections<'scope, 'env>(
+        &'env self,
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        ctx: &'env ConcurrentServeCtx<'env>,
+    ) -> Result<(), RuntimeError> {
+        loop {
+            if limit_reached(ctx.max_requests, ctx.claimed) {
+                return Ok(());
+            }
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    let permit = ctx.limiter.acquire();
+                    let signer_ref = Arc::clone(ctx.signer);
+                    scope.spawn(move || {
+                        let _permit = permit;
+                        ctx.test_flags.apply_on_worker();
+                        if let Ok(true) = self.exchange_concurrent(&mut stream, ctx, &signer_ref) {
+                            ctx.handled.fetch_add(1, Ordering::Release);
+                        }
+                    });
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(e) => {
+                    return Err(RuntimeError::State(format!("accept unix connection: {e}")));
+                }
             }
         }
     }
@@ -382,9 +514,9 @@ impl GatewayServer {
         self.serve_observed(gateway, max_requests, stop, |_| {})
     }
 
-    /// As [`Self::serve_until_stopped`], calling `observe` between requests and at least every
-    /// 20 ms while idle. This gateway holds the only lock on its state, so an observer sees each
-    /// committed revocation before the next request is served.
+    /// As [`Self::serve_until_stopped`], calling `observe` synchronously after each committed
+    /// request (before writing the reply ACK to the socket) and at least every 20 ms while idle
+    /// so observers see committed revocations with zero window (`Spec 0035 §3.2`).
     pub fn serve_observed(
         &self,
         gateway: &mut Gateway,
@@ -392,32 +524,17 @@ impl GatewayServer {
         stop: &std::sync::atomic::AtomicBool,
         mut observe: impl FnMut(&Gateway),
     ) -> Result<u64, RuntimeError> {
-        use std::os::fd::AsRawFd;
         use std::sync::atomic::Ordering::Relaxed;
         self.listener.set_nonblocking(true).map_err(ipc_io)?;
         let mut handled = 0;
         while handled < max_requests && !stop.load(Relaxed) {
             observe(gateway);
-            let mut pfd = libc::pollfd {
-                fd: self.listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: pfd is a single live pollfd and listener owns its descriptor throughout.
-            let ready = unsafe { libc::poll(&mut pfd, 1, 20) };
-            if ready < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(ipc_io(err));
-            }
-            if ready == 0 {
+            if !poll_listener_readable(&self.listener, 20)? {
                 continue;
             }
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
-                    if let Ok(true) = self.exchange(&mut stream, gateway) {
+                    if let Ok(true) = self.exchange_observed(&mut stream, gateway, &mut observe) {
                         handled += 1;
                     }
                 }
@@ -434,83 +551,56 @@ impl GatewayServer {
         Ok(handled)
     }
 
-    fn exchange(
+    fn exchange_observed(
         &self,
         stream: &mut UnixStream,
         gateway: &mut Gateway,
+        observe: &mut impl FnMut(&Gateway),
     ) -> Result<bool, RuntimeError> {
         let paths = self.export.as_ref().map(|exp| ExportPaths {
             jsonl: &exp.jsonl_path,
             sidecar: &exp.sidecar_path,
         });
-        self.exchange_with(stream, gateway, |gw, is_action, peer_kid, payload| {
-            submit_and_publish(gw, paths, |gw| {
-                if is_action {
-                    gw.submit_action_as(peer_kid, payload)
-                } else {
-                    gw.submit_revoke_as(peer_kid, payload)
-                }
-            })
-        })
+        self.exchange_with(
+            stream,
+            gateway,
+            |gw, is_action, peer_kid, payload| {
+                submit_and_publish(gw, paths, |gw| {
+                    if is_action {
+                        gw.submit_action_as(peer_kid, payload)
+                    } else {
+                        gw.submit_revoke_as(peer_kid, payload)
+                    }
+                })
+            },
+            |gw| observe(gw),
+        )
     }
 
-    fn exchange_with<S: StateBackend>(
+    fn exchange_concurrent(
         &self,
         stream: &mut UnixStream,
-        gateway: &mut Gateway<S>,
-        submit_fn: impl FnOnce(
-            &mut Gateway<S>,
-            bool,
-            &[u8; 32],
-            &[u8],
-        ) -> Result<PublishedSubmission, RuntimeError>,
+        ctx: &ConcurrentServeCtx<'_>,
+        signer: &Arc<dyn DomainSigner>,
     ) -> Result<bool, RuntimeError> {
-        stream.set_nonblocking(true).map_err(ipc_io)?;
-        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-        let init = read_frame(stream, MAX_HANDSHAKE, deadline)?;
-        let mut r = Reader::new(&init);
-        expect_header(&mut r, KIND_CLIENT_HELLO)?;
-        let client_nonce = r.read_array::<32>()?;
-        r.finish()?;
-
-        let (epoch, _now) = gateway.verify_channel_epoch()?;
-        let gw_kid = gateway.gateway_key.kid();
-
-        let mut server_nonce = [0u8; 32];
-        getrandom::fill(&mut server_nonce).map_err(|_| RuntimeError::RandomFailure)?;
-        let mut transcript =
-            hello_transcript(&client_nonce, &server_nonce, epoch.policy(), &gw_kid);
-        let signature = capgate_crypto::sign_channel_auth_verified(
-            gateway.gateway_key.as_ref(),
-            b"server-hello",
-            &transcript,
-        )?;
-        let mut hello = header(KIND_SERVER_HELLO);
-        hello.write_bytes(&server_nonce);
-        hello.write_blob(epoch.policy_bytes());
-        hello.write_blob(&signature);
-        write_frame(stream, &hello.into_bytes(), MAX_HANDSHAKE, deadline)?;
-
-        let auth = read_frame(stream, MAX_REQUEST, deadline)?;
-        let mut r = Reader::new(&auth);
-        expect_header(&mut r, KIND_CLIENT_AUTH)?;
-        let principal = decode_key_exact(r.read_blob(4096, "ipc.client_pub")?)?;
-        let request = r.read_blob(MAX_REQUEST, "ipc.request")?;
-        let sig = r.read_blob(MAX_SIGNATURE, "ipc.client_sig")?;
-        r.finish()?;
-        if !epoch.policy().profile.allows_suite(principal.suite) {
-            return Err(RuntimeError::Crypto(
-                capgate_crypto::CryptoError::SuiteRejectedByProfile(principal.suite),
-            ));
+        let HandshakeResult {
+            mut transcript,
+            peer_kid,
+            request,
+        } = run_authenticated_handshake(stream, signer.as_ref(), || {
+            let gw = ctx
+                .gw_mutex
+                .lock()
+                .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+            Ok(gw.verify_channel_epoch()?.0)
+        })?;
+        if !request.is_empty() && !try_claim_request_slot(ctx.max_requests, ctx.claimed) {
+            return Ok(false);
         }
-        let peer_kid = key_id(&principal);
-        bind_request(&mut transcript, &peer_kid, request);
-        verify_channel_auth(&principal, b"client-auth", &transcript, sig)?;
-
         let response = if request.is_empty() {
             header(KIND_AUTH_OK).into_bytes()
         } else {
-            match self.handle_request_frame_with(request, gateway, &peer_kid, submit_fn) {
+            match self.handle_request_concurrent(&request, ctx.gw_mutex, &peer_kid) {
                 Ok(response) => response,
                 Err(err) => {
                     let mut error = header(KIND_ERROR);
@@ -523,22 +613,181 @@ impl GatewayServer {
         if !request.is_empty() && crate::recovery_tests::publication::DROP_REPLY.get() {
             return Ok(true);
         }
-        transcript.extend_from_slice(&raw_sha512(&response));
-        let signature = capgate_crypto::sign_channel_auth_verified(
-            gateway.gateway_key.as_ref(),
-            b"server-response",
-            &transcript,
-        )?;
-        let mut reply = Writer::new();
-        reply.write_blob(&response);
-        reply.write_blob(&signature);
-        // Losing the connection after a commit never changes the request count.
-        let _ = write_frame(
+        sign_and_write_reply(stream, signer.as_ref(), &mut transcript, &response)?;
+        Ok(!request.is_empty())
+    }
+
+    fn handle_request_concurrent(
+        &self,
+        frame: &[u8],
+        gateway: &Mutex<&mut Gateway>,
+        peer_kid: &[u8; 32],
+    ) -> Result<Vec<u8>, RuntimeError> {
+        let mut r = Reader::new(frame);
+        expect_header(&mut r, KIND_REQUEST)?;
+        let method = r.read_u8()?;
+        let payload = r.read_blob(MAX_REQUEST, "ipc.payload")?;
+        r.finish()?;
+
+        #[cfg(test)]
+        if method > METHOD_SUBMIT_REVOKE && crate::recovery_tests::publication::LEGACY.get() {
+            return Err(RuntimeError::State("unsupported IPC method".into()));
+        }
+        match method {
+            METHOD_NEXT_SEQ => {
+                let chain = DelegationChain::decode_exact(payload)?;
+                let gw = gateway
+                    .lock()
+                    .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+                let (epoch, now) = gw.verify_channel_epoch()?;
+                let verified = verify_chain(&chain, &epoch, now)?;
+                if &verified.leaf_kid != peer_kid {
+                    return Err(RuntimeError::WrongPrincipal);
+                }
+                let next_seq = gw.store().next_seq_for_stream(chain.raw(), peer_kid)?;
+                let mut w = Writer::new();
+                w.write_bytes(IPC_MAGIC);
+                w.write_u16(IPC_VERSION);
+                w.write_u8(KIND_RESPONSE);
+                w.write_u8(METHOD_NEXT_SEQ);
+                w.write_u64(next_seq);
+                Ok(w.into_bytes())
+            }
+            METHOD_SUBMIT_REVOKE | METHOD_REVOKE_REPORT | METHOD_REVOKE_REPORT_V1 => {
+                let paths = self.export.as_ref().map(|exp| ExportPaths {
+                    jsonl: &exp.jsonl_path,
+                    sidecar: &exp.sidecar_path,
+                });
+                let report = {
+                    let mut gw = gateway
+                        .lock()
+                        .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+                    let mut rep = submit_and_publish(&mut gw, paths, |gw| {
+                        gw.submit_revoke_as(peer_kid, payload)
+                    });
+                    self.finish_report_events(&gw, &mut rep);
+                    rep
+                };
+                self.encode_method_reply(method, report)
+            }
+            METHOD_SUBMIT_ACTION | METHOD_ACTION_REPORT | METHOD_ACTION_REPORT_V1 => {
+                let report = self.execute_action_three_phase(gateway, peer_kid, payload);
+                self.encode_method_reply(method, report)
+            }
+            _ => Err(RuntimeError::State("unsupported IPC method".into())),
+        }
+    }
+
+    fn execute_action_three_phase(
+        &self,
+        gateway: &Mutex<&mut Gateway>,
+        peer_kid: &[u8; 32],
+        payload: &[u8],
+    ) -> Result<PublishedSubmission, RuntimeError> {
+        let paths = self.export.as_ref().map(|exp| ExportPaths {
+            jsonl: &exp.jsonl_path,
+            sidecar: &exp.sidecar_path,
+        });
+        // Phase 1 (serialized under Mutex<Gateway>): preflight + Authorization + DispatchClaimed.
+        let deferred = {
+            let mut gw = gateway
+                .lock()
+                .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+            preflight(&mut gw, paths)?;
+            match gw.prepare_action_as(peer_kid, payload)? {
+                PreparedAction::Immediate(receipt) => {
+                    let mut rep = Ok(PublishedSubmission {
+                        receipt,
+                        export: export(&mut gw, paths),
+                    });
+                    self.finish_report_events(&gw, &mut rep);
+                    return rep;
+                }
+                PreparedAction::Deferred(d) => d,
+            }
+        };
+        // Phase 2 (OUTSIDE Mutex<Gateway>): execute slow external ResourceAdapter concurrently.
+        let exec_res = deferred.execute();
+        // Phase 3 (re-acquire Mutex<Gateway>): commit terminal Exec outcome & publish exports.
+        let mut gw = gateway
+            .lock()
+            .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+        let receipt = gw.complete_deferred_action(exec_res)?;
+        let mut rep = Ok(PublishedSubmission {
+            receipt,
+            export: export(&mut gw, paths),
+        });
+        self.finish_report_events(&gw, &mut rep);
+        rep
+    }
+
+    fn finish_report_events<S: StateBackend>(
+        &self,
+        gateway: &Gateway<S>,
+        report: &mut Result<PublishedSubmission, RuntimeError>,
+    ) {
+        if let Ok(published) = report
+            && let Err(ev_err) = self.flush_pending_events_checked(gateway)
+            && published.export.is_ok()
+        {
+            published.export = Err(ev_err);
+        }
+    }
+
+    fn encode_method_reply(
+        &self,
+        method: u8,
+        report: Result<PublishedSubmission, RuntimeError>,
+    ) -> Result<Vec<u8>, RuntimeError> {
+        if matches!(method, METHOD_SUBMIT_ACTION | METHOD_SUBMIT_REVOKE) {
+            encode_legacy_reply(method, report)
+        } else {
+            encode_report(method, report)
+        }
+    }
+
+    fn exchange_with<S: StateBackend>(
+        &self,
+        stream: &mut UnixStream,
+        gateway: &mut Gateway<S>,
+        submit_fn: impl FnOnce(
+            &mut Gateway<S>,
+            bool,
+            &[u8; 32],
+            &[u8],
+        ) -> Result<PublishedSubmission, RuntimeError>,
+        after_handle: impl FnOnce(&Gateway<S>),
+    ) -> Result<bool, RuntimeError> {
+        let HandshakeResult {
+            mut transcript,
+            peer_kid,
+            request,
+        } = run_authenticated_handshake(stream, gateway.gateway_key.as_ref(), || {
+            Ok(gateway.verify_channel_epoch()?.0)
+        })?;
+        let response = if request.is_empty() {
+            header(KIND_AUTH_OK).into_bytes()
+        } else {
+            match self.handle_request_frame_with(&request, gateway, &peer_kid, submit_fn) {
+                Ok(response) => response,
+                Err(err) => {
+                    let mut error = header(KIND_ERROR);
+                    error.write_blob(err.to_string().as_bytes());
+                    error.into_bytes()
+                }
+            }
+        };
+        after_handle(gateway);
+        #[cfg(test)]
+        if !request.is_empty() && crate::recovery_tests::publication::DROP_REPLY.get() {
+            return Ok(true);
+        }
+        sign_and_write_reply(
             stream,
-            &reply.into_bytes(),
-            MAX_RESPONSE,
-            Instant::now() + RESPONSE_TIMEOUT,
-        );
+            gateway.gateway_key.as_ref(),
+            &mut transcript,
+            &response,
+        )?;
         Ok(!request.is_empty())
     }
 
@@ -610,6 +859,129 @@ impl GatewayServer {
 }
 
 const MAX_EVENT_LINE_BYTES: usize = 524_288;
+
+fn poll_listener_readable(listener: &UnixListener, timeout_ms: i32) -> Result<bool, RuntimeError> {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: pfd is a single live pollfd and listener owns its descriptor throughout.
+    let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if ready < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(ipc_io(err));
+    }
+    Ok(ready > 0)
+}
+
+struct ConcurrentServeCtx<'env> {
+    gw_mutex: &'env Mutex<&'env mut Gateway>,
+    signer: &'env Arc<dyn DomainSigner>,
+    limiter: &'env WorkerLimiter,
+    claimed: &'env AtomicU64,
+    handled: &'env AtomicU64,
+    max_requests: Option<u64>,
+    test_flags: WorkerTestFlags,
+}
+
+fn limit_reached(max_requests: Option<u64>, claimed: &AtomicU64) -> bool {
+    max_requests.is_some_and(|limit| claimed.load(Ordering::Acquire) >= limit)
+}
+
+fn try_claim_request_slot(max_requests: Option<u64>, claimed: &AtomicU64) -> bool {
+    let Some(limit) = max_requests else {
+        return true;
+    };
+    let mut cur = claimed.load(Ordering::Acquire);
+    while cur < limit {
+        match claimed.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
+
+struct HandshakeResult {
+    transcript: Vec<u8>,
+    peer_kid: [u8; 32],
+    request: Vec<u8>,
+}
+
+fn run_authenticated_handshake(
+    stream: &mut UnixStream,
+    signer: &dyn DomainSigner,
+    load_epoch: impl FnOnce() -> Result<capgate_crypto::ValidatedEpoch, RuntimeError>,
+) -> Result<HandshakeResult, RuntimeError> {
+    stream.set_nonblocking(true).map_err(ipc_io)?;
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let init = read_frame(stream, MAX_HANDSHAKE, deadline)?;
+    let mut r = Reader::new(&init);
+    expect_header(&mut r, KIND_CLIENT_HELLO)?;
+    let client_nonce = r.read_array::<32>()?;
+    r.finish()?;
+
+    let epoch = load_epoch()?;
+    let gw_kid = signer.kid();
+    let mut server_nonce = [0u8; 32];
+    getrandom::fill(&mut server_nonce).map_err(|_| RuntimeError::RandomFailure)?;
+    let mut transcript = hello_transcript(&client_nonce, &server_nonce, epoch.policy(), &gw_kid);
+    let signature =
+        capgate_crypto::sign_channel_auth_verified(signer, b"server-hello", &transcript)?;
+    let mut hello = header(KIND_SERVER_HELLO);
+    hello.write_bytes(&server_nonce);
+    hello.write_blob(epoch.policy_bytes());
+    hello.write_blob(&signature);
+    write_frame(stream, &hello.into_bytes(), MAX_HANDSHAKE, deadline)?;
+
+    let auth = read_frame(stream, MAX_REQUEST, deadline)?;
+    let mut r = Reader::new(&auth);
+    expect_header(&mut r, KIND_CLIENT_AUTH)?;
+    let principal = decode_key_exact(r.read_blob(4096, "ipc.client_pub")?)?;
+    let request = r.read_blob(MAX_REQUEST, "ipc.request")?;
+    let sig = r.read_blob(MAX_SIGNATURE, "ipc.client_sig")?;
+    r.finish()?;
+    if !epoch.policy().profile.allows_suite(principal.suite) {
+        return Err(RuntimeError::Crypto(
+            capgate_crypto::CryptoError::SuiteRejectedByProfile(principal.suite),
+        ));
+    }
+    let peer_kid = key_id(&principal);
+    bind_request(&mut transcript, &peer_kid, request);
+    verify_channel_auth(&principal, b"client-auth", &transcript, sig)?;
+    Ok(HandshakeResult {
+        transcript,
+        peer_kid,
+        request: request.to_vec(),
+    })
+}
+
+fn sign_and_write_reply(
+    stream: &mut UnixStream,
+    signer: &dyn DomainSigner,
+    transcript: &mut Vec<u8>,
+    response: &[u8],
+) -> Result<(), RuntimeError> {
+    transcript.extend_from_slice(&raw_sha512(response));
+    let signature =
+        capgate_crypto::sign_channel_auth_verified(signer, b"server-response", transcript)?;
+    let mut reply = Writer::new();
+    reply.write_blob(response);
+    reply.write_blob(&signature);
+    // Losing the connection after a commit never changes the request count.
+    let _ = write_frame(
+        stream,
+        &reply.into_bytes(),
+        MAX_RESPONSE,
+        Instant::now() + RESPONSE_TIMEOUT,
+    );
+    Ok(())
+}
 
 fn open_and_recover_event_stream<S: StateBackend>(
     gateway: &Gateway<S>,

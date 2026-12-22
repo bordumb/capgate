@@ -63,6 +63,10 @@ impl AuthorizedInvocation {
         self.attempt_id
     }
 
+    pub(crate) fn namespace_id(&self) -> u16 {
+        self.call.namespace_id()
+    }
+
     /// Consume the invocation and perform the exact validated filesystem operation.
     pub fn execute(self, executor: &WorkspaceExecutor) -> Result<Vec<u8>, RuntimeError> {
         executor.run_call(&self.call)
@@ -77,6 +81,23 @@ impl AuthorizedInvocation {
         timeout: std::time::Duration,
     ) -> Result<Vec<u8>, ExecutionTimeoutError> {
         self.execute_with_timeout_inner(executor, timeout, None)
+    }
+
+    /// Execute a claimed non-filesystem [`ResourceAdapter`] invocation outside the gateway
+    /// state mutex on a leased worker thread (`Spec 0035 §3.3`).
+    pub(crate) fn execute_adapter_with_timeout_leased(
+        self,
+        adapter: Arc<dyn ResourceAdapter>,
+        timeout: std::time::Duration,
+        lock_lease: Option<Arc<crate::state::DbInodeLock>>,
+    ) -> Result<AdapterExecOutcome, ExecutionTimeoutError> {
+        let profile = self.profile;
+        let idk = derive_idempotency_key(&self.deployment, self.auth_receipt_id, self.attempt_id);
+        let call = self.call;
+        let (rx, handle) = spawn_leased_worker("capgate-adapter", lock_lease, move || {
+            adapter.execute(&idk, &call, profile)
+        })?;
+        await_leased_worker(rx, handle, timeout)
     }
 
     pub(crate) fn execute_v2_with_timeout_leased(
@@ -108,21 +129,7 @@ impl AuthorizedInvocation {
                 adapter.execute(&idk, &call, profile)
             })?
         };
-        match rx.recv_timeout(timeout) {
-            Ok(outcome) => {
-                let _ = handle.join();
-                Ok(outcome)
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = handle.join();
-                Err(ExecutionTimeoutError::Failed(RuntimeError::Executor(
-                    "execution worker panicked or disconnected".into(),
-                )))
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                Err(ExecutionTimeoutError::TimedOut(handle))
-            }
-        }
+        await_leased_worker(rx, handle, timeout)
     }
 
     fn execute_with_timeout_inner(
@@ -168,6 +175,28 @@ impl AuthorizedInvocation {
 pub enum ExecutionTimeoutError {
     Failed(RuntimeError),
     TimedOut(std::thread::JoinHandle<()>),
+}
+
+fn await_leased_worker(
+    rx: std::sync::mpsc::Receiver<AdapterExecOutcome>,
+    handle: std::thread::JoinHandle<()>,
+    timeout: std::time::Duration,
+) -> Result<AdapterExecOutcome, ExecutionTimeoutError> {
+    match rx.recv_timeout(timeout) {
+        Ok(outcome) => {
+            let _ = handle.join();
+            Ok(outcome)
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = handle.join();
+            Err(ExecutionTimeoutError::Failed(RuntimeError::Executor(
+                "execution worker panicked or disconnected".into(),
+            )))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(ExecutionTimeoutError::TimedOut(handle))
+        }
+    }
 }
 
 fn spawn_leased_worker<T: Send + 'static>(

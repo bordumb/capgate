@@ -5,12 +5,12 @@
 //! (`0600`) local credentials outside any agent workspace.
 
 use crate::error::ConnectorError;
+use crate::pin::{ProgramRuntimePolicy, hash_program_dir};
 use crate::registry::{ConnectorAdapter, LoadedConnector};
 use crate::schema::{ConnectorBackend, ConnectorSpec};
 use crate::scrub::{CredentialStore, SecretValue};
 use crate::tls::HttpRuntimePolicy;
-use capgate_crypto::raw_sha512;
-use capgate_protocol::{Writer, to_hex};
+use capgate_protocol::to_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,56 +33,6 @@ pub struct InstallConnectorOptions {
     pub credential_sources: BTreeMap<String, String>,
     pub ca_cert_path: Option<PathBuf>,
     pub allowed_private_hosts: Vec<String>,
-}
-
-/// Compute a deterministic SHA-512 digest over all regular files in a program connector folder.
-/// Refuses symlinks so a swapped symlink cannot bypass folder pinning (`Spec 0034 §4.2.5`).
-pub fn hash_program_dir(dir: &Path) -> Result<[u8; 64], ConnectorError> {
-    let mut files = Vec::new();
-    collect_regular_files(dir, dir, &mut files)?;
-    files.sort();
-    let mut w = Writer::new();
-    w.write_bytes(b"capgate/connector-dir/v1\0");
-    w.write_u32(files.len() as u32);
-    for (rel, full) in files {
-        let bytes = std::fs::read(&full)?;
-        w.write_blob(rel.as_bytes());
-        w.write_bytes(&raw_sha512(&bytes));
-    }
-    Ok(raw_sha512(&w.into_bytes()))
-}
-
-fn collect_regular_files(
-    base: &Path,
-    cur: &Path,
-    out: &mut Vec<(String, PathBuf)>,
-) -> Result<(), ConnectorError> {
-    for entry in std::fs::read_dir(cur)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            return Err(ConnectorError::PinMismatch(format!(
-                "refusing symlink '{}' inside pinned connector folder",
-                path.display()
-            )));
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".git" || name == "node_modules" {
-            continue;
-        }
-        if meta.file_type().is_dir() {
-            collect_regular_files(base, &path, out)?;
-        } else if meta.file_type().is_file() {
-            let rel = path
-                .strip_prefix(base)
-                .map_err(|_| ConnectorError::PinMismatch("relative path strip failed".into()))?
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.push((rel, path));
-        }
-    }
-    Ok(())
 }
 
 /// Install a validated connector into `<connectors_root>/<name>/` with owner-only permissions.
@@ -209,6 +159,16 @@ pub fn load_single_installed(dir: &Path) -> Result<LoadedConnector, ConnectorErr
     for name in &meta.credential_names {
         let secret_bytes = std::fs::read(dir.join("credentials").join(format!("{name}.secret")))?;
         creds.insert(name.clone(), SecretValue::new(secret_bytes)?);
+    }
+    if matches!(spec.backend(), ConnectorBackend::Program(_)) {
+        let pdir = meta.program_dir.ok_or_else(|| {
+            ConnectorError::PinMismatch(format!(
+                "installed program connector '{}' missing program_dir",
+                meta.name
+            ))
+        })?;
+        let policy = ProgramRuntimePolicy::for_dir(PathBuf::from(pdir), meta.program_dir_sha512);
+        return LoadedConnector::new_program(spec, creds, policy);
     }
     let ca_pem = if meta.has_custom_ca {
         Some(std::fs::read(dir.join("ca.pem"))?)

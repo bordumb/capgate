@@ -3,6 +3,8 @@
 pub mod call;
 pub mod error;
 pub mod http_engine;
+pub mod pin;
+pub mod program_engine;
 pub mod registry;
 pub mod scaffold;
 pub mod schema;
@@ -22,6 +24,8 @@ pub use error::{
     MAX_RESOURCE_PATH_BYTES, NAMESPACE_CONNECTOR,
 };
 pub use http_engine::{HttpResponse, encode_form_body, encode_request_target};
+pub use pin::{ProgramRuntimePolicy, ProgramTestTransport, hash_program_dir};
+pub use program_engine::{SDK_PROTOCOL_V1, execute_program_call, reconcile_program_call};
 pub use registry::{ConnectorAdapter, LoadedConnector};
 pub use scaffold::{
     render_http_template, render_owner_summary, render_sdk_script_template, render_sdk_template,
@@ -33,12 +37,13 @@ pub use schema::{
 };
 pub use scrub::{CredentialStore, SCRUBBED_ENCODINGS, SecretValue, check_secret_absent};
 pub use store::{
-    InstallConnectorOptions, InstalledConnectorMeta, hash_program_dir, install_connector,
-    load_installed_connectors, load_single_installed,
+    InstallConnectorOptions, InstalledConnectorMeta, install_connector, load_installed_connectors,
+    load_single_installed,
 };
 pub use test_harness::{
     ConnectorCheckRow, ConnectorExamples, ConnectorTestReport, FakeFault, FakeTlsService,
     OperationExample, RecordedRequest, load_examples_for, run_connector_test_suite,
+    run_connector_test_suite_in_dir,
 };
 pub use tls::{
     EphemeralLocalTls, HttpRuntimePolicy, build_client_config, generate_local_test_tls,

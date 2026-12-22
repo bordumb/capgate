@@ -10,7 +10,7 @@ use capgate_connector::{
     ConnectorSpec, FieldType, FieldValue, InstallConnectorOptions, NAMESPACE_CONNECTOR,
     build_connector_call, install_connector, load_examples_for, load_installed_connectors,
     offline_cost_verifier, parse_json_fields, render_http_template, render_owner_summary,
-    render_sdk_script_template, render_sdk_template, run_connector_test_suite,
+    render_sdk_script_template, render_sdk_template, run_connector_test_suite_in_dir,
 };
 use capgate_protocol::{PolicyRecord, SCHEMA_VERSION_V2, TypedToolCall};
 use capgate_runtime::ResourceAdapter;
@@ -118,7 +118,8 @@ fn run_test(flags: &[String]) -> CliResult<()> {
         }
         None => load_examples_for(toml_path)?,
     };
-    let report = run_connector_test_suite(&spec, examples.as_ref())?;
+    let program_dir = toml_path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let report = run_connector_test_suite_in_dir(&spec, examples.as_ref(), program_dir)?;
     if p.has("--json") {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -162,7 +163,8 @@ fn run_add(flags: &[String]) -> CliResult<()> {
         confirm_owner_install(&spec, &summary)?;
     }
     let opts = parse_install_options(&p)?;
-    let meta = install_connector(home.root(), toml_path, &opts, &|var| {
+    let connectors_root = home.root().join("connectors");
+    let meta = install_connector(&connectors_root, toml_path, &opts, &|var| {
         std::env::var(var).ok()
     })?;
     if p.has("--json") {
@@ -262,7 +264,7 @@ pub(super) fn load_home_connector_adapters(
     let Some(home) = home else {
         return Ok(Vec::new());
     };
-    let adapter = load_installed_connectors(home.root())?;
+    let adapter = load_installed_connectors(&home.root().join("connectors"))?;
     if adapter.is_empty() {
         return Ok(Vec::new());
     }

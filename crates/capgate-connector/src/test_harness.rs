@@ -5,6 +5,7 @@
 
 use crate::call::{FieldValue, build_connector_call, parse_json_fields, substitute_single_pass};
 use crate::error::{ConnectorError, NAMESPACE_CONNECTOR};
+use crate::pin::{ProgramRuntimePolicy, ProgramTestTransport};
 use crate::registry::{ConnectorAdapter, LoadedConnector};
 use crate::schema::{ConnectorBackend, ConnectorSpec, CountRule, FieldType, OperationSpec};
 use crate::scrub::{CredentialStore, SecretValue};
@@ -52,6 +53,10 @@ pub struct OperationExample {
     pub check_reply: Option<Value>,
     pub send_reply: Option<Value>,
     pub find_reply_template: Option<Value>,
+    #[serde(default)]
+    pub find_match_rules: BTreeMap<String, String>,
+    #[serde(default)]
+    pub no_effect_status: Vec<u16>,
 }
 
 /// Outcome of one check inside `capgate connector test`.
@@ -487,9 +492,25 @@ fn build_matching_item(
     root
 }
 
+fn split_dot_path_preserving_slash_keys(dot_path: &str) -> Vec<String> {
+    let raw: Vec<&str> = dot_path.split('.').collect();
+    let mut out: Vec<String> = Vec::with_capacity(raw.len());
+    for seg in raw {
+        if seg.contains('/')
+            && let Some(prev) = out.last_mut()
+        {
+            prev.push('.');
+            prev.push_str(seg);
+        } else {
+            out.push(seg.to_owned());
+        }
+    }
+    out
+}
+
 fn insert_dot_path(root: &mut Value, dot_path: &str, val: Value) {
-    let segs: Vec<&str> = dot_path.split('.').collect();
-    let Some((&last, parents)) = segs.split_last() else {
+    let segs = split_dot_path_preserving_slash_keys(dot_path);
+    let Some((last, parents)) = segs.split_last() else {
         return;
     };
     let mut cur = root;
@@ -499,13 +520,13 @@ fn insert_dot_path(root: &mut Value, dot_path: &str, val: Value) {
         }
         cur = match cur {
             Value::Object(map) => map
-                .entry((*seg).to_owned())
+                .entry(seg.clone())
                 .or_insert_with(|| Value::Object(Map::new())),
             _ => return,
         };
     }
     if let Value::Object(map) = cur {
-        map.insert(last.to_owned(), val);
+        map.insert(last.clone(), val);
     }
 }
 
@@ -520,10 +541,19 @@ pub fn run_connector_test_suite(
     spec: &ConnectorSpec,
     examples: Option<&ConnectorExamples>,
 ) -> Result<ConnectorTestReport, ConnectorError> {
+    run_connector_test_suite_in_dir(spec, examples, None)
+}
+
+/// Run the full Spec 0034 §4.3 fault matrix with an explicit working directory for `[program]` connectors.
+pub fn run_connector_test_suite_in_dir(
+    spec: &ConnectorSpec,
+    examples: Option<&ConnectorExamples>,
+    program_dir: Option<&Path>,
+) -> Result<ConnectorTestReport, ConnectorError> {
     let mut checks = Vec::new();
     for op in spec.operations().values() {
         let sample = sample_fields_for_op(op, examples);
-        run_op_fault_matrix(spec, op, &sample, examples, &mut checks)?;
+        run_op_fault_matrix(spec, op, &sample, examples, program_dir, &mut checks)?;
     }
     let all_passed = checks.iter().all(|c| c.passed);
     Ok(ConnectorTestReport {
@@ -556,14 +586,20 @@ fn sample_fields_for_op(
     out
 }
 
-fn build_test_creds_and_policy(
+fn build_test_loaded_connector(
     spec: &ConnectorSpec,
     fake: &FakeTlsService,
-) -> Result<(ConnectorSpec, CredentialStore, HttpRuntimePolicy), ConnectorError> {
+    program_dir: Option<&Path>,
+) -> Result<(ConnectorSpec, LoadedConnector), ConnectorError> {
     let mut short_spec = spec.clone();
-    if let ConnectorBackend::Http { ref mut origin, .. } = short_spec.backend {
-        origin.timeout_ms = 600;
-        origin.max_reply_bytes = 16 * 1024;
+    match &mut short_spec.backend {
+        ConnectorBackend::Http { origin, .. } => {
+            origin.timeout_ms = 600;
+            origin.max_reply_bytes = 16 * 1024;
+        }
+        ConnectorBackend::Program(prog) => {
+            prog.timeout_ms = 750;
+        }
     }
     let mut creds = CredentialStore::new();
     for cname in short_spec.declared_credentials() {
@@ -572,12 +608,93 @@ fn build_test_creds_and_policy(
             SecretValue::from_trimmed_str(SYNTHETIC_SECRET)?,
         );
     }
-    let policy = HttpRuntimePolicy {
-        ca_pem: Some(fake.ca_pem.clone()),
-        allowed_private_hosts: vec!["127.0.0.1".into()],
-        origin_override: Some(("127.0.0.1".into(), fake.addr.port())),
+    let loaded = match short_spec.backend() {
+        ConnectorBackend::Http { .. } => {
+            let policy = HttpRuntimePolicy {
+                ca_pem: Some(fake.ca_pem.clone()),
+                allowed_private_hosts: vec!["127.0.0.1".into()],
+                origin_override: Some(("127.0.0.1".into(), fake.addr.port())),
+            };
+            LoadedConnector::new_http(short_spec.clone(), creds, policy)?
+        }
+        ConnectorBackend::Program(_) => {
+            let pdir = program_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let mut policy = ProgramRuntimePolicy::for_dir(pdir, None);
+            policy.test_transport = Some(ProgramTestTransport {
+                origin: format!("https://127.0.0.1:{}", fake.addr.port()),
+                ca_pem: String::from_utf8_lossy(&fake.ca_pem).into_owned(),
+            });
+            LoadedConnector::new_program(short_spec.clone(), creds, policy)?
+        }
     };
-    Ok((short_spec, creds, policy))
+    Ok((short_spec, loaded))
+}
+
+struct OpFakeSetup {
+    check_reply: Value,
+    send_reply: Value,
+    list_path: Option<String>,
+    match_rules: BTreeMap<String, TomlValue>,
+    no_effect_status: Vec<u16>,
+}
+
+fn prepare_op_fake_setup(
+    spec: &ConnectorSpec,
+    op: &OperationSpec,
+    sample: &BTreeMap<String, FieldValue>,
+    examples: Option<&ConnectorExamples>,
+) -> Result<OpFakeSetup, ConnectorError> {
+    let op_ex = examples.and_then(|e| e.operations.get(&op.name));
+    let send_reply = op_ex
+        .and_then(|o| o.send_reply.clone())
+        .unwrap_or_else(|| json!({"status": "ok"}));
+    match spec.backend() {
+        ConnectorBackend::Http { steps, .. } => {
+            let op_steps = steps
+                .get(&op.name)
+                .ok_or_else(|| ConnectorError::UnknownOperation {
+                    connector: spec.name().to_owned(),
+                    operation: op.name.clone(),
+                })?;
+            Ok(OpFakeSetup {
+                check_reply: synthesize_check_reply(
+                    op_steps.check.as_ref(),
+                    sample,
+                    examples,
+                    &op.name,
+                ),
+                send_reply,
+                list_path: op_steps.find.list_path.clone(),
+                match_rules: op_steps.find.match_rules.clone(),
+                no_effect_status: op_steps.send.no_effect_status.clone(),
+            })
+        }
+        ConnectorBackend::Program(_) => {
+            let check_reply = op_ex
+                .and_then(|o| o.check_reply.clone())
+                .unwrap_or_else(|| json!({}));
+            let match_rules = op_ex
+                .map(|o| {
+                    o.find_match_rules
+                        .iter()
+                        .map(|(k, v)| (k.clone(), TomlValue::String(v.clone())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let no_effect_status = op_ex
+                .map(|o| o.no_effect_status.clone())
+                .unwrap_or_default();
+            Ok(OpFakeSetup {
+                check_reply,
+                send_reply,
+                list_path: None,
+                match_rules,
+                no_effect_status,
+            })
+        }
+    }
 }
 
 fn run_op_fault_matrix(
@@ -585,41 +702,20 @@ fn run_op_fault_matrix(
     op: &OperationSpec,
     sample: &BTreeMap<String, FieldValue>,
     examples: Option<&ConnectorExamples>,
+    program_dir: Option<&Path>,
     checks: &mut Vec<ConnectorCheckRow>,
 ) -> Result<(), ConnectorError> {
-    let ConnectorBackend::Http { steps, .. } = spec.backend() else {
-        return Err(ConnectorError::ProgramFault(
-            "SDK harness checked in Phase 5".into(),
-        ));
-    };
-    let op_steps = steps
-        .get(&op.name)
-        .ok_or_else(|| ConnectorError::UnknownOperation {
-            connector: spec.name().to_owned(),
-            operation: op.name.clone(),
-        })?;
-    let check_reply = synthesize_check_reply(op_steps.check.as_ref(), sample, examples, &op.name);
-    let send_reply = examples
-        .and_then(|e| e.operations.get(&op.name))
-        .and_then(|o| o.send_reply.clone())
-        .unwrap_or_else(|| json!({"status": "ok"}));
+    let setup = prepare_op_fake_setup(spec, op, sample, examples)?;
     let fake = FakeTlsService::start(
-        check_reply,
-        send_reply,
-        op_steps.find.list_path.clone(),
-        op_steps.find.match_rules.clone(),
+        setup.check_reply,
+        setup.send_reply,
+        setup.list_path,
+        setup.match_rules,
         sample.clone(),
     )?;
-    let (short_spec, creds, policy) = build_test_creds_and_policy(spec, &fake)?;
-    let mut env = TestGatewayEnv::start(short_spec, creds, policy, op, sample)?;
-    run_budget_checks(
-        &mut env,
-        &fake,
-        op,
-        sample,
-        &op_steps.send.no_effect_status,
-        checks,
-    )?;
+    let (short_spec, loaded) = build_test_loaded_connector(spec, &fake, program_dir)?;
+    let mut env = TestGatewayEnv::start(short_spec, loaded, op, sample)?;
+    run_budget_checks(&mut env, &fake, op, sample, &setup.no_effect_status, checks)?;
     run_replay_and_key_checks(&mut env, &fake, op, sample, checks)?;
     run_reconcile_checks(&mut env, &fake, op, sample, checks)?;
     run_transport_and_scrub_checks(&mut env, &fake, op, sample, checks)?;
@@ -959,8 +1055,7 @@ struct TestGatewayEnv {
 impl TestGatewayEnv {
     fn start(
         spec: ConnectorSpec,
-        creds: CredentialStore,
-        policy: HttpRuntimePolicy,
+        loaded: LoadedConnector,
         op: &OperationSpec,
         sample: &BTreeMap<String, FieldValue>,
     ) -> Result<Self, ConnectorError> {
@@ -985,9 +1080,7 @@ impl TestGatewayEnv {
             root: &root,
             now,
             clock,
-            spec: &spec,
-            creds,
-            policy,
+            loaded,
         })?;
         let (chain_bytes, chain, max_per_call) =
             mint_test_chain(&root, &leaf, dep, &spec, op, sample, now)?;
@@ -1158,9 +1251,7 @@ struct TestGatewayParams<'a> {
     root: &'a KeyPair,
     now: u64,
     clock: AnchoredClock,
-    spec: &'a ConnectorSpec,
-    creds: CredentialStore,
-    policy: HttpRuntimePolicy,
+    loaded: LoadedConnector,
 }
 
 fn provision_test_gateway(
@@ -1198,11 +1289,7 @@ fn provision_test_gateway(
         p.clock,
     )?;
     let mut adapter = ConnectorAdapter::new();
-    adapter.register(LoadedConnector::new_http(
-        p.spec.clone(),
-        p.creds,
-        p.policy,
-    )?)?;
+    adapter.register(p.loaded)?;
     gw.register_adapter(Arc::new(adapter))?;
     Ok((epoch, gw))
 }

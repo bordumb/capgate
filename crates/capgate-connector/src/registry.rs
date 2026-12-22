@@ -4,6 +4,8 @@
 use crate::call::{decode_and_verify_call, peek_connector_name};
 use crate::error::{ConnectorError, NAMESPACE_CONNECTOR};
 use crate::http_engine::{execute_http_call, reconcile_http_call};
+use crate::pin::ProgramRuntimePolicy;
+use crate::program_engine::{execute_program_call, reconcile_program_call};
 use crate::schema::{ConnectorBackend, ConnectorSpec};
 use crate::scrub::CredentialStore;
 use crate::tls::HttpRuntimePolicy;
@@ -17,6 +19,7 @@ pub struct LoadedConnector {
     pub(crate) spec: ConnectorSpec,
     pub(crate) credentials: CredentialStore,
     pub(crate) http_policy: HttpRuntimePolicy,
+    pub(crate) program_policy: Option<ProgramRuntimePolicy>,
 }
 
 impl LoadedConnector {
@@ -31,6 +34,22 @@ impl LoadedConnector {
             spec,
             credentials,
             http_policy,
+            program_policy: None,
+        })
+    }
+
+    pub fn new_program(
+        spec: ConnectorSpec,
+        credentials: CredentialStore,
+        program_policy: ProgramRuntimePolicy,
+    ) -> Result<Self, ConnectorError> {
+        let declared = spec.declared_credentials();
+        credentials.verify_all_declared(&declared)?;
+        Ok(Self {
+            spec,
+            credentials,
+            http_policy: HttpRuntimePolicy::default(),
+            program_policy: Some(program_policy),
         })
     }
 
@@ -135,9 +154,21 @@ impl ResourceAdapter for ConnectorAdapter {
                     &loaded.http_policy,
                 )
             }
-            ConnectorBackend::Program(_) => AdapterExecOutcome::ConfirmedNoEffect(
-                ConnectorError::ProgramFault("SDK program engine not yet wired".into()).into(),
-            ),
+            ConnectorBackend::Program(prog) => {
+                let Some(policy) = &loaded.program_policy else {
+                    return AdapterExecOutcome::ConfirmedNoEffect(
+                        ConnectorError::ProgramFault("missing program runtime policy".into())
+                            .into(),
+                    );
+                };
+                execute_program_call(
+                    prog,
+                    &verified,
+                    idempotency_key,
+                    &loaded.credentials,
+                    policy,
+                )
+            }
         }
     }
 
@@ -170,7 +201,18 @@ impl ResourceAdapter for ConnectorAdapter {
                     &loaded.http_policy,
                 )
             }
-            ConnectorBackend::Program(_) => Ok(AdapterReconcileOutcome::StillUncertain),
+            ConnectorBackend::Program(prog) => {
+                let policy = loaded.program_policy.as_ref().ok_or_else(|| {
+                    ConnectorError::ProgramFault("missing program runtime policy".into())
+                })?;
+                reconcile_program_call(
+                    prog,
+                    &verified,
+                    idempotency_key,
+                    &loaded.credentials,
+                    policy,
+                )
+            }
         }
     }
 }

@@ -1,0 +1,18 @@
+version = 1
+name = "kubernetes"
+
+[program]
+run = ["node", "kubernetes.mjs"]
+credentials = ["cluster"]
+
+[operation.restart]
+id = 0
+resource = "{namespace}/{deployment}"
+fields = { namespace = "id", deployment = "id", pods = "whole number" }
+count = { field = "pods", unit = "pods" }
+
+[operation.scale]
+id = 1
+resource = "{namespace}/{deployment}"
+fields = { namespace = "id", deployment = "id", replicas = "whole number" }
+count = { field = "replicas", unit = "pods" }

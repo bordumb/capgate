@@ -42,14 +42,14 @@ pub(super) fn load_with_inputs(
     outputs: BTreeMap<ObjectId, Vec<u8>>,
     inputs: BTreeMap<ObjectId, Vec<u8>>,
 ) -> CliResult<Investigation> {
-    load_with_release_manifest(
+    load_with_external_proofs(
         dir,
         trust,
         VerificationRequirements {
             require_final_anchor: strict,
             ..Default::default()
         },
-        None,
+        (None, None),
         SuppliedAuditMaps {
             outputs,
             inputs,
@@ -58,11 +58,11 @@ pub(super) fn load_with_inputs(
     )
 }
 
-pub(super) fn load_with_release_manifest(
+pub(super) fn load_with_external_proofs(
     dir: &Path,
     trust: &Path,
     required: VerificationRequirements,
-    release_manifest: Option<(&Path, &Path)>,
+    external_proofs: capgate_sdk::audit::ExternalProofPaths<'_>,
     supplied: SuppliedAuditMaps,
 ) -> CliResult<Investigation> {
     let evidence_root = dir.canonicalize()?;
@@ -84,10 +84,10 @@ pub(super) fn load_with_release_manifest(
         effective_intervals: &intervals,
         anchor: anchor.as_deref(),
     }
-    .investigate_with_release_manifest(
+    .investigate_with_external_proofs(
         &deployment,
         required,
-        release_manifest,
+        external_proofs,
         supplied.outputs,
         supplied.inputs,
         supplied.effects,
@@ -202,6 +202,12 @@ pub(super) fn fingerprints(a: &Investigation) -> Value {
     let mut val = json!({"deployment_canonical":to_hex(&f.deployment),"audit.jsonl":to_hex(&f.journal),
     "sidecar.bin":to_hex(&f.sidecar),"history.bin":to_hex(&f.history),"intervals.txt":to_hex(&f.windows),
     "anchor":f.anchor.map(|v|to_hex(&v)), "supplied_outputs":f.outputs.iter().map(|(k,v)| (id(*k),to_hex(v))).collect::<BTreeMap<_,_>>()});
+    if let Some(wp) = f.witness_proof {
+        val["witness_proof"] = json!(to_hex(&wp));
+    }
+    if let Some(wk) = f.witness_key {
+        val["witness_key"] = json!(to_hex(&wk));
+    }
     if let Some(rm) = f.release_manifest {
         val["release_manifest"] = json!(to_hex(&rm));
     }
@@ -566,6 +572,8 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
             "--input",
             "--effect-for",
             "--effect",
+            "--witness-proof",
+            "--witness-key",
             "--release-manifest",
             "--publisher-key",
             "--unit-catalog",
@@ -619,6 +627,11 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
     };
     let strict = p.has("--require-final-anchor");
     let strict_verdict = p.has("--strict-verdict");
+    let witness_proof = match (p.opt_path("--witness-proof"), p.opt_path("--witness-key")) {
+        (Some(wp), Some(wk)) => Some((wp, wk)),
+        (None, None) => None,
+        _ => return Err("supply --witness-proof and --witness-key together".into()),
+    };
     let release_manifest = match (
         p.opt_path("--release-manifest"),
         p.opt_path("--publisher-key"),
@@ -631,7 +644,7 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
         return Err("--release-manifest and --publisher-key require --strict-verdict".into());
     }
     let units = super::policy::load_unit_catalog(&p)?;
-    let a = load_with_release_manifest(
+    let a = load_with_external_proofs(
         Path::new(dir),
         p.path("--trust")?,
         VerificationRequirements {
@@ -639,7 +652,7 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
             require_final_anchor: strict,
             ..Default::default()
         },
-        release_manifest,
+        (witness_proof, release_manifest),
         SuppliedAuditMaps {
             outputs,
             inputs,

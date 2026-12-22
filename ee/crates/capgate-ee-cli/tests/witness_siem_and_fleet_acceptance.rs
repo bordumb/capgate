@@ -587,6 +587,10 @@ fn verify_zero_payload_in_witness_tables(pg_url: &str, forbidden_substrings: &[&
             ][..],
         ),
         (
+            "ee_witness_signer_history",
+            &["deployment_digest", "kid"][..],
+        ),
+        (
             "ee_witness_heads",
             &[
                 "deployment_digest",
@@ -1296,4 +1300,205 @@ fn read_http_auth_and_body(stream: &mut impl Read) -> Option<(String, Vec<u8>)> 
 
 fn read_simple_http_body(stream: &mut impl Read) -> Option<Vec<u8>> {
     read_http_auth_and_body(stream).map(|(_, b)| b)
+}
+
+#[test]
+fn round1_audit_witness_trust_cutoffs_skew_monotonicity_and_siem_signature_guards() {
+    let tmp = TempTestDir::new("r1-audit-witness-siem");
+    let pg = EphemeralPostgresCluster::start().unwrap();
+    let pg_url = pg.connection_string();
+    let now = now_unix();
+
+    verify_witness_trust_downgrade_and_checkpoint_clock_guards(pg_url, now);
+    verify_siem_non_checkpoint_signature_cutoff_and_tls_host_guards(tmp.path(), pg_url);
+}
+
+fn verify_witness_trust_downgrade_and_checkpoint_clock_guards(pg_url: &str, now: u64) {
+    use capgate_protocol::{TrustBundle, TrustEntry, TrustRole};
+
+    let gw_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let gw_kp_2 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let dep = Deployment {
+        audience: CanonicalName::parse("r1-witness-guards").unwrap(),
+        workspace: random_object_id().unwrap(),
+    };
+    let mk_trust = |epoch: u64, entries: Vec<TrustEntry>| TrustBundle { epoch, entries };
+    let entry_for = |kp: &KeyPair, revoked_at: u64| TrustEntry {
+        role: TrustRole::ReceiptSigner,
+        key: kp.public_key(),
+        valid_from: now - 600,
+        valid_until: now + 14_400,
+        revoked_at,
+    };
+
+    let svc = MerkleWitnessService::initialize(
+        pg_url,
+        CanonicalName::parse("r1-witness").unwrap(),
+        "r1_witness_tok_12345678",
+    )
+    .unwrap();
+
+    // Register epoch 2 with `gw_kp` having `revoked_at = now + 50`:
+    let trust_ep2 = mk_trust(2, vec![entry_for(&gw_kp, now + 50)]);
+    svc.register_deployment(&dep, &trust_ep2, 300, now).unwrap();
+
+    // 1. Epoch regression (`epoch = 1 < 2`) MUST fail closed!
+    let trust_ep1 = mk_trust(1, vec![entry_for(&gw_kp, now + 50)]);
+    assert!(
+        svc.register_deployment(&dep, &trust_ep1, 300, now + 1)
+            .is_err()
+    );
+
+    // 2. Direct `revoked_at` weakening (`0` or `now + 100 > now + 50`) MUST fail closed!
+    let trust_cleared = mk_trust(3, vec![entry_for(&gw_kp, 0)]);
+    assert!(
+        svc.register_deployment(&dep, &trust_cleared, 300, now + 1)
+            .is_err()
+    );
+    let trust_later = mk_trust(3, vec![entry_for(&gw_kp, now + 100)]);
+    assert!(
+        svc.register_deployment(&dep, &trust_later, 300, now + 1)
+            .is_err()
+    );
+
+    // 3. Multi-epoch omit-then-resurrect (`epoch 3` omits `gw_kp`, `epoch 4` re-adds `gw_kp` with `revoked_at = 0`) MUST ALSO fail closed!
+    let trust_ep3_rotated = mk_trust(3, vec![entry_for(&gw_kp_2, 0)]);
+    svc.register_deployment(&dep, &trust_ep3_rotated, 300, now + 2)
+        .unwrap();
+    let trust_ep4_resurrect = mk_trust(4, vec![entry_for(&gw_kp_2, 0), entry_for(&gw_kp, 0)]);
+    assert!(
+        svc.register_deployment(&dep, &trust_ep4_resurrect, 300, now + 3)
+            .is_err()
+    );
+
+    // 4. Checkpoint `recorded_at` skew & monotonicity guards:
+    let mk_cp = |idx: u64, prev: [u8; 64], ts: u64| -> Vec<u8> {
+        let cp = CheckpointRecordBody {
+            common: RecordCommon {
+                deployment: dep.clone(),
+                log_index: idx,
+                recorded_at: ts,
+                policy_digest: [0x55; 64],
+                signer_kid: gw_kp_2.kid(),
+                previous_record_hash: prev,
+            },
+            record_count: idx - 1,
+            head_record_hash: prev,
+        };
+        sign_log_record(&gw_kp_2, RecordDomain::Checkpoint, &cp.to_bytes())
+            .unwrap()
+            .0
+    };
+
+    // Postdated checkpoint (`now + 3600 > now + 60`) MUST fail closed!
+    let cp_future = mk_cp(2, [0x11; 64], now + 3_600);
+    assert!(svc.submit_checkpoint(&cp_future, now).is_err());
+
+    // Valid head at `log_index = 2, recorded_at = now + 10`:
+    let cp_valid = mk_cp(2, [0x22; 64], now + 10);
+    svc.submit_checkpoint(&cp_valid, now + 10).unwrap();
+
+    // Advancing checkpoint (`log_index = 4 > 2`) with regressing `recorded_at = now + 5 < now + 10` MUST fail closed!
+    let cp_regress_ts = mk_cp(4, [0x33; 64], now + 5);
+    assert!(svc.submit_checkpoint(&cp_regress_ts, now + 10).is_err());
+}
+
+fn verify_siem_non_checkpoint_signature_cutoff_and_tls_host_guards(
+    dir: &std::path::Path,
+    pg_url: &str,
+) {
+    use capgate_crypto::digest_slot;
+    use capgate_protocol::DomainId;
+
+    // 1. Empty CA PEM (`roots.is_empty()`) MUST fail closed, and `VerifiedTls` formats `Host` from `server_name`!
+    assert!(
+        SiemSinkTransport::verified_tls("127.0.0.1:8443".parse().unwrap(), "siem.internal", b"")
+            .is_err()
+    );
+    let cert = rcgen::generate_simple_self_signed(vec!["siem.internal".to_owned()]).unwrap();
+    let tls_t = SiemSinkTransport::verified_tls(
+        "127.0.0.1:8443".parse().unwrap(),
+        "siem.internal",
+        cert.cert.pem().as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(tls_t.host_header_value(), "siem.internal");
+    let loop_t = SiemSinkTransport::loopback_http("127.0.0.1:8080".parse().unwrap()).unwrap();
+    assert_eq!(loop_t.host_header_value(), "localhost");
+
+    // 2. Provision a deployment and exercise an action WITHOUT writing a trailing Checkpoint,
+    //    then corrupt 1 signature byte on `log_index = 1` (`Auth` row) AND recompute `record_hash`
+    //    + cascade `previous_record_hash`? Even simpler: ship `batch_size = 1` on `log_index = 1`
+    //    (`Auth` row alone, zero `Checkpoint` rows in batch!) with a forged signature byte and
+    //    matching recomputed `record_hash`!
+    let fx = provision_and_exercise_deployment(dir, pg_url, 77, "non-cp-sig-guard");
+    let mut pg_cli = postgres::Client::connect(pg_url, postgres::NoTls).unwrap();
+    let dep_bytes = fx.dep.to_bytes();
+    let row1 = pg_cli
+        .query_one(
+            "SELECT record_bytes FROM log WHERE deployment_bytes = $1 AND log_index = 1",
+            &[&dep_bytes.as_slice()],
+        )
+        .unwrap();
+    let mut forged_bytes: Vec<u8> = row1.get(0);
+    let last_idx = forged_bytes.len() - 1;
+    forged_bytes[last_idx] ^= 0xff;
+    let forged_hash =
+        digest_slot(fx.gw_pub.suite, DomainId::RecordDigest, &forged_bytes).into_bytes();
+    pg_cli
+        .execute(
+            "UPDATE log SET record_bytes = $1, record_hash = $2 WHERE deployment_bytes = $3 AND log_index = 1",
+            &[
+                &forged_bytes.as_slice(),
+                &forged_hash.as_slice(),
+                &dep_bytes.as_slice(),
+            ],
+        )
+        .unwrap();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (sink_addr, _srv) = spawn_mock_siem_ndjson_sink(
+        "sig_guard_tok_1234",
+        Arc::new(Mutex::new(String::new())),
+        Arc::clone(&hits),
+        None,
+    );
+    let shipper = SiemCursorShipper::initialize(pg_url).unwrap();
+    let sink_cfg = SiemSinkConfig::new(
+        CanonicalName::parse("forged-auth-sig-sink").unwrap(),
+        SiemSinkTransport::loopback_http(sink_addr).unwrap(),
+        "/v1/siem/ndjson",
+        SiemWireFormat::Ndjson,
+        Some("sig_guard_tok_1234".into()),
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    // `batch_size = 1` loads ONLY `log_index = 1` (`Auth`, non-checkpoint) -> MUST halt pre-network (`0` hits)!
+    assert!(
+        shipper
+            .ship_until_caught_up(&fx.dep, &sink_cfg, 1, now_unix())
+            .is_err()
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 3. Also test `historical_trust` cutoff enforcement on a valid signed non-checkpoint `Auth` row (`batch_size = 1`)!
+    let fx_cut = provision_and_exercise_deployment(dir, pg_url, 78, "cutoff-guard");
+    let dep_cut_bytes = fx_cut.dep.to_bytes();
+    let early_cutoff = 1u64.to_le_bytes();
+    pg_cli
+        .execute(
+            "UPDATE historical_trust SET cutoff = $1 WHERE deployment_bytes = $2 AND kid = $3",
+            &[
+                &early_cutoff.as_slice(),
+                &dep_cut_bytes.as_slice(),
+                &capgate_crypto::key_id(&fx_cut.gw_pub).as_slice(),
+            ],
+        )
+        .unwrap();
+    assert!(
+        shipper
+            .ship_until_caught_up(&fx_cut.dep, &sink_cfg, 1, now_unix())
+            .is_err()
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
 }

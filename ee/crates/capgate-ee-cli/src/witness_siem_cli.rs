@@ -23,7 +23,7 @@ use serde_json::json;
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 pub(crate) fn cmd_witness_serve(rest: &[String]) -> EeCliResult<()> {
     let f = Flags::parse(
@@ -120,7 +120,8 @@ pub(crate) fn cmd_witness_register(rest: &[String]) -> EeCliResult<()> {
     let dep = f.deployment()?;
     let trust = TrustBundle::decode_exact(&trust_raw)?;
     let svc = open_direct_witness(&f)?;
-    let digest = svc.register_deployment(&dep, &trust, max_silence, now_unix()?)?;
+    let now = svc.sample_server_now()?;
+    let digest = svc.register_deployment(&dep, &trust, max_silence, now)?;
     println!(
         "{}",
         json!({ "registered": true, "deployment_digest": to_hex(&digest) })
@@ -156,7 +157,8 @@ pub(crate) fn cmd_witness_submit(rest: &[String]) -> EeCliResult<()> {
         return Ok(());
     }
     let svc = open_direct_witness(&f)?;
-    let out = svc.submit_checkpoint(&cp_bytes, now_unix()?)?;
+    let now = svc.sample_server_now()?;
+    let out = svc.submit_checkpoint(&cp_bytes, now)?;
     println!(
         "{}",
         json!({
@@ -193,7 +195,6 @@ pub(crate) fn cmd_witness_seal_epoch(rest: &[String]) -> EeCliResult<()> {
             "--out-proof",
             "--audience",
             "--workspace",
-            "--now",
         ],
     )?;
     if f.opt("--socket").is_some() || f.opt("--addr").is_some() {
@@ -203,10 +204,7 @@ pub(crate) fn cmd_witness_seal_epoch(rest: &[String]) -> EeCliResult<()> {
     let signer = resolve_optional_witness_signer(&f)?.ok_or(
         "missing witness signer: supply --witness-key or --witness-kms-uri with --witness-pub",
     )?;
-    let now = match f.opt("--now") {
-        Some(raw) => raw.parse::<u64>()?,
-        None => now_unix()?,
-    };
+    let now = svc.sample_server_now()?;
     let sealed = svc.seal_epoch(signer.as_ref(), now)?;
     if let Some(out_path) = f.opt("--out-proof") {
         let dep = f.deployment()?;
@@ -326,7 +324,8 @@ pub(crate) fn cmd_siem_ship(rest: &[String]) -> EeCliResult<()> {
         None => 128,
     };
     let shipper = SiemCursorShipper::initialize_with_tls(f.req("--pg-url")?, tls_mode)?;
-    let rep = shipper.ship_until_caught_up(&dep, &sink, batch_size, now_unix()?)?;
+    let now = shipper.sample_server_now()?;
+    let rep = shipper.ship_until_caught_up(&dep, &sink, batch_size, now)?;
     println!(
         "{}",
         json!({
@@ -417,10 +416,6 @@ fn open_direct_witness(f: &Flags<'_>) -> EeCliResult<MerkleWitnessService> {
         wid,
         "direct-cli-session-token",
     )?)
-}
-
-fn now_unix() -> EeCliResult<u64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
 fn resolve_optional_witness_signer(f: &Flags<'_>) -> EeCliResult<Option<Arc<dyn DomainSigner>>> {

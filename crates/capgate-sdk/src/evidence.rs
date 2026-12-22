@@ -1,8 +1,9 @@
 //! File-based audit verification. The supplied sidecar is evidence, never a trust root.
 use crate::{
     SdkError,
-    verified_inputs::{Fingerprints, VerifiedInputs},
+    verified_inputs::{ExternalProofPaths, Fingerprints, VerifiedInputs},
 };
+type OptionalDigestPair = (Option<[u8; 64]>, Option<[u8; 64]>);
 pub use capgate_crypto::AdapterCostVerifier;
 use capgate_crypto::{
     AuditVerificationReport, ValidatedEpoch, VerifyOptions, replay_with_location,
@@ -496,6 +497,27 @@ impl ReceiptBundle<'_> {
         )
     }
 
+    pub(crate) fn verify_inputs_with_external_proofs(
+        &self,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        external_proofs: ExternalProofPaths<'_>,
+        supplied_outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+        supplied_effects: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+    ) -> Result<VerifiedInputs, SdkError> {
+        self.verify_inputs_full(
+            deployment,
+            requirements,
+            ExtraVerifyInputs {
+                witness_proof: external_proofs.0,
+                release_manifest: external_proofs.1,
+                supplied_outputs,
+                supplied_effects,
+                adapter_cost_verifiers: BTreeMap::new(),
+            },
+        )
+    }
+
     fn verify_inputs_full(
         &self,
         deployment: &Deployment,
@@ -519,13 +541,13 @@ impl ReceiptBundle<'_> {
             adapter_cost_verifiers: extra.adapter_cost_verifiers,
             ..Default::default()
         };
-        let mut anchor = load_independent_anchor(self.anchor, &mut opts)?;
-        if let Some(witness_digest) =
-            load_witness_anchor(extra.witness_proof, deployment, &mut opts)?
-            && anchor.is_none()
-        {
-            anchor = Some(witness_digest);
-        }
+        let anchor = load_independent_anchor(self.anchor, &mut opts)?;
+        let witness_hashes = load_witness_anchor(
+            extra.witness_proof,
+            deployment,
+            &core.trusted_hist,
+            &mut opts,
+        )?;
         let report = replay_with_location(&core.records, deployment, &core.trusted_hist, &opts)
             .map_err(|failure| match failure.record {
                 Some(record) => SdkError::Replay {
@@ -536,6 +558,7 @@ impl ReceiptBundle<'_> {
             })?;
         let fingerprints = build_verified_fingerprints(
             (core.journal, core.sidecar, core.history, anchor),
+            witness_hashes,
             manifest_hashes,
             (outputs, effects),
             deployment,
@@ -597,6 +620,7 @@ struct CoreSources {
 
 fn build_verified_fingerprints(
     sources: ([u8; 64], [u8; 64], [u8; 64], Option<[u8; 64]>),
+    witness_hashes: (Option<[u8; 64]>, Option<[u8; 64]>),
     manifest_hashes: (Option<[u8; 64]>, Option<[u8; 64]>),
     supplied: (
         BTreeMap<capgate_protocol::ObjectId, [u8; 64]>,
@@ -610,6 +634,8 @@ fn build_verified_fingerprints(
         sidecar: sources.1,
         history: sources.2,
         anchor: sources.3,
+        witness_proof: witness_hashes.0,
+        witness_key: witness_hashes.1,
         release_manifest: manifest_hashes.0,
         publisher_key: manifest_hashes.1,
         outputs: supplied.0,
@@ -692,10 +718,11 @@ fn load_independent_anchor(
 fn load_witness_anchor(
     witness_proof: Option<(&Path, &Path)>,
     deployment: &Deployment,
+    trusted_hist: &BTreeMap<u64, ValidatedEpoch>,
     opts: &mut VerifyOptions,
-) -> Result<Option<[u8; 64]>, SdkError> {
+) -> Result<OptionalDigestPair, SdkError> {
     let Some((proof_path, key_path)) = witness_proof else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let proof_bytes = read_input(proof_path).map_err(|cause| SdkError::EvidenceSource {
         label: "witness_proof",
@@ -706,6 +733,7 @@ fn load_witness_anchor(
         cause: Box::new(cause),
     })?;
     let witness_key = decode_exact_public_key_labeled(&key_bytes, "witness_key")?;
+    enforce_witness_suite_against_history(witness_key.suite, trusted_hist)?;
     let verified = capgate_crypto::witness::verify_witness_inclusion_proof(
         &proof_bytes,
         &witness_key,
@@ -722,7 +750,37 @@ fn load_witness_anchor(
     }
     opts.expected_checkpoint_index = Some(verified.log_index());
     opts.expected_checkpoint_hash = Some(*verified.head_record_hash());
-    Ok(Some(Sha512::digest(&proof_bytes).into()))
+    Ok((
+        Some(Sha512::digest(&proof_bytes).into()),
+        Some(Sha512::digest(&key_bytes).into()),
+    ))
+}
+
+fn enforce_witness_suite_against_history(
+    witness_suite: capgate_protocol::SuiteId,
+    trusted_hist: &BTreeMap<u64, ValidatedEpoch>,
+) -> Result<(), capgate_crypto::CryptoError> {
+    use capgate_protocol::{ProfileId, SuiteId};
+    for ep in trusted_hist.values() {
+        match ep.policy().profile {
+            ProfileId::Cnsa2 => {
+                if witness_suite != SuiteId::Cnsa2MlDsa87 {
+                    return Err(capgate_crypto::CryptoError::SuiteRejectedByProfile(
+                        witness_suite,
+                    ));
+                }
+            }
+            ProfileId::Default | ProfileId::StatelessHash => {
+                if witness_suite == SuiteId::Ed25519Compat {
+                    return Err(capgate_crypto::CryptoError::SuiteRejectedByProfile(
+                        witness_suite,
+                    ));
+                }
+            }
+            ProfileId::Ed25519Compat => {}
+        }
+    }
+    Ok(())
 }
 
 fn decode_exact_public_key_labeled(

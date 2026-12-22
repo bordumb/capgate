@@ -31,12 +31,14 @@ struct VerifiedIncomingCheckpoint {
     deployment: Deployment,
     log_index: u64,
     record_count: u64,
+    recorded_at: u64,
     head_record_hash: [u8; 64],
     signature: Vec<u8>,
 }
 
 struct CommittedHeadRow {
     log_index: u64,
+    recorded_at: u64,
     head_record_hash: [u8; 64],
     signed_checkpoint_bytes: Vec<u8>,
 }
@@ -113,14 +115,16 @@ impl MerkleWitnessService {
         self.epoch_signer.as_deref()
     }
 
-    pub(crate) fn sample_server_now(&self) -> Result<u64, RuntimeError> {
+    /// Sample monotonic server time anchored against durable witness PostgreSQL tables.
+    pub fn sample_server_now(&self) -> Result<u64, RuntimeError> {
         let mut client = self.connect()?;
         let hwm = query_witness_clock_hwm(&mut client)?;
         self.clock.sample_checked(hwm, MAX_WITNESS_CLOCK_SKEW_S)
     }
 
     /// Register or refresh a deployment's pinned `TrustBundle` (`ReceiptSigner` keys) and
-    /// `max_silence_s` SLA in `ee_witness_deployments`.
+    /// `max_silence_s` SLA in `ee_witness_deployments`, locking existing state `FOR UPDATE` and
+    /// enforcing monotonic `epoch` progression plus non-weakening `ReceiptSigner` revocation cutoffs.
     pub fn register_deployment(
         &self,
         deployment: &Deployment,
@@ -137,26 +141,22 @@ impl MerkleWitnessService {
         let dep_digest = compute_witness_deployment_digest(deployment);
         let dep_bytes = deployment.to_bytes();
         let trust_bytes = trust.to_bytes();
-        let sil_i64 = to_i64(max_silence_s)?;
-        let now_i64 = to_i64(now)?;
         let mut client = self.connect()?;
-        client
-            .execute(
-                "INSERT INTO ee_witness_deployments \
-                 (deployment_digest, deployment_bytes, trust_bundle_bytes, max_silence_s, registered_at) \
-                 VALUES ($1, $2, $3, $4, $5) \
-                 ON CONFLICT (deployment_digest) DO UPDATE \
-                 SET trust_bundle_bytes = EXCLUDED.trust_bundle_bytes, \
-                     max_silence_s = EXCLUDED.max_silence_s",
-                &[
-                    &dep_digest.as_slice(),
-                    &dep_bytes.as_slice(),
-                    &trust_bytes.as_slice(),
-                    &sil_i64,
-                    &now_i64,
-                ],
-            )
-            .map_err(|e| RuntimeError::State(format!("register witness deployment: {e}")))?;
+        let mut tx = client
+            .transaction()
+            .map_err(|e| RuntimeError::State(format!("register witness deployment tx: {e}")))?;
+        verify_and_lock_prior_deployment(&mut tx, &dep_digest, &dep_bytes, trust.epoch)?;
+        upsert_witness_deployment_row(
+            &mut tx,
+            &dep_digest,
+            &dep_bytes,
+            &trust_bytes,
+            max_silence_s,
+            now,
+        )?;
+        reconcile_witness_signer_cutoffs(&mut tx, &dep_digest, trust)?;
+        tx.commit()
+            .map_err(|e| RuntimeError::State(format!("commit witness registration: {e}")))?;
         Ok(dep_digest)
     }
 
@@ -183,8 +183,15 @@ impl MerkleWitnessService {
             .transaction()
             .map_err(|e| RuntimeError::State(format!("witness submit tx: {e}")))?;
         let trust = lock_registered_trust(&mut tx, &dep_digest, &common.deployment.to_bytes())?;
-        let verified =
-            verify_incoming_checkpoint(signed_record_bytes, &common, &trust, dep_digest)?;
+        let cutoffs = load_witness_signer_cutoffs(&mut tx, &dep_digest)?;
+        let verified = verify_incoming_checkpoint(
+            signed_record_bytes,
+            &common,
+            &trust,
+            &cutoffs,
+            dep_digest,
+            now,
+        )?;
         if let Some(prev) = load_committed_head_for_update(&mut tx, &dep_digest)? {
             return finalize_existing_head_transition(
                 tx,
@@ -356,6 +363,133 @@ fn validate_witness_trust_bundle(trust: &TrustBundle) -> Result<(), RuntimeError
     Ok(())
 }
 
+fn verify_and_lock_prior_deployment(
+    tx: &mut Transaction<'_>,
+    dep_digest: &[u8; 64],
+    dep_bytes: &[u8],
+    new_epoch: u64,
+) -> Result<(), RuntimeError> {
+    let opt = tx
+        .query_opt(
+            "SELECT deployment_bytes, trust_bundle_bytes \
+             FROM ee_witness_deployments WHERE deployment_digest = $1 FOR UPDATE",
+            &[&dep_digest.as_slice()],
+        )
+        .map_err(|e| RuntimeError::State(format!("lock witness deployment on register: {e}")))?;
+    let Some(row) = opt else {
+        return Ok(());
+    };
+    let stored_dep: &[u8] = row.get(0);
+    if stored_dep != dep_bytes {
+        return Err(RuntimeError::Conflict("deployment_digest collision check"));
+    }
+    let prev_trust = TrustBundle::decode_exact(row.get(1))?;
+    if new_epoch < prev_trust.epoch {
+        return Err(RuntimeError::Conflict(
+            "witness TrustBundle epoch regression rejected",
+        ));
+    }
+    Ok(())
+}
+
+fn upsert_witness_deployment_row(
+    tx: &mut Transaction<'_>,
+    dep_digest: &[u8; 64],
+    dep_bytes: &[u8],
+    trust_bytes: &[u8],
+    max_silence_s: u64,
+    now: u64,
+) -> Result<(), RuntimeError> {
+    let sil_i64 = to_i64(max_silence_s)?;
+    let now_i64 = to_i64(now)?;
+    tx.execute(
+        "INSERT INTO ee_witness_deployments \
+         (deployment_digest, deployment_bytes, trust_bundle_bytes, max_silence_s, registered_at) \
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (deployment_digest) DO UPDATE \
+         SET trust_bundle_bytes = EXCLUDED.trust_bundle_bytes, \
+             max_silence_s = EXCLUDED.max_silence_s, \
+             registered_at = GREATEST(ee_witness_deployments.registered_at, EXCLUDED.registered_at)",
+        &[
+            &dep_digest.as_slice(),
+            &dep_bytes,
+            &trust_bytes,
+            &sil_i64,
+            &now_i64,
+        ],
+    )
+    .map_err(|e| RuntimeError::State(format!("upsert witness deployment: {e}")))?;
+    Ok(())
+}
+
+fn reconcile_witness_signer_cutoffs(
+    tx: &mut Transaction<'_>,
+    dep_digest: &[u8; 64],
+    trust: &TrustBundle,
+) -> Result<(), RuntimeError> {
+    let rows = tx
+        .query(
+            "SELECT kid, revoked_cutoff FROM ee_witness_signer_history \
+             WHERE deployment_digest = $1 FOR UPDATE",
+            &[&dep_digest.as_slice()],
+        )
+        .map_err(|e| RuntimeError::State(format!("lock witness signer history: {e}")))?;
+    let mut prev_cutoffs = BTreeMap::new();
+    for r in rows {
+        let kid: [u8; 32] = r
+            .get::<_, &[u8]>(0)
+            .try_into()
+            .map_err(|_| RuntimeError::State("corrupt 32-byte witness signer kid".into()))?;
+        prev_cutoffs.insert(kid, from_i64(r.get(1))?);
+    }
+    for entry in &trust.entries {
+        if entry.role != TrustRole::ReceiptSigner {
+            continue;
+        }
+        let kid = key_id(&entry.key);
+        if let Some(&prev_cut) = prev_cutoffs.get(&kid)
+            && prev_cut != 0
+            && (entry.revoked_at == 0 || entry.revoked_at > prev_cut)
+        {
+            return Err(RuntimeError::Conflict(
+                "witness TrustBundle weakens prior ReceiptSigner revocation cutoff",
+            ));
+        }
+        let cut_i64 = to_i64(entry.revoked_at)?;
+        tx.execute(
+            "INSERT INTO ee_witness_signer_history (deployment_digest, kid, revoked_cutoff) \
+             VALUES ($1, $2, $3) \
+             ON CONFLICT (deployment_digest, kid) DO UPDATE \
+             SET revoked_cutoff = EXCLUDED.revoked_cutoff",
+            &[&dep_digest.as_slice(), &kid.as_slice(), &cut_i64],
+        )
+        .map_err(|e| RuntimeError::State(format!("upsert witness signer history: {e}")))?;
+    }
+    Ok(())
+}
+
+fn load_witness_signer_cutoffs(
+    tx: &mut Transaction<'_>,
+    dep_digest: &[u8; 64],
+) -> Result<BTreeMap<[u8; 32], u64>, RuntimeError> {
+    let rows = tx
+        .query(
+            "SELECT kid, revoked_cutoff FROM ee_witness_signer_history \
+             WHERE deployment_digest = $1",
+            &[&dep_digest.as_slice()],
+        )
+        .map_err(|e| RuntimeError::State(format!("load witness signer cutoffs: {e}")))?;
+    let mut out = BTreeMap::new();
+    for r in rows {
+        let kid: [u8; 32] = r
+            .get::<_, &[u8]>(0)
+            .try_into()
+            .map_err(|_| RuntimeError::State("corrupt 32-byte witness signer kid".into()))?;
+        out.insert(kid, from_i64(r.get(1))?);
+    }
+    Ok(out)
+}
+
 fn lock_registered_trust(
     tx: &mut Transaction<'_>,
     dep_digest: &[u8; 64],
@@ -382,9 +516,18 @@ fn verify_incoming_checkpoint(
     raw: &[u8],
     common: &RecordCommon,
     trust: &TrustBundle,
+    cutoffs: &BTreeMap<[u8; 32], u64>,
     dep_digest: [u8; 64],
+    now: u64,
 ) -> Result<VerifiedIncomingCheckpoint, WitnessError> {
-    let signer_key = resolve_checkpoint_signer(trust, &common.signer_kid, common.recorded_at)?;
+    if common.recorded_at > now.saturating_add(MAX_WITNESS_CLOCK_SKEW_S) {
+        return Err(RuntimeError::Clock(
+            "witness checkpoint recorded_at exceeds server clock skew allowance",
+        )
+        .into());
+    }
+    let signer_key =
+        resolve_checkpoint_signer(trust, cutoffs, &common.signer_kid, common.recorded_at)?;
     let parsed = ParsedRecord::finish_with_suite(raw, signer_key.suite)?;
     verify_domain(
         &signer_key,
@@ -399,6 +542,7 @@ fn verify_incoming_checkpoint(
         deployment: cp.common.deployment,
         log_index: cp.common.log_index,
         record_count: cp.record_count,
+        recorded_at: cp.common.recorded_at,
         head_record_hash,
         signature: parsed.signature,
     })
@@ -406,6 +550,7 @@ fn verify_incoming_checkpoint(
 
 fn resolve_checkpoint_signer(
     trust: &TrustBundle,
+    cutoffs: &BTreeMap<[u8; 32], u64>,
     signer_kid: &[u8; 32],
     recorded_at: u64,
 ) -> Result<EncodedKey, RuntimeError> {
@@ -422,6 +567,14 @@ fn resolve_checkpoint_signer(
             "checkpoint recorded_at outside pinned ReceiptSigner validity window or revoked",
         ));
     }
+    if cutoffs
+        .get(signer_kid)
+        .is_some_and(|&cut| cut != 0 && recorded_at >= cut)
+    {
+        return Err(RuntimeError::Conflict(
+            "checkpoint ReceiptSigner revoked by historical witness cutoff",
+        ));
+    }
     Ok(entry.key.clone())
 }
 
@@ -431,7 +584,7 @@ fn load_committed_head_for_update(
 ) -> Result<Option<CommittedHeadRow>, RuntimeError> {
     let opt = tx
         .query_opt(
-            "SELECT log_index, head_record_hash, signed_checkpoint_bytes \
+            "SELECT log_index, recorded_at, head_record_hash, signed_checkpoint_bytes \
              FROM ee_witness_heads WHERE deployment_digest = $1 FOR UPDATE",
             &[&dep_digest.as_slice()],
         )
@@ -441,8 +594,9 @@ fn load_committed_head_for_update(
     };
     Ok(Some(CommittedHeadRow {
         log_index: from_i64(row.get(0))?,
-        head_record_hash: slice_to_64(row.get(1))?,
-        signed_checkpoint_bytes: row.get(2),
+        recorded_at: from_i64(row.get(1))?,
+        head_record_hash: slice_to_64(row.get(2))?,
+        signed_checkpoint_bytes: row.get(3),
     }))
 }
 
@@ -472,6 +626,12 @@ fn finalize_existing_head_transition(
             incoming.head_record_hash,
             true,
         ));
+    }
+    if incoming.recorded_at < prev.recorded_at {
+        return Err(RuntimeError::Clock(
+            "advancing witness checkpoint regresses recorded_at below prior head",
+        )
+        .into());
     }
     upsert_witness_head(&mut tx, raw_checkpoint, incoming, now)?;
     tx.commit()
@@ -541,15 +701,17 @@ fn upsert_witness_head(
     let dep_bytes = incoming.deployment.to_bytes();
     let idx_i64 = to_i64(incoming.log_index)?;
     let cnt_i64 = to_i64(incoming.record_count)?;
+    let rec_i64 = to_i64(incoming.recorded_at)?;
     let now_i64 = to_i64(now)?;
     tx.execute(
         "INSERT INTO ee_witness_heads \
-         (deployment_digest, deployment_bytes, log_index, record_count, head_record_hash, \
-          checkpoint_sig, signed_checkpoint_bytes, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         (deployment_digest, deployment_bytes, log_index, record_count, recorded_at, \
+          head_record_hash, checkpoint_sig, signed_checkpoint_bytes, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
          ON CONFLICT (deployment_digest) DO UPDATE \
          SET log_index = EXCLUDED.log_index, \
              record_count = EXCLUDED.record_count, \
+             recorded_at = EXCLUDED.recorded_at, \
              head_record_hash = EXCLUDED.head_record_hash, \
              checkpoint_sig = EXCLUDED.checkpoint_sig, \
              signed_checkpoint_bytes = EXCLUDED.signed_checkpoint_bytes, \
@@ -559,6 +721,7 @@ fn upsert_witness_head(
             &dep_bytes.as_slice(),
             &idx_i64,
             &cnt_i64,
+            &rec_i64,
             &incoming.head_record_hash.as_slice(),
             &incoming.signature.as_slice(),
             &raw_checkpoint,

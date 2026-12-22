@@ -74,6 +74,11 @@ impl SiemSinkTransport {
                 .add(cert.into())
                 .map_err(|_| RuntimeError::Conflict("invalid SIEM TLS CA certificate"))?;
         }
+        if roots.is_empty() {
+            return Err(RuntimeError::Conflict(
+                "SIEM TLS sink requires at least one CA certificate",
+            ));
+        }
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cfg = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -85,6 +90,13 @@ impl SiemSinkTransport {
             server_name,
             tls_config: Arc::new(cfg),
         })
+    }
+
+    pub fn host_header_value(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::LoopbackHttp(_) => std::borrow::Cow::Borrowed("localhost"),
+            Self::VerifiedTls { server_name, .. } => server_name.to_str(),
+        }
     }
 }
 

@@ -15,11 +15,19 @@ CREATE TABLE IF NOT EXISTS ee_witness_deployments (
     last_checkpoint_at BIGINT
 );
 
+CREATE TABLE IF NOT EXISTS ee_witness_signer_history (
+    deployment_digest BYTEA NOT NULL REFERENCES ee_witness_deployments(deployment_digest),
+    kid BYTEA NOT NULL,
+    revoked_cutoff BIGINT NOT NULL,
+    PRIMARY KEY (deployment_digest, kid)
+);
+
 CREATE TABLE IF NOT EXISTS ee_witness_heads (
     deployment_digest BYTEA PRIMARY KEY REFERENCES ee_witness_deployments(deployment_digest),
     deployment_bytes BYTEA NOT NULL,
     log_index BIGINT NOT NULL,
     record_count BIGINT NOT NULL,
+    recorded_at BIGINT NOT NULL,
     head_record_hash BYTEA NOT NULL,
     checkpoint_sig BYTEA NOT NULL,
     signed_checkpoint_bytes BYTEA NOT NULL,

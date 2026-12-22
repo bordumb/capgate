@@ -31,39 +31,63 @@ struct HeadSnapshot {
     expected_index: u64,
     expected_head: [u8; 64],
     non_checkpoint_since_last: u64,
+    checkpoint_required: bool,
+    export_halted: bool,
+}
+
+struct VerifiedSnapshotState {
+    head: HeadSnapshot,
+    epochs: BTreeMap<u64, ValidatedEpoch>,
+    records: Vec<Vec<u8>>,
+    report: Option<AuditVerificationReport>,
 }
 
 pub(crate) fn load_and_verify_from_genesis(
     client: &mut Client,
     deployment: &Deployment,
 ) -> Result<VerifiedFleetHistory, RuntimeError> {
-    let dep_bytes = deployment.to_bytes();
-    let dep_slice = dep_bytes.as_slice();
     let mut snap_tx = client
         .build_transaction()
         .isolation_level(IsolationLevel::RepeatableRead)
         .read_only(true)
         .start()
         .map_err(pg_err)?;
+    let state = verify_deployment_in_snapshot_tx(&mut snap_tx, deployment)?;
+    snap_tx.commit().map_err(pg_err)?;
+    Ok(VerifiedFleetHistory {
+        epochs: state.epochs,
+        records: state.records,
+    })
+}
 
-    let head = load_head_snapshot(&mut snap_tx, dep_slice)?;
-    let (epochs, intervals) = load_epochs_and_intervals(&mut snap_tx, dep_slice)?;
+fn verify_deployment_in_snapshot_tx(
+    snap_tx: &mut Transaction<'_>,
+    deployment: &Deployment,
+) -> Result<VerifiedSnapshotState, RuntimeError> {
+    let dep_bytes = deployment.to_bytes();
+    let dep_slice = dep_bytes.as_slice();
+    let head = load_head_snapshot(snap_tx, dep_slice)?;
+    let (epochs, intervals) = load_epochs_and_intervals(snap_tx, dep_slice)?;
     if epochs.last_key_value().map(|(&k, _)| k) != Some(head.current_epoch) {
         return Err(RuntimeError::State(
             "postgres deployment_heads.current_epoch disagrees with latest epoch".into(),
         ));
     }
-    let cutoffs = verify_pg_historical_trust(&mut snap_tx, dep_slice, &epochs)?;
-    let records = load_ordered_records(&mut snap_tx, dep_slice)?;
+    let cutoffs = verify_pg_historical_trust(snap_tx, dep_slice, &epochs)?;
+    let records = load_ordered_records(snap_tx, dep_slice)?;
     if records.len() as u64 != head.expected_index {
         return Err(RuntimeError::State(
             "postgres log count disagrees with deployment_heads.log_index".into(),
         ));
     }
     if records.is_empty() {
-        verify_empty_pg_projections(&mut snap_tx, dep_slice, &head)?;
-        snap_tx.commit().map_err(pg_err)?;
-        return Ok(VerifiedFleetHistory { epochs, records });
+        verify_empty_pg_projections(snap_tx, dep_slice, &head)?;
+        return Ok(VerifiedSnapshotState {
+            head,
+            epochs,
+            records,
+            report: None,
+        });
     }
     let opts = VerifyOptions {
         effective_intervals: Some(intervals),
@@ -76,16 +100,14 @@ pub(crate) fn load_and_verify_from_genesis(
         ));
     }
     verify_pg_projections_match_log(
-        &mut snap_tx,
-        dep_slice,
-        deployment,
-        &records,
-        &cutoffs,
-        &report,
-        &head,
+        snap_tx, dep_slice, deployment, &records, &cutoffs, &report, &head,
     )?;
-    snap_tx.commit().map_err(pg_err)?;
-    Ok(VerifiedFleetHistory { epochs, records })
+    Ok(VerifiedSnapshotState {
+        head,
+        epochs,
+        records,
+        report: Some(report),
+    })
 }
 
 fn load_head_snapshot(
@@ -94,7 +116,8 @@ fn load_head_snapshot(
 ) -> Result<HeadSnapshot, RuntimeError> {
     let row = tx
         .query_opt(
-            "SELECT current_epoch, clock_hwm, log_index, head_record_hash, non_checkpoint_since_last \
+            "SELECT current_epoch, clock_hwm, log_index, head_record_hash, \
+                    non_checkpoint_since_last, checkpoint_required, export_halted \
              FROM deployment_heads WHERE deployment_bytes = $1",
             &[&dep_slice],
         )
@@ -106,6 +129,8 @@ fn load_head_snapshot(
         expected_index: from_pg_i64(row.get(2), "deployment_heads.log_index")?,
         expected_head: decode_fixed(row.get(3), "head_record_hash")?,
         non_checkpoint_since_last: from_pg_i64(row.get(4), "non_checkpoint_since_last")?,
+        checkpoint_required: row.get(5),
+        export_halted: row.get(6),
     })
 }
 
@@ -725,7 +750,6 @@ pub(crate) fn inspect_deployment_forensics_snapshot(
     client: &mut Client,
     deployment: &Deployment,
 ) -> Result<VerifiedDeploymentForensics, RuntimeError> {
-    let hist = load_and_verify_from_genesis(client, deployment)?;
     let dep_bytes = deployment.to_bytes();
     let dep_slice = dep_bytes.as_slice();
     let mut snap_tx = client
@@ -734,48 +758,21 @@ pub(crate) fn inspect_deployment_forensics_snapshot(
         .read_only(true)
         .start()
         .map_err(pg_err)?;
-    let row = snap_tx
-        .query_opt(
-            "SELECT current_epoch, log_index, head_record_hash, checkpoint_required, export_halted \
-             FROM deployment_heads WHERE deployment_bytes = $1",
-            &[&dep_slice],
-        )
-        .map_err(pg_err)?
-        .ok_or_else(|| RuntimeError::State("unprovisioned deployment in postgres".into()))?;
-    let current_epoch = from_pg_i64(row.get(0), "deployment_heads.current_epoch")?;
-    let record_count = from_pg_i64(row.get(1), "deployment_heads.log_index")?;
-    let head_record_hash = decode_fixed(row.get(2), "head_record_hash")?;
-    let checkpoint_required: bool = row.get(3);
-    let export_halted: bool = row.get(4);
-    let (_, intervals) = load_epochs_and_intervals(&mut snap_tx, dep_slice)?;
+    let state = verify_deployment_in_snapshot_tx(&mut snap_tx, deployment)?;
     let (locked_unknown_attempts, in_flight_attempts) =
         count_unresolved_attempts(&mut snap_tx, dep_slice)?;
     snap_tx.commit().map_err(pg_err)?;
-    let replay_report = if hist.records.is_empty() {
-        None
-    } else {
-        let opts = VerifyOptions {
-            effective_intervals: Some(intervals),
-            ..Default::default()
-        };
-        Some(verify_log_from_genesis(
-            &hist.records,
-            deployment,
-            &hist.epochs,
-            &opts,
-        )?)
-    };
     Ok(VerifiedDeploymentForensics {
         deployment: deployment.clone(),
-        current_epoch,
-        epoch_versions: hist.epochs.keys().copied().collect(),
-        record_count,
-        head_record_hash,
-        checkpoint_required,
-        export_halted,
+        current_epoch: state.head.current_epoch,
+        epoch_versions: state.epochs.keys().copied().collect(),
+        record_count: state.head.expected_index,
+        head_record_hash: state.head.expected_head,
+        checkpoint_required: state.head.checkpoint_required,
+        export_halted: state.head.export_halted,
         locked_unknown_attempts,
         in_flight_attempts,
-        replay_report,
+        replay_report: state.report,
     })
 }
 

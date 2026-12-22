@@ -132,7 +132,8 @@ Local store:  capgate submit-revoke --audience NAME --workspace ID --state PATH 
 capgate audit explain INCIDENT --trust CUSTODY [--path PATH] [--operation TOOL] \
 [--receipt ID] [--operation-id ID] [--grant DIGEST] [--since SEC] [--until SEC] \
 [--output-for RECEIPT --output FILE] [--input-for RECEIPT --input FILE] \
-[--effect-for RECEIPT --effect FILE] [--unit-catalog PATH] [--show-paths] [--require-final-anchor] \
+[--effect-for RECEIPT --effect FILE] [--witness-proof PATH --witness-key PATH] \
+[--unit-catalog PATH] [--show-paths] [--require-final-anchor] \
 [--strict-verdict --release-manifest PATH --publisher-key PATH] [--json]\n  \
 capgate audit merge-enclaves --mission-trust PATH (--mission-grant PATH | [--namespace ID] --mission-quota SLOT:TOTAL ...) \
 --enclave DIR ... --trust DIR ... [--label NAME ...] [--unit-catalog PATH] [--allow-host-asserted-costs] [--require-final-anchor] [--json]",

@@ -9,23 +9,27 @@ use crate::types::{
     SIEM_SCHEMA_SQL, SiemShipReport, SiemShipReportParts, SiemSinkConfig, SiemSinkTransport,
     SiemWireFormat,
 };
-use capgate_crypto::{digest_slot, key_id};
+use capgate_crypto::{
+    EpochInterval, ValidatedEpoch, digest_slot, expand_key_kids, key_id, verify_domain,
+};
 use capgate_ee_broker::parse_json_no_duplicate_keys;
 use capgate_ee_postgres::{PostgresTlsMode, connect_postgres_checked};
 use capgate_protocol::{
-    CanonicalName, Deployment, DomainId, EncodedKey, ParsedRecord, TrustBundle, TrustRole, to_hex,
+    CanonicalName, Deployment, DomainId, EncodedKey, ParsedRecord, PolicyRecord, RecordCommon,
+    TrustBundle, TrustRole, to_hex,
 };
-use capgate_runtime::RuntimeError;
 use capgate_runtime::cursor_line::render_committed_log_cursor_line;
+use capgate_runtime::{AnchoredClock, RuntimeError};
 use capgate_sdk::verify_event_stream_continuity;
 use postgres::{Client, IsolationLevel, Transaction};
 use rustls::{ClientConnection, StreamOwned};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
 const MAX_SIEM_RESP_BYTES: usize = 64 * 1024;
+const MAX_SIEM_CLOCK_SKEW_S: u64 = 60;
 
 struct RawLogRow {
     log_index: u64,
@@ -40,10 +44,22 @@ struct VerifiedCursorBatch {
     ndjson_lines: Vec<String>,
 }
 
+struct DeploymentTrustSnapshot {
+    epochs_by_digest: BTreeMap<[u8; 64], ValidatedEpoch>,
+    intervals: Vec<EpochInterval>,
+    cutoffs: BTreeMap<[u8; 32], u64>,
+}
+
+struct PriorRowAnchor {
+    recorded_at: u64,
+    epoch: Option<u64>,
+}
+
 /// Durable PostgreSQL-backed SIEM cursor shipper.
 pub struct SiemCursorShipper {
     conn_str: String,
     tls_mode: PostgresTlsMode,
+    clock: AnchoredClock,
 }
 
 impl SiemCursorShipper {
@@ -65,10 +81,20 @@ impl SiemCursorShipper {
             .map_err(|e| RuntimeError::State(format!("SIEM schema init: {e}")))?;
         tx.commit()
             .map_err(|e| RuntimeError::State(format!("SIEM schema commit: {e}")))?;
+        let hwm = query_siem_clock_hwm(&mut client)?;
+        let clock = AnchoredClock::from_system_checked(hwm)?;
         Ok(Self {
             conn_str: conn_str.to_owned(),
             tls_mode,
+            clock,
         })
+    }
+
+    /// Sample monotonic server time anchored against durable `ee_siem_cursors.updated_at` HWM.
+    pub fn sample_server_now(&self) -> Result<u64, RuntimeError> {
+        let mut client = self.connect()?;
+        let hwm = query_siem_clock_hwm(&mut client)?;
+        self.clock.sample_checked(hwm, MAX_SIEM_CLOCK_SKEW_S)
     }
 
     /// Read the durable `(last_acked_log_index, last_record_hash)` cursor for `(deployment, sink_id)`.
@@ -150,6 +176,17 @@ impl SiemCursorShipper {
     }
 }
 
+fn query_siem_clock_hwm(client: &mut Client) -> Result<u64, RuntimeError> {
+    let row = client
+        .query_one(
+            "SELECT COALESCE(MAX(updated_at), 0) FROM ee_siem_cursors",
+            &[],
+        )
+        .map_err(|e| RuntimeError::State(format!("query SIEM clock hwm: {e}")))?;
+    u64::try_from(row.get::<_, i64>(0))
+        .map_err(|_| RuntimeError::State("negative updated_at in ee_siem_cursors".into()))
+}
+
 fn read_cursor_snapshot(
     client: &mut Client,
     dep_bytes: &[u8],
@@ -216,7 +253,8 @@ fn load_and_verify_next_batch(
             "concurrent SIEM cursor modification detected during shipping",
         ));
     }
-    let signers = load_deployment_receipt_signers(&mut tx, dep_bytes)?;
+    let trust = load_deployment_trust_snapshot(&mut tx, deployment, dep_bytes)?;
+    let prior = load_prior_row_anchor(&mut tx, dep_bytes, expected_cur_idx, &trust)?;
     let rows = load_log_rows_after(&mut tx, dep_bytes, expected_cur_idx, limit)?;
     tx.commit()
         .map_err(|e| RuntimeError::State(format!("commit SIEM batch snapshot: {e}")))?;
@@ -225,19 +263,38 @@ fn load_and_verify_next_batch(
     }
     Ok(Some(render_and_verify_cursor_batch(
         deployment,
-        &signers,
+        &trust,
         (expected_cur_idx, expected_cur_hash),
+        prior,
         &rows,
     )?))
 }
 
-fn load_deployment_receipt_signers(
+fn load_deployment_trust_snapshot(
     tx: &mut Transaction<'_>,
+    deployment: &Deployment,
     dep_bytes: &[u8],
-) -> Result<BTreeMap<[u8; 32], EncodedKey>, RuntimeError> {
+) -> Result<DeploymentTrustSnapshot, RuntimeError> {
+    let (epochs_by_digest, intervals) = load_validated_siem_epochs(tx, deployment, dep_bytes)?;
+    let cutoffs = load_verified_siem_cutoffs(tx, dep_bytes, &epochs_by_digest)?;
+    Ok(DeploymentTrustSnapshot {
+        epochs_by_digest,
+        intervals,
+        cutoffs,
+    })
+}
+
+type ValidatedSiemEpochs = (BTreeMap<[u8; 64], ValidatedEpoch>, Vec<EpochInterval>);
+
+fn load_validated_siem_epochs(
+    tx: &mut Transaction<'_>,
+    deployment: &Deployment,
+    dep_bytes: &[u8],
+) -> Result<ValidatedSiemEpochs, RuntimeError> {
     let rows = tx
         .query(
-            "SELECT trust_bytes FROM epochs WHERE deployment_bytes = $1 ORDER BY epoch ASC",
+            "SELECT epoch, policy_bytes, trust_bytes, policy_digest, valid_from, valid_until \
+             FROM epochs WHERE deployment_bytes = $1 ORDER BY epoch ASC",
             &[&dep_bytes],
         )
         .map_err(|e| RuntimeError::State(format!("load epochs for SIEM: {e}")))?;
@@ -246,16 +303,156 @@ fn load_deployment_receipt_signers(
             "unprovisioned deployment for SIEM shipping".into(),
         ));
     }
-    let mut signers = BTreeMap::new();
+    let mut by_digest = BTreeMap::new();
+    let mut intervals = Vec::with_capacity(rows.len());
+    let mut prev_ep: Option<u64> = None;
     for r in rows {
-        let trust = TrustBundle::decode_exact(r.get(0))?;
-        for entry in trust.entries {
-            if entry.role == TrustRole::ReceiptSigner && entry.key.suite.is_base_suite() {
-                signers.insert(key_id(&entry.key), entry.key);
-            }
+        let ep_num = u64::try_from(r.get::<_, i64>(0))
+            .map_err(|_| RuntimeError::State("negative epoch in postgres".into()))?;
+        if prev_ep.is_some_and(|p| ep_num <= p) {
+            return Err(RuntimeError::State(
+                "non-increasing epochs in postgres".into(),
+            ));
+        }
+        prev_ep = Some(ep_num);
+        let validated = ValidatedEpoch::validate(
+            PolicyRecord::decode_exact(r.get(1))?,
+            TrustBundle::decode_exact(r.get(2))?,
+        )?;
+        let stored_digest: [u8; 64] = r
+            .get::<_, &[u8]>(3)
+            .try_into()
+            .map_err(|_| RuntimeError::State("corrupt 64-byte policy_digest".into()))?;
+        if validated.policy().epoch != ep_num
+            || &validated.policy().deployment != deployment
+            || validated.policy_digest().as_bytes() != &stored_digest
+        {
+            return Err(RuntimeError::State("corrupt epoch row in postgres".into()));
+        }
+        let valid_from = decode_pg_u64_le(r.get(4), "epochs.valid_from")?;
+        let valid_until = decode_pg_u64_le(r.get(5), "epochs.valid_until")?;
+        if by_digest.insert(stored_digest, validated).is_some() {
+            return Err(RuntimeError::State(
+                "duplicate policy_digest in epochs".into(),
+            ));
+        }
+        intervals.push(EpochInterval {
+            epoch: ep_num,
+            policy_digest: stored_digest,
+            valid_from,
+            valid_until,
+        });
+    }
+    Ok((by_digest, intervals))
+}
+
+fn load_verified_siem_cutoffs(
+    tx: &mut Transaction<'_>,
+    dep_bytes: &[u8],
+    epochs: &BTreeMap<[u8; 64], ValidatedEpoch>,
+) -> Result<BTreeMap<[u8; 32], u64>, RuntimeError> {
+    let rows = tx
+        .query(
+            "SELECT kid, cutoff FROM historical_trust WHERE deployment_bytes = $1",
+            &[&dep_bytes],
+        )
+        .map_err(|e| RuntimeError::State(format!("load historical_trust for SIEM: {e}")))?;
+    let mut present = BTreeSet::new();
+    let mut cutoffs = BTreeMap::new();
+    for r in rows {
+        let kid: [u8; 32] = r
+            .get::<_, &[u8]>(0)
+            .try_into()
+            .map_err(|_| RuntimeError::State("corrupt 32-byte historical_trust.kid".into()))?;
+        let cutoff = decode_pg_u64_le(r.get(1), "historical_trust.cutoff")?;
+        present.insert(kid);
+        if cutoff != 0 {
+            cutoffs.insert(kid, cutoff);
         }
     }
-    Ok(signers)
+    for ep in epochs.values() {
+        for entry in ep.entries() {
+            verify_and_fold_siem_trust_entry(entry, &present, &mut cutoffs)?;
+        }
+    }
+    Ok(cutoffs)
+}
+
+fn verify_and_fold_siem_trust_entry(
+    entry: &capgate_protocol::TrustEntry,
+    present: &BTreeSet<[u8; 32]>,
+    cutoffs: &mut BTreeMap<[u8; 32], u64>,
+) -> Result<(), RuntimeError> {
+    let entry_kid = key_id(&entry.key);
+    let mut earliest = cutoffs.get(&entry_kid).copied();
+    for mkid in expand_key_kids(&entry.key) {
+        if !present.contains(&mkid) {
+            return Err(RuntimeError::State(
+                "missing historical_trust row for epoch trust entry".into(),
+            ));
+        }
+        if let Some(&mc) = cutoffs.get(&mkid) {
+            earliest = Some(earliest.map_or(mc, |e| e.min(mc)));
+        }
+    }
+    if entry.revoked_at != 0 {
+        let stored_cut = cutoffs.get(&entry_kid).copied().ok_or_else(|| {
+            RuntimeError::State("missing revoked_at cutoff in historical_trust".into())
+        })?;
+        if stored_cut > entry.revoked_at {
+            return Err(RuntimeError::State(
+                "historical_trust cutoff weaker than trust bundle".into(),
+            ));
+        }
+        earliest = Some(earliest.map_or(entry.revoked_at, |e| e.min(entry.revoked_at)));
+    }
+    if let Some(cut) = earliest {
+        cutoffs.insert(entry_kid, cut);
+    }
+    Ok(())
+}
+
+fn decode_pg_u64_le(raw: &[u8], label: &'static str) -> Result<u64, RuntimeError> {
+    let bytes: [u8; 8] = raw
+        .try_into()
+        .map_err(|_| RuntimeError::State(format!("corrupt 8-byte {label}")))?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn load_prior_row_anchor(
+    tx: &mut Transaction<'_>,
+    dep_bytes: &[u8],
+    cur_idx: u64,
+    trust: &DeploymentTrustSnapshot,
+) -> Result<PriorRowAnchor, RuntimeError> {
+    if cur_idx == 0 {
+        return Ok(PriorRowAnchor {
+            recorded_at: 0,
+            epoch: None,
+        });
+    }
+    let idx_i64 =
+        i64::try_from(cur_idx).map_err(|_| RuntimeError::Conflict("log_index overflow"))?;
+    let row = tx
+        .query_opt(
+            "SELECT record_bytes FROM log WHERE deployment_bytes = $1 AND log_index = $2",
+            &[&dep_bytes, &idx_i64],
+        )
+        .map_err(|e| RuntimeError::State(format!("query prior SIEM anchor row: {e}")))?
+        .ok_or_else(|| {
+            RuntimeError::State("missing prior committed log row for SIEM cursor".into())
+        })?;
+    let raw: &[u8] = row.get(0);
+    let (_, body, _) = ParsedRecord::peek_header(raw)?;
+    let common = ParsedRecord::peek_common(&body)?;
+    let ep = trust
+        .epochs_by_digest
+        .get(&common.policy_digest)
+        .ok_or_else(|| RuntimeError::State("unknown policy_digest in prior SIEM row".into()))?;
+    Ok(PriorRowAnchor {
+        recorded_at: common.recorded_at,
+        epoch: Some(ep.policy().epoch),
+    })
 }
 
 fn load_log_rows_after(
@@ -294,8 +491,9 @@ fn load_log_rows_after(
 
 fn render_and_verify_cursor_batch(
     deployment: &Deployment,
-    signers: &BTreeMap<[u8; 32], EncodedKey>,
+    trust: &DeploymentTrustSnapshot,
     (prev_acked_idx, prev_acked_hash): (u64, [u8; 64]),
+    mut chain_state: PriorRowAnchor,
     rows: &[RawLogRow],
 ) -> Result<VerifiedCursorBatch, RuntimeError> {
     let mut expected_idx = prev_acked_idx
@@ -312,7 +510,13 @@ fn render_and_verify_cursor_batch(
                 row.log_index
             )));
         }
-        let signer = verify_row_linkage_and_hash(row, deployment, signers, &expected_prev)?;
+        let signer = verify_row_cryptography_and_linkage(
+            row,
+            deployment,
+            trust,
+            &expected_prev,
+            &mut chain_state,
+        )?;
         let line =
             render_committed_log_cursor_line(expected_idx, &row.record_bytes, &row.record_hash)?;
         append_signer_segment(&mut segments, signer, &line);
@@ -333,13 +537,14 @@ fn render_and_verify_cursor_batch(
     })
 }
 
-fn verify_row_linkage_and_hash<'a>(
+fn verify_row_cryptography_and_linkage<'a>(
     row: &RawLogRow,
     deployment: &Deployment,
-    signers: &'a BTreeMap<[u8; 32], EncodedKey>,
+    trust: &'a DeploymentTrustSnapshot,
     expected_prev: &[u8; 64],
+    chain_state: &mut PriorRowAnchor,
 ) -> Result<&'a EncodedKey, RuntimeError> {
-    let (_, body, _) = ParsedRecord::peek_header(&row.record_bytes)?;
+    let (domain, body, _) = ParsedRecord::peek_header(&row.record_bytes)?;
     let common = ParsedRecord::peek_common(&body)?;
     if &common.deployment != deployment || common.log_index != row.log_index {
         return Err(RuntimeError::State(
@@ -352,17 +557,99 @@ fn verify_row_linkage_and_hash<'a>(
             row.log_index
         )));
     }
-    let signer = signers
-        .get(&common.signer_kid)
-        .ok_or_else(|| RuntimeError::State("unknown ReceiptSigner kid in log".into()))?;
-    let computed = digest_slot(signer.suite, DomainId::RecordDigest, &row.record_bytes);
+    if common.recorded_at < chain_state.recorded_at {
+        return Err(RuntimeError::State(format!(
+            "SIEM log non-monotone recorded_at at log_index {}",
+            row.log_index
+        )));
+    }
+    let (epoch, signer_key) = resolve_siem_row_signer(&common, trust, chain_state)?;
+    let parsed = ParsedRecord::finish_with_suite(&row.record_bytes, signer_key.suite)?;
+    verify_domain(
+        signer_key,
+        domain.domain_id(),
+        &parsed.body,
+        &parsed.signature,
+    )
+    .map_err(|e| RuntimeError::State(format!("SIEM row signature verification failed: {e}")))?;
+    let computed = digest_slot(signer_key.suite, DomainId::RecordDigest, &row.record_bytes);
     if computed.as_bytes() != &row.record_hash {
         return Err(RuntimeError::State(format!(
             "SIEM log record_hash mismatch at log_index {}",
             row.log_index
         )));
     }
-    Ok(signer)
+    chain_state.recorded_at = common.recorded_at;
+    chain_state.epoch = Some(epoch.policy().epoch);
+    Ok(signer_key)
+}
+
+fn resolve_siem_row_signer<'a>(
+    common: &RecordCommon,
+    trust: &'a DeploymentTrustSnapshot,
+    chain_state: &PriorRowAnchor,
+) -> Result<(&'a ValidatedEpoch, &'a EncodedKey), RuntimeError> {
+    let epoch = trust
+        .epochs_by_digest
+        .get(&common.policy_digest)
+        .ok_or_else(|| RuntimeError::State("unknown policy_digest in SIEM log row".into()))?;
+    verify_epoch_progression_and_window(common, epoch, &trust.intervals, chain_state)?;
+    let signer_entry = epoch
+        .lookup_key(
+            &common.signer_kid,
+            TrustRole::ReceiptSigner,
+            common.recorded_at,
+        )
+        .map_err(|e| RuntimeError::State(format!("SIEM row ReceiptSigner invalid: {e}")))?;
+    if !signer_entry.key.suite.is_base_suite() {
+        return Err(RuntimeError::State(
+            "SIEM row ReceiptSigner uses non-base suite".into(),
+        ));
+    }
+    if trust
+        .cutoffs
+        .get(&common.signer_kid)
+        .is_some_and(|&cut| cut != 0 && common.recorded_at >= cut)
+    {
+        return Err(RuntimeError::State(
+            "SIEM row ReceiptSigner revoked by historical_trust cutoff".into(),
+        ));
+    }
+    Ok((epoch, &signer_entry.key))
+}
+
+fn verify_epoch_progression_and_window(
+    common: &RecordCommon,
+    epoch: &ValidatedEpoch,
+    intervals: &[EpochInterval],
+    chain_state: &PriorRowAnchor,
+) -> Result<(), RuntimeError> {
+    let cur_ep = epoch.policy().epoch;
+    if let Some(prev_ep) = chain_state.epoch {
+        if cur_ep < prev_ep {
+            return Err(RuntimeError::State(
+                "SIEM log policy epoch regressed".into(),
+            ));
+        }
+        if cur_ep > prev_ep && common.recorded_at <= chain_state.recorded_at {
+            return Err(RuntimeError::State(
+                "SIEM log policy epoch advanced without monotonic timestamp".into(),
+            ));
+        }
+    }
+    let next = intervals.partition_point(|iv| iv.valid_until <= common.recorded_at);
+    let active = intervals
+        .get(next)
+        .filter(|iv| iv.valid_from <= common.recorded_at)
+        .ok_or_else(|| {
+            RuntimeError::State("SIEM log recorded_at outside effective intervals".into())
+        })?;
+    if active.epoch != cur_ep || active.policy_digest != common.policy_digest {
+        return Err(RuntimeError::State(
+            "SIEM log epoch inactive at recorded_at".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn append_signer_segment(
@@ -390,8 +677,9 @@ fn deliver_batch_to_sink(
         (SiemWireFormat::Ndjson, Some(tok)) => format!("Authorization: Bearer {tok}\r\n"),
         (_, None) => String::new(),
     };
+    let host = sink.transport().host_header_value();
     let head = format!(
-        "POST {} HTTP/1.1\r\nHost: localhost\r\n{auth_line}Content-Type: {content_type}\r\nContent-Length: {}\r\nX-Capgate-Sink-Id: {}\r\nX-Capgate-Audience: {}\r\nX-Capgate-Workspace: {}\r\nX-Capgate-From-Index: {}\r\nX-Capgate-To-Index: {}\r\nConnection: close\r\n\r\n",
+        "POST {} HTTP/1.1\r\nHost: {host}\r\n{auth_line}Content-Type: {content_type}\r\nContent-Length: {}\r\nX-Capgate-Sink-Id: {}\r\nX-Capgate-Audience: {}\r\nX-Capgate-Workspace: {}\r\nX-Capgate-From-Index: {}\r\nX-Capgate-To-Index: {}\r\nConnection: close\r\n\r\n",
         sink.request_path(),
         body.len(),
         sink.sink_id().as_str(),

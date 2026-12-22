@@ -4,6 +4,10 @@
 use capgate_crypto::AuditVerificationReport;
 use capgate_protocol::ObjectId;
 use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Optional `(witness_proof_and_key, release_manifest_and_publisher_key)` path pairs.
+pub type ExternalProofPaths<'a> = (Option<(&'a Path, &'a Path)>, Option<(&'a Path, &'a Path)>);
 
 pub struct Fingerprints {
     pub deployment: [u8; 64],
@@ -12,6 +16,8 @@ pub struct Fingerprints {
     pub history: [u8; 64],
     pub windows: [u8; 64],
     pub anchor: Option<[u8; 64]>,
+    pub witness_proof: Option<[u8; 64]>,
+    pub witness_key: Option<[u8; 64]>,
     pub release_manifest: Option<[u8; 64]>,
     pub publisher_key: Option<[u8; 64]>,
     pub outputs: BTreeMap<ObjectId, [u8; 64]>,

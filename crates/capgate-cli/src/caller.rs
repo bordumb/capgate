@@ -735,10 +735,13 @@ pub(super) fn mcp_proxy(rest: &[String]) -> CliResult<()> {
             "--principal",
             "--exclude-exact",
             "--exclude-prefix",
+            "--connector",
         ],
         &[],
     )?;
     let home = p.opt_path("--home").map(DeploymentHome::open).transpose()?;
+    let connector_tools =
+        super::connector::load_mcp_connector_tools(home.as_ref(), p.multi("--connector"))?;
 
     if p.opt("--socket").is_some() {
         #[cfg(not(unix))]
@@ -763,54 +766,14 @@ pub(super) fn mcp_proxy(rest: &[String]) -> CliResult<()> {
     let principals = p.multi("--principal");
     let chain_args = p.multi("--chain");
     if !principals.is_empty() {
-        if !chain_args.is_empty()
-            || p.opt("--leaf-key").is_some()
-            || p.opt("--start-seq").is_some()
-            || !exclusions.is_empty()
-        {
-            return Err(
-                "--principal cannot be combined with --chain, --leaf-key, --start-seq, or --exclude-*"
-                    .into(),
-            );
-        }
-        let parsed: Vec<(CanonicalName, &std::path::Path, &std::path::Path)> = principals
-            .iter()
-            .map(|s| parse_principal_binding(s))
-            .collect::<Result<_, _>>()?;
-        if p.opt("--socket").is_some() {
-            #[cfg(unix)]
-            {
-                let gw_pub = load_public_key(p.path("--gateway-pub")?)?;
-                let mut loaded = Vec::with_capacity(parsed.len());
-                for (name, chain_path, key_path) in &parsed {
-                    let chain =
-                        capgate_protocol::DelegationChain::decode_exact(&read_input(chain_path)?)?;
-                    let leaf = load_secret_key(key_path)?;
-                    loaded.push((name.clone(), chain, leaf));
-                }
-                let refs: Vec<MultiplexedPrincipal<'_>> = loaded
-                    .iter()
-                    .map(|(name, chain, leaf)| MultiplexedPrincipal {
-                        name: name.clone(),
-                        chain: chain.clone(),
-                        leaf,
-                    })
-                    .collect();
-                let session = MultiplexedMcpSession::remote(p.path("--socket")?, &gw_pub, refs)?;
-                return Ok(session.run(
-                    std::io::stdin().lock(),
-                    std::io::stdout().lock(),
-                    sign_typed_action,
-                )?);
-            }
-        }
-        let owned = resolve_gateway_paths(&p, home.as_ref())?;
-        let session = MultiplexedMcpSession::local(&owned.as_config(), &parsed, load_secret_key)?;
-        return Ok(session.run(
-            std::io::stdin().lock(),
-            std::io::stdout().lock(),
-            sign_typed_action,
-        )?);
+        return run_mcp_multiplexed(
+            &p,
+            home.as_ref(),
+            principals,
+            chain_args,
+            &exclusions,
+            connector_tools,
+        );
     }
 
     if chain_args.is_empty() {
@@ -825,7 +788,7 @@ pub(super) fn mcp_proxy(rest: &[String]) -> CliResult<()> {
     #[cfg(unix)]
     let leaf;
     let owned_local;
-    let session = if p.opt("--socket").is_some() {
+    let mut session = if p.opt("--socket").is_some() {
         #[cfg(not(unix))]
         return Err("remote --socket mcp-proxy requires Unix".into());
         #[cfg(unix)]
@@ -856,15 +819,101 @@ pub(super) fn mcp_proxy(rest: &[String]) -> CliResult<()> {
         }
     } else {
         owned_local = resolve_gateway_paths(&p, home.as_ref())?;
-        McpSession::local_keyring(
+        let adapters = super::connector::load_home_connector_adapters(home.as_ref())?;
+        McpSession::local_keyring_with_adapters(
             &owned_local.as_config(),
             &chain_paths,
             leaf_path,
             start,
             exclusions,
+            adapters,
             load_secret_key,
         )?
     };
+    if let Some(tools) = connector_tools {
+        session = session.with_tool_provider(tools);
+    }
+    Ok(session.run(
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+        sign_typed_action,
+    )?)
+}
+
+fn run_mcp_multiplexed(
+    p: &ParsedArgs,
+    home: Option<&DeploymentHome>,
+    principals: &[String],
+    chain_args: &[String],
+    exclusions: &[ResourceScope],
+    connector_tools: Option<std::sync::Arc<dyn capgate_runtime::McpToolProvider>>,
+) -> CliResult<()> {
+    if !chain_args.is_empty()
+        || p.opt("--leaf-key").is_some()
+        || p.opt("--start-seq").is_some()
+        || !exclusions.is_empty()
+    {
+        return Err(
+            "--principal cannot be combined with --chain, --leaf-key, --start-seq, or --exclude-*"
+                .into(),
+        );
+    }
+    let parsed: Vec<(CanonicalName, &std::path::Path, &std::path::Path)> = principals
+        .iter()
+        .map(|s| parse_principal_binding(s))
+        .collect::<Result<_, _>>()?;
+    if p.opt("--socket").is_some() {
+        #[cfg(unix)]
+        return run_mcp_multiplexed_remote(p, home, &parsed, connector_tools);
+    }
+    let owned = resolve_gateway_paths(p, home)?;
+    let adapters = super::connector::load_home_connector_adapters(home)?;
+    let mut session = MultiplexedMcpSession::local_with_adapters(
+        &owned.as_config(),
+        &parsed,
+        adapters,
+        load_secret_key,
+    )?;
+    if let Some(tools) = connector_tools {
+        session = session.with_tool_provider(tools);
+    }
+    Ok(session.run(
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+        sign_typed_action,
+    )?)
+}
+
+#[cfg(unix)]
+fn run_mcp_multiplexed_remote(
+    p: &ParsedArgs,
+    home: Option<&DeploymentHome>,
+    parsed: &[(CanonicalName, &std::path::Path, &std::path::Path)],
+    connector_tools: Option<std::sync::Arc<dyn capgate_runtime::McpToolProvider>>,
+) -> CliResult<()> {
+    let gw_pub_path = match (p.opt_path("--gateway-pub"), home) {
+        (Some(gp), _) => gp.to_path_buf(),
+        (None, Some(h)) => h.gateway_pub_path(),
+        (None, None) => return Err("--socket requires --gateway-pub PATH (or --home)".into()),
+    };
+    let gw_pub = load_public_key(&gw_pub_path)?;
+    let mut loaded = Vec::with_capacity(parsed.len());
+    for (name, chain_path, key_path) in parsed {
+        let chain = capgate_protocol::DelegationChain::decode_exact(&read_input(chain_path)?)?;
+        loaded.push((name.clone(), chain, load_secret_key(key_path)?));
+    }
+    let refs: Vec<MultiplexedPrincipal<'_>> = loaded
+        .iter()
+        .map(|(name, chain, leaf)| MultiplexedPrincipal {
+            name: name.clone(),
+            chain: chain.clone(),
+            leaf,
+        })
+        .collect();
+    let mut session = MultiplexedMcpSession::remote(p.path("--socket")?, &gw_pub, refs)?;
+    if let Some(tools) = connector_tools {
+        session = session.with_tool_provider(tools);
+    }
     Ok(session.run(
         std::io::stdin().lock(),
         std::io::stdout().lock(),

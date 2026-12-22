@@ -198,6 +198,25 @@ impl FakeTlsService {
         }
     }
 
+    /// Return the 64-hex idempotency key from the most recent mutating request seen by the fake server.
+    pub fn last_send_key(&self) -> Option<String> {
+        self.state.lock().ok().and_then(|g| {
+            g.requests
+                .iter()
+                .rev()
+                .filter(|r| r.method != "GET")
+                .find_map(extract_key_from_request)
+        })
+    }
+
+    /// Record a specific attempt key as having arrived late on the fake service.
+    pub fn record_delayed_arrival(&self, key_hex: &str) {
+        if let Ok(mut g) = self.state.lock() {
+            record_applied_if_key(&mut g, Some(key_hex.to_owned()));
+            g.fault = FakeFault::Normal;
+        }
+    }
+
     pub fn applied_count(&self) -> usize {
         self.state.lock().map(|g| g.applied_keys.len()).unwrap_or(0)
     }

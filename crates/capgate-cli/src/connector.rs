@@ -7,13 +7,14 @@ use super::args::ParsedArgs;
 use super::format::CliError;
 use super::home::DeploymentHome;
 use capgate_connector::{
-    ConnectorSpec, FieldType, FieldValue, InstallConnectorOptions, NAMESPACE_CONNECTOR,
-    build_connector_call, install_connector, load_examples_for, load_installed_connectors,
-    offline_cost_verifier, parse_json_fields, render_http_template, render_owner_summary,
-    render_sdk_script_template, render_sdk_template, run_connector_test_suite_in_dir,
+    ConnectorMcpTools, ConnectorSpec, FieldType, FieldValue, InstallConnectorOptions,
+    NAMESPACE_CONNECTOR, build_connector_call, install_connector, load_examples_for,
+    load_installed_connectors, offline_cost_verifier, parse_json_fields, render_http_template,
+    render_owner_summary, render_sdk_script_template, render_sdk_template,
+    run_connector_test_suite_in_dir,
 };
 use capgate_protocol::{PolicyRecord, SCHEMA_VERSION_V2, TypedToolCall};
-use capgate_runtime::ResourceAdapter;
+use capgate_runtime::{McpToolProvider, ResourceAdapter};
 use capgate_sdk::{AdapterCostVerifier, KeyPair, load_secret_key, read_input};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -269,6 +270,53 @@ pub(super) fn load_home_connector_adapters(
         return Ok(Vec::new());
     }
     Ok(vec![Arc::new(adapter)])
+}
+
+/// Build an MCP tool provider from explicit `--connector` files and `<home>/connectors/`.
+pub(super) fn load_mcp_connector_tools(
+    home: Option<&DeploymentHome>,
+    extra_paths: &[String],
+) -> CliResult<Option<Arc<dyn McpToolProvider>>> {
+    let mut specs = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for raw in extra_paths {
+        let spec = ConnectorSpec::parse_file(Path::new(raw))?;
+        if seen.insert(spec.name().to_owned()) {
+            specs.push(spec);
+        }
+    }
+    if let Some(h) = home {
+        load_installed_connector_specs(&h.root().join("connectors"), &mut seen, &mut specs)?;
+    }
+    if specs.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(ConnectorMcpTools::new(specs)?)))
+}
+
+fn load_installed_connector_specs(
+    dir: &Path,
+    seen: &mut std::collections::BTreeSet<String>,
+    specs: &mut Vec<ConnectorSpec>,
+) -> CliResult<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .collect();
+    entries.sort();
+    for entry in entries {
+        let toml_path = entry.join("connector.toml");
+        if !toml_path.is_file() {
+            continue;
+        }
+        let spec = ConnectorSpec::parse_file(&toml_path)?;
+        if seen.insert(spec.name().to_owned()) {
+            specs.push(spec);
+        }
+    }
+    Ok(())
 }
 
 /// Build code-free offline cost verifiers from `--connector <file.toml>` arguments (`Spec 0034 §3.4`).

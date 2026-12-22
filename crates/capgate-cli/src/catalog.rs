@@ -2843,8 +2843,8 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         path: &["mcp-proxy"],
         tier: CommandTier::Expert,
-        summary: "Expose Capgate-authorized filesystem tools over MCP JSON-RPC stdio.",
-        usage: "capgate mcp-proxy (--home DIR | --socket PATH --gateway-pub PATH | --audience NAME --workspace ID --state PATH --gateway-key PATH --workspace-dir DIR) (--chain PATH ... --leaf-key PATH [--start-seq N] [--exclude-exact PATH ...] [--exclude-prefix PATH ...] | --principal NAME=CHAIN:KEY ...) [--export-jsonl PATH --export-sidecar PATH]",
+        summary: "Expose Capgate-authorized filesystem and connector tools over MCP JSON-RPC stdio.",
+        usage: "capgate mcp-proxy (--home DIR | --socket PATH --gateway-pub PATH | --audience NAME --workspace ID --state PATH --gateway-key PATH --workspace-dir DIR) (--chain PATH ... --leaf-key PATH [--start-seq N] [--exclude-exact PATH ...] [--exclude-prefix PATH ...] | --principal NAME=CHAIN:KEY ...) [--connector PATH ...] [--export-jsonl PATH --export-sidecar PATH]",
         flags: &[
             fval(
                 "--home",
@@ -2874,6 +2874,11 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             fval("--export-jsonl", "PATH", None, "Audit JSONL export"),
             fval("--export-sidecar", "PATH", None, "Epoch sidecar export"),
             fmul("--chain", "PATH", "Caller delegation chain(s)"),
+            fmul(
+                "--connector",
+                "PATH",
+                "Connector TOML file to expose as MCP tools (repeatable)",
+            ),
             fmul(
                 "--principal",
                 "NAME=CHAIN:KEY",

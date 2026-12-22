@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   SDK_PROTOCOL_V1,
   conflict,
+  createHttpClient,
   dispatchRequest,
   noEffect,
   succeeded,
@@ -89,4 +90,27 @@ test("dispatchRequest fails closed on unknown protocol or operation", async () =
 
   const badOp = await dispatchRequest({}, { protocol: SDK_PROTOCOL_V1, action: "send", operation: "missing" });
   assert.equal(badOp.status, "uncertain");
+});
+
+test("createHttpClient rejects protocol-relative, absolute URL, backslash, and CRLF paths", async () => {
+  const http = createHttpClient(null, 500);
+  const badPaths = [
+    "//evil.example/steal",
+    "https://evil.example/steal",
+    "http://evil.example/steal",
+    "/\\evil.example/steal",
+    "relative/path",
+    "/ok\r\nX-Evil: 1",
+  ];
+  for (const badPath of badPaths) {
+    await assert.rejects(
+      http.requestJson({
+        origin: "https://api.example.com",
+        method: "GET",
+        path: badPath,
+      }),
+      /safe origin-relative path|origin mismatch/,
+      `expected rejection for path ${JSON.stringify(badPath)}`,
+    );
+  }
 });

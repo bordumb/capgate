@@ -3,6 +3,7 @@
 pub mod call;
 pub mod error;
 pub mod http_engine;
+pub mod mcp_tools;
 pub mod pin;
 pub mod program_engine;
 pub mod registry;
@@ -24,6 +25,7 @@ pub use error::{
     MAX_RESOURCE_PATH_BYTES, NAMESPACE_CONNECTOR,
 };
 pub use http_engine::{HttpResponse, encode_form_body, encode_request_target};
+pub use mcp_tools::ConnectorMcpTools;
 pub use pin::{ProgramRuntimePolicy, ProgramTestTransport, hash_program_dir};
 pub use program_engine::{SDK_PROTOCOL_V1, execute_program_call, reconcile_program_call};
 pub use registry::{ConnectorAdapter, LoadedConnector};

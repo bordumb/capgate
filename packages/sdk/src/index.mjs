@@ -37,9 +37,24 @@ export function createHttpClient(testTransport, defaultTimeoutMs = 15000) {
     requestJson({ origin, method, path, headers = {}, body = undefined, caPem = undefined, timeoutMs = defaultTimeoutMs }) {
       const effectiveOrigin = testTransport?.origin || origin;
       const effectiveCa = testTransport?.ca_pem || caPem;
-      const targetUrl = new URL(path, effectiveOrigin);
-      if (targetUrl.protocol !== "https:") {
-        return Promise.reject(new Error("HTTPS origin required"));
+      if (
+        typeof path !== "string" ||
+        !path.startsWith("/") ||
+        path.startsWith("//") ||
+        /[\x00-\x20\x7f\\]/.test(path)
+      ) {
+        return Promise.reject(new Error("request path must be a safe origin-relative path starting with '/'"));
+      }
+      let baseUrl;
+      let targetUrl;
+      try {
+        baseUrl = new URL(effectiveOrigin);
+        targetUrl = new URL(path, baseUrl);
+      } catch {
+        return Promise.reject(new Error("invalid origin or request path"));
+      }
+      if (baseUrl.protocol !== "https:" || targetUrl.protocol !== "https:" || targetUrl.origin !== baseUrl.origin) {
+        return Promise.reject(new Error("HTTPS origin mismatch or disallowed protocol"));
       }
       const payload =
         body === undefined

@@ -579,7 +579,8 @@ fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, Connecto
     }
 }
 
-/// Context-aware path + query encoder: path segments encode `/ ? # %`; query values encode `& = # % +`.
+/// Context-aware path + query encoder: path segments encode `/ ? # %` and neutralize `.`/`..`
+/// dot-segments; query values encode `& = # % +`.
 pub fn encode_request_target(
     template: &str,
     fields: &BTreeMap<String, FieldValue>,
@@ -589,9 +590,10 @@ pub fn encode_request_target(
         Some((p, q)) => (p, Some(q)),
         None => (template, None),
     };
-    let encoded_path = substitute_single_pass(path_tmpl, |name| {
-        lookup_text(name, fields, key_hex).map(|v| pct_encode_rfc3986(&v))
+    let raw_path = substitute_single_pass(path_tmpl, |name| {
+        lookup_text(name, fields, key_hex).map(|v| pct_encode_path_value(&v))
     })?;
+    let encoded_path = neutralize_dot_segments(&raw_path);
     let Some(q) = query_tmpl else {
         return Ok(encoded_path);
     };
@@ -606,6 +608,25 @@ pub fn encode_request_target(
         pairs.push(format!("{}={val}", pct_encode_rfc3986(k)));
     }
     Ok(format!("{encoded_path}?{}", pairs.join("&")))
+}
+
+fn pct_encode_path_value(s: &str) -> String {
+    match s {
+        "." => "%2E".to_owned(),
+        ".." => "%2E%2E".to_owned(),
+        other => pct_encode_rfc3986(other),
+    }
+}
+
+fn neutralize_dot_segments(path: &str) -> String {
+    path.split('/')
+        .map(|seg| match seg {
+            "." => "%2E",
+            ".." | ".%2E" | "%2E." => "%2E%2E",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Context-aware `application/x-www-form-urlencoded` body encoder (`§4.1.3`).

@@ -54,6 +54,7 @@ pub fn install_connector(
     }
     creds.verify_all_declared(&declared)?;
     let (program_dir, program_dir_sha512) = pin_program_folder(&spec, toml_path)?;
+    create_private_dir(connectors_root)?;
     let dest = connectors_root.join(&spec.name);
     let has_custom_ca = write_connector_files(&dest, &raw, &declared, &creds, opts)?;
     let meta = InstalledConnectorMeta {
@@ -184,7 +185,27 @@ pub fn load_single_installed(dir: &Path) -> Result<LoadedConnector, ConnectorErr
 }
 
 fn create_private_dir(path: &Path) -> Result<(), ConnectorError> {
-    std::fs::create_dir_all(path)?;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(ConnectorError::PinMismatch(format!(
+                "refused non-directory or symlink path '{}'",
+                path.display()
+            )));
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(path)?;
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -194,11 +215,42 @@ fn create_private_dir(path: &Path) -> Result<(), ConnectorError> {
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), ConnectorError> {
-    std::fs::write(path, bytes)?;
+    use std::io::Write;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(ConnectorError::PinMismatch(format!(
+            "refused overwriting symlink or non-file '{}'",
+            path.display()
+        )));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| ConnectorError::PinMismatch("private file missing parent dir".into()))?;
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce)
+        .map_err(|e| ConnectorError::Runtime(format!("CSPRNG failed: {e}")))?;
+    let tmp_path = parent.join(format!(".tmp-{}", to_hex(&nonce)));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> Result<(), ConnectorError> {
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
     Ok(())
 }

@@ -7,9 +7,9 @@ use crate::manifest::{
 };
 use crate::supervisor::{LoadedSessionRow, SessionStatus, load_session_row_for_update};
 use crate::workspace::{build_merged_candidate_tree, insert_published_tree};
-use capgate_crypto::{AdapterCostVerifier, KeyPair, compute_effect_digest};
+use capgate_crypto::{AdapterCostVerifier, DomainSigner, compute_effect_digest};
 use capgate_ee_broker::{ApprovalState, SecretlessHttpBrokerAdapter, ThresholdApprovalCoordinator};
-use capgate_ee_postgres::PostgresStateBackend;
+use capgate_ee_postgres::{PostgresStateBackend, PostgresTlsMode, connect_postgres_checked};
 use capgate_protocol::{
     ActionSubmission, AdapterCallV2, CanonicalName, DelegationChain, Deployment, EncodedKey,
     MatchMode, ObjectId, ProfileId, ProtocolError, QuotaLimit, Reader, ResourceScope, SuiteId,
@@ -20,7 +20,7 @@ use capgate_runtime::{
     derive_idempotency_key,
 };
 use capgate_sdk::{GrantV2Params, decode_threshold_attenuation_hop};
-use postgres::{Client, NoTls, Transaction};
+use postgres::{Client, Transaction};
 use sha2::{Digest, Sha512};
 use std::sync::Arc;
 
@@ -193,14 +193,22 @@ impl ReviewedWorkspaceCall {
 /// prohibiting author self-approval (`EE Spec 0002 §3.4`).
 pub struct ThresholdChangeGovernor {
     conn_str: String,
+    tls_mode: PostgresTlsMode,
     coordinator: ThresholdApprovalCoordinator,
 }
 
 impl ThresholdChangeGovernor {
     pub fn initialize(conn_str: &str) -> Result<Self, RuntimeError> {
-        let coordinator = ThresholdApprovalCoordinator::initialize(conn_str)?;
-        let mut client = Client::connect(conn_str, NoTls)
-            .map_err(|e| RuntimeError::State(format!("governor db connect: {e}")))?;
+        Self::initialize_with_tls(conn_str, PostgresTlsMode::DisableLoopbackOnly)
+    }
+
+    pub fn initialize_with_tls(
+        conn_str: &str,
+        tls_mode: PostgresTlsMode,
+    ) -> Result<Self, RuntimeError> {
+        let coordinator =
+            ThresholdApprovalCoordinator::initialize_with_tls(conn_str, tls_mode.clone())?;
+        let mut client = connect_postgres_checked(conn_str, &tls_mode)?;
         let mut tx = client
             .transaction()
             .map_err(|e| RuntimeError::State(format!("governor schema tx: {e}")))?;
@@ -212,6 +220,7 @@ impl ThresholdChangeGovernor {
             .map_err(|e| RuntimeError::State(format!("governor schema commit: {e}")))?;
         Ok(Self {
             conn_str: conn_str.to_owned(),
+            tls_mode,
             coordinator,
         })
     }
@@ -271,8 +280,7 @@ impl ThresholdChangeGovernor {
         op: ReviewPublicationOp,
         req_id: ObjectId,
     ) -> Result<(), RuntimeError> {
-        let mut client = Client::connect(&self.conn_str, NoTls)
-            .map_err(|e| RuntimeError::State(format!("governor db connect: {e}")))?;
+        let mut client = connect_postgres_checked(&self.conn_str, &self.tls_mode)?;
         let dep = deployment.to_bytes();
         let op_i16 = i16::from(op.op_bit());
         client
@@ -296,30 +304,33 @@ impl ThresholdChangeGovernor {
     /// Record a detached `ThresholdV1` reviewer approval share **only after** verifying that the
     /// stored `ThresholdIntent` in PostgreSQL matches the exact `(expected_review_digest, expected_op)`
     /// inspected by the reviewer (never blindly signing untrusted DB `intent_bytes`).
-    pub fn record_reviewer_approval(
+    /// Record a detached `ThresholdV1` reviewer approval share **only after** verifying that the
+    /// stored `ThresholdIntent` in PostgreSQL matches the exact `(expected_review_digest, expected_op)`
+    /// inspected by the reviewer (never blindly signing untrusted DB `intent_bytes`).
+    pub fn record_reviewer_approval<S: DomainSigner + ?Sized>(
         &self,
         request_id: ObjectId,
         expected: (&[u8; 64], ReviewPublicationOp),
-        reviewer_key: &KeyPair,
+        reviewer_signer: &S,
         now: u64,
     ) -> Result<ApprovalState, RuntimeError> {
         self.verify_reviewer_intent_matches_expected(request_id, expected.0, expected.1)?;
         self.coordinator
-            .record_approval(request_id, reviewer_key, now)
+            .record_approval(request_id, reviewer_signer, now)
     }
 
     /// Record an authenticated reviewer rejection **only after** verifying that the stored
     /// `ThresholdIntent` matches the exact `(expected_review_digest, expected_op)` inspected.
-    pub fn record_reviewer_rejection(
+    pub fn record_reviewer_rejection<S: DomainSigner + ?Sized>(
         &self,
         request_id: ObjectId,
         expected: (&[u8; 64], ReviewPublicationOp),
-        reviewer_key: &KeyPair,
+        reviewer_signer: &S,
         now: u64,
     ) -> Result<ApprovalState, RuntimeError> {
         self.verify_reviewer_intent_matches_expected(request_id, expected.0, expected.1)?;
         self.coordinator
-            .record_rejection(request_id, reviewer_key, now)
+            .record_rejection(request_id, reviewer_signer, now)
     }
 
     fn verify_reviewer_intent_matches_expected(
@@ -328,8 +339,7 @@ impl ThresholdChangeGovernor {
         expected_review_digest: &[u8; 64],
         expected_op: ReviewPublicationOp,
     ) -> Result<(), RuntimeError> {
-        let mut client = Client::connect(&self.conn_str, NoTls)
-            .map_err(|e| RuntimeError::State(format!("governor db connect: {e}")))?;
+        let mut client = connect_postgres_checked(&self.conn_str, &self.tls_mode)?;
         let rid = request_id.as_bytes().as_slice();
         let row = client
             .query_opt(
@@ -354,8 +364,7 @@ impl ThresholdChangeGovernor {
         deployment: &Deployment,
         manifest: &FrozenCandidateManifest,
     ) -> Result<Vec<EncodedKey>, RuntimeError> {
-        let mut client = Client::connect(&self.conn_str, NoTls)
-            .map_err(|e| RuntimeError::State(format!("governor db connect: {e}")))?;
+        let mut client = connect_postgres_checked(&self.conn_str, &self.tls_mode)?;
         let mut tx = client
             .transaction()
             .map_err(|e| RuntimeError::State(format!("governor tx: {e}")))?;
@@ -443,13 +452,19 @@ fn verify_decoded_review_intent(
 /// `Discard` transitions through `Gateway<PostgresStateBackend>` (`EE Spec 0002 §3.4`).
 pub struct ReviewedWorkspaceAdapter {
     conn_str: String,
+    tls_mode: PostgresTlsMode,
     deployment: Deployment,
 }
 
 impl ReviewedWorkspaceAdapter {
     pub fn new(conn_str: &str, deployment: Deployment) -> Self {
+        Self::new_with_tls(conn_str, PostgresTlsMode::DisableLoopbackOnly, deployment)
+    }
+
+    pub fn new_with_tls(conn_str: &str, tls_mode: PostgresTlsMode, deployment: Deployment) -> Self {
         Self {
             conn_str: conn_str.to_owned(),
+            tls_mode,
             deployment,
         }
     }
@@ -487,20 +502,22 @@ impl ResourceAdapter for ReviewedWorkspaceAdapter {
             Ok(p) => p,
             Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e),
         };
-        let now =
-            match PostgresStateBackend::read_deployment_clock_hwm(&self.conn_str, &self.deployment)
-            {
-                Ok(t) => t,
-                Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e),
-            };
-        let Ok(mut client) = Client::connect(&self.conn_str, NoTls) else {
+        let now = match PostgresStateBackend::read_deployment_clock_hwm_with_tls(
+            &self.conn_str,
+            &self.tls_mode,
+            &self.deployment,
+        ) {
+            Ok(t) => t,
+            Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e),
+        };
+        let Ok(mut client) = connect_postgres_checked(&self.conn_str, &self.tls_mode) else {
             return AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::Executor(
                 "reviewed workspace db connect failed".into(),
             ));
         };
         let call_sha: [u8; 64] = Sha512::digest(call.to_bytes()).into();
         execute_publication_tx(
-            &self.conn_str,
+            (&self.conn_str, &self.tls_mode),
             &mut client,
             &self.deployment,
             (idempotency_key, &call_sha, call.expected_pre_state()),
@@ -517,7 +534,7 @@ impl ResourceAdapter for ReviewedWorkspaceAdapter {
         _profile: ProfileId,
     ) -> Result<AdapterReconcileOutcome, RuntimeError> {
         let _ = parse_reviewed_call(call)?;
-        let Ok(mut client) = Client::connect(&self.conn_str, NoTls) else {
+        let Ok(mut client) = connect_postgres_checked(&self.conn_str, &self.tls_mode) else {
             return Ok(AdapterReconcileOutcome::StillUncertain);
         };
         let Ok(opt) = client.query_opt(
@@ -589,7 +606,7 @@ fn parse_reviewed_call(call: &TypedToolCall) -> Result<ReviewedWorkspaceCall, Ru
 }
 
 fn execute_publication_tx(
-    conn_str: &str,
+    db: (&str, &PostgresTlsMode),
     client: &mut Client,
     deployment: &Deployment,
     idem: (&[u8; 32], &[u8; 64], Option<&[u8; 64]>),
@@ -611,10 +628,10 @@ fn execute_publication_tx(
     }
     let outcome = match parsed.op {
         ReviewPublicationOp::Apply => {
-            apply_frozen_review_in_tx(conn_str, &mut tx, deployment, idem, parsed, profile, now)
+            apply_frozen_review_in_tx(db, &mut tx, deployment, idem, parsed, profile, now)
         }
         ReviewPublicationOp::Discard => {
-            discard_frozen_review_in_tx(&mut tx, deployment, (idem.0, idem.1), parsed)
+            discard_frozen_review_in_tx(&mut tx, deployment, (idem.0, idem.1), parsed, now)
         }
     };
     match outcome {
@@ -648,7 +665,7 @@ fn replay_existing_publication(
 }
 
 fn apply_frozen_review_in_tx(
-    conn_str: &str,
+    db: (&str, &PostgresTlsMode),
     tx: &mut Transaction<'_>,
     deployment: &Deployment,
     idem: (&[u8; 32], &[u8; 64], Option<&[u8; 64]>),
@@ -666,7 +683,13 @@ fn apply_frozen_review_in_tx(
         ));
     }
     let author_chain = DelegationChain::decode_exact(&sess.chain_bytes)?;
-    PostgresStateBackend::verify_active_delegation_chain(conn_str, deployment, &author_chain, now)?;
+    PostgresStateBackend::verify_active_delegation_chain_with_tls(
+        db.0,
+        db.1,
+        deployment,
+        &author_chain,
+        now,
+    )?;
 
     let expected_pre = idem
         .2
@@ -676,7 +699,7 @@ fn apply_frozen_review_in_tx(
             observed_effect_digest: Some(cur_eff),
         });
     }
-    commit_applied_revision(tx, &dep, &sess, (idem.0, idem.1), cur_rev, profile)
+    commit_applied_revision(tx, &dep, &sess, (idem.0, idem.1), cur_rev, profile, now)
 }
 
 fn commit_applied_revision(
@@ -686,6 +709,7 @@ fn commit_applied_revision(
     idem: (&[u8; 32], &[u8; 64]),
     cur_rev: u64,
     profile: ProfileId,
+    now: u64,
 ) -> Result<AdapterExecOutcome, RuntimeError> {
     let next_rev = cur_rev
         .checked_add(1)
@@ -709,7 +733,7 @@ fn commit_applied_revision(
         ],
     )
     .map_err(|e| RuntimeError::State(format!("advance workspace head: {e}")))?;
-    finalize_session_publication(tx, sess.session_id, SessionStatus::Applied)?;
+    finalize_session_publication(tx, sess.session_id, SessionStatus::Applied, now)?;
     let mut out_bytes = serde_json::json!({
         "workspace": sess.workspace_name.as_str(),
         "decision": "apply",
@@ -731,9 +755,10 @@ fn discard_frozen_review_in_tx(
     deployment: &Deployment,
     idem: (&[u8; 32], &[u8; 64]),
     parsed: &ReviewedWorkspaceCall,
+    now: u64,
 ) -> Result<AdapterExecOutcome, RuntimeError> {
     let sess = load_verified_frozen_session(tx, deployment, idem.0, parsed)?;
-    finalize_session_publication(tx, sess.session_id, SessionStatus::Discarded)?;
+    finalize_session_publication(tx, sess.session_id, SessionStatus::Discarded, now)?;
     let mut out_bytes = serde_json::json!({
         "workspace": sess.workspace_name.as_str(),
         "decision": "discard",
@@ -876,11 +901,16 @@ fn finalize_session_publication(
     tx: &mut Transaction<'_>,
     session_id: ObjectId,
     terminal: SessionStatus,
+    now: u64,
 ) -> Result<(), RuntimeError> {
     let sid = session_id.as_bytes().as_slice();
+    let now_i64 =
+        i64::try_from(now).map_err(|_| RuntimeError::Conflict("publication timestamp overflow"))?;
     tx.execute(
-        "UPDATE ee_fleet_sessions SET status = $2 WHERE session_id = $1",
-        &[&sid, &terminal.as_str()],
+        "UPDATE ee_fleet_sessions \
+         SET status = $2, terminal_at = COALESCE(terminal_at, $3) \
+         WHERE session_id = $1",
+        &[&sid, &terminal.as_str(), &now_i64],
     )
     .map_err(|e| RuntimeError::State(format!("finalize session status: {e}")))?;
     tx.execute(
@@ -942,6 +972,7 @@ fn lock_workspace_head_for_share(
 /// so concurrent workspace head transitions cannot race downstream dispatch!
 pub struct AcceptedHeadGuardAdapter<A: ResourceAdapter> {
     conn_str: String,
+    tls_mode: PostgresTlsMode,
     deployment: Deployment,
     workspace_name: CanonicalName,
     inner: A,
@@ -957,8 +988,25 @@ impl<A: ResourceAdapter> AcceptedHeadGuardAdapter<A> {
         workspace_name: CanonicalName,
         inner: A,
     ) -> Self {
+        Self::new_with_tls(
+            conn_str,
+            PostgresTlsMode::DisableLoopbackOnly,
+            deployment,
+            workspace_name,
+            inner,
+        )
+    }
+
+    pub fn new_with_tls(
+        conn_str: &str,
+        tls_mode: PostgresTlsMode,
+        deployment: Deployment,
+        workspace_name: CanonicalName,
+        inner: A,
+    ) -> Self {
         Self {
             conn_str: conn_str.to_owned(),
+            tls_mode,
             deployment,
             workspace_name,
             inner,
@@ -1010,7 +1058,7 @@ impl<A: ResourceAdapter> ResourceAdapter for AcceptedHeadGuardAdapter<A> {
         let Some(expected_head) = call.expected_pre_state() else {
             return self.inner.execute(idempotency_key, &inner_call, profile);
         };
-        let Ok(mut client) = Client::connect(&self.conn_str, NoTls) else {
+        let Ok(mut client) = connect_postgres_checked(&self.conn_str, &self.tls_mode) else {
             return AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::Executor(
                 "head guard db connect failed".into(),
             ));

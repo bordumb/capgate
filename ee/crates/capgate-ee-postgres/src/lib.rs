@@ -9,9 +9,11 @@ mod ephemeral;
 mod export;
 mod queries;
 mod schema;
+mod tls;
 mod tx;
 
 pub use ephemeral::EphemeralPostgresCluster;
+pub use tls::{PostgresTlsMode, connect_postgres_checked, parse_pem_or_der_certificates};
 
 use capgate_crypto::{
     CryptoError, EpochInterval, StreamKey, TombstoneKey, ValidatedEpoch, expand_key_kids, key_id,
@@ -27,7 +29,7 @@ use capgate_runtime::{
     random_object_id,
 };
 use export::{export_verified_bundle, load_and_verify_from_genesis, load_epochs_and_intervals};
-use postgres::{Client, NoTls};
+use postgres::Client;
 use queries::{
     any_tombstone_set, load_component_owners, load_epoch_and_window, load_pool_counts,
     load_stream_seq, load_trust_snapshot, record_single_component,
@@ -46,15 +48,18 @@ use tx::CellPgWriteTx;
 pub struct PostgresBackendOptions {
     replica_id: ObjectId,
     lock_head_for_update: bool,
+    tls_mode: PostgresTlsMode,
 }
 
 impl PostgresBackendOptions {
-    /// Default production replica configuration with fresh `replica_id` and mandatory
-    /// `SELECT ... FOR UPDATE` deployment-head serialization.
+    /// Default production replica configuration with fresh `replica_id`, mandatory
+    /// `SELECT ... FOR UPDATE` deployment-head serialization, and fail-closed loopback check unless
+    /// upgraded via [`Self::with_tls_mode`].
     pub fn production() -> Result<Self, RuntimeError> {
         Ok(Self {
             replica_id: random_object_id()?,
             lock_head_for_update: true,
+            tls_mode: PostgresTlsMode::DisableLoopbackOnly,
         })
     }
 
@@ -64,6 +69,7 @@ impl PostgresBackendOptions {
         Self {
             replica_id,
             lock_head_for_update: true,
+            tls_mode: PostgresTlsMode::DisableLoopbackOnly,
         }
     }
 
@@ -73,11 +79,22 @@ impl PostgresBackendOptions {
         Self {
             replica_id,
             lock_head_for_update: false,
+            tls_mode: PostgresTlsMode::DisableLoopbackOnly,
         }
+    }
+
+    /// Attach an explicit [`PostgresTlsMode`] (`DisableLoopbackOnly` or `Require`).
+    pub fn with_tls_mode(mut self, tls_mode: PostgresTlsMode) -> Self {
+        self.tls_mode = tls_mode;
+        self
     }
 
     pub fn replica_id(&self) -> ObjectId {
         self.replica_id
+    }
+
+    pub fn tls_mode(&self) -> &PostgresTlsMode {
+        &self.tls_mode
     }
 }
 
@@ -92,17 +109,35 @@ pub struct PostgresStateBackend {
 
 impl PostgresStateBackend {
     /// Initialize schema tables and provision a fresh deployment at genesis (`log_index = 0`) with
-    /// its initial [`ValidatedEpoch`] and half-open `[valid_from, valid_until)` window.
+    /// its initial [`ValidatedEpoch`] and half-open `[valid_from, valid_until)` window under
+    /// [`PostgresTlsMode::DisableLoopbackOnly`].
     pub fn provision(
         conn_str: &str,
         epoch: &ValidatedEpoch,
         valid_from: u64,
         valid_until: u64,
     ) -> Result<Self, RuntimeError> {
+        Self::provision_with_tls(
+            conn_str,
+            epoch,
+            valid_from,
+            valid_until,
+            &PostgresTlsMode::DisableLoopbackOnly,
+        )
+    }
+
+    /// Initialize schema tables and provision a fresh deployment under an explicit [`PostgresTlsMode`].
+    pub fn provision_with_tls(
+        conn_str: &str,
+        epoch: &ValidatedEpoch,
+        valid_from: u64,
+        valid_until: u64,
+        tls_mode: &PostgresTlsMode,
+    ) -> Result<Self, RuntimeError> {
         if valid_from >= valid_until {
             return Err(RuntimeError::Epoch(EpochError::InvalidBounds));
         }
-        let mut client = Client::connect(conn_str, NoTls).map_err(pg_err)?;
+        let mut client = connect_postgres_checked(conn_str, tls_mode)?;
         {
             let mut ddl_tx = client.transaction().map_err(pg_err)?;
             ddl_tx
@@ -141,7 +176,7 @@ impl PostgresStateBackend {
         deployment: Deployment,
         options: PostgresBackendOptions,
     ) -> Result<Self, RuntimeError> {
-        let mut client = Client::connect(conn_str, NoTls).map_err(pg_err)?;
+        let mut client = connect_postgres_checked(conn_str, &options.tls_mode)?;
         let _ = load_and_verify_from_genesis(&mut client, &deployment)?;
         let dep_bytes = deployment.to_bytes();
         Ok(Self {
@@ -208,7 +243,25 @@ impl PostgresStateBackend {
         requested_window: (u64, u64),
         now: u64,
     ) -> Result<(), RuntimeError> {
-        let mut client = Client::connect(conn_str, NoTls).map_err(pg_err)?;
+        Self::verify_parent_chain_for_escalation_with_tls(
+            conn_str,
+            &PostgresTlsMode::DisableLoopbackOnly,
+            deployment,
+            parent_chain,
+            requested_window,
+            now,
+        )
+    }
+
+    pub fn verify_parent_chain_for_escalation_with_tls(
+        conn_str: &str,
+        tls_mode: &PostgresTlsMode,
+        deployment: &Deployment,
+        parent_chain: &DelegationChain,
+        requested_window: (u64, u64),
+        now: u64,
+    ) -> Result<(), RuntimeError> {
+        let mut client = connect_postgres_checked(conn_str, tls_mode)?;
         verify_escalation_parent_in_snapshot(
             &mut client,
             deployment,
@@ -228,7 +281,23 @@ impl PostgresStateBackend {
         chain: &DelegationChain,
         now: u64,
     ) -> Result<(), RuntimeError> {
-        let mut client = Client::connect(conn_str, NoTls).map_err(pg_err)?;
+        Self::verify_active_delegation_chain_with_tls(
+            conn_str,
+            &PostgresTlsMode::DisableLoopbackOnly,
+            deployment,
+            chain,
+            now,
+        )
+    }
+
+    pub fn verify_active_delegation_chain_with_tls(
+        conn_str: &str,
+        tls_mode: &PostgresTlsMode,
+        deployment: &Deployment,
+        chain: &DelegationChain,
+        now: u64,
+    ) -> Result<(), RuntimeError> {
+        let mut client = connect_postgres_checked(conn_str, tls_mode)?;
         verify_escalation_parent_in_snapshot(&mut client, deployment, chain, None, now)
     }
 
@@ -237,7 +306,19 @@ impl PostgresStateBackend {
         conn_str: &str,
         deployment: &Deployment,
     ) -> Result<u64, RuntimeError> {
-        let mut client = Client::connect(conn_str, NoTls).map_err(pg_err)?;
+        Self::read_deployment_clock_hwm_with_tls(
+            conn_str,
+            &PostgresTlsMode::DisableLoopbackOnly,
+            deployment,
+        )
+    }
+
+    pub fn read_deployment_clock_hwm_with_tls(
+        conn_str: &str,
+        tls_mode: &PostgresTlsMode,
+        deployment: &Deployment,
+    ) -> Result<u64, RuntimeError> {
+        let mut client = connect_postgres_checked(conn_str, tls_mode)?;
         let dep_bytes = deployment.to_bytes();
         let row = client
             .query_opt(

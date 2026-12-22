@@ -1,8 +1,10 @@
 //! Enterprise Edition fleet gateway daemon & PostgreSQL management CLI (`capgate-ee`).
 
+mod kms_cli;
+
 use capgate_crypto::ValidatedEpoch;
 use capgate_ee_broker::{RowMeteredSqlAdapter, SecretlessHttpBrokerAdapter, SecretlessVault};
-use capgate_ee_postgres::{PostgresBackendOptions, PostgresStateBackend};
+use capgate_ee_postgres::{PostgresBackendOptions, PostgresStateBackend, PostgresTlsMode};
 use capgate_ee_sessions::{FleetSessionSupervisor, ReviewedWorkspaceAdapter, StagedWorkspaceStore};
 use capgate_files::{
     check_single_link, is_char_device_no_follow, is_unprivileged_euid, open_regular, read_bounded,
@@ -20,7 +22,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_VAULT_CONFIG_BYTES: u64 = 1024 * 1024;
-type EeCliResult<T> = Result<T, Box<dyn std::error::Error>>;
+pub(crate) type EeCliResult<T> = Result<T, Box<dyn std::error::Error>>;
+const REPLICA_COMMON_FLAGS: &[&str] = &[
+    "--pg-url",
+    "--pg-tls",
+    "--pg-tls-ca",
+    "--audience",
+    "--workspace",
+    "--gateway-key",
+    "--gateway-kms-uri",
+    "--gateway-kms-socket",
+    "--gateway-kms-addr",
+    "--gateway-kms-token",
+    "--workspace-dir",
+    "--replica-id",
+    "--vault-config",
+    "--sealed-vault",
+    "--vault-id",
+    "--vault-kek-hex",
+];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -47,6 +67,9 @@ fn dispatch(args: &[String]) -> EeCliResult<()> {
         "session-check" => cmd_session_check(rest),
         "session-inspect" => cmd_session_inspect(rest),
         "session-teardown" => cmd_session_teardown(rest),
+        "session-gc" => kms_cli::cmd_session_gc(rest),
+        #[cfg(unix)]
+        "kms-serve-fixture" => kms_cli::cmd_kms_serve_fixture(rest),
         #[cfg(unix)]
         "serve-replica" => cmd_serve_replica(rest),
         _ => Err(format!("unknown or unsupported subcommand: {cmd}\n{}", usage()).into()),
@@ -54,10 +77,10 @@ fn dispatch(args: &[String]) -> EeCliResult<()> {
 }
 
 fn usage() -> &'static str {
-    "usage: capgate-ee <provision-postgres|serve-replica|recover-replica|checkpoint|reconcile|export-bundle|session-check|session-inspect|session-teardown> [flags]"
+    "usage: capgate-ee <provision-postgres|serve-replica|recover-replica|checkpoint|reconcile|export-bundle|session-check|session-inspect|session-teardown|session-gc|kms-serve-fixture> [flags]"
 }
 
-struct Flags<'a> {
+pub(crate) struct Flags<'a> {
     values: BTreeMap<&'a str, &'a str>,
 }
 
@@ -105,17 +128,16 @@ impl<'a> Flags<'a> {
         })
     }
 
-    fn replica_options(&self) -> EeCliResult<PostgresBackendOptions> {
-        match self.opt("--replica-id") {
-            Some(hex_id) => Ok(PostgresBackendOptions::for_replica(parse_object_id(
-                hex_id,
-            )?)),
-            None => Ok(PostgresBackendOptions::production()?),
-        }
+    fn replica_options(&self, tls_mode: PostgresTlsMode) -> EeCliResult<PostgresBackendOptions> {
+        let base = match self.opt("--replica-id") {
+            Some(hex_id) => PostgresBackendOptions::for_replica(parse_object_id(hex_id)?),
+            None => PostgresBackendOptions::production()?,
+        };
+        Ok(base.with_tls_mode(tls_mode))
     }
 }
 
-fn parse_object_id(hex_str: &str) -> EeCliResult<ObjectId> {
+pub(crate) fn parse_object_id(hex_str: &str) -> EeCliResult<ObjectId> {
     let raw = parse_lower_hex(hex_str)?;
     let arr: [u8; 16] = raw
         .try_into()
@@ -123,7 +145,7 @@ fn parse_object_id(hex_str: &str) -> EeCliResult<ObjectId> {
     Ok(ObjectId::from_bytes(arr)?)
 }
 
-fn load_private_vault_config(path: &Path) -> EeCliResult<SecretlessVault> {
+pub(crate) fn load_private_vault_config(path: &Path) -> EeCliResult<SecretlessVault> {
     let file = open_regular(path)?;
     check_single_link(&file.metadata()?, true)?;
     let raw = read_bounded(file, MAX_VAULT_CONFIG_BYTES)?;
@@ -135,20 +157,24 @@ fn cmd_provision_postgres(rest: &[String]) -> EeCliResult<()> {
         rest,
         &[
             "--pg-url",
+            "--pg-tls",
+            "--pg-tls-ca",
             "--policy",
             "--trust",
             "--valid-from",
             "--valid-until",
         ],
     )?;
+    let tls_mode = kms_cli::resolve_tls_mode(&f)?;
     let policy = PolicyRecord::decode_exact(&read_input(Path::new(f.req("--policy")?))?)?;
     let trust = TrustBundle::decode_exact(&read_input(Path::new(f.req("--trust")?))?)?;
     let epoch = ValidatedEpoch::validate(policy, trust)?;
-    let _backend = PostgresStateBackend::provision(
+    let _backend = PostgresStateBackend::provision_with_tls(
         f.req("--pg-url")?,
         &epoch,
         f.u64("--valid-from")?,
         f.u64("--valid-until")?,
+        &tls_mode,
     )?;
     println!(
         "provisioned postgres deployment epoch={} policy_digest={}",
@@ -160,56 +186,52 @@ fn cmd_provision_postgres(rest: &[String]) -> EeCliResult<()> {
 
 fn open_replica_gateway(f: &Flags<'_>) -> EeCliResult<Gateway<PostgresStateBackend>> {
     let pg_url = f.req("--pg-url")?;
+    let tls_mode = kms_cli::resolve_tls_mode(f)?;
+    let deployment = f.deployment()?;
     let backend = PostgresStateBackend::connect_replica_with_options(
         pg_url,
-        f.deployment()?,
-        f.replica_options()?,
+        deployment.clone(),
+        f.replica_options(tls_mode.clone())?,
     )?;
     let epoch = backend.current_epoch()?;
     let hwm = backend.clock_high_water()?;
     let clock = AnchoredClock::from_system_checked(hwm)?;
-    let gw_key = load_secret_key(Path::new(f.req("--gateway-key")?))?;
+    let (gw_signer, kms_client) = kms_cli::resolve_gateway_signer(f, &epoch)?;
     let ws_dir = Path::new(f.req("--workspace-dir")?);
     let executor = WorkspaceExecutor::open(ws_dir, epoch.policy().mode, "ee-workspace-fs")?;
     let mut gw = Gateway::with_backend(
         backend,
         EvaluatorBackend::ReferenceRust,
-        gw_key,
+        gw_signer,
         executor,
         clock,
     )?;
-    let vault = match f.opt("--vault-config") {
-        Some(path) => load_private_vault_config(Path::new(path))?,
-        None => SecretlessVault::new(),
-    };
+    let vault = kms_cli::resolve_replica_vault(f, &deployment, kms_client.as_ref())?;
     gw.register_adapter(Arc::new(SecretlessHttpBrokerAdapter::new(
         Arc::new(vault),
         Duration::from_secs(5),
     )))?;
-    gw.register_adapter(Arc::new(RowMeteredSqlAdapter::initialize(pg_url)?))?;
-    let _ = FleetSessionSupervisor::initialize(pg_url)?;
-    let _ = StagedWorkspaceStore::initialize(pg_url)?;
-    gw.register_adapter(Arc::new(ReviewedWorkspaceAdapter::new(
+    gw.register_adapter(Arc::new(RowMeteredSqlAdapter::initialize_with_tls(
         pg_url,
-        f.deployment()?,
+        tls_mode.clone(),
+    )?))?;
+    let _ = FleetSessionSupervisor::initialize_with_tls(pg_url, tls_mode.clone())?;
+    let _ = StagedWorkspaceStore::initialize_with_tls(pg_url, tls_mode.clone())?;
+    gw.register_adapter(Arc::new(ReviewedWorkspaceAdapter::new_with_tls(
+        pg_url, tls_mode, deployment,
     )))?;
     Ok(gw)
 }
 
+fn allowed_flags_with<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+    let mut v = REPLICA_COMMON_FLAGS.to_vec();
+    v.extend_from_slice(extra);
+    v
+}
+
 fn cmd_checkpoint(rest: &[String]) -> EeCliResult<()> {
-    let f = Flags::parse(
-        rest,
-        &[
-            "--pg-url",
-            "--audience",
-            "--workspace",
-            "--gateway-key",
-            "--workspace-dir",
-            "--replica-id",
-            "--vault-config",
-            "--out-anchor",
-        ],
-    )?;
+    let allowed = allowed_flags_with(&["--out-anchor"]);
+    let f = Flags::parse(rest, &allowed)?;
     let mut gw = open_replica_gateway(&f)?;
     let (idx, hash) = gw.append_checkpoint()?;
     let line = format!("{idx} {}\n", to_hex(&hash));
@@ -221,19 +243,8 @@ fn cmd_checkpoint(rest: &[String]) -> EeCliResult<()> {
 }
 
 fn cmd_reconcile(rest: &[String]) -> EeCliResult<()> {
-    let f = Flags::parse(
-        rest,
-        &[
-            "--pg-url",
-            "--audience",
-            "--workspace",
-            "--gateway-key",
-            "--workspace-dir",
-            "--replica-id",
-            "--vault-config",
-            "--receipt",
-        ],
-    )?;
+    let allowed = allowed_flags_with(&["--receipt"]);
+    let f = Flags::parse(rest, &allowed)?;
     let mut gw = open_replica_gateway(&f)?;
     let receipt_id = parse_object_id(f.req("--receipt")?)?;
     let outcome = gw.reconcile_attempt(receipt_id)?;
@@ -248,18 +259,7 @@ fn cmd_reconcile(rest: &[String]) -> EeCliResult<()> {
 }
 
 fn cmd_recover_replica(rest: &[String]) -> EeCliResult<()> {
-    let f = Flags::parse(
-        rest,
-        &[
-            "--pg-url",
-            "--audience",
-            "--workspace",
-            "--gateway-key",
-            "--workspace-dir",
-            "--replica-id",
-            "--vault-config",
-        ],
-    )?;
+    let f = Flags::parse(rest, REPLICA_COMMON_FLAGS)?;
     let _ = f.req("--replica-id")?;
     let mut gw = open_replica_gateway(&f)?;
     let (canceled, unknown) = gw.recover_incomplete()?;
@@ -279,13 +279,21 @@ fn cmd_export_bundle(rest: &[String]) -> EeCliResult<()> {
         rest,
         &[
             "--pg-url",
+            "--pg-tls",
+            "--pg-tls-ca",
             "--audience",
             "--workspace",
             "--out-jsonl",
             "--out-sidecar",
         ],
     )?;
-    let backend = PostgresStateBackend::connect_replica(f.req("--pg-url")?, f.deployment()?)?;
+    let tls_mode = kms_cli::resolve_tls_mode(&f)?;
+    let opts = PostgresBackendOptions::production()?.with_tls_mode(tls_mode);
+    let backend = PostgresStateBackend::connect_replica_with_options(
+        f.req("--pg-url")?,
+        f.deployment()?,
+        opts,
+    )?;
     let count = backend.export_bundle(
         Path::new(f.req("--out-jsonl")?),
         Path::new(f.req("--out-sidecar")?),
@@ -299,20 +307,8 @@ fn cmd_export_bundle(rest: &[String]) -> EeCliResult<()> {
 
 #[cfg(unix)]
 fn cmd_serve_replica(rest: &[String]) -> EeCliResult<()> {
-    let f = Flags::parse(
-        rest,
-        &[
-            "--pg-url",
-            "--audience",
-            "--workspace",
-            "--gateway-key",
-            "--workspace-dir",
-            "--replica-id",
-            "--vault-config",
-            "--socket",
-            "--events-jsonl",
-        ],
-    )?;
+    let allowed = allowed_flags_with(&["--socket", "--events-jsonl"]);
+    let f = Flags::parse(rest, &allowed)?;
     let mut gw = open_replica_gateway(&f)?;
     let mut server =
         capgate_runtime::GatewayServer::bind_backend(&gw, Path::new(f.req("--socket")?), 0o600)?;
@@ -337,12 +333,13 @@ fn write_exclusive_anchor(path: &Path, bytes: &[u8]) -> EeCliResult<()> {
     Ok(())
 }
 
-fn resolve_operator_now(
+pub(crate) fn resolve_operator_now(
     pg_url: &str,
+    tls_mode: &PostgresTlsMode,
     dep: &Deployment,
     explicit_now: Option<&str>,
 ) -> EeCliResult<u64> {
-    let hwm = PostgresStateBackend::read_deployment_clock_hwm(pg_url, dep)?;
+    let hwm = PostgresStateBackend::read_deployment_clock_hwm_with_tls(pg_url, tls_mode, dep)?;
     match explicit_now {
         Some(raw) => {
             let parsed = raw.parse::<u64>()?;
@@ -397,6 +394,8 @@ fn run_session_operator_cmd(rest: &[String], teardown: bool) -> EeCliResult<()> 
         rest,
         &[
             "--pg-url",
+            "--pg-tls",
+            "--pg-tls-ca",
             "--audience",
             "--workspace",
             "--session-id",
@@ -405,9 +404,10 @@ fn run_session_operator_cmd(rest: &[String], teardown: bool) -> EeCliResult<()> 
         ],
     )?;
     let pg_url = f.req("--pg-url")?;
+    let tls_mode = kms_cli::resolve_tls_mode(&f)?;
     let dep = f.deployment()?;
-    let now = resolve_operator_now(pg_url, &dep, f.opt("--now"))?;
-    let sup = FleetSessionSupervisor::initialize(pg_url)?;
+    let now = resolve_operator_now(pg_url, &tls_mode, &dep, f.opt("--now"))?;
+    let sup = FleetSessionSupervisor::initialize_with_tls(pg_url, tls_mode)?;
     let op_key = load_secret_key(Path::new(f.req("--operator-key")?))?;
     let sid = parse_object_id(f.req("--session-id")?)?;
     let info = if teardown {
@@ -420,6 +420,11 @@ fn run_session_operator_cmd(rest: &[String], teardown: bool) -> EeCliResult<()> 
 }
 
 fn print_session_info(info: &capgate_ee_sessions::SessionInspection) {
+    let roles: Vec<&str> = info
+        .verified_roles()
+        .iter()
+        .map(CanonicalName::as_str)
+        .collect();
     println!(
         "{}",
         serde_json::json!({
@@ -434,6 +439,10 @@ fn print_session_info(info: &capgate_ee_sessions::SessionInspection) {
             "lease_expires_at": info.lease_expires_at(),
             "edit_count": info.edit_count(),
             "frozen_review_digest": info.frozen_review_digest().map(|d| to_hex(d)),
+            "oidc_issuer": info.oidc_issuer(),
+            "oidc_subject": info.oidc_subject(),
+            "verified_roles": roles,
+            "terminal_at": info.terminal_at(),
         })
     );
 }

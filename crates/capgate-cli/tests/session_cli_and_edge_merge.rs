@@ -1691,7 +1691,7 @@ fn three_enclave_disconnected_merge_across_two_domains_and_fault_injected_negati
             })
             .collect();
         init_custody_dir(&deployment, &borrowed, Some(&raw_anchor), &cu_dir).unwrap();
-        let _ = sign_revoke_submission;
+        let _ = sign_revoke_submission::<KeyPair>;
         (ev_dir, cu_dir, deployment)
     };
 

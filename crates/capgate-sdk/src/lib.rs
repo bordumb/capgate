@@ -16,9 +16,9 @@ pub use capgate_crypto::stage2::{
     VerifiedStage2Output, derive_stage2_obligations, verify_stage2_obligations,
 };
 pub use capgate_crypto::{
-    AdapterCostVerifier, AuditVerificationReport, KeyPair, RootHopSummary, TombstoneKey,
-    ValidatedEpoch, VerifiedReleaseManifest, compute_effect_digest, sign_release_manifest,
-    verify_release_manifest,
+    AdapterCostVerifier, AuditVerificationReport, DomainSigner, KeyPair, RootHopSummary,
+    TombstoneKey, ValidatedEpoch, VerifiedReleaseManifest, compute_effect_digest,
+    sign_domain_verified, sign_release_manifest, verify_release_manifest,
 };
 pub use enclave::{
     EnclaveBundleInput, EnclaveMergeReport, EnclaveSummary, MergeVerificationError,
@@ -557,9 +557,10 @@ pub fn attenuate_grant(
     Ok(chain_bytes)
 }
 
-/// Mint a new single-hop schema-v2 root grant (`Hop.version = 2`, `index = 0`, Spec 0019 §2.B–C).
-pub fn mint_root_grant_v2(
-    root: &KeyPair,
+/// Mint a new single-hop schema-v2 root grant (`Hop.version = 2`, `index = 0`, Spec 0019 §2.B–C)
+/// using any [`DomainSigner`] (local [`KeyPair`] or external signer) with post-sign verification.
+pub fn mint_root_grant_v2<S: DomainSigner + ?Sized>(
+    root: &S,
     child: &EncodedKey,
     deployment: Deployment,
     params: GrantV2Params,
@@ -586,7 +587,7 @@ pub fn mint_root_grant_v2(
         previous: [0u8; 64],
     };
     let body_bytes = body.to_v2_bytes(&ext)?;
-    let sig = root.sign_domain(DomainId::RootGrant, &body_bytes)?;
+    let sig = sign_domain_verified(root, DomainId::RootGrant, &body_bytes)?;
     let mut w = Writer::new();
     w.write_blob(&body_bytes);
     w.write_bytes(&sig);
@@ -667,8 +668,8 @@ pub(crate) fn build_attenuated_v2_hop_bytes(
     Ok(body_bytes)
 }
 
-fn decode_parent_for_attenuation(
-    parent_key: &KeyPair,
+fn decode_parent_for_attenuation<S: DomainSigner + ?Sized>(
+    parent_key: &S,
     parent_chain_bytes: &[u8],
 ) -> Result<DelegationChain, SdkError> {
     let parent_chain = DelegationChain::decode_exact(parent_chain_bytes)?;
@@ -684,12 +685,12 @@ fn decode_parent_for_attenuation(
     Ok(parent_chain)
 }
 
-fn sign_and_append_hop(
-    parent_key: &KeyPair,
+fn sign_and_append_hop<S: DomainSigner + ?Sized>(
+    parent_key: &S,
     parent_chain: &DelegationChain,
     body_bytes: Vec<u8>,
 ) -> Result<Vec<u8>, SdkError> {
-    let sig = parent_key.sign_domain(DomainId::DelegationHop, &body_bytes)?;
+    let sig = sign_domain_verified(parent_key, DomainId::DelegationHop, &body_bytes)?;
     let mut w = Writer::new();
     w.write_blob(&body_bytes);
     w.write_bytes(&sig);
@@ -704,9 +705,10 @@ fn sign_and_append_hop(
     Ok(chain_bytes)
 }
 
-/// Attenuate an existing delegation chain by appending one schema-v2 (`Hop.version = 2`) child hop.
-pub fn attenuate_grant_v2(
-    parent_key: &KeyPair,
+/// Attenuate an existing delegation chain by appending one schema-v2 (`Hop.version = 2`) child hop
+/// using any [`DomainSigner`] with post-sign verification.
+pub fn attenuate_grant_v2<S: DomainSigner + ?Sized>(
+    parent_key: &S,
     parent_chain_bytes: &[u8],
     child: &EncodedKey,
     params: GrantV2Params,
@@ -1112,10 +1114,11 @@ impl<'a> ActionStream<'a> {
 }
 
 /// Sign a `RevokeSubmission` targeting hop `index` (using the immediate issuer or root key).
-pub fn sign_revoke_submission(
+/// Sign a `RevokeSubmission` using any [`DomainSigner`] with post-sign verification.
+pub fn sign_revoke_submission<S: DomainSigner + ?Sized>(
     full_chain_bytes: &[u8],
     index: u8,
-    issuer: &KeyPair,
+    issuer: &S,
     policy: &PolicyRecord,
     issued_at: u64,
 ) -> Result<Vec<u8>, SdkError> {
@@ -1154,12 +1157,12 @@ pub fn sign_revoke_submission(
         index,
         revocation_id: target_hop.revocation_id,
         target_chain_digest: tcd,
-        issuer_kid: issuer.kid(),
+        issuer_kid,
         order_id,
         issued_at,
     };
     let ob = order.to_bytes();
-    let sig = issuer.sign_domain(DomainId::Revocation, &ob)?;
+    let sig = sign_domain_verified(issuer, DomainId::Revocation, &ob)?;
     let mut w = Writer::new();
     w.write_blob(&target_chain_bytes);
     w.write_blob(&ob);

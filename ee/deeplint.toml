@@ -1,4 +1,4 @@
-# Capgate Enterprise Edition architectural and dependency boundary policy (EE Spec 0001).
+# Capgate Enterprise Edition architectural and dependency boundary policy (EE Spec 0001, EE Spec 0003).
 
 [review]
 unsafe_allowed_modules = []
@@ -7,27 +7,37 @@ unsafe_allowed_modules = []
 name = "capgate-ee-postgres fleet StateBackend allowlist"
 packages = ["capgate-ee-postgres"]
 allowed = [
+    "base64",
     "capgate-crypto",
     "capgate-files",
     "capgate-protocol",
     "capgate-runtime",
     "libc",
     "postgres",
+    "rustls",
+    "rustls-native-certs",
+    "rustls-pki-types",
+    "tokio-postgres-rustls",
 ]
 
 [[crate_policies]]
 name = "capgate-ee-broker secretless vault, connectors, and approval coordinator allowlist"
 packages = ["capgate-ee-broker"]
 allowed = [
+    "base64",
     "capgate-crypto",
     "capgate-ee-postgres",
     "capgate-files",
     "capgate-protocol",
     "capgate-runtime",
     "capgate-sdk",
+    "chacha20poly1305",
     "postgres",
+    "rustls",
+    "rustls-pki-types",
     "serde_json",
     "sha2",
+    "subtle",
     "zeroize",
 ]
 
@@ -35,6 +45,7 @@ allowed = [
 name = "capgate-ee-sessions fleet session supervisor and multi-reviewer change governance allowlist"
 packages = ["capgate-ee-sessions"]
 allowed = [
+    "base64",
     "capgate-crypto",
     "capgate-ee-broker",
     "capgate-ee-postgres",
@@ -60,5 +71,9 @@ allowed = [
     "capgate-runtime",
     "capgate-sdk",
     "postgres",
+    "rcgen",
+    "rustls",
+    "rustls-pki-types",
     "serde_json",
+    "zeroize",
 ]

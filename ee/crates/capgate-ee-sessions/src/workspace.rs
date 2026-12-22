@@ -11,11 +11,12 @@ use crate::supervisor::{
     authenticate_live_session_owner, verify_chain_allows_fs_path,
 };
 use capgate_crypto::{KeyPair, compute_effect_digest};
+use capgate_ee_postgres::{PostgresTlsMode, connect_postgres_checked};
 use capgate_protocol::{
     CallOperation, CanonicalName, Deployment, MatchMode, ObjectId, ProfileId, ResourceScope,
 };
 use capgate_runtime::RuntimeError;
-use postgres::{Client, NoTls, Transaction};
+use postgres::{Client, Transaction};
 use std::collections::BTreeMap;
 
 const WORKSPACE_SCHEMA_SQL: &str = r#"
@@ -94,12 +95,19 @@ impl WorkspaceRevisionHead {
 /// Multi-session managed workspace revision and private staged overlay store.
 pub struct StagedWorkspaceStore {
     conn_str: String,
+    tls_mode: PostgresTlsMode,
 }
 
 impl StagedWorkspaceStore {
     pub fn initialize(conn_str: &str) -> Result<Self, RuntimeError> {
-        let mut client = Client::connect(conn_str, NoTls)
-            .map_err(|e| RuntimeError::State(format!("workspace db connect: {e}")))?;
+        Self::initialize_with_tls(conn_str, PostgresTlsMode::DisableLoopbackOnly)
+    }
+
+    pub fn initialize_with_tls(
+        conn_str: &str,
+        tls_mode: PostgresTlsMode,
+    ) -> Result<Self, RuntimeError> {
+        let mut client = connect_postgres_checked(conn_str, &tls_mode)?;
         let mut tx = client
             .transaction()
             .map_err(|e| RuntimeError::State(format!("workspace schema tx: {e}")))?;
@@ -111,6 +119,7 @@ impl StagedWorkspaceStore {
             .map_err(|e| RuntimeError::State(format!("workspace schema commit: {e}")))?;
         Ok(Self {
             conn_str: conn_str.to_owned(),
+            tls_mode,
         })
     }
 
@@ -221,6 +230,7 @@ impl StagedWorkspaceStore {
             .map_err(|e| RuntimeError::State(format!("read published tx: {e}")))?;
         let sess = authenticate_live_session_owner(
             &self.conn_str,
+            &self.tls_mode,
             &mut tx,
             deployment,
             session_id,
@@ -256,6 +266,7 @@ impl StagedWorkspaceStore {
             .map_err(|e| RuntimeError::State(format!("read staged tx: {e}")))?;
         let sess = authenticate_live_session_owner(
             &self.conn_str,
+            &self.tls_mode,
             &mut tx,
             deployment,
             session_id,
@@ -287,7 +298,7 @@ impl StagedWorkspaceStore {
             .transaction()
             .map_err(|e| RuntimeError::State(format!("stage write tx: {e}")))?;
         let sess = authenticate_writable_session(
-            &self.conn_str,
+            (&self.conn_str, &self.tls_mode),
             &mut tx,
             deployment,
             session_id,
@@ -331,7 +342,7 @@ impl StagedWorkspaceStore {
             .transaction()
             .map_err(|e| RuntimeError::State(format!("stage mkdir tx: {e}")))?;
         let sess = authenticate_writable_session(
-            &self.conn_str,
+            (&self.conn_str, &self.tls_mode),
             &mut tx,
             deployment,
             session_id,
@@ -370,7 +381,7 @@ impl StagedWorkspaceStore {
             .transaction()
             .map_err(|e| RuntimeError::State(format!("stage remove tx: {e}")))?;
         let sess = authenticate_writable_session(
-            &self.conn_str,
+            (&self.conn_str, &self.tls_mode),
             &mut tx,
             deployment,
             session_id,
@@ -418,48 +429,14 @@ impl StagedWorkspaceStore {
             .map_err(|e| RuntimeError::State(format!("freeze candidate tx: {e}")))?;
         let sess = authenticate_live_session_owner(
             &self.conn_str,
+            &self.tls_mode,
             &mut tx,
             deployment,
             session_id,
             caller_key,
             now,
         )?;
-        if sess.mode != SessionMode::StagedReview || sess.status != SessionStatus::Active {
-            return Err(RuntimeError::Conflict(
-                "freeze_candidate requires an ACTIVE StagedReview session",
-            ));
-        }
-        let edit_scope = sess
-            .edit_scope
-            .as_deref()
-            .ok_or(RuntimeError::Conflict("missing edit_scope on session"))?;
-        let dep = deployment.to_bytes();
-        let base_tree = load_published_tree(
-            &mut tx,
-            &dep,
-            sess.workspace_name.as_str(),
-            sess.base_revision,
-        )?;
-        if snapshot_sha512(&base_tree) != sess.base_manifest_digest {
-            return Err(RuntimeError::State(
-                "published base revision mutated unexpectedly".into(),
-            ));
-        }
-        let cand_tree = build_merged_candidate_tree(&mut tx, &dep, &sess)?;
-        let manifest = FrozenCandidateManifest::build(
-            ManifestLineage {
-                deployment,
-                workspace_name: &sess.workspace_name,
-                session_id,
-                principal_id: &sess.principal_id,
-                author_leaf_kid: sess.leaf_kid,
-                author_terminal_hop_digest: sess.terminal_hop_digest,
-                base_revision: sess.base_revision,
-                edit_scope,
-            },
-            &base_tree,
-            &cand_tree,
-        )?;
+        let manifest = build_frozen_manifest_in_tx(&mut tx, deployment, &sess)?;
         persist_frozen_review(&mut tx, session_id, &manifest)?;
         tx.commit()
             .map_err(|e| RuntimeError::State(format!("commit frozen review: {e}")))?;
@@ -467,9 +444,47 @@ impl StagedWorkspaceStore {
     }
 
     fn connect(&self) -> Result<Client, RuntimeError> {
-        Client::connect(&self.conn_str, NoTls)
-            .map_err(|e| RuntimeError::State(format!("workspace db connect: {e}")))
+        connect_postgres_checked(&self.conn_str, &self.tls_mode)
     }
+}
+
+fn build_frozen_manifest_in_tx(
+    tx: &mut Transaction<'_>,
+    deployment: &Deployment,
+    sess: &LoadedSessionRow,
+) -> Result<FrozenCandidateManifest, RuntimeError> {
+    if sess.mode != SessionMode::StagedReview || sess.status != SessionStatus::Active {
+        return Err(RuntimeError::Conflict(
+            "freeze_candidate requires an ACTIVE StagedReview session",
+        ));
+    }
+    let edit_scope = sess
+        .edit_scope
+        .as_deref()
+        .ok_or(RuntimeError::Conflict("missing edit_scope on session"))?;
+    let dep = deployment.to_bytes();
+    let base_tree =
+        load_published_tree(tx, &dep, sess.workspace_name.as_str(), sess.base_revision)?;
+    if snapshot_sha512(&base_tree) != sess.base_manifest_digest {
+        return Err(RuntimeError::State(
+            "published base revision mutated unexpectedly".into(),
+        ));
+    }
+    let cand_tree = build_merged_candidate_tree(tx, &dep, sess)?;
+    FrozenCandidateManifest::build(
+        ManifestLineage {
+            deployment,
+            workspace_name: &sess.workspace_name,
+            session_id: sess.session_id,
+            principal_id: &sess.principal_id,
+            author_leaf_kid: sess.leaf_kid,
+            author_terminal_hop_digest: sess.terminal_hop_digest,
+            base_revision: sess.base_revision,
+            edit_scope,
+        },
+        &base_tree,
+        &cand_tree,
+    )
 }
 
 fn require_staged_right(
@@ -488,7 +503,7 @@ fn require_staged_right(
 }
 
 fn authenticate_writable_session(
-    conn_str: &str,
+    db: (&str, &PostgresTlsMode),
     tx: &mut Transaction<'_>,
     deployment: &Deployment,
     session_id: ObjectId,
@@ -498,7 +513,7 @@ fn authenticate_writable_session(
 ) -> Result<LoadedSessionRow, RuntimeError> {
     let target = ResourceScope::parse_fs(MatchMode::PrefixSubtree, target_path)?;
     let sess =
-        authenticate_live_session_owner(conn_str, tx, deployment, session_id, caller_key, now)?;
+        authenticate_live_session_owner(db.0, db.1, tx, deployment, session_id, caller_key, now)?;
     verify_chain_allows_fs_path(&sess.chain_bytes, target_path, CallOperation::WriteFile)?;
     if sess.mode != SessionMode::StagedReview {
         return Err(RuntimeError::Conflict("session is read-only"));

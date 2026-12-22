@@ -2,15 +2,16 @@
 //! proof-of-possession, and fleet-wide teardown (`EE Spec 0002 §3.2`).
 
 use crate::manifest::{load_published_tree, snapshot_sha512};
+use crate::oidc::{OidcIssuerPolicy, OidcPrincipalVerifier};
 use capgate_crypto::{KeyPair, key_id, terminal_hop_digest, verify_broker_record};
-use capgate_ee_postgres::PostgresStateBackend;
+use capgate_ee_postgres::{PostgresStateBackend, PostgresTlsMode, connect_postgres_checked};
 use capgate_protocol::{
     CallOperation, CanonicalName, DelegationChain, Deployment, EncodedKey, EnforcementMode,
     MatchMode, NAMESPACE_FILESYSTEM, ObjectId, ParsedSignedHop, ResourceScope, ScopeKind, Writer,
     carve_out_rule_contains, carve_out_rule_matches,
 };
 use capgate_runtime::{EpochError, RuntimeError, random_object_id};
-use postgres::{Client, NoTls, Transaction};
+use postgres::{Client, Transaction};
 
 const SESSION_POP_ROLE: &[u8] = b"capgate/ee/session-pop/v1";
 const SESSION_OPERATOR_ROLE: &[u8] = b"capgate/ee/session-operator/v1";
@@ -33,8 +34,16 @@ CREATE TABLE IF NOT EXISTS ee_fleet_sessions (
     lease_expires_at BIGINT NOT NULL,
     edit_count BIGINT NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
-    frozen_review_digest BYTEA
+    frozen_review_digest BYTEA,
+    oidc_iss TEXT,
+    oidc_sub TEXT,
+    oidc_roles_json TEXT,
+    terminal_at BIGINT
 );
+ALTER TABLE ee_fleet_sessions ADD COLUMN IF NOT EXISTS oidc_iss TEXT;
+ALTER TABLE ee_fleet_sessions ADD COLUMN IF NOT EXISTS oidc_sub TEXT;
+ALTER TABLE ee_fleet_sessions ADD COLUMN IF NOT EXISTS oidc_roles_json TEXT;
+ALTER TABLE ee_fleet_sessions ADD COLUMN IF NOT EXISTS terminal_at BIGINT;
 "#;
 
 /// Versioned v1 private staged editing permissions (`Spec 0007 §3`, `EE Spec 0002 §3.2`).
@@ -169,6 +178,7 @@ pub struct SessionRegisterParams<'a> {
     base_manifest_digest: [u8; 64],
     mode: SessionMode,
     lease_expires_at: u64,
+    oidc_assertion: Option<&'a str>,
 }
 
 impl<'a> SessionRegisterParams<'a> {
@@ -214,7 +224,15 @@ impl<'a> SessionRegisterParams<'a> {
             base_manifest_digest: base.1,
             mode,
             lease_expires_at,
+            oidc_assertion: None,
         })
+    }
+
+    /// Attach a signed enterprise OIDC PoP identity assertion (`cnf.kid == leaf_kid`) required when
+    /// [`FleetSessionSupervisor`] has an active [`OidcIssuerPolicy`] (`EE Spec 0003 §3.3`).
+    pub fn with_oidc_assertion(mut self, assertion: &'a str) -> Self {
+        self.oidc_assertion = Some(assertion);
+        self
     }
 
     pub fn read_only(
@@ -285,6 +303,7 @@ pub struct RegisteredSession {
     base_revision: u64,
     mode: SessionMode,
     lease_expires_at: u64,
+    verified_roles: Vec<CanonicalName>,
 }
 
 impl RegisteredSession {
@@ -309,6 +328,9 @@ impl RegisteredSession {
     pub fn lease_expires_at(&self) -> u64 {
         self.lease_expires_at
     }
+    pub fn verified_roles(&self) -> &[CanonicalName] {
+        &self.verified_roles
+    }
 }
 
 /// Operator inspection record for an active or retired fleet session.
@@ -325,6 +347,10 @@ pub struct SessionInspection {
     lease_expires_at: u64,
     edit_count: u64,
     frozen_review_digest: Option<[u8; 64]>,
+    oidc_issuer: Option<String>,
+    oidc_subject: Option<String>,
+    verified_roles: Vec<CanonicalName>,
+    terminal_at: Option<u64>,
 }
 
 impl SessionInspection {
@@ -361,17 +387,44 @@ impl SessionInspection {
     pub fn frozen_review_digest(&self) -> Option<&[u8; 64]> {
         self.frozen_review_digest.as_ref()
     }
+    pub fn oidc_issuer(&self) -> Option<&str> {
+        self.oidc_issuer.as_deref()
+    }
+    pub fn oidc_subject(&self) -> Option<&str> {
+        self.oidc_subject.as_deref()
+    }
+    pub fn verified_roles(&self) -> &[CanonicalName] {
+        &self.verified_roles
+    }
+    pub fn terminal_at(&self) -> Option<u64> {
+        self.terminal_at
+    }
 }
 
 /// Multi-user fleet session lifecycle supervisor backed by PostgreSQL.
 pub struct FleetSessionSupervisor {
     conn_str: String,
+    tls_mode: PostgresTlsMode,
+    oidc_policy: Option<OidcIssuerPolicy>,
+}
+
+struct VerifiedOidcSessionRow {
+    issuer: String,
+    subject: String,
+    roles: Vec<CanonicalName>,
+    roles_json: String,
 }
 
 impl FleetSessionSupervisor {
     pub fn initialize(conn_str: &str) -> Result<Self, RuntimeError> {
-        let mut client = Client::connect(conn_str, NoTls)
-            .map_err(|e| RuntimeError::State(format!("session db connect: {e}")))?;
+        Self::initialize_with_tls(conn_str, PostgresTlsMode::DisableLoopbackOnly)
+    }
+
+    pub fn initialize_with_tls(
+        conn_str: &str,
+        tls_mode: PostgresTlsMode,
+    ) -> Result<Self, RuntimeError> {
+        let mut client = connect_postgres_checked(conn_str, &tls_mode)?;
         let mut tx = client
             .transaction()
             .map_err(|e| RuntimeError::State(format!("session schema tx: {e}")))?;
@@ -383,7 +436,19 @@ impl FleetSessionSupervisor {
             .map_err(|e| RuntimeError::State(format!("session schema commit: {e}")))?;
         Ok(Self {
             conn_str: conn_str.to_owned(),
+            tls_mode,
+            oidc_policy: None,
         })
+    }
+
+    /// Require cryptographic OIDC PoP identity verification on every [`Self::register_session`] call.
+    pub fn with_oidc_policy(mut self, policy: OidcIssuerPolicy) -> Self {
+        self.oidc_policy = Some(policy);
+        self
+    }
+
+    pub fn tls_mode(&self) -> &PostgresTlsMode {
+        &self.tls_mode
     }
 
     pub fn connection_string(&self) -> &str {
@@ -435,17 +500,29 @@ impl FleetSessionSupervisor {
                 "session lease_expires_at must fall within (now, leaf_grant.exp]",
             ));
         }
-        PostgresStateBackend::verify_active_delegation_chain(
+        PostgresStateBackend::verify_active_delegation_chain_with_tls(
             &self.conn_str,
+            &self.tls_mode,
             params.deployment,
             &chain,
             now,
         )?;
-        self.verify_pinned_base_revision(&params)?;
-        let session_id = random_object_id()?;
         let leaf_pub = last.body().child.clone();
         let leaf_kid = key_id(&leaf_pub);
-        self.insert_session_row(session_id, &params, &chain, &leaf_pub, &leaf_kid)?;
+        let oidc_meta = self.verify_optional_oidc_admission(&params, &chain, &leaf_kid, now)?;
+        self.verify_pinned_base_revision(&params)?;
+        let session_id = random_object_id()?;
+        let verified_roles = oidc_meta
+            .as_ref()
+            .map_or_else(Vec::new, |m| m.roles.clone());
+        self.insert_session_row(
+            session_id,
+            &params,
+            &chain,
+            &leaf_pub,
+            &leaf_kid,
+            oidc_meta.as_ref(),
+        )?;
         Ok(RegisteredSession {
             session_id,
             principal_id: params.principal_id,
@@ -454,7 +531,53 @@ impl FleetSessionSupervisor {
             base_revision: params.base_revision,
             mode: params.mode,
             lease_expires_at: params.lease_expires_at,
+            verified_roles,
         })
+    }
+
+    fn verify_optional_oidc_admission(
+        &self,
+        params: &SessionRegisterParams<'_>,
+        chain: &DelegationChain,
+        leaf_kid: &[u8; 32],
+        now: u64,
+    ) -> Result<Option<VerifiedOidcSessionRow>, RuntimeError> {
+        let Some(policy) = &self.oidc_policy else {
+            return Ok(None);
+        };
+        let token = params.oidc_assertion.ok_or(RuntimeError::Conflict(
+            "OIDC identity policy is active; signed OIDC PoP assertion required (unverified --principal forbidden)",
+        ))?;
+        let hwm = PostgresStateBackend::read_deployment_clock_hwm_with_tls(
+            &self.conn_str,
+            &self.tls_mode,
+            params.deployment,
+        )?;
+        let verified = OidcPrincipalVerifier::verify_session_admission(
+            policy,
+            token,
+            params.deployment,
+            chain,
+            leaf_kid,
+            params.lease_expires_at,
+            (now, hwm),
+        )?;
+        if &params.principal_id != verified.subject() {
+            return Err(RuntimeError::WrongPrincipal);
+        }
+        let roles_strs: Vec<&str> = verified
+            .verified_roles()
+            .iter()
+            .map(CanonicalName::as_str)
+            .collect();
+        let roles_json = serde_json::to_string(&roles_strs)
+            .map_err(|_| RuntimeError::Conflict("failed to serialize verified OIDC roles"))?;
+        Ok(Some(VerifiedOidcSessionRow {
+            issuer: verified.issuer().to_owned(),
+            subject: verified.subject().as_str().to_owned(),
+            roles: verified.verified_roles().to_vec(),
+            roles_json,
+        }))
     }
 
     fn verify_pinned_base_revision(
@@ -500,6 +623,7 @@ impl FleetSessionSupervisor {
         chain: &DelegationChain,
         leaf_pub: &EncodedKey,
         leaf_kid: &[u8; 32],
+        oidc_meta: Option<&VerifiedOidcSessionRow>,
     ) -> Result<(), RuntimeError> {
         let mut client = self.connect()?;
         let dep = params.deployment.to_bytes();
@@ -511,13 +635,17 @@ impl FleetSessionSupervisor {
             .map_err(|_| RuntimeError::Conflict("base_revision overflow"))?;
         let exp_i64 = i64::try_from(params.lease_expires_at)
             .map_err(|_| RuntimeError::Conflict("lease_expires_at overflow"))?;
+        let oidc_iss = oidc_meta.map(|m| m.issuer.as_str());
+        let oidc_sub = oidc_meta.map(|m| m.subject.as_str());
+        let oidc_roles = oidc_meta.map(|m| m.roles_json.as_str());
         client
             .execute(
                 "INSERT INTO ee_fleet_sessions \
                  (session_id, deployment_bytes, workspace_name, principal_id, leaf_kid, \
                   leaf_pub_bytes, chain_bytes, terminal_hop_digest, edit_scope, edit_rights_v1, \
-                  base_revision, base_manifest_digest, session_mode, lease_expires_at, edit_count, status) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, 'ACTIVE')",
+                  base_revision, base_manifest_digest, session_mode, lease_expires_at, edit_count, \
+                  status, oidc_iss, oidc_sub, oidc_roles_json) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, 'ACTIVE', $15, $16, $17)",
                 &[
                     &session_id.as_bytes().as_slice(),
                     &dep.as_slice(),
@@ -533,6 +661,9 @@ impl FleetSessionSupervisor {
                     &params.base_manifest_digest.as_slice(),
                     &params.mode.as_str(),
                     &exp_i64,
+                    &oidc_iss,
+                    &oidc_sub,
+                    &oidc_roles,
                 ],
             )
             .map_err(|e| RuntimeError::State(format!("insert fleet session: {e}")))?;
@@ -592,25 +723,31 @@ impl FleetSessionSupervisor {
         let _ = verify_clock_and_epoch_bounds(&mut tx, deployment, now)?;
         let row = load_session_row_for_update(&mut tx, deployment, session_id)?;
         verify_issuer_or_root_pop(deployment, session_id, &row.chain_bytes, operator_key, now)?;
-        let next_status = match row.status {
-            SessionStatus::Applied | SessionStatus::Discarded => row.status,
+        let (next_status, term_ts) = match row.status {
+            SessionStatus::Applied | SessionStatus::Discarded => (row.status, row.terminal_at),
+            SessionStatus::Revoked => (SessionStatus::Revoked, row.terminal_at.or(Some(now))),
             _ => {
+                let now_i64 =
+                    i64::try_from(now).map_err(|_| RuntimeError::Conflict("timestamp overflow"))?;
                 tx.execute(
-                    "UPDATE ee_fleet_sessions SET status = 'REVOKED' WHERE session_id = $1",
-                    &[&session_id.as_bytes().as_slice()],
+                    "UPDATE ee_fleet_sessions \
+                     SET status = 'REVOKED', terminal_at = COALESCE(terminal_at, $2) \
+                     WHERE session_id = $1",
+                    &[&session_id.as_bytes().as_slice(), &now_i64],
                 )
                 .map_err(|e| RuntimeError::State(format!("teardown update: {e}")))?;
-                SessionStatus::Revoked
+                (SessionStatus::Revoked, Some(now))
             }
         };
         tx.commit()
             .map_err(|e| RuntimeError::State(format!("commit teardown: {e}")))?;
-        Ok(row.into_inspection(next_status))
+        let mut insp = row;
+        insp.terminal_at = term_ts;
+        Ok(insp.into_inspection(next_status))
     }
 
-    fn connect(&self) -> Result<Client, RuntimeError> {
-        Client::connect(&self.conn_str, NoTls)
-            .map_err(|e| RuntimeError::State(format!("session db connect: {e}")))
+    pub(crate) fn connect(&self) -> Result<Client, RuntimeError> {
+        connect_postgres_checked(&self.conn_str, &self.tls_mode)
     }
 }
 
@@ -631,10 +768,19 @@ pub(crate) struct LoadedSessionRow {
     pub edit_count: u64,
     pub status: SessionStatus,
     pub frozen_review_digest: Option<[u8; 64]>,
+    pub oidc_issuer: Option<String>,
+    pub oidc_subject: Option<String>,
+    pub verified_roles: Vec<CanonicalName>,
+    pub terminal_at: Option<u64>,
 }
 
 impl LoadedSessionRow {
     fn into_inspection(self, status: SessionStatus) -> SessionInspection {
+        let term = if status == SessionStatus::Expired {
+            self.terminal_at.or(Some(self.lease_expires_at))
+        } else {
+            self.terminal_at
+        };
         SessionInspection {
             session_id: self.session_id,
             workspace_name: self.workspace_name,
@@ -647,6 +793,10 @@ impl LoadedSessionRow {
             lease_expires_at: self.lease_expires_at,
             edit_count: self.edit_count,
             frozen_review_digest: self.frozen_review_digest,
+            oidc_issuer: self.oidc_issuer,
+            oidc_subject: self.oidc_subject,
+            verified_roles: self.verified_roles,
+            terminal_at: term,
         }
     }
 }
@@ -662,7 +812,7 @@ pub(crate) fn load_session_row_for_update(
             "SELECT workspace_name, principal_id, leaf_kid, leaf_pub_bytes, chain_bytes, \
                     terminal_hop_digest, edit_scope, base_revision, base_manifest_digest, \
                     session_mode, lease_expires_at, edit_count, status, frozen_review_digest, \
-                    edit_rights_v1 \
+                    edit_rights_v1, oidc_iss, oidc_sub, oidc_roles_json, terminal_at \
              FROM ee_fleet_sessions \
              WHERE session_id = $1 AND deployment_bytes = $2 FOR UPDATE",
             &[&session_id.as_bytes().as_slice(), &dep.as_slice()],
@@ -679,6 +829,46 @@ fn decode_loaded_session(
     let mut pr = capgate_protocol::Reader::new(r.get(3));
     let leaf_pub = EncodedKey::decode(&mut pr)?;
     pr.finish()?;
+    let (leaf_kid, term_hop, base_dig, frozen_opt) = decode_fixed_session_digests(r)?;
+    let mode = SessionMode::parse_db(r.get(9))?;
+    let raw_rights = u32::try_from(r.get::<_, i64>(14))
+        .map_err(|_| RuntimeError::State("corrupt session edit_rights_v1".into()))?;
+    let edit_rights = match mode {
+        SessionMode::ReadOnly => None,
+        SessionMode::StagedReview => Some(StagedEditRights::from_bits(raw_rights)?),
+    };
+    let verified_roles = decode_verified_roles(r.get::<_, Option<String>>(17))?;
+    let terminal_at = r
+        .get::<_, Option<i64>>(18)
+        .map(|v| u64::try_from(v).map_err(|_| RuntimeError::State("negative terminal_at".into())))
+        .transpose()?;
+    Ok(LoadedSessionRow {
+        session_id,
+        workspace_name: CanonicalName::parse(r.get(0))?,
+        principal_id: CanonicalName::parse(r.get(1))?,
+        leaf_kid,
+        leaf_pub,
+        chain_bytes: r.get(4),
+        terminal_hop_digest: term_hop,
+        edit_scope: r.get(6),
+        edit_rights,
+        base_revision: r.get::<_, i64>(7) as u64,
+        base_manifest_digest: base_dig,
+        mode,
+        lease_expires_at: r.get::<_, i64>(10) as u64,
+        edit_count: r.get::<_, i64>(11) as u64,
+        status: SessionStatus::parse_db(r.get(12))?,
+        frozen_review_digest: frozen_opt,
+        oidc_issuer: r.get(15),
+        oidc_subject: r.get(16),
+        verified_roles,
+        terminal_at,
+    })
+}
+
+type SessionFixedDigests = ([u8; 32], [u8; 64], [u8; 64], Option<[u8; 64]>);
+
+fn decode_fixed_session_digests(r: &postgres::Row) -> Result<SessionFixedDigests, RuntimeError> {
     let leaf_kid: [u8; 32] = r
         .get::<_, &[u8]>(2)
         .try_into()
@@ -698,34 +888,23 @@ fn decode_loaded_session(
         ),
         None => None,
     };
-    let mode = SessionMode::parse_db(r.get(9))?;
-    let raw_rights = u32::try_from(r.get::<_, i64>(14))
-        .map_err(|_| RuntimeError::State("corrupt session edit_rights_v1".into()))?;
-    let edit_rights = match mode {
-        SessionMode::ReadOnly => None,
-        SessionMode::StagedReview => Some(StagedEditRights::from_bits(raw_rights)?),
-    };
-    Ok(LoadedSessionRow {
-        session_id,
-        workspace_name: CanonicalName::parse(r.get(0))?,
-        principal_id: CanonicalName::parse(r.get(1))?,
-        leaf_kid,
-        leaf_pub,
-        chain_bytes: r.get(4),
-        terminal_hop_digest: term_hop,
-        edit_scope: r.get(6),
-        edit_rights,
-        base_revision: r.get::<_, i64>(7) as u64,
-        base_manifest_digest: base_dig,
-        mode,
-        lease_expires_at: r.get::<_, i64>(10) as u64,
-        edit_count: r.get::<_, i64>(11) as u64,
-        status: SessionStatus::parse_db(r.get(12))?,
-        frozen_review_digest: frozen_opt,
-    })
+    Ok((leaf_kid, term_hop, base_dig, frozen_opt))
 }
 
-fn verify_clock_and_epoch_bounds(
+fn decode_verified_roles(raw_opt: Option<String>) -> Result<Vec<CanonicalName>, RuntimeError> {
+    let Some(raw) = raw_opt else {
+        return Ok(Vec::new());
+    };
+    let names: Vec<String> = serde_json::from_str(&raw)
+        .map_err(|_| RuntimeError::State("corrupt oidc_roles_json in postgres".into()))?;
+    let mut out = Vec::with_capacity(names.len());
+    for n in names {
+        out.push(CanonicalName::parse(&n)?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn verify_clock_and_epoch_bounds(
     tx: &mut Transaction<'_>,
     deployment: &Deployment,
     now: u64,
@@ -762,6 +941,7 @@ fn verify_clock_and_epoch_bounds(
 
 pub(crate) fn authenticate_live_session_owner(
     conn_str: &str,
+    tls_mode: &PostgresTlsMode,
     tx: &mut Transaction<'_>,
     deployment: &Deployment,
     session_id: ObjectId,
@@ -784,7 +964,9 @@ pub(crate) fn authenticate_live_session_owner(
         return Err(RuntimeError::Conflict("fleet session has been torn down"));
     }
     let chain = DelegationChain::decode_exact(&row.chain_bytes)?;
-    PostgresStateBackend::verify_active_delegation_chain(conn_str, deployment, &chain, now)?;
+    PostgresStateBackend::verify_active_delegation_chain_with_tls(
+        conn_str, tls_mode, deployment, &chain, now,
+    )?;
     Ok(row)
 }
 
@@ -797,7 +979,9 @@ fn refresh_expiry_if_needed(
 ) -> Result<SessionStatus, RuntimeError> {
     if matches!(current, SessionStatus::Active | SessionStatus::Frozen) && now >= lease_expires_at {
         tx.execute(
-            "UPDATE ee_fleet_sessions SET status = 'EXPIRED' WHERE session_id = $1",
+            "UPDATE ee_fleet_sessions \
+             SET status = 'EXPIRED', terminal_at = COALESCE(terminal_at, lease_expires_at) \
+             WHERE session_id = $1",
             &[&session_id.as_bytes().as_slice()],
         )
         .map_err(|e| RuntimeError::State(format!("expire fleet session: {e}")))?;

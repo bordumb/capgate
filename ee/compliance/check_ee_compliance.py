@@ -27,6 +27,7 @@ LOCAL_EE = {"capgate-ee-" + n for n in ("broker", "cli", "postgres", "sessions")
 APPROVED_CHOICES = {
     "0BSD OR MIT OR Apache-2.0": "MIT",
     "Apache-2.0": "Apache-2.0",
+    "Apache-2.0 AND ISC": "Apache-2.0 AND ISC",
     "Apache-2.0 OR BSL-1.0": "Apache-2.0",
     "Apache-2.0 OR BSL-1.0 OR MIT": "MIT",
     "Apache-2.0 OR ISC OR MIT": "MIT",

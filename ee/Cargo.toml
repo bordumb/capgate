@@ -13,15 +13,23 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+base64 = "0.23"
 capgate-protocol = { path = "../crates/capgate-protocol" }
 capgate-crypto = { path = "../crates/capgate-crypto" }
 capgate-files = { path = "../crates/capgate-files" }
 capgate-runtime = { path = "../crates/capgate-runtime" }
 capgate-sdk = { path = "../crates/capgate-sdk" }
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["std"] }
 libc = "0.2"
 postgres = { version = "0.19.14", default-features = false }
+rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8.5"
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
 serde_json = "1.0"
 sha2 = "0.11"
+subtle = "2.6"
+tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["ring"] }
 zeroize = "1.9"
 
 [profile.dev.package.keccak]

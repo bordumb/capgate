@@ -4,7 +4,7 @@ use super::*;
 // be discarded, never committed or dispatched by the worker.
 pub(super) struct AuthJob {
     pub(super) backend: EvaluatorBackend,
-    pub(super) signer: Arc<KeyPair>,
+    pub(super) signer: Arc<dyn DomainSigner>,
     pub(super) common: RecordCommon,
     pub(super) receipt_id: ObjectId,
     pub(super) request_kind: RequestKind,

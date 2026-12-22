@@ -92,7 +92,7 @@ impl<S: StateBackend> Gateway<S> {
 
 fn submit_revoke_in_tx(
     tx: &mut dyn StateWriteTx,
-    gw_key: &Arc<KeyPair>,
+    gw_key: &Arc<dyn DomainSigner>,
     clock: &AnchoredClock,
     backend: EvaluatorBackend,
     inflight_worker: &mut Option<std::thread::JoinHandle<()>>,
@@ -134,7 +134,7 @@ fn submit_revoke_in_tx(
 
 fn commit_fresh_revoke(
     tx: &mut dyn StateWriteTx,
-    gw_key: &Arc<KeyPair>,
+    gw_key: &Arc<dyn DomainSigner>,
     backend: EvaluatorBackend,
     inflight_worker: &mut Option<std::thread::JoinHandle<()>>,
     target: (&TxHeadContext, &capgate_crypto::VerifiedRevocation, &[u8]),
@@ -171,7 +171,7 @@ fn commit_fresh_revoke(
     })?;
     maybe_auto_checkpoint_in_tx(
         tx,
-        gw_key,
+        gw_key.as_ref(),
         &ctx.epoch,
         ctx.non_checkpoint_since_last + 1,
         log_index,

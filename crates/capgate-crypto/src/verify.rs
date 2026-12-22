@@ -2,7 +2,7 @@
 //! signed record emission, and genesis-to-head offline audit log verification (Spec 0001 §4.A, §4.E).
 
 use crate::{
-    CryptoError, KeyPair, component_keys, decode_canonical_threshold_key, digest_slot, key_id,
+    CryptoError, component_keys, decode_canonical_threshold_key, digest_slot, key_id,
     policy_digest, trust_digest, verify_domain,
 };
 use capgate_protocol::{
@@ -1051,13 +1051,14 @@ fn advance_prefix_quotas(
     Ok(())
 }
 
-/// Sign a binary `Record = domain:u8 | Signed(gw_suite, domain, body)`.
-pub fn sign_log_record(
-    gateway_key: &KeyPair,
+/// Sign a binary `Record = domain:u8 | Signed(gw_suite, domain, body)` and verify the signature
+/// against `gateway_key.public_key()` before returning (`Spec 0001 §4.A`, post-sign verification).
+pub fn sign_log_record<S: crate::DomainSigner + ?Sized>(
+    gateway_key: &S,
     domain: RecordDomain,
     body: &[u8],
 ) -> Result<(Vec<u8>, CanonicalDigest64), CryptoError> {
-    let sig = gateway_key.sign_domain(domain.domain_id(), body)?;
+    let sig = crate::sign_domain_verified(gateway_key, domain.domain_id(), body)?;
     let raw = ParsedRecord::encode_raw(domain, body, &sig)?;
     let hash = digest_slot(gateway_key.suite(), DomainId::RecordDigest, &raw);
     Ok((raw, hash))

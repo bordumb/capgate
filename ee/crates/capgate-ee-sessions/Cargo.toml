@@ -6,6 +6,7 @@ publish = false
 license-file = "../../LICENSE"
 
 [dependencies]
+base64.workspace = true
 capgate-crypto.workspace = true
 capgate-ee-broker = { path = "../capgate-ee-broker" }
 capgate-ee-postgres = { path = "../capgate-ee-postgres" }

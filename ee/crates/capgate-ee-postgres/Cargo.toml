@@ -6,9 +6,14 @@ publish = false
 license-file = "../../LICENSE"
 
 [dependencies]
+base64.workspace = true
 capgate-crypto.workspace = true
 capgate-files.workspace = true
 capgate-protocol.workspace = true
 capgate-runtime.workspace = true
 libc.workspace = true
 postgres.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
+tokio-postgres-rustls.workspace = true

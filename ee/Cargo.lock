@@ -166,6 +166,8 @@ dependencies = [
  "capgate-ee-broker",
  "capgate-ee-postgres",
  "capgate-ee-sessions",
+ "capgate-ee-siem",
+ "capgate-ee-witness",
  "capgate-files",
  "capgate-protocol",
  "capgate-runtime",
@@ -211,6 +213,41 @@ dependencies = [
  "postgres",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "capgate-ee-siem"
+version = "0.1.1"
+dependencies = [
+ "capgate-crypto",
+ "capgate-ee-broker",
+ "capgate-ee-postgres",
+ "capgate-ee-witness",
+ "capgate-protocol",
+ "capgate-runtime",
+ "capgate-sdk",
+ "postgres",
+ "rustls",
+ "rustls-pki-types",
+ "serde_json",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
+name = "capgate-ee-witness"
+version = "0.1.1"
+dependencies = [
+ "capgate-crypto",
+ "capgate-ee-broker",
+ "capgate-ee-postgres",
+ "capgate-protocol",
+ "capgate-runtime",
+ "postgres",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]

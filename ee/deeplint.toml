@@ -60,6 +60,41 @@ allowed = [
 ]
 
 [[crate_policies]]
+name = "capgate-ee-witness zero-payload RFC 9162 Merkle witness grid allowlist"
+packages = ["capgate-ee-witness"]
+allowed = [
+    "capgate-crypto",
+    "capgate-ee-broker",
+    "capgate-ee-postgres",
+    "capgate-protocol",
+    "capgate-runtime",
+    "postgres",
+    "serde_json",
+    "sha2",
+    "subtle",
+    "zeroize",
+]
+
+[[crate_policies]]
+name = "capgate-ee-siem durable SIEM cursor shipper and fleet forensics allowlist"
+packages = ["capgate-ee-siem"]
+allowed = [
+    "capgate-crypto",
+    "capgate-ee-broker",
+    "capgate-ee-postgres",
+    "capgate-ee-witness",
+    "capgate-protocol",
+    "capgate-runtime",
+    "capgate-sdk",
+    "postgres",
+    "rustls",
+    "rustls-pki-types",
+    "serde_json",
+    "sha2",
+    "zeroize",
+]
+
+[[crate_policies]]
 name = "capgate-ee-cli enterprise daemon binary allowlist"
 packages = ["capgate-ee-cli"]
 allowed = [
@@ -68,6 +103,8 @@ allowed = [
     "capgate-ee-broker",
     "capgate-ee-postgres",
     "capgate-ee-sessions",
+    "capgate-ee-siem",
+    "capgate-ee-witness",
     "capgate-files",
     "capgate-protocol",
     "capgate-runtime",

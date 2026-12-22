@@ -10,9 +10,9 @@ use capgate_crypto::{
     VerifyOptions, expand_key_kids, terminal_hop_digest, verify_log_from_genesis,
 };
 use capgate_protocol::{
-    ActionSubmission, AuthRecordBody, DecisionFrameV1, DecisionKind, Deployment, MAX_QUOTA_SLOTS,
-    ParsedRecord, PolicyRecord, RecordDomain, RequestKind, RevokeSubmission, TrustBundle, Writer,
-    decode_envelope, to_hex,
+    ActionSubmission, AuthRecordBody, CanonicalName, DecisionFrameV1, DecisionKind, Deployment,
+    ExecOutcome, MAX_QUOTA_SLOTS, ObjectId, ParsedRecord, PolicyRecord, RecordDomain, RequestKind,
+    RevokeSubmission, TrustBundle, Writer, decode_envelope, to_hex,
 };
 use capgate_runtime::{QuotaPoolCounts, RuntimeError, random_object_id};
 use postgres::{Client, GenericClient, IsolationLevel, Transaction};
@@ -31,39 +31,63 @@ struct HeadSnapshot {
     expected_index: u64,
     expected_head: [u8; 64],
     non_checkpoint_since_last: u64,
+    checkpoint_required: bool,
+    export_halted: bool,
+}
+
+struct VerifiedSnapshotState {
+    head: HeadSnapshot,
+    epochs: BTreeMap<u64, ValidatedEpoch>,
+    records: Vec<Vec<u8>>,
+    report: Option<AuditVerificationReport>,
 }
 
 pub(crate) fn load_and_verify_from_genesis(
     client: &mut Client,
     deployment: &Deployment,
 ) -> Result<VerifiedFleetHistory, RuntimeError> {
-    let dep_bytes = deployment.to_bytes();
-    let dep_slice = dep_bytes.as_slice();
     let mut snap_tx = client
         .build_transaction()
         .isolation_level(IsolationLevel::RepeatableRead)
         .read_only(true)
         .start()
         .map_err(pg_err)?;
+    let state = verify_deployment_in_snapshot_tx(&mut snap_tx, deployment)?;
+    snap_tx.commit().map_err(pg_err)?;
+    Ok(VerifiedFleetHistory {
+        epochs: state.epochs,
+        records: state.records,
+    })
+}
 
-    let head = load_head_snapshot(&mut snap_tx, dep_slice)?;
-    let (epochs, intervals) = load_epochs_and_intervals(&mut snap_tx, dep_slice)?;
+fn verify_deployment_in_snapshot_tx(
+    snap_tx: &mut Transaction<'_>,
+    deployment: &Deployment,
+) -> Result<VerifiedSnapshotState, RuntimeError> {
+    let dep_bytes = deployment.to_bytes();
+    let dep_slice = dep_bytes.as_slice();
+    let head = load_head_snapshot(snap_tx, dep_slice)?;
+    let (epochs, intervals) = load_epochs_and_intervals(snap_tx, dep_slice)?;
     if epochs.last_key_value().map(|(&k, _)| k) != Some(head.current_epoch) {
         return Err(RuntimeError::State(
             "postgres deployment_heads.current_epoch disagrees with latest epoch".into(),
         ));
     }
-    let cutoffs = verify_pg_historical_trust(&mut snap_tx, dep_slice, &epochs)?;
-    let records = load_ordered_records(&mut snap_tx, dep_slice)?;
+    let cutoffs = verify_pg_historical_trust(snap_tx, dep_slice, &epochs)?;
+    let records = load_ordered_records(snap_tx, dep_slice)?;
     if records.len() as u64 != head.expected_index {
         return Err(RuntimeError::State(
             "postgres log count disagrees with deployment_heads.log_index".into(),
         ));
     }
     if records.is_empty() {
-        verify_empty_pg_projections(&mut snap_tx, dep_slice, &head)?;
-        snap_tx.commit().map_err(pg_err)?;
-        return Ok(VerifiedFleetHistory { epochs, records });
+        verify_empty_pg_projections(snap_tx, dep_slice, &head)?;
+        return Ok(VerifiedSnapshotState {
+            head,
+            epochs,
+            records,
+            report: None,
+        });
     }
     let opts = VerifyOptions {
         effective_intervals: Some(intervals),
@@ -76,16 +100,14 @@ pub(crate) fn load_and_verify_from_genesis(
         ));
     }
     verify_pg_projections_match_log(
-        &mut snap_tx,
-        dep_slice,
-        deployment,
-        &records,
-        &cutoffs,
-        &report,
-        &head,
+        snap_tx, dep_slice, deployment, &records, &cutoffs, &report, &head,
     )?;
-    snap_tx.commit().map_err(pg_err)?;
-    Ok(VerifiedFleetHistory { epochs, records })
+    Ok(VerifiedSnapshotState {
+        head,
+        epochs,
+        records,
+        report: Some(report),
+    })
 }
 
 fn load_head_snapshot(
@@ -94,7 +116,8 @@ fn load_head_snapshot(
 ) -> Result<HeadSnapshot, RuntimeError> {
     let row = tx
         .query_opt(
-            "SELECT current_epoch, clock_hwm, log_index, head_record_hash, non_checkpoint_since_last \
+            "SELECT current_epoch, clock_hwm, log_index, head_record_hash, \
+                    non_checkpoint_since_last, checkpoint_required, export_halted \
              FROM deployment_heads WHERE deployment_bytes = $1",
             &[&dep_slice],
         )
@@ -106,6 +129,8 @@ fn load_head_snapshot(
         expected_index: from_pg_i64(row.get(2), "deployment_heads.log_index")?,
         expected_head: decode_fixed(row.get(3), "head_record_hash")?,
         non_checkpoint_since_last: from_pg_i64(row.get(4), "non_checkpoint_since_last")?,
+        checkpoint_required: row.get(5),
+        export_halted: row.get(6),
     })
 }
 
@@ -640,6 +665,144 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), RuntimeError> {
         return Err(RuntimeError::Filesystem(format!("rename export: {e}")));
     }
     sync_parent_dir(parent)
+}
+
+/// Snapshot-isolated genesis-replayed deployment health summary for `EE Spec 0005 §3.3.2`.
+#[derive(Debug, Clone)]
+pub struct VerifiedDeploymentForensics {
+    deployment: Deployment,
+    current_epoch: u64,
+    epoch_versions: Vec<u64>,
+    record_count: u64,
+    head_record_hash: [u8; 64],
+    checkpoint_required: bool,
+    export_halted: bool,
+    locked_unknown_attempts: u64,
+    in_flight_attempts: u64,
+    replay_report: Option<AuditVerificationReport>,
+}
+
+impl VerifiedDeploymentForensics {
+    pub fn deployment(&self) -> &Deployment {
+        &self.deployment
+    }
+    pub const fn current_epoch(&self) -> u64 {
+        self.current_epoch
+    }
+    pub fn epoch_versions(&self) -> &[u64] {
+        &self.epoch_versions
+    }
+    pub const fn record_count(&self) -> u64 {
+        self.record_count
+    }
+    pub const fn head_record_hash(&self) -> &[u8; 64] {
+        &self.head_record_hash
+    }
+    pub const fn checkpoint_required(&self) -> bool {
+        self.checkpoint_required
+    }
+    pub const fn export_halted(&self) -> bool {
+        self.export_halted
+    }
+    pub const fn locked_unknown_attempts(&self) -> u64 {
+        self.locked_unknown_attempts
+    }
+    pub const fn in_flight_attempts(&self) -> u64 {
+        self.in_flight_attempts
+    }
+    pub fn replay_report(&self) -> Option<&AuditVerificationReport> {
+        self.replay_report.as_ref()
+    }
+}
+
+pub(crate) fn list_deployments_sorted(
+    client: &mut Client,
+) -> Result<Vec<Deployment>, RuntimeError> {
+    let exists: bool = client
+        .query_one(
+            "SELECT to_regclass('deployment_heads')::TEXT IS NOT NULL",
+            &[],
+        )
+        .map_err(pg_err)?
+        .get(0);
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let rows = client
+        .query(
+            "SELECT audience, workspace_id FROM deployment_heads ORDER BY audience ASC, workspace_id ASC",
+            &[],
+        )
+        .map_err(pg_err)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let aud = CanonicalName::parse(r.get(0))?;
+        let ws = ObjectId::from_bytes(decode_fixed(r.get(1), "deployment_heads.workspace_id")?)?;
+        out.push(Deployment {
+            audience: aud,
+            workspace: ws,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn inspect_deployment_forensics_snapshot(
+    client: &mut Client,
+    deployment: &Deployment,
+) -> Result<VerifiedDeploymentForensics, RuntimeError> {
+    let dep_bytes = deployment.to_bytes();
+    let dep_slice = dep_bytes.as_slice();
+    let mut snap_tx = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .map_err(pg_err)?;
+    let state = verify_deployment_in_snapshot_tx(&mut snap_tx, deployment)?;
+    let (locked_unknown_attempts, in_flight_attempts) =
+        count_unresolved_attempts(&mut snap_tx, dep_slice)?;
+    snap_tx.commit().map_err(pg_err)?;
+    Ok(VerifiedDeploymentForensics {
+        deployment: deployment.clone(),
+        current_epoch: state.head.current_epoch,
+        epoch_versions: state.epochs.keys().copied().collect(),
+        record_count: state.head.expected_index,
+        head_record_hash: state.head.expected_head,
+        checkpoint_required: state.head.checkpoint_required,
+        export_halted: state.head.export_halted,
+        locked_unknown_attempts,
+        in_flight_attempts,
+        replay_report: state.report,
+    })
+}
+
+fn count_unresolved_attempts(
+    tx: &mut Transaction<'_>,
+    dep_slice: &[u8],
+) -> Result<(u64, u64), RuntimeError> {
+    let timed_out = i16::from(ExecOutcome::TimedOut as u8);
+    let unknown = i16::from(ExecOutcome::Unknown as u8);
+    let locked_cnt: i64 = tx
+        .query_one(
+            "SELECT COUNT(*) FROM attempts \
+             WHERE deployment_bytes = $1 AND status = 'TERMINAL' \
+               AND terminal_outcome IN ($2, $3) AND NOT reconciled",
+            &[&dep_slice, &timed_out, &unknown],
+        )
+        .map_err(pg_err)?
+        .get(0);
+    let inflight_cnt: i64 = tx
+        .query_one(
+            "SELECT COUNT(*) FROM attempts \
+             WHERE deployment_bytes = $1 AND status IN ('PENDING', 'CLAIMED')",
+            &[&dep_slice],
+        )
+        .map_err(pg_err)?
+        .get(0);
+    Ok((
+        from_pg_i64(locked_cnt, "locked_unknown_attempts")?,
+        from_pg_i64(inflight_cnt, "in_flight_attempts")?,
+    ))
 }
 
 fn sync_parent_dir(parent: &Path) -> Result<(), RuntimeError> {

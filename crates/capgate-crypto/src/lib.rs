@@ -8,6 +8,7 @@ pub mod slh_dsa;
 pub mod stage2;
 pub mod suite;
 pub mod verify;
+pub mod witness;
 
 pub use digest::*;
 pub use suite::*;

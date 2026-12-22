@@ -1,0 +1,21 @@
+[package]
+name = "capgate-ee-siem"
+version.workspace = true
+edition.workspace = true
+publish = false
+license-file = "../../LICENSE"
+
+[dependencies]
+capgate-crypto.workspace = true
+capgate-ee-broker = { path = "../capgate-ee-broker" }
+capgate-ee-postgres = { path = "../capgate-ee-postgres" }
+capgate-ee-witness = { path = "../capgate-ee-witness" }
+capgate-protocol.workspace = true
+capgate-runtime.workspace = true
+capgate-sdk.workspace = true
+postgres.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zeroize.workspace = true

@@ -1,6 +1,6 @@
 //! Offline views over verified v1 history. Never include submitted contents
 //! or key material in an event. A caller can inspect originals by log index.
-pub use crate::verified_inputs::Fingerprints;
+pub use crate::verified_inputs::{ExternalProofPaths, Fingerprints};
 use crate::{ReceiptBundle, SdkError, VerificationRequirements, verified_inputs::VerifiedInputs};
 use capgate_crypto::{AuditVerificationReport, TombstoneKey};
 use capgate_protocol::{
@@ -81,6 +81,31 @@ impl ReceiptBundle<'_> {
             deployment,
             requirements,
             release_manifest,
+            outputs,
+            supplied_effects,
+        )?;
+        verified.fingerprints.inputs = supplied_inputs
+            .iter()
+            .map(|(&k, v)| (k, Sha512::digest(v).into()))
+            .collect();
+        Investigation::from_verified_with_inputs(deployment, verified, &supplied_inputs)
+    }
+
+    /// Replay the complete log for forensic investigation with optional `(witness_proof, witness_key)`
+    /// and `(release_manifest, publisher_key)` pairs (`EE Spec 0005 §3.1`, `Spec 0020 §3.3`).
+    pub fn investigate_with_external_proofs(
+        &self,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        external_proofs: ExternalProofPaths<'_>,
+        outputs: BTreeMap<ObjectId, Vec<u8>>,
+        supplied_inputs: BTreeMap<ObjectId, Vec<u8>>,
+        supplied_effects: BTreeMap<ObjectId, Vec<u8>>,
+    ) -> Result<Investigation, SdkError> {
+        let mut verified = self.verify_inputs_with_external_proofs(
+            deployment,
+            requirements,
+            external_proofs,
             outputs,
             supplied_effects,
         )?;

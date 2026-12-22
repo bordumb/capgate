@@ -25,7 +25,7 @@ pub(crate) fn parse_connect(received: &[u8]) -> Result<Option<ChannelTarget>, Re
             Ok(None)
         };
     };
-    if end + HEAD_END.len() != received.len() {
+    if end + HEAD_END.len() != received.len() || received.len() > MAX_REQUEST_BYTES {
         return Err(RequestError::Malformed);
     }
     let head = std::str::from_utf8(&received[..end]).map_err(|_| RequestError::Malformed)?;

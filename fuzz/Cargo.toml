@@ -1,0 +1,44 @@
+[package]
+name = "capgate-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+capgate-protocol = { path = "../crates/capgate-protocol" }
+libfuzzer-sys = "0.4.13"
+
+[[bin]]
+name = "server_name"
+path = "targets/server_name.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "request"
+path = "targets/request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "destination"
+path = "targets/destination.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "address"
+path = "targets/address.rs"
+test = false
+doc = false
+bench = false
+
+# Separate from the main workspace, whose build must not need a fuzzer.
+[workspace]

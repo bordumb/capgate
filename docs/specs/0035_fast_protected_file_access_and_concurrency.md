@@ -1,16 +1,18 @@
 # Spec 0035 — Fast protected file access and non-blocking gateway concurrency
 
-**Status** In progress. Core runtime, VFS open-time authorization, zero-window revocation tracking,
-and three-phase non-blocking gateway concurrency are implemented and verified locally on macOS;
-Linux enforced FUSE verification runs in CI on this branch.
+**Status** Complete.
 
-**Evidence** Verified by unit tests in
+**Evidence** Verified on Linux (Ubuntu x86_64/ARM64 Enforced FUSE CI on revision `44b93a2`,
+17/17 checks green) and macOS ARM64 by unit and integration tests in
 [exports.rs](../../crates/capgate-runtime/src/state/exports.rs),
 [tests.rs](../../crates/capgate-cli/src/enforced_session/tests.rs)
-(`embedded_open_time_auth_cuts_ipc_and_enforces_zero_window_revocation_and_expiry`),
+(`embedded_open_time_auth_cuts_ipc_and_enforces_zero_window_revocation_and_expiry`,
+`metered_filesystem_grant_enforces_exact_quota_on_open_handles`),
 [concurrency.rs](../../crates/capgate-cli/tests/library/concurrency.rs)
-(`slow_adapter_does_not_block_reads_or_revokes_and_rejects_duplicate_inflight_retry`), and
-the live stress runner (`scripts/stress/run.sh --trial crowd --size short --verify-negative-controls --strict-exit`
+(`slow_adapter_does_not_block_reads_or_revokes_and_rejects_duplicate_inflight_retry`,
+`concurrent_serve_respects_exact_max_requests_limit_under_burst`),
+[protected_session_mutations.py](../../scripts/verification/protected_session_mutations.py),
+and the live stress runner (`scripts/stress/run.sh --trial crowd --size short --verify-negative-controls --strict-exit`
 and `--trial constant-breakage`, gated in [.github/workflows/ci.yml](../../.github/workflows/ci.yml)).
 
 This specification addresses two independent operational bottlenecks exposed by the
@@ -209,5 +211,5 @@ bounded concurrent server (`Arc<Mutex<Gateway>>` + bounded worker pool):
 - [x] **Second resource unchanged.** `capgate-connector` composes with incremental exports
   and three-phase non-blocking dispatch with zero changes to core grant/evaluator/record
   types or connector specs.
-- [ ] **Linux enforced FUSE CI verification.** Confirm Linux CI runs all enforced FUSE tests,
-  `protected_session_mutations.py`, and `--trial crowd --strict-exit` green on Ubuntu.
+- [x] **Linux enforced FUSE CI verification.** Confirmed Linux CI runs all enforced FUSE tests,
+  `protected_session_mutations.py`, and `--trial crowd --strict-exit` green on Ubuntu (`44b93a2`).

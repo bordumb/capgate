@@ -84,7 +84,7 @@ impl AuthorizedInvocation {
         executor: &WorkspaceExecutor,
         adapters: &BTreeMap<u16, Arc<dyn ResourceAdapter>>,
         timeout: std::time::Duration,
-        lock_lease: Option<Arc<std::fs::File>>,
+        lock_lease: Option<Arc<crate::state::DbInodeLock>>,
     ) -> Result<AdapterExecOutcome, ExecutionTimeoutError> {
         let ns = self.call.namespace_id();
         let profile = self.profile;
@@ -129,7 +129,7 @@ impl AuthorizedInvocation {
         self,
         executor: &WorkspaceExecutor,
         timeout: std::time::Duration,
-        lock_lease: Option<std::sync::Arc<std::fs::File>>,
+        lock_lease: Option<std::sync::Arc<crate::state::DbInodeLock>>,
     ) -> Result<Vec<u8>, ExecutionTimeoutError> {
         let exec_clone = executor
             .try_clone_handle()
@@ -172,7 +172,7 @@ pub enum ExecutionTimeoutError {
 
 fn spawn_leased_worker<T: Send + 'static>(
     name: &str,
-    lock_lease: Option<Arc<std::fs::File>>,
+    lock_lease: Option<Arc<crate::state::DbInodeLock>>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<(std::sync::mpsc::Receiver<T>, std::thread::JoinHandle<()>), ExecutionTimeoutError> {
     let (tx, rx) = std::sync::mpsc::channel();

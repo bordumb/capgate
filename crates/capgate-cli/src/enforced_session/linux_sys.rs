@@ -254,6 +254,18 @@ fn bootstrap_pid_namespace(
     spec: LinuxChildSpec,
 ) -> Result<i32, String> {
     configure_pdeath_and_pgid(supervisor_pid)?;
+    close_fds_except_three(
+        child_fuse.as_raw_fd(),
+        child_seccomp.as_raw_fd(),
+        ready_r.as_raw_fd(),
+    )?;
+    // SAFETY: after closing all other supervisor descriptors `>= 3`, restore dumpability in the
+    // bootstrapper so `/proc/self/{setgroups,uid_map,gid_map}` are owned by `host_uid` after
+    // `CLONE_NEWUSER` while the outer supervisor remains permanently `PR_SET_DUMPABLE = 0`.
+    unsafe {
+        check_rc(libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) as _)
+            .map_err(|e| format!("bootstrapper PR_SET_DUMPABLE=1: {e}"))?;
+    }
     enter_user_mount_net_pid_namespaces(host_uid, host_gid)?;
     // SAFETY: `getpid` reads the bootstrapper's outer PID before forking inner PID 1.
     let bootstrap_pid = unsafe { libc::getpid() };
@@ -714,6 +726,37 @@ fn drop_all_linux_capabilities() -> Result<(), String> {
         .map_err(|e| format!("capset drop capabilities: {e}"))?;
         check_rc(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as _)
             .map_err(|e| format!("PR_SET_NO_NEW_PRIVS: {e}"))?;
+    }
+    Ok(())
+}
+
+fn close_fds_except_three(fd_a: RawFd, fd_b: RawFd, fd_c: RawFd) -> Result<(), String> {
+    let mut keep = [fd_a, fd_b, fd_c];
+    keep.sort_unstable();
+    let mut next_lo: u32 = 3;
+    for raw in keep {
+        if raw < 3 {
+            continue;
+        }
+        let k = raw as u32;
+        if next_lo < k {
+            // SAFETY: closes inherited supervisor fds in the non-overlapping gap `[next_lo, k - 1]`.
+            unsafe {
+                check_rc(libc::syscall(libc::SYS_close_range, next_lo, k - 1, 0u32))
+                    .map_err(|e| format!("close_range({next_lo}..={}): {e}", k - 1))?;
+            }
+        }
+        next_lo = k.saturating_add(1);
+    }
+    // SAFETY: closes all remaining inherited supervisor fds `>= next_lo`.
+    unsafe {
+        check_rc(libc::syscall(
+            libc::SYS_close_range,
+            next_lo,
+            u32::MAX,
+            0u32,
+        ))
+        .map_err(|e| format!("close_range({next_lo}..): {e}"))?;
     }
     Ok(())
 }

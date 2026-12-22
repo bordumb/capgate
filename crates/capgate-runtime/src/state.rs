@@ -99,6 +99,24 @@ pub struct AttemptRow {
 /// Lossless raw OS-byte export pin pair `(jsonl_pin, sidecar_pin)`.
 pub type PinnedExportPaths = (Option<Vec<u8>>, Option<Vec<u8>>);
 
+/// Owned advisory `flock` handle for a SQLite database inode that explicitly unlocks on `Drop`
+/// so an inherited descriptor in a concurrent fork cannot retain the lock after the last owner exits.
+#[derive(Debug)]
+pub struct DbInodeLock(std::fs::File);
+
+impl Drop for DbInodeLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: `self.0` is an owned open file descriptor; `LOCK_UN` releases its advisory lock.
+            unsafe {
+                let _ = libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
 /// Durable SQLite WAL transactional state authority holding an inode-bound `flock` on the DB file.
 pub struct StateStore {
     conn: Connection,
@@ -107,7 +125,7 @@ pub struct StateStore {
     #[cfg(unix)]
     db_identity: (u64, u64),
     lock_path: PathBuf,
-    _lock_file: std::sync::Arc<std::fs::File>,
+    _lock_file: std::sync::Arc<DbInodeLock>,
 }
 
 impl StateStore {
@@ -248,7 +266,7 @@ impl StateStore {
             #[cfg(unix)]
             db_identity,
             lock_path,
-            _lock_file: std::sync::Arc::new(lock_file),
+            _lock_file: std::sync::Arc::new(DbInodeLock(lock_file)),
         })
     }
 
@@ -340,11 +358,11 @@ impl StateStore {
             #[cfg(unix)]
             db_identity,
             lock_path,
-            _lock_file: std::sync::Arc::new(lock_file),
+            _lock_file: std::sync::Arc::new(DbInodeLock(lock_file)),
         })
     }
 
-    pub(crate) fn lock_lease(&self) -> std::sync::Arc<std::fs::File> {
+    pub(crate) fn lock_lease(&self) -> std::sync::Arc<DbInodeLock> {
         std::sync::Arc::clone(&self._lock_file)
     }
 

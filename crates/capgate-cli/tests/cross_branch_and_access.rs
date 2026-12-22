@@ -149,6 +149,24 @@ impl Drop for V3Env {
     }
 }
 
+struct GuardedGateway {
+    gw: Gateway,
+    _fork_guard: std::sync::RwLockReadGuard<'static, ()>,
+}
+
+impl std::ops::Deref for GuardedGateway {
+    type Target = Gateway;
+    fn deref(&self) -> &Self::Target {
+        &self.gw
+    }
+}
+
+impl std::ops::DerefMut for GuardedGateway {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.gw
+    }
+}
+
 impl V3Env {
     fn new(profile: ProfileId, suite: SuiteId) -> Self {
         let dir = std::env::temp_dir().join(format!(
@@ -236,11 +254,15 @@ impl V3Env {
         }
     }
 
-    fn open_gateway(&self) -> Gateway {
+    fn open_gateway(&self) -> GuardedGateway {
+        let fork_guard = FORK_LOCK.read().unwrap_or_else(|e| e.into_inner());
         let cfg = self.gateway_config();
         let mut gw = cfg.open(load_secret_key).unwrap();
         gw.register_adapter(Arc::new(WarehouseAdapter)).unwrap();
-        gw
+        GuardedGateway {
+            gw,
+            _fork_guard: fork_guard,
+        }
     }
 
     fn gateway_config(&self) -> GatewayConfig<'_> {
@@ -2077,17 +2099,17 @@ fn assert_root_can_revoke_inactive_dep_target_and_replay(
             sidecar: &sidecar,
         }),
     };
-    let mut gw = cfg.open(load_secret_key).unwrap();
-    let rev_b0 =
-        sign_revoke_submission(b_full.raw(), 0, &env.pay_root, cut_epoch.policy(), env.now)
-            .unwrap();
-    assert_eq!(
-        gw.submit_revoke(&rev_b0).unwrap().decision.decision,
-        DecisionKind::RevokedAck
-    );
-    drop(gw);
     {
         let _g = FORK_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let mut gw = cfg.open(load_secret_key).unwrap();
+        let rev_b0 =
+            sign_revoke_submission(b_full.raw(), 0, &env.pay_root, cut_epoch.policy(), env.now)
+                .unwrap();
+        assert_eq!(
+            gw.submit_revoke(&rev_b0).unwrap().decision.decision,
+            DecisionKind::RevokedAck
+        );
+        drop(gw);
         cfg.checkpoint(Some(&anchor), load_secret_key).unwrap();
     }
     init_custody_dir(

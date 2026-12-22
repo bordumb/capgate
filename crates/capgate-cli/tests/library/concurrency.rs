@@ -289,3 +289,126 @@ fn slow_adapter_does_not_block_reads_or_revokes_and_rejects_duplicate_inflight_r
     fx.srv_handle.join().unwrap();
     let _ = std::fs::remove_dir_all(&fx.dir);
 }
+
+struct LimitedServer {
+    dir: PathBuf,
+    sock: PathBuf,
+    gw_pub: EncodedKey,
+    root_kp: KeyPair,
+    epoch: ValidatedEpoch,
+    deployment: Deployment,
+    now: u64,
+    srv_handle: std::thread::JoinHandle<u64>,
+}
+
+fn start_limited_server(max_requests: u64) -> LimitedServer {
+    let (dir, ws) = create_temp_workspace();
+    let (db, sock) = (dir.join("gw.db"), dir.join("gw.sock"));
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let root_kp = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let gw_kp = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
+    let gw_pub = gw_kp.public_key();
+    let deployment = Deployment {
+        audience: CanonicalName::parse("burst.example").unwrap(),
+        workspace: random_object_id().unwrap(),
+    };
+    let epoch = build_epoch(&deployment, root_kp.public_key(), gw_pub.clone(), now);
+    let mut gw = super::process::open_state(|| {
+        let store = StateStore::provision_with_root(&db, &epoch, &ws).unwrap();
+        let exec = WorkspaceExecutor::open(&ws, EnforcementMode::Cooperative, "local").unwrap();
+        Gateway::new(
+            store,
+            EvaluatorBackend::ReferenceRust,
+            gw_kp,
+            exec,
+            AnchoredClock::from_system_checked(0).unwrap(),
+        )
+        .unwrap()
+    });
+    let server = GatewayServer::bind(&gw, &sock, 0o600, None).unwrap();
+    let srv_handle = std::thread::spawn(move || server.serve(&mut gw, Some(max_requests)).unwrap());
+    LimitedServer {
+        dir,
+        sock,
+        gw_pub,
+        root_kp,
+        epoch,
+        deployment,
+        now,
+        srv_handle,
+    }
+}
+
+fn spawn_burst_caller(
+    srv: &LimitedServer,
+    leaf: &Arc<KeyPair>,
+    chain: &DelegationChain,
+    barrier: &Arc<std::sync::Barrier>,
+    seq: u64,
+) -> std::thread::JoinHandle<bool> {
+    let (s, gp, lf, ch, pol, bar, now) = (
+        srv.sock.clone(),
+        srv.gw_pub.clone(),
+        Arc::clone(leaf),
+        chain.clone(),
+        srv.epoch.policy().clone(),
+        Arc::clone(barrier),
+        srv.now,
+    );
+    std::thread::spawn(move || {
+        let call = TypedToolCall::new_with_schema(
+            SCHEMA_VERSION_V2,
+            CallOperation::ReadFile,
+            ResourceScope::parse_fs(MatchMode::Exact, "src/doc.txt").unwrap(),
+            None,
+        )
+        .unwrap();
+        let sub = sign_typed_action(&ch, &lf, &pol, seq, now, call).unwrap();
+        bar.wait();
+        GatewayClient::connect(&s, &gp, &lf)
+            .and_then(|mut c| c.submit_action_report(&sub))
+            .is_ok()
+    })
+}
+
+#[test]
+fn concurrent_serve_respects_exact_max_requests_limit_under_burst() {
+    let srv = start_limited_server(2);
+    let leaf = Arc::new(KeyPair::generate(SuiteId::Ed25519Compat).unwrap());
+    let raw = mint_root_grant_v2(
+        &srv.root_kp,
+        &leaf.public_key(),
+        srv.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src").unwrap(),
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: CallOperation::ReadFile.required_mask(),
+            can_delegate: false,
+            not_before: srv.now - 60,
+            exp: srv.now + 3600,
+        },
+    )
+    .unwrap();
+    let chain = DelegationChain::decode_exact(&raw).unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(5));
+    let handles: Vec<_> = (1..=5u64)
+        .map(|seq| spawn_burst_caller(&srv, &leaf, &chain, &barrier, seq))
+        .collect();
+    let ok_count = handles
+        .into_iter()
+        .filter_map(|h| h.join().ok())
+        .filter(|&ok| ok)
+        .count();
+    let handled = srv.srv_handle.join().unwrap();
+    assert_eq!(handled, 2, "serve(Some(2)) must never over-admit requests");
+    assert!(
+        ok_count <= 2,
+        "at most 2 concurrent callers may succeed, got {ok_count}"
+    );
+    let _ = std::fs::remove_dir_all(&srv.dir);
+}

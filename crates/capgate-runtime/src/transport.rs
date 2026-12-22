@@ -437,6 +437,7 @@ impl GatewayServer {
     ) -> Result<u64, RuntimeError> {
         let signer = gateway.gateway_signer();
         let gw_mutex = Mutex::new(gateway);
+        let claimed = AtomicU64::new(0);
         let handled = AtomicU64::new(0);
         let limiter = WorkerLimiter::new(MAX_CONCURRENT_IPC_WORKERS);
         let test_flags = WorkerTestFlags::capture();
@@ -446,13 +447,14 @@ impl GatewayServer {
             gw_mutex: &gw_mutex,
             signer: &signer,
             limiter: &limiter,
+            claimed: &claimed,
             handled: &handled,
             max_requests,
             test_flags,
         };
         let result = std::thread::scope(|scope| -> Result<(), RuntimeError> {
             loop {
-                if limit_reached(max_requests, &handled) {
+                if limit_reached(max_requests, &claimed) {
                     return Ok(());
                 }
                 if !poll_listener_readable(&self.listener, 10)? {
@@ -471,7 +473,7 @@ impl GatewayServer {
         ctx: &'env ConcurrentServeCtx<'env>,
     ) -> Result<(), RuntimeError> {
         loop {
-            if limit_reached(ctx.max_requests, ctx.handled) {
+            if limit_reached(ctx.max_requests, ctx.claimed) {
                 return Ok(());
             }
             match self.listener.accept() {
@@ -481,9 +483,7 @@ impl GatewayServer {
                     scope.spawn(move || {
                         let _permit = permit;
                         ctx.test_flags.apply_on_worker();
-                        if let Ok(true) =
-                            self.exchange_concurrent(&mut stream, ctx.gw_mutex, &signer_ref)
-                        {
+                        if let Ok(true) = self.exchange_concurrent(&mut stream, ctx, &signer_ref) {
                             ctx.handled.fetch_add(1, Ordering::Release);
                         }
                     });
@@ -580,18 +580,27 @@ impl GatewayServer {
     fn exchange_concurrent(
         &self,
         stream: &mut UnixStream,
-        gateway: &Mutex<&mut Gateway>,
+        ctx: &ConcurrentServeCtx<'_>,
         signer: &Arc<dyn DomainSigner>,
     ) -> Result<bool, RuntimeError> {
         let HandshakeResult {
             mut transcript,
             peer_kid,
             request,
-        } = handshake_concurrent(stream, gateway, signer)?;
+        } = run_authenticated_handshake(stream, signer.as_ref(), || {
+            let gw = ctx
+                .gw_mutex
+                .lock()
+                .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+            Ok(gw.verify_channel_epoch()?.0)
+        })?;
+        if !request.is_empty() && !try_claim_request_slot(ctx.max_requests, ctx.claimed) {
+            return Ok(false);
+        }
         let response = if request.is_empty() {
             header(KIND_AUTH_OK).into_bytes()
         } else {
-            match self.handle_request_concurrent(&request, gateway, &peer_kid) {
+            match self.handle_request_concurrent(&request, ctx.gw_mutex, &peer_kid) {
                 Ok(response) => response,
                 Err(err) => {
                     let mut error = header(KIND_ERROR);
@@ -604,21 +613,7 @@ impl GatewayServer {
         if !request.is_empty() && crate::recovery_tests::publication::DROP_REPLY.get() {
             return Ok(true);
         }
-        transcript.extend_from_slice(&raw_sha512(&response));
-        let signature = capgate_crypto::sign_channel_auth_verified(
-            signer.as_ref(),
-            b"server-response",
-            &transcript,
-        )?;
-        let mut reply = Writer::new();
-        reply.write_blob(&response);
-        reply.write_blob(&signature);
-        let _ = write_frame(
-            stream,
-            &reply.into_bytes(),
-            MAX_RESPONSE,
-            Instant::now() + RESPONSE_TIMEOUT,
-        );
+        sign_and_write_reply(stream, signer.as_ref(), &mut transcript, &response)?;
         Ok(!request.is_empty())
     }
 
@@ -763,52 +758,17 @@ impl GatewayServer {
         ) -> Result<PublishedSubmission, RuntimeError>,
         after_handle: impl FnOnce(&Gateway<S>),
     ) -> Result<bool, RuntimeError> {
-        stream.set_nonblocking(true).map_err(ipc_io)?;
-        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-        let init = read_frame(stream, MAX_HANDSHAKE, deadline)?;
-        let mut r = Reader::new(&init);
-        expect_header(&mut r, KIND_CLIENT_HELLO)?;
-        let client_nonce = r.read_array::<32>()?;
-        r.finish()?;
-
-        let (epoch, _now) = gateway.verify_channel_epoch()?;
-        let gw_kid = gateway.gateway_key.kid();
-
-        let mut server_nonce = [0u8; 32];
-        getrandom::fill(&mut server_nonce).map_err(|_| RuntimeError::RandomFailure)?;
-        let mut transcript =
-            hello_transcript(&client_nonce, &server_nonce, epoch.policy(), &gw_kid);
-        let signature = capgate_crypto::sign_channel_auth_verified(
-            gateway.gateway_key.as_ref(),
-            b"server-hello",
-            &transcript,
-        )?;
-        let mut hello = header(KIND_SERVER_HELLO);
-        hello.write_bytes(&server_nonce);
-        hello.write_blob(epoch.policy_bytes());
-        hello.write_blob(&signature);
-        write_frame(stream, &hello.into_bytes(), MAX_HANDSHAKE, deadline)?;
-
-        let auth = read_frame(stream, MAX_REQUEST, deadline)?;
-        let mut r = Reader::new(&auth);
-        expect_header(&mut r, KIND_CLIENT_AUTH)?;
-        let principal = decode_key_exact(r.read_blob(4096, "ipc.client_pub")?)?;
-        let request = r.read_blob(MAX_REQUEST, "ipc.request")?;
-        let sig = r.read_blob(MAX_SIGNATURE, "ipc.client_sig")?;
-        r.finish()?;
-        if !epoch.policy().profile.allows_suite(principal.suite) {
-            return Err(RuntimeError::Crypto(
-                capgate_crypto::CryptoError::SuiteRejectedByProfile(principal.suite),
-            ));
-        }
-        let peer_kid = key_id(&principal);
-        bind_request(&mut transcript, &peer_kid, request);
-        verify_channel_auth(&principal, b"client-auth", &transcript, sig)?;
-
+        let HandshakeResult {
+            mut transcript,
+            peer_kid,
+            request,
+        } = run_authenticated_handshake(stream, gateway.gateway_key.as_ref(), || {
+            Ok(gateway.verify_channel_epoch()?.0)
+        })?;
         let response = if request.is_empty() {
             header(KIND_AUTH_OK).into_bytes()
         } else {
-            match self.handle_request_frame_with(request, gateway, &peer_kid, submit_fn) {
+            match self.handle_request_frame_with(&request, gateway, &peer_kid, submit_fn) {
                 Ok(response) => response,
                 Err(err) => {
                     let mut error = header(KIND_ERROR);
@@ -822,22 +782,12 @@ impl GatewayServer {
         if !request.is_empty() && crate::recovery_tests::publication::DROP_REPLY.get() {
             return Ok(true);
         }
-        transcript.extend_from_slice(&raw_sha512(&response));
-        let signature = capgate_crypto::sign_channel_auth_verified(
-            gateway.gateway_key.as_ref(),
-            b"server-response",
-            &transcript,
-        )?;
-        let mut reply = Writer::new();
-        reply.write_blob(&response);
-        reply.write_blob(&signature);
-        // Losing the connection after a commit never changes the request count.
-        let _ = write_frame(
+        sign_and_write_reply(
             stream,
-            &reply.into_bytes(),
-            MAX_RESPONSE,
-            Instant::now() + RESPONSE_TIMEOUT,
-        );
+            gateway.gateway_key.as_ref(),
+            &mut transcript,
+            &response,
+        )?;
         Ok(!request.is_empty())
     }
 
@@ -933,13 +883,25 @@ struct ConcurrentServeCtx<'env> {
     gw_mutex: &'env Mutex<&'env mut Gateway>,
     signer: &'env Arc<dyn DomainSigner>,
     limiter: &'env WorkerLimiter,
+    claimed: &'env AtomicU64,
     handled: &'env AtomicU64,
     max_requests: Option<u64>,
     test_flags: WorkerTestFlags,
 }
 
-fn limit_reached(max_requests: Option<u64>, handled: &AtomicU64) -> bool {
-    max_requests.is_some_and(|limit| handled.load(Ordering::Acquire) >= limit)
+fn limit_reached(max_requests: Option<u64>, claimed: &AtomicU64) -> bool {
+    max_requests.is_some_and(|limit| claimed.load(Ordering::Acquire) >= limit)
+}
+
+fn try_claim_request_slot(max_requests: Option<u64>, claimed: &AtomicU64) -> bool {
+    let Some(limit) = max_requests else {
+        return true;
+    };
+    claimed
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < limit).then_some(cur + 1)
+        })
+        .is_ok()
 }
 
 struct HandshakeResult {
@@ -948,10 +910,10 @@ struct HandshakeResult {
     request: Vec<u8>,
 }
 
-fn handshake_concurrent(
+fn run_authenticated_handshake(
     stream: &mut UnixStream,
-    gateway: &Mutex<&mut Gateway>,
-    signer: &Arc<dyn DomainSigner>,
+    signer: &dyn DomainSigner,
+    load_epoch: impl FnOnce() -> Result<capgate_crypto::ValidatedEpoch, RuntimeError>,
 ) -> Result<HandshakeResult, RuntimeError> {
     stream.set_nonblocking(true).map_err(ipc_io)?;
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
@@ -961,18 +923,13 @@ fn handshake_concurrent(
     let client_nonce = r.read_array::<32>()?;
     r.finish()?;
 
-    let epoch = {
-        let gw = gateway
-            .lock()
-            .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
-        gw.verify_channel_epoch()?.0
-    };
+    let epoch = load_epoch()?;
     let gw_kid = signer.kid();
     let mut server_nonce = [0u8; 32];
     getrandom::fill(&mut server_nonce).map_err(|_| RuntimeError::RandomFailure)?;
     let mut transcript = hello_transcript(&client_nonce, &server_nonce, epoch.policy(), &gw_kid);
     let signature =
-        capgate_crypto::sign_channel_auth_verified(signer.as_ref(), b"server-hello", &transcript)?;
+        capgate_crypto::sign_channel_auth_verified(signer, b"server-hello", &transcript)?;
     let mut hello = header(KIND_SERVER_HELLO);
     hello.write_bytes(&server_nonce);
     hello.write_blob(epoch.policy_bytes());
@@ -999,6 +956,28 @@ fn handshake_concurrent(
         peer_kid,
         request: request.to_vec(),
     })
+}
+
+fn sign_and_write_reply(
+    stream: &mut UnixStream,
+    signer: &dyn DomainSigner,
+    transcript: &mut Vec<u8>,
+    response: &[u8],
+) -> Result<(), RuntimeError> {
+    transcript.extend_from_slice(&raw_sha512(response));
+    let signature =
+        capgate_crypto::sign_channel_auth_verified(signer, b"server-response", transcript)?;
+    let mut reply = Writer::new();
+    reply.write_blob(response);
+    reply.write_blob(&signature);
+    // Losing the connection after a commit never changes the request count.
+    let _ = write_frame(
+        stream,
+        &reply.into_bytes(),
+        MAX_RESPONSE,
+        Instant::now() + RESPONSE_TIMEOUT,
+    );
+    Ok(())
 }
 
 fn open_and_recover_event_stream<S: StateBackend>(

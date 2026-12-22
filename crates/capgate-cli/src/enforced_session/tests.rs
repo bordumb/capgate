@@ -1381,10 +1381,12 @@ fn embedded_open_time_auth_cuts_ipc_and_enforces_zero_window_revocation_and_expi
     vfs.set_clock_override(Some(fx.now));
     assert!(vfs.read(login_attr.ino, fh, 0, 16).is_ok());
 
-    // 4. Zero-window synchronous revocation on held open handles (zero sleep!).
+    // 4. Zero-window synchronous revocation on held open handles AND synthetic traversal ancestors!
     fx.revoke_chain_hop(&chain, 0);
     assert_eq!(vfs.read(login_attr.ino, fh, 0, 16), Err(VfsFault::Denied));
     assert_eq!(vfs.read(big_attr.ino, big_fh, 0, 16), Err(VfsFault::Denied));
+    assert_eq!(vfs.lookup(INO_ROOT, "src"), Err(VfsFault::Denied));
+    assert_eq!(vfs.getattr(src_attr.ino, None), Err(VfsFault::Denied));
 
     // 5. Negative control: halted embedded gateway fails closed immediately.
     tracker.mark_halted();
@@ -1392,4 +1394,77 @@ fn embedded_open_time_auth_cuts_ipc_and_enforces_zero_window_revocation_and_expi
 
     vfs.release(login_attr.ino, fh).unwrap();
     vfs.release(big_attr.ino, big_fh).unwrap();
+}
+
+#[test]
+fn metered_filesystem_grant_enforces_exact_quota_on_open_handles() {
+    use super::revocation::SessionRevocationTracker;
+    use capgate_protocol::QuotaLimit;
+
+    let tracker = Arc::new(SessionRevocationTracker::default());
+    let tracker_obs = Arc::clone(&tracker);
+    let fx = LiveGatewayFixture::start_observed(
+        "metered-open-quota",
+        SCHEMA_VERSION_V2,
+        |_| {},
+        move |gw| tracker_obs.sync_from_store(gw.store()),
+    );
+    let worker = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let scope_auth = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap();
+    let mask_rl =
+        CallOperation::ReadFile.required_mask() | CallOperation::ListDirectory.required_mask();
+    // File `src/auth/login.rs` is 32 bytes (> max_per_call=16), total budget 24 bytes.
+    let chain_raw = mint_root_grant_v2(
+        &fx.root_kp,
+        &worker.public_key(),
+        fx.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: scope_auth,
+            excludes: Vec::new(),
+            quotas: vec![
+                QuotaLimit::new(0, 1, 10).unwrap(),
+                QuotaLimit::new(1, 16, 24).unwrap(),
+            ],
+            mask: mask_rl,
+            can_delegate: false,
+            not_before: fx.now - 60,
+            exp: fx.now + 300,
+        },
+    )
+    .unwrap();
+    let chain = DelegationChain::decode_exact(&chain_raw).unwrap();
+    let source = KeyringGatewaySource::connect_primary_with_revocation(
+        SourceConnectParams {
+            leaf_key: worker,
+            primary_chain: chain,
+            epoch: fx.epoch.clone(),
+            gateway_pub: fx.gw_pub.clone(),
+            gateway_socket: fx.sock_path.clone(),
+            now: fx.now,
+        },
+        Some(tracker),
+    )
+    .unwrap();
+    let mut vfs = EnforcedVfsEngine::new(VfsInitParams {
+        source,
+        base_snapshot: fx.base_snapshot.clone(),
+        primary_include: scope_auth,
+        primary_excludes: Vec::new(),
+        review_overlay: false,
+        budgets: OverlayBudgets::default(),
+    })
+    .unwrap();
+
+    let src = vfs.lookup(INO_ROOT, "src").unwrap();
+    let auth = vfs.lookup(src.ino, "auth").unwrap();
+    let login = vfs.lookup(auth.ino, "login.rs").unwrap();
+    // Open MUST succeed on a 32-byte file even though max_per_call is 16 bytes (0-byte open probe).
+    let fh = vfs.open(login.ino, false, false, false).unwrap();
+    assert_eq!(vfs.read(login.ino, fh, 0, 12).unwrap(), b"pub fn login");
+    assert_eq!(vfs.read(login.ino, fh, 12, 12).unwrap(), b"() -> bool {");
+    // 24/24 bytes spent: neither a new slice nor re-reading offset 0 may bypass the byte quota.
+    assert_eq!(vfs.read(login.ino, fh, 24, 1), Err(VfsFault::Denied));
+    assert_eq!(vfs.read(login.ino, fh, 0, 1), Err(VfsFault::Denied));
+    vfs.release(login.ino, fh).unwrap();
 }

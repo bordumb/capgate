@@ -49,6 +49,7 @@ struct KeyringRoute {
     chain: DelegationChain,
     hop_digest: [u8; 64],
     min_exp: u64,
+    has_quotas: bool,
     sequence: SequenceHint,
     evicted: bool,
 }
@@ -57,7 +58,7 @@ struct KeyringRoute {
 pub(crate) struct AuthorizedFileOpen {
     pub route_idx: usize,
     pub total_size: u64,
-    pub cached_prefix: Arc<[u8]>,
+    pub cached_prefix: Option<Arc<[u8]>>,
     pub tree_changed: bool,
 }
 
@@ -84,6 +85,7 @@ pub(crate) struct SourceConnectParams {
 }
 
 impl KeyringGatewaySource {
+    #[cfg(test)]
     pub fn connect_primary(p: SourceConnectParams) -> Result<Self, String> {
         Self::connect_primary_with_revocation(p, None)
     }
@@ -121,10 +123,12 @@ impl KeyringGatewaySource {
                 return Err(err);
             }
         };
+        let primary_has_quotas = chain_has_quotas(&p.primary_chain);
         let primary_route = KeyringRoute {
             hop_digest: terminal_hop_digest(&p.primary_chain),
             chain: p.primary_chain,
             min_exp,
+            has_quotas: primary_has_quotas,
             sequence: SequenceHint::Ready(next_seq),
             evicted: false,
         };
@@ -144,8 +148,37 @@ impl KeyringGatewaySource {
         self.revocation.is_some()
     }
 
-    /// Synchronous zero-window liveness check for an embedded session route.
-    /// Returns `None` on external `--socket` sessions where callers must verify over IPC.
+    pub fn revocation_epoch(&self) -> u64 {
+        self.revocation.as_ref().map_or(0, |t| t.epoch())
+    }
+
+    pub fn route_has_quotas(&self, route_idx: usize) -> bool {
+        self.routes.get(route_idx).is_none_or(|r| r.has_quotas)
+    }
+
+    /// Synchronize revoked routes from the embedded tracker. Returns `Err(VfsFault::Denied)`
+    /// immediately if the primary route is revoked or the gateway halted; otherwise evicts any
+    /// revoked supplemental routes and returns `Ok(tree_changed)`.
+    pub fn sync_revoked_routes(&mut self) -> Result<bool, VfsFault> {
+        let Some(ref tracker) = self.revocation else {
+            return Ok(false);
+        };
+        if !tracker.is_route_live(0) {
+            return Err(VfsFault::Denied);
+        }
+        let mut changed = false;
+        for (idx, route) in self.routes.iter_mut().enumerate().skip(1) {
+            if !route.evicted && !tracker.is_route_live(idx) {
+                route.evicted = true;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Synchronous zero-window liveness check for an embedded unmetered session route.
+    /// Returns `None` on external `--socket` sessions or metered routes so the gateway
+    /// enforces split-custody liveness and exact operation/byte quotas synchronously.
     pub fn check_route_live_fast(
         &mut self,
         route_idx: usize,
@@ -153,6 +186,9 @@ impl KeyringGatewaySource {
     ) -> Option<Result<bool, VfsFault>> {
         let tracker = self.revocation.as_ref()?;
         let route = self.routes.get_mut(route_idx)?;
+        if route.has_quotas {
+            return None;
+        }
         if route.evicted || now >= route.min_exp || !tracker.is_route_live(route_idx) {
             if route_idx > 0 && !route.evicted {
                 route.evicted = true;
@@ -163,7 +199,7 @@ impl KeyringGatewaySource {
     }
 
     /// Resolve the authorizing active route for `(op, target)` and check zero-window liveness.
-    /// Returns `(route_idx, tree_changed)` or `Err(VfsFault::Denied)` if revoked/expired/uncovered.
+    /// Returns `None` on external sockets or metered routes so synchronous IPC enforces quotas.
     pub fn check_path_live_fast(
         &mut self,
         op: CallOperation,
@@ -174,6 +210,9 @@ impl KeyringGatewaySource {
         let tree_changed = self.evict_expired(now);
         let route_idx = self.select_active_route(op, target, now)?;
         let route = &mut self.routes[route_idx];
+        if route.has_quotas {
+            return None;
+        }
         if route.evicted || now >= route.min_exp || !tracker.is_route_live(route_idx) {
             if route_idx > 0 && !route.evicted {
                 route.evicted = true;
@@ -288,10 +327,12 @@ impl KeyringGatewaySource {
             }
         };
         let min_exp = chain_min_exp(&chain);
+        let has_quotas = chain_has_quotas(&chain);
         self.routes.push(KeyringRoute {
             chain,
             hop_digest: digest,
             min_exp,
+            has_quotas,
             sequence: SequenceHint::Ready(start_seq),
             evicted: false,
         });
@@ -330,17 +371,23 @@ impl KeyringGatewaySource {
     ) -> Result<AuthorizedFileOpen, VfsFault> {
         let tree_changed = self.evict_expired(now);
         let route_idx = self.select_route_or_primary(CallOperation::ReadFile, &file_scope, now)?;
-        let want = expected_size
-            .min(u64::from(MAX_READ_SLICE_BYTES))
-            .try_into()
-            .unwrap_or(MAX_READ_SLICE_BYTES);
+        let metered = self.route_has_quotas(route_idx);
+        let want = if metered {
+            0
+        } else {
+            expected_size
+                .min(u64::from(MAX_READ_SLICE_BYTES))
+                .try_into()
+                .unwrap_or(MAX_READ_SLICE_BYTES)
+        };
         let slice = ReadSlice::new(0, want).map_err(|_| VfsFault::Invalid)?;
         let (total_size, bytes, evicted_now) =
             self.fetch_range_on_route(route_idx, file_scope, slice, now)?;
+        let cached_prefix = (!metered && self.has_live_tracker()).then(|| bytes.into());
         Ok(AuthorizedFileOpen {
             route_idx,
             total_size,
-            cached_prefix: bytes.into(),
+            cached_prefix,
             tree_changed: tree_changed || evicted_now,
         })
     }
@@ -664,4 +711,8 @@ fn decode_dir_listing_blob(raw: &[u8]) -> Result<Vec<String>, VfsFault> {
     }
     r.finish().map_err(|_| VfsFault::Invalid)?;
     Ok(names)
+}
+
+fn chain_has_quotas(chain: &DelegationChain) -> bool {
+    chain.hops().iter().any(|h| !h.quotas().is_empty())
 }

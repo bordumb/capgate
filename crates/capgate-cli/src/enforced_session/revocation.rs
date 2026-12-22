@@ -2,12 +2,14 @@
 //! and [`super::vfs::EnforcedVfsEngine`] (`Spec 0035 §3.2`).
 //!
 //! Updated synchronously inside `GatewayServer::serve_observed` **before** any revocation
-//! ACK is written to the Unix socket so the very next `read(2)` / `write(2)` on a held
-//! open handle returns `EACCES` with zero stale window.
+//! ACK is written to the Unix socket so the very next `read(2)` / `write(2)` / `lookup(2)`
+//! returns `EACCES` with zero stale window.
 
+#[cfg(any(target_os = "linux", test))]
 use capgate_runtime::StateStore;
 use capgate_sdk::TombstoneKey;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[derive(Default)]
@@ -20,12 +22,18 @@ struct TrackerState {
 #[derive(Default)]
 pub(crate) struct SessionRevocationTracker {
     state: Mutex<TrackerState>,
+    epoch: AtomicU64,
 }
 
 impl SessionRevocationTracker {
     fn lock(&self) -> MutexGuard<'_, TrackerState> {
         // Poison recovery fails closed via `halted` whenever a write was interrupted.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Monotonic generation bumped whenever any route is revoked or the gateway halts.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
     }
 
     /// Register all hop and `Hop.version = 3` dependency tombstone keys for `route_idx`.
@@ -43,12 +51,17 @@ impl SessionRevocationTracker {
 
     /// Synchronously inspect `store` for any committed revocation or export halt.
     /// Must run before the gateway writes a revocation ACK back over IPC.
+    #[cfg(any(target_os = "linux", test))]
     pub fn sync_from_store(&self, store: &StateStore) {
         let mut guard = self.lock();
+        let mut changed = false;
         match store.is_export_halted() {
             Ok(false) => {}
             Ok(true) | Err(_) => {
-                guard.halted = true;
+                if !guard.halted {
+                    guard.halted = true;
+                    self.epoch.fetch_add(1, Ordering::Release);
+                }
                 return;
             }
         }
@@ -62,19 +75,32 @@ impl SessionRevocationTracker {
             match store.has_any_tombstone(&keys) {
                 Ok(false) => {}
                 Ok(true) => {
-                    guard.revoked.insert(idx);
+                    if guard.revoked.insert(idx) {
+                        changed = true;
+                    }
                 }
                 Err(_) => {
-                    guard.halted = true;
-                    return;
+                    if !guard.halted {
+                        guard.halted = true;
+                        changed = true;
+                    }
+                    break;
                 }
             }
+        }
+        if changed {
+            self.epoch.fetch_add(1, Ordering::Release);
         }
     }
 
     /// Mark the tracker halted when the embedded gateway thread stops or errors.
+    #[cfg(any(target_os = "linux", test))]
     pub fn mark_halted(&self) {
-        self.lock().halted = true;
+        let mut guard = self.lock();
+        if !guard.halted {
+            guard.halted = true;
+            self.epoch.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Fast in-memory liveness check (`O(1)` lock + set lookup, zero wall-clock TTL).

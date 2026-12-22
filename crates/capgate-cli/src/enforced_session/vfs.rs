@@ -74,6 +74,7 @@ pub(crate) struct EnforcedVfsEngine {
     visible_tree: BTreeMap<String, VfsNodeKind>,
     handles: BTreeMap<u64, OpenHandle>,
     next_handle: u64,
+    observed_revocation_epoch: u64,
     #[cfg(test)]
     clock_override: Option<u64>,
 }
@@ -112,6 +113,7 @@ impl EnforcedVfsEngine {
             visible_tree: BTreeMap::new(),
             handles: BTreeMap::new(),
             next_handle: 1,
+            observed_revocation_epoch: 0,
             #[cfg(test)]
             clock_override: None,
         };
@@ -207,7 +209,7 @@ impl EnforcedVfsEngine {
         let kind = *self.visible_tree.get(&path).ok_or(VfsFault::Denied)?;
         if let Some(h) = fh {
             let handle = self.require_handle(ino, h)?;
-            if self.source.has_live_tracker() {
+            if self.source.has_live_tracker() && !self.source.route_has_quotas(handle.route_idx) {
                 self.verify_route_live_fast(handle.route_idx, now)?;
                 let size = self.local_entry_size(&path, kind, handle.cached_size)?;
                 return Ok(self.build_attr(ino, &path, kind, size));
@@ -252,7 +254,6 @@ impl EnforcedVfsEngine {
         if auth.tree_changed {
             let _ = self.rebuild_visible_tree(now);
         }
-        let cached = self.source.has_live_tracker().then_some(auth.cached_prefix);
         self.alloc_handle(OpenHandle {
             ino,
             kind: VfsNodeKind::File,
@@ -260,7 +261,7 @@ impl EnforcedVfsEngine {
             append,
             route_idx: auth.route_idx,
             cached_size: Some(auth.total_size),
-            cached_prefix: cached,
+            cached_prefix: auth.cached_prefix,
         })
     }
 
@@ -294,7 +295,7 @@ impl EnforcedVfsEngine {
             self.verify_primary_or_fast(now)?;
             return self.read_from_overlay(&path, offset, size);
         }
-        if self.source.has_live_tracker() {
+        if self.source.has_live_tracker() && !self.source.route_has_quotas(handle.route_idx) {
             self.verify_route_live_fast(handle.route_idx, now)?;
             if let (Some(bytes), Some(total)) = (&handle.cached_prefix, handle.cached_size)
                 && bytes.len() as u64 == total
@@ -602,7 +603,7 @@ impl EnforcedVfsEngine {
     }
 
     fn verify_primary_or_fast(&mut self, now: u64) -> Result<(), VfsFault> {
-        if self.source.has_live_tracker() {
+        if self.source.has_live_tracker() && !self.source.route_has_quotas(0) {
             self.verify_route_live_fast(0, now)
         } else {
             self.probe_primary_live(now)
@@ -938,7 +939,18 @@ impl EnforcedVfsEngine {
 
     fn refresh_expiry(&mut self) -> Result<u64, VfsFault> {
         let now = self.sample_now()?;
+        let mut tree_changed = false;
+        let rev_epoch = self.source.revocation_epoch();
+        if rev_epoch != self.observed_revocation_epoch {
+            if self.source.sync_revoked_routes()? {
+                tree_changed = true;
+            }
+            self.observed_revocation_epoch = rev_epoch;
+        }
         if self.source.evict_expired(now) {
+            tree_changed = true;
+        }
+        if tree_changed {
             self.rebuild_visible_tree(now)
                 .map_err(|_| VfsFault::Invalid)?;
         }

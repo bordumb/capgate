@@ -12,10 +12,11 @@ use crate::{
 pub const STAGE2_VERSION: u16 = 2;
 pub const SIGNATURE_OBLIGATION_BYTES: usize = 111;
 pub const MAX_STAGE2_POLICY_BYTES: usize = 256;
-pub const MAX_STAGE2_SUBMISSION_BYTES: usize = 201_755;
+pub const MAX_STAGE2_SUBMISSION_BYTES: usize =
+    4 + crate::MAX_CHAIN_BYTES + 4 + (crate::MAX_CALL_BYTES + 1024) + 49_856;
 pub const RELEASE_MANIFEST_VERSION: u16 = 1;
 pub const RELEASE_MANIFEST_PREFIX: &[u8] = b"capgate/release-manifest/v1\0";
-pub const MAX_RELEASE_MANIFEST_BYTES: usize = 16 * 1024;
+pub const MAX_RELEASE_MANIFEST_BYTES: usize = 64 * 1024;
 
 /// Byte offsets and body length slicing a signed object inside a canonical `ActionSubmission`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

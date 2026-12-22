@@ -21,8 +21,9 @@ pub const IPC_MAGIC: &[u8; 4] = b"CGIP";
 pub const IPC_VERSION: u16 = 2;
 pub const MAX_IPC_REQUEST: usize = 512 * 1024;
 pub const MAX_IPC_EXEC_READ_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_IPC_RESPONSE: usize = MAX_IPC_EXEC_READ_BYTES + 16 * 1024;
-pub const MAX_IPC_HANDSHAKE: usize = 16 * 1024;
+pub const MAX_IPC_RESPONSE: usize = MAX_IPC_EXEC_READ_BYTES + 64 * 1024;
+pub const MAX_IPC_HANDSHAKE: usize = 64 * 1024;
+pub const MAX_IPC_SIGNATURE: usize = 64 * 1024;
 pub const IPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const IPC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -172,7 +173,7 @@ pub fn ipc_client_exchange(
     expect_ipc_header(&mut r, KIND_SERVER_HELLO)?;
     let server_nonce = r.read_array::<32>()?;
     let policy = PolicyRecord::decode_exact(r.read_blob(4096, "ipc.policy")?)?;
-    let sig = r.read_blob(8192, "ipc.server_sig")?;
+    let sig = r.read_blob(MAX_IPC_SIGNATURE, "ipc.server_sig")?;
     r.finish()?;
     let mut transcript = hello_transcript(&client_nonce, &server_nonce, &policy, &key_id(gateway));
     verify_channel_auth(gateway, b"server-hello", &transcript, sig)?;
@@ -216,7 +217,7 @@ pub fn verify_ipc_reply<'a>(
 ) -> Result<&'a [u8], IpcWireError> {
     let mut r = Reader::new(raw);
     let body = r.read_blob(MAX_IPC_RESPONSE, "ipc.response")?;
-    let sig = r.read_blob(8192, "ipc.response_sig")?;
+    let sig = r.read_blob(MAX_IPC_SIGNATURE, "ipc.response_sig")?;
     r.finish()?;
     transcript.extend_from_slice(&raw_sha512(body));
     verify_channel_auth(gateway, b"server-response", &transcript, sig)?;

@@ -15,7 +15,7 @@ pub(super) fn print_help(usage: &str) -> CliResult<()> {
 pub(super) fn command_usage(cmd: &str) -> Option<&'static str> {
     match cmd {
         "keygen" => Some(
-            "Usage: capgate keygen --suite <hybrid|cnsa2|ed25519> --out-key PATH --out-pub PATH",
+            "Usage: capgate keygen --suite <hybrid|cnsa2|ed25519|slh-dsa> --out-key PATH --out-pub PATH",
         ),
         "threshold-key" => {
             Some("Usage: capgate threshold-key --threshold <1..4> --member PATH ... --out PATH")
@@ -29,7 +29,7 @@ capgate cosign sign-share --intent PATH --signer-key PATH --out PATH\n  \
 capgate cosign assemble --intent PATH --share PATH ... --out PATH",
         ),
         "provision" => Some(
-            "Usage: capgate provision --audience NAME --workspace ID --profile <default|cnsa2|ed25519> \
+            "Usage: capgate provision --audience NAME --workspace ID --profile <default|cnsa2|ed25519|stateless-hash> \
 --mode <enforced|cooperative> --epoch N --root-pub PATH --gateway-pub PATH \
 --valid-from SEC --valid-until SEC --state PATH --workspace-dir DIR \
 [--ttl-limit SEC] [--skew SEC] [--schema <1|2>] [--out-policy PATH] [--out-trust PATH]",
@@ -108,19 +108,19 @@ Local store:  capgate submit-revoke --audience NAME --workspace ID --state PATH 
             "Usage: capgate verify-receipt --audience NAME --workspace ID --jsonl PATH --sidecar PATH \
 --trusted-history PATH --effective-intervals PATH [--anchor PATH] \
 [--require-anchor] [--require-final-anchor] \
-[--strict-verdict --release-manifest PATH --publisher-key PATH] [--check-host-claim] [--json]",
+[--strict-verdict --release-manifest PATH --publisher-key PATH] [--unit-catalog PATH] [--check-host-claim] [--json]",
         ),
         "audit" => Some(
             "Usage: capgate audit explain INCIDENT --trust CUSTODY [--path PATH] [--operation TOOL] \
 [--receipt ID] [--operation-id ID] [--grant DIGEST] [--since SEC] [--until SEC] \
 [--output-for RECEIPT --output FILE] [--input-for RECEIPT --input FILE] \
-[--effect-for RECEIPT --effect FILE] [--show-paths] [--require-final-anchor] \
+[--effect-for RECEIPT --effect FILE] [--unit-catalog PATH] [--show-paths] [--require-final-anchor] \
 [--strict-verdict --release-manifest PATH --publisher-key PATH] [--json]",
         ),
         "policy" => Some(
             "Usage:\n  \
-capgate policy suggest --evidence DIR --trust DIR --subject ROLE --out FILE [--inventory FILE] [--operation TOOL] [--include-writes] [--show-paths]\n  \
-capgate policy simulate --evidence DIR --trust DIR --candidate FILE [--include-writes] [--show-paths]",
+capgate policy suggest --evidence DIR --trust DIR --subject ROLE --out FILE [--inventory FILE] [--operation TOOL | --namespace ID --op-bit <0..63>] [--within-grant CHAIN] [--unit-catalog FILE] [--carve-outs] [--quotas] [--allow-unanchored-suffix] [--include-writes] [--show-paths]\n  \
+capgate policy simulate --evidence DIR --trust DIR --candidate FILE [--unit-catalog FILE] [--include-writes] [--show-paths]",
         ),
         _ => None,
     }

@@ -22,11 +22,11 @@ use capgate_crypto::ipc_wire::{
     IPC_RESPONSE_TIMEOUT as RESPONSE_TIMEOUT, IPC_VERSION, IpcWireError, IpcWireReceipt,
     KIND_AUTH_OK, KIND_CLIENT_AUTH, KIND_CLIENT_HELLO, KIND_ERROR, KIND_REQUEST, KIND_RESPONSE,
     KIND_SERVER_HELLO, MAX_IPC_HANDSHAKE as MAX_HANDSHAKE, MAX_IPC_REQUEST as MAX_REQUEST,
-    MAX_IPC_RESPONSE as MAX_RESPONSE, METHOD_ACTION_REPORT, METHOD_ACTION_REPORT_V1,
-    METHOD_NEXT_SEQ, METHOD_REVOKE_REPORT, METHOD_REVOKE_REPORT_V1, METHOD_SUBMIT_ACTION,
-    METHOD_SUBMIT_REVOKE, REPORT_VERSION, bind_request, decode_ipc_method_body, decode_ipc_report,
-    expect_ipc_header, hello_transcript, ipc_client_exchange, ipc_header as header, read_ipc_frame,
-    write_ipc_frame,
+    MAX_IPC_RESPONSE as MAX_RESPONSE, MAX_IPC_SIGNATURE as MAX_SIGNATURE, METHOD_ACTION_REPORT,
+    METHOD_ACTION_REPORT_V1, METHOD_NEXT_SEQ, METHOD_REVOKE_REPORT, METHOD_REVOKE_REPORT_V1,
+    METHOD_SUBMIT_ACTION, METHOD_SUBMIT_REVOKE, REPORT_VERSION, bind_request,
+    decode_ipc_method_body, decode_ipc_report, expect_ipc_header, hello_transcript,
+    ipc_client_exchange, ipc_header as header, read_ipc_frame, write_ipc_frame,
 };
 use capgate_crypto::{KeyPair, key_id, raw_sha512, verify_chain, verify_channel_auth};
 use capgate_protocol::{
@@ -482,7 +482,7 @@ impl GatewayServer {
         expect_header(&mut r, KIND_CLIENT_AUTH)?;
         let principal = decode_key_exact(r.read_blob(4096, "ipc.client_pub")?)?;
         let request = r.read_blob(MAX_REQUEST, "ipc.request")?;
-        let sig = r.read_blob(8192, "ipc.client_sig")?;
+        let sig = r.read_blob(MAX_SIGNATURE, "ipc.client_sig")?;
         r.finish()?;
         if !epoch.policy().profile.allows_suite(principal.suite) {
             return Err(RuntimeError::Crypto(

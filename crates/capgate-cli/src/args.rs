@@ -294,6 +294,7 @@ pub(super) fn parse_suite(s: &str) -> Result<SuiteId, String> {
         "hybrid" | "hybrid-ed25519-mldsa65" => Ok(SuiteId::HybridEd25519MlDsa65),
         "cnsa2" | "cnsa2-mldsa87" => Ok(SuiteId::Cnsa2MlDsa87),
         "ed25519" | "ed25519-compat" => Ok(SuiteId::Ed25519Compat),
+        "slh-dsa" | "slh-dsa-shake-256f" => Ok(SuiteId::SlhDsaShake256f),
         other => Err(format!("unknown suite: {other}")),
     }
 }
@@ -303,6 +304,7 @@ pub(super) fn parse_profile(s: &str) -> Result<ProfileId, String> {
         "default" => Ok(ProfileId::Default),
         "cnsa2" => Ok(ProfileId::Cnsa2),
         "ed25519" | "ed25519-compat" => Ok(ProfileId::Ed25519Compat),
+        "stateless-hash" | "slh-dsa" => Ok(ProfileId::StatelessHash),
         other => Err(format!("unknown profile: {other}")),
     }
 }

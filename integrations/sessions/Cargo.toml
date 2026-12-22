@@ -25,3 +25,9 @@ fuser = "=0.23.0"
 [[test]]
 name = "linux_mmap"
 harness = false
+
+[profile.dev.package.keccak]
+opt-level = 2
+
+[profile.dev.package.shake]
+opt-level = 2

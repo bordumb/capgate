@@ -203,6 +203,46 @@ impl Action {
                 .expect("validated active hop"),
         }
     }
+
+    pub fn req_cost(&self) -> [u64; capgate_protocol::MAX_QUOTA_SLOTS] {
+        match &self.request {
+            EvalRequest::V1(_) => [0; capgate_protocol::MAX_QUOTA_SLOTS],
+            EvalRequest::V2(r) => *r.req_cost(),
+        }
+    }
+
+    pub fn leaf_excludes(&self) -> Vec<ResourceScope> {
+        match &self.request {
+            EvalRequest::V1(_) => Vec::new(),
+            EvalRequest::V2(r) => {
+                let i = r.hop_count() as usize - 1;
+                let cnt = r.hop_exclude_counts()[i] as usize;
+                (0..cnt).filter_map(|j| r.hop_excludes()[i][j]).collect()
+            }
+        }
+    }
+
+    pub fn leaf_quotas(&self) -> Vec<capgate_protocol::QuotaLimit> {
+        match &self.request {
+            EvalRequest::V1(_) => Vec::new(),
+            EvalRequest::V2(r) => {
+                let i = r.hop_count() as usize - 1;
+                let mut out = Vec::new();
+                for s in 0..capgate_protocol::MAX_QUOTA_SLOTS {
+                    if r.hop_quota_active()[i][s]
+                        && let Ok(ql) = capgate_protocol::QuotaLimit::new(
+                            s as u8,
+                            r.hop_quota_per_call()[i][s],
+                            r.hop_quota_total()[i][s],
+                        )
+                    {
+                        out.push(ql);
+                    }
+                }
+                out
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,6 +294,7 @@ pub struct Query {
 }
 
 pub struct Investigation {
+    deployment: Deployment,
     report: AuditVerificationReport,
     inputs: Fingerprints,
     executable_verified: bool,
@@ -264,6 +305,9 @@ pub struct Investigation {
 }
 
 impl Investigation {
+    pub fn deployment(&self) -> &Deployment {
+        &self.deployment
+    }
     pub fn inputs(&self) -> &Fingerprints {
         &self.inputs
     }
@@ -356,6 +400,7 @@ impl Investigation {
     ) -> Result<Self, SdkError> {
         let covered = input.report.record_count - input.report.unanchored_suffix_records;
         let mut audit = Self {
+            deployment: deployment.clone(),
             report: input.report,
             inputs: input.fingerprints,
             executable_verified: input.executable_verified,

@@ -1,7 +1,8 @@
 use super::CliResult;
 use super::args::ParsedArgs;
+use super::policy::load_unit_catalog;
 use capgate_protocol::to_hex;
-use capgate_sdk::{ReceiptBundle, VerificationRequirements};
+use capgate_sdk::{ReceiptBundle, UnitCatalog, VerificationRequirements};
 use serde_json::json;
 
 pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
@@ -17,6 +18,7 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
             "--anchor",
             "--release-manifest",
             "--publisher-key",
+            "--unit-catalog",
         ],
         &[
             "--strict-verdict",
@@ -50,6 +52,7 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
         }
     };
 
+    let units = load_unit_catalog(&p)?;
     let report = ReceiptBundle {
         jsonl: p.path("--jsonl")?,
         sidecar: p.path("--sidecar")?,
@@ -68,7 +71,7 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
         std::collections::BTreeMap::new(),
     )?;
     if p.has("--json") {
-        let out = format_verify_receipt_json(&report, p.has("--require-final-anchor"));
+        let out = format_verify_receipt_json(&report, &units, p.has("--require-final-anchor"));
         println!("{out}");
         return Ok(());
     }
@@ -95,6 +98,7 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
 
 fn format_verify_receipt_json(
     report: &capgate_sdk::AuditVerificationReport,
+    units: &UnitCatalog,
     require_final_anchor: bool,
 ) -> serde_json::Value {
     let quota_pools: Vec<serde_json::Value> = report
@@ -106,6 +110,7 @@ fn format_verify_receipt_json(
                 "chain_id": to_hex(tk.chain_id.as_bytes()),
                 "hop_index": meta.hop_index,
                 "namespace_id": meta.namespace_id,
+                "units": units.slot_labels(meta.namespace_id),
                 "settled": report.quota_settled.get(tk).copied().unwrap_or([0; 2]),
                 "unresolved_reserved": report.quota_reserved.get(tk).copied().unwrap_or([0; 2]),
                 "released": report.quota_released.get(tk).copied().unwrap_or([0; 2]),

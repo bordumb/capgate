@@ -10,9 +10,11 @@ struct ExportBundle {
     sidecar: PathBuf,
 }
 
+use crate::state::ExportVerifyMode;
+
 impl ExportBundle {
-    fn publish(&self, store: &mut StateStore) -> Result<u64, RuntimeError> {
-        let count = store.sync_jsonl_export(&self.jsonl)?;
+    fn publish(&self, store: &mut StateStore, mode: ExportVerifyMode) -> Result<u64, RuntimeError> {
+        let count = store.sync_jsonl_export(&self.jsonl, mode)?;
         // Creating JSONL can reveal an alias on a case-insensitive filesystem.
         ensure_distinct_export_files(&self.jsonl, &self.sidecar)?;
         store.validate_existing_sidecar_for_deployment(&self.sidecar)?;
@@ -201,7 +203,7 @@ impl Gateway {
     ) -> Result<(), RuntimeError> {
         let (canon_j, canon_s) = self.export_pair(jsonl_path, sidecar_path)?;
         self.store
-            .preflight_jsonl_export(&canon_j)
+            .preflight_jsonl_export(&canon_j, ExportVerifyMode::Full)
             .map_err(ExportPreflightError::into_runtime)?;
         self.validate_sidecar_pair(&canon_j, &canon_s)
     }
@@ -227,14 +229,32 @@ impl Gateway {
 
     /// Validate export targets before recovery/dispatch, and if an existing JSONL export has a
     /// confirmed prefix/content conflict, durably halt admissions and pin the destination pair
-    /// until reconciled (§4.D.2).
+    /// until reconciled (§4.D.2). Uses incremental anchor+tail verification between full scans.
     pub fn preflight_exports_or_halt(
         &mut self,
         jsonl_path: &Path,
         sidecar_path: &Path,
     ) -> Result<(), RuntimeError> {
+        self.preflight_exports_with_mode(jsonl_path, sidecar_path, ExportVerifyMode::Incremental)
+    }
+
+    /// Full byte-0 variant of [`Self::preflight_exports_or_halt`] used at gateway/session start.
+    pub fn preflight_exports_full_or_halt(
+        &mut self,
+        jsonl_path: &Path,
+        sidecar_path: &Path,
+    ) -> Result<(), RuntimeError> {
+        self.preflight_exports_with_mode(jsonl_path, sidecar_path, ExportVerifyMode::Full)
+    }
+
+    fn preflight_exports_with_mode(
+        &mut self,
+        jsonl_path: &Path,
+        sidecar_path: &Path,
+        mode: ExportVerifyMode,
+    ) -> Result<(), RuntimeError> {
         let (canon_j, canon_s) = self.export_pair(jsonl_path, sidecar_path)?;
-        if let Err(err) = self.store.preflight_jsonl_export(&canon_j) {
+        if let Err(err) = self.store.preflight_jsonl_export(&canon_j, mode) {
             match err {
                 ExportPreflightError::PrefixConflict(e) => {
                     // Check existing pins FIRST before halting so a failed preflight(B, other)
@@ -296,7 +316,10 @@ impl Gateway {
             }
         }
         self.check_export_pins(&canon, None)?;
-        match self.store.sync_jsonl_export(&canon) {
+        match self
+            .store
+            .sync_jsonl_export(&canon, ExportVerifyMode::Incremental)
+        {
             Ok(count) => Ok(count),
             Err(e) => {
                 self.halt_with_error(Some(&canon_b), None)?;
@@ -318,23 +341,44 @@ impl Gateway {
         self.store.set_export_halted(true, jp, sp)
     }
 
-    /// Export audit JSONL and sidecar bundle; rejects symlinks/aliases before writing,
-    /// requires halted recovery to reconcile pinned destination(s), persists halt errors without
-    /// swallowing them, writes sidecar atomically (`0600`), and clears halt ONLY once both succeed.
+    /// Export audit JSONL and sidecar bundle using incremental verification between full scans
+    /// (`Spec 0035 §3.1`); rejects symlinks/aliases before writing, requires halted recovery to
+    /// reconcile pinned destination(s), writes sidecar atomically (`0600`), and clears halt ONLY
+    /// once both succeed.
     pub fn export_bundle(
         &mut self,
         jsonl_path: &Path,
         sidecar_path: &Path,
     ) -> Result<u64, RuntimeError> {
+        self.export_bundle_with_mode(jsonl_path, sidecar_path, ExportVerifyMode::Incremental)
+    }
+
+    /// Full byte-0 verification variant of [`Self::export_bundle`] used at session end and
+    /// explicit checkpoints (`Spec 0035 §3.1`).
+    pub fn export_bundle_full(
+        &mut self,
+        jsonl_path: &Path,
+        sidecar_path: &Path,
+    ) -> Result<u64, RuntimeError> {
+        self.export_bundle_with_mode(jsonl_path, sidecar_path, ExportVerifyMode::Full)
+    }
+
+    fn export_bundle_with_mode(
+        &mut self,
+        jsonl_path: &Path,
+        sidecar_path: &Path,
+        mode: ExportVerifyMode,
+    ) -> Result<u64, RuntimeError> {
         #[cfg(test)]
         if recovery_tests::publication::BREAK_EXPORT.replace(false) {
-            std::fs::create_dir(sidecar_path).unwrap();
+            std::fs::create_dir(sidecar_path)
+                .map_err(|e| RuntimeError::State(format!("inject break export: {e}")))?;
         }
 
         let bundle = self.prepare_bundle(jsonl_path, sidecar_path)?;
         // Once writing starts, every publication failure has the same recovery
         // contract. Keep both destinations pinned until both are durable.
-        match bundle.publish(&mut self.store) {
+        match bundle.publish(&mut self.store, mode) {
             Ok(count) => {
                 self.store.set_export_halted(false, None, None)?;
                 self.export_failed = false;

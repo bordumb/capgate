@@ -1274,3 +1274,122 @@ fn degraded_fuse_detach_marks_workspace_and_refuses_reuse_until_clean() {
         "unexpected error: {reuse_err}"
     );
 }
+
+#[test]
+fn embedded_open_time_auth_cuts_ipc_and_enforces_zero_window_revocation_and_expiry() {
+    use super::revocation::SessionRevocationTracker;
+    use std::sync::atomic::AtomicU64;
+
+    let tracker = Arc::new(SessionRevocationTracker::default());
+    let tracker_obs = Arc::clone(&tracker);
+    let record_count = Arc::new(AtomicU64::new(0));
+    let record_count_obs = Arc::clone(&record_count);
+    let fx = LiveGatewayFixture::start_observed(
+        "fast-open-zero-win",
+        SCHEMA_VERSION_V2,
+        |_| {},
+        move |gw| {
+            tracker_obs.sync_from_store(gw.store());
+            if let Ok(recs) = gw.store().load_log_records() {
+                record_count_obs.store(recs.len() as u64, Ordering::SeqCst);
+            }
+        },
+    );
+    // Write a 200 KiB file (> 64 KiB ReadSlice prefix) to exercise both prefix cache and tail slice.
+    let big_bytes: Vec<u8> = (0..200_000usize).map(|i| (i % 251) as u8).collect();
+    fs::write(fx.ws_dir.join("src/auth/big.bin"), &big_bytes).unwrap();
+    let base_snapshot = WorkspaceTreeSnapshot::scan_dir(&fx.ws_dir, false).unwrap();
+
+    let worker = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let scope_auth = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap();
+    let mask_rl =
+        CallOperation::ReadFile.required_mask() | CallOperation::ListDirectory.required_mask();
+    let chain_raw = mint_root_grant_v2(
+        &fx.root_kp,
+        &worker.public_key(),
+        fx.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: scope_auth,
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: mask_rl,
+            can_delegate: false,
+            not_before: fx.now - 60,
+            exp: fx.now + 300,
+        },
+    )
+    .unwrap();
+    let chain = DelegationChain::decode_exact(&chain_raw).unwrap();
+
+    let source = KeyringGatewaySource::connect_primary_with_revocation(
+        SourceConnectParams {
+            leaf_key: worker,
+            primary_chain: chain.clone(),
+            epoch: fx.epoch.clone(),
+            gateway_pub: fx.gw_pub.clone(),
+            gateway_socket: fx.sock_path.clone(),
+            now: fx.now,
+        },
+        Some(Arc::clone(&tracker)),
+    )
+    .unwrap();
+    let mut vfs = EnforcedVfsEngine::new(VfsInitParams {
+        source,
+        base_snapshot,
+        primary_include: scope_auth,
+        primary_excludes: Vec::new(),
+        review_overlay: false,
+        budgets: OverlayBudgets::default(),
+    })
+    .unwrap();
+
+    // 1. Lookup + getattr + open + multi-chunk read on small file emits ONLY 1 action (3 log records: Auth + Dispatch + Exec).
+    let before_recs = record_count.load(Ordering::SeqCst);
+    let src_attr = vfs.lookup(INO_ROOT, "src").unwrap();
+    let auth_attr = vfs.lookup(src_attr.ino, "auth").unwrap();
+    let login_attr = vfs.lookup(auth_attr.ino, "login.rs").unwrap();
+    let _ = vfs.getattr(login_attr.ino, None).unwrap();
+    let fh = vfs.open(login_attr.ino, false, false, false).unwrap();
+    let _ = vfs.getattr(login_attr.ino, Some(fh)).unwrap();
+    let c1 = vfs.read(login_attr.ino, fh, 0, 10).unwrap();
+    let c2 = vfs.read(login_attr.ino, fh, 10, 10).unwrap();
+    let c3 = vfs.read(login_attr.ino, fh, 20, 64).unwrap();
+    let combined = [c1, c2, c3].concat();
+    assert_eq!(combined, b"pub fn login() -> bool { true }\n");
+    let after_small_recs = record_count.load(Ordering::SeqCst);
+    assert_eq!(
+        after_small_recs - before_recs,
+        3,
+        "expected exactly 1 authorized ReadSlice (3 log records: Auth+Dispatch+Exec), got {}",
+        after_small_recs - before_recs
+    );
+
+    // 2. Large file (> 64 KiB): prefix served from open-time cache, tail fetched cleanly via ReadSlice.
+    let big_attr = vfs.lookup(auth_attr.ino, "big.bin").unwrap();
+    let big_fh = vfs.open(big_attr.ino, false, false, false).unwrap();
+    let p0 = vfs.read(big_attr.ino, big_fh, 0, 32_768).unwrap();
+    let p1 = vfs.read(big_attr.ino, big_fh, 32_768, 32_768).unwrap();
+    let tail = vfs.read(big_attr.ino, big_fh, 150_000, 50_000).unwrap();
+    assert_eq!(p0, &big_bytes[..32_768]);
+    assert_eq!(p1, &big_bytes[32_768..65_536]);
+    assert_eq!(tail, &big_bytes[150_000..200_000]);
+
+    // 3. Instant expiry cutoff on held open handle (no IPC lag, zero window).
+    vfs.set_clock_override(Some(fx.now + 300));
+    assert_eq!(vfs.read(login_attr.ino, fh, 0, 16), Err(VfsFault::Denied));
+    vfs.set_clock_override(Some(fx.now));
+    assert!(vfs.read(login_attr.ino, fh, 0, 16).is_ok());
+
+    // 4. Zero-window synchronous revocation on held open handles (zero sleep!).
+    fx.revoke_chain_hop(&chain, 0);
+    assert_eq!(vfs.read(login_attr.ino, fh, 0, 16), Err(VfsFault::Denied));
+    assert_eq!(vfs.read(big_attr.ino, big_fh, 0, 16), Err(VfsFault::Denied));
+
+    // 5. Negative control: halted embedded gateway fails closed immediately.
+    tracker.mark_halted();
+    assert_eq!(vfs.read(login_attr.ino, fh, 0, 16), Err(VfsFault::Denied));
+
+    vfs.release(login_attr.ino, fh).unwrap();
+    vfs.release(big_attr.ino, big_fh).unwrap();
+}

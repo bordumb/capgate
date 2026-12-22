@@ -154,6 +154,9 @@ pub struct Gateway<S: StateBackend = StateStore> {
     // tails, recovery outcomes and failed finalizations must be covered first.
     checkpoint_required_for_admission: bool,
     inflight_worker: Option<std::thread::JoinHandle<()>>,
+    /// Live Phase 2 non-filesystem adapter attempts currently executing outside the gateway mutex.
+    /// Strictly in-memory; never persisted so crash recovery remains fail-closed (`Spec 0035 §3.3`).
+    inflight_attempts: std::collections::BTreeSet<ObjectId>,
 }
 
 impl Gateway<StateStore> {
@@ -239,6 +242,7 @@ impl<S: StateBackend> Gateway<S> {
             export_failed: admission.export_halted,
             checkpoint_required_for_admission,
             inflight_worker: None,
+            inflight_attempts: std::collections::BTreeSet::new(),
         })
     }
 
@@ -269,6 +273,11 @@ impl<S: StateBackend> Gateway<S> {
         }
         self.adapters.insert(ns, adapter);
         Ok(())
+    }
+
+    /// Shared signer handle used by `GatewayServer` workers to sign IPC frames outside the mutex.
+    pub(crate) fn gateway_signer(&self) -> Arc<dyn DomainSigner> {
+        Arc::clone(&self.gateway_key)
     }
 
     /// Public key of the gateway's active receipt signer (for mutual IPC authentication).
@@ -347,7 +356,16 @@ impl<S: StateBackend> Gateway<S> {
             return Err(RuntimeError::CheckpointRequired);
         }
         if admission.has_incomplete_attempts {
-            return Err(RuntimeError::PendingAttempts);
+            if self.inflight_attempts.is_empty() {
+                return Err(RuntimeError::PendingAttempts);
+            }
+            let incomplete = self.store.incomplete_attempts()?;
+            if incomplete
+                .iter()
+                .any(|att| !self.inflight_attempts.contains(&att.auth_receipt_id))
+            {
+                return Err(RuntimeError::PendingAttempts);
+            }
         }
         Ok(())
     }

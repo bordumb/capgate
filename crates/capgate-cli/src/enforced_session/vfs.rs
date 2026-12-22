@@ -17,14 +17,32 @@ use capgate_runtime::{
     local_session::{SnapshotEntryKind, WorkspaceTreeSnapshot},
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct OpenHandle {
     ino: u64,
     kind: VfsNodeKind,
     writable: bool,
     append: bool,
+    route_idx: usize,
+    cached_size: Option<u64>,
+    cached_prefix: Option<Arc<[u8]>>,
+}
+
+impl OpenHandle {
+    fn plain(ino: u64, kind: VfsNodeKind, writable: bool, append: bool) -> Self {
+        Self {
+            ino,
+            kind,
+            writable,
+            append,
+            route_idx: 0,
+            cached_size: None,
+            cached_prefix: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -159,7 +177,6 @@ impl EnforcedVfsEngine {
             ResourceScope::parse_fs(MatchMode::Exact, &child_path).map_err(|_| VfsFault::Denied)?;
 
         if self.is_granted_list_dir(&parent_path, now) {
-            self.verify_directory_access(&parent_path, now)?;
             if !self.is_path_potentially_authorized(&child_scope, now)
                 && !self.visible_tree.contains_key(&child_path)
             {
@@ -167,10 +184,12 @@ impl EnforcedVfsEngine {
                 return Err(VfsFault::Denied);
             }
             let Some(&kind) = self.visible_tree.get(&child_path) else {
+                // Missing file inside granted dir: confirm parent dir grant is still live.
+                self.check_dir_live(&parent_path, now)?;
                 return Err(VfsFault::Missing);
             };
             let child_ino = self.ensure_ino(&child_path)?;
-            return self.stat_by_path(child_ino, &child_path, kind, now);
+            return self.stat_visible_entry(child_ino, &child_path, kind, now);
         }
 
         // Synthetic traversal ancestor: disclose ONLY active granted descendants; everything else is EACCES.
@@ -178,18 +197,23 @@ impl EnforcedVfsEngine {
             return Err(VfsFault::Denied);
         };
         let child_ino = self.ensure_ino(&child_path)?;
-        self.stat_by_path(child_ino, &child_path, kind, now)
+        self.stat_visible_entry(child_ino, &child_path, kind, now)
     }
 
     #[cfg(any(target_os = "linux", test))]
     pub fn getattr(&mut self, ino: u64, fh: Option<u64>) -> Result<VfsAttr, VfsFault> {
         let now = self.refresh_expiry()?;
-        if let Some(h) = fh {
-            let _ = self.require_handle(ino, h)?;
-        }
         let path = self.path_for_ino(ino)?;
         let kind = *self.visible_tree.get(&path).ok_or(VfsFault::Denied)?;
-        self.stat_by_path(ino, &path, kind, now)
+        if let Some(h) = fh {
+            let handle = self.require_handle(ino, h)?;
+            if self.source.has_live_tracker() {
+                self.verify_route_live_fast(handle.route_idx, now)?;
+                let size = self.local_entry_size(&path, kind, handle.cached_size)?;
+                return Ok(self.build_attr(ino, &path, kind, size));
+            }
+        }
+        self.stat_visible_entry(ino, &path, kind, now)
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -211,10 +235,33 @@ impl EnforcedVfsEngine {
         }
         if writable || truncate {
             self.verify_writable_file_open(&path, truncate, now)?;
-        } else {
-            let _ = self.stat_by_path(ino, &path, VfsNodeKind::File, now)?;
+            return self.alloc_handle(OpenHandle::plain(ino, VfsNodeKind::File, writable, append));
         }
-        self.alloc_handle(ino, VfsNodeKind::File, writable, append)
+        if self.is_overlay_dirty_file(&path) {
+            self.probe_primary_live(now)?;
+            return self.alloc_handle(OpenHandle::plain(ino, VfsNodeKind::File, false, append));
+        }
+        let scope =
+            ResourceScope::parse_fs(MatchMode::Exact, &path).map_err(|_| VfsFault::Invalid)?;
+        let expected_size = self
+            .base_snapshot
+            .entries()
+            .get(&path)
+            .map_or(0, |e| e.content().len() as u64);
+        let auth = self.source.authorize_file_open(scope, expected_size, now)?;
+        if auth.tree_changed {
+            let _ = self.rebuild_visible_tree(now);
+        }
+        let cached = self.source.has_live_tracker().then_some(auth.cached_prefix);
+        self.alloc_handle(OpenHandle {
+            ino,
+            kind: VfsNodeKind::File,
+            writable: false,
+            append,
+            route_idx: auth.route_idx,
+            cached_size: Some(auth.total_size),
+            cached_prefix: cached,
+        })
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -228,8 +275,8 @@ impl EnforcedVfsEngine {
         if kind != VfsNodeKind::Directory {
             return Err(VfsFault::NotDirectory);
         }
-        let _ = self.stat_by_path(ino, &path, VfsNodeKind::Directory, now)?;
-        self.alloc_handle(ino, VfsNodeKind::Directory, false, false)
+        let _ = self.stat_visible_entry(ino, &path, VfsNodeKind::Directory, now)?;
+        self.alloc_handle(OpenHandle::plain(ino, VfsNodeKind::Directory, false, false))
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -244,8 +291,18 @@ impl EnforcedVfsEngine {
             .ok_or(VfsFault::Invalid)?;
         let path = self.path_for_ino(ino)?;
         if self.is_overlay_dirty_file(&path) {
-            self.probe_primary_live(now)?;
+            self.verify_primary_or_fast(now)?;
             return self.read_from_overlay(&path, offset, size);
+        }
+        if self.source.has_live_tracker() {
+            self.verify_route_live_fast(handle.route_idx, now)?;
+            if let (Some(bytes), Some(total)) = (&handle.cached_prefix, handle.cached_size)
+                && bytes.len() as u64 == total
+            {
+                let start = offset.min(total) as usize;
+                let end = offset.saturating_add(u64::from(size)).min(total) as usize;
+                return Ok(bytes[start..end].to_vec());
+            }
         }
         let scope =
             ResourceScope::parse_fs(MatchMode::Exact, &path).map_err(|_| VfsFault::Invalid)?;
@@ -314,7 +371,7 @@ impl EnforcedVfsEngine {
         self.visible_tree
             .insert(created_path.clone(), VfsNodeKind::File);
         let ino = self.ensure_ino(&created_path)?;
-        let fh = self.alloc_handle(ino, VfsNodeKind::File, true, append)?;
+        let fh = self.alloc_handle(OpenHandle::plain(ino, VfsNodeKind::File, true, append))?;
         let attr = self.build_attr(ino, &created_path, VfsNodeKind::File, 0);
         Ok((attr, fh))
     }
@@ -352,7 +409,7 @@ impl EnforcedVfsEngine {
         {
             return Err(VfsFault::Frozen);
         }
-        self.probe_primary_live(now)?;
+        self.verify_primary_or_fast(now)?;
         let path = self.path_for_ino(ino)?;
         let write_offset = if handle.append {
             self.overlay
@@ -387,7 +444,11 @@ impl EnforcedVfsEngine {
         {
             return Err(VfsFault::Frozen);
         }
-        self.probe_primary_live(now)?;
+        if fh.is_some() {
+            self.verify_primary_or_fast(now)?;
+        } else {
+            self.probe_primary_live(now)?;
+        }
         let path = self.path_for_ino(ino)?;
         let new_size = self
             .overlay
@@ -528,6 +589,130 @@ impl EnforcedVfsEngine {
             return Err(VfsFault::ReadOnlyFs);
         }
         Ok(())
+    }
+
+    fn verify_route_live_fast(&mut self, route_idx: usize, now: u64) -> Result<(), VfsFault> {
+        if let Some(Err(err)) = self.source.check_route_live_fast(route_idx, now) {
+            if route_idx > 0 {
+                let _ = self.rebuild_visible_tree(now);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn verify_primary_or_fast(&mut self, now: u64) -> Result<(), VfsFault> {
+        if self.source.has_live_tracker() {
+            self.verify_route_live_fast(0, now)
+        } else {
+            self.probe_primary_live(now)
+        }
+    }
+
+    fn check_dir_live(&mut self, dir_path: &str, now: u64) -> Result<(), VfsFault> {
+        if !self.source.has_live_tracker() {
+            return self.verify_directory_access(dir_path, now);
+        }
+        if dir_path.is_empty() {
+            return self.verify_route_live_fast(0, now);
+        }
+        let scope =
+            ResourceScope::parse_fs(MatchMode::Exact, dir_path).map_err(|_| VfsFault::Denied)?;
+        match self
+            .source
+            .check_path_live_fast(CallOperation::ListDirectory, &scope, now)
+        {
+            Some(Ok((_, changed))) => {
+                if changed {
+                    let _ = self.rebuild_visible_tree(now);
+                }
+                Ok(())
+            }
+            Some(Err(err)) => {
+                let _ = self.rebuild_visible_tree(now);
+                Err(err)
+            }
+            None => self.verify_directory_access(dir_path, now),
+        }
+    }
+
+    fn local_entry_size(
+        &self,
+        path: &str,
+        kind: VfsNodeKind,
+        cached_size: Option<u64>,
+    ) -> Result<u64, VfsFault> {
+        if kind == VfsNodeKind::Directory {
+            return Ok(0);
+        }
+        if self.is_overlay_dirty_file(path) {
+            return self
+                .overlay
+                .as_ref()
+                .and_then(|ov| ov.get(path))
+                .map(|obj| obj.content().len() as u64)
+                .ok_or(VfsFault::Missing);
+        }
+        if let Some(sz) = cached_size {
+            return Ok(sz);
+        }
+        self.base_snapshot
+            .entries()
+            .get(path)
+            .map(|e| e.content().len() as u64)
+            .ok_or(VfsFault::Missing)
+    }
+
+    fn stat_visible_entry(
+        &mut self,
+        ino: u64,
+        path: &str,
+        kind: VfsNodeKind,
+        now: u64,
+    ) -> Result<VfsAttr, VfsFault> {
+        if !self.source.has_live_tracker() {
+            return self.stat_by_path(ino, path, kind, now);
+        }
+        match kind {
+            VfsNodeKind::Directory => {
+                if self.is_granted_list_dir(path, now) {
+                    self.check_dir_live(path, now)?;
+                }
+                Ok(self.build_attr(ino, path, VfsNodeKind::Directory, 0))
+            }
+            VfsNodeKind::File => self.stat_visible_file_fast(ino, path, now),
+        }
+    }
+
+    fn stat_visible_file_fast(
+        &mut self,
+        ino: u64,
+        path: &str,
+        now: u64,
+    ) -> Result<VfsAttr, VfsFault> {
+        if self.is_overlay_dirty_file(path) {
+            self.verify_route_live_fast(0, now)?;
+        } else {
+            let scope =
+                ResourceScope::parse_fs(MatchMode::Exact, path).map_err(|_| VfsFault::Denied)?;
+            match self
+                .source
+                .check_path_live_fast(CallOperation::ReadFile, &scope, now)
+            {
+                Some(Ok((_, changed))) => {
+                    if changed {
+                        let _ = self.rebuild_visible_tree(now);
+                    }
+                }
+                Some(Err(err)) => {
+                    let _ = self.rebuild_visible_tree(now);
+                    return Err(err);
+                }
+                None => return self.stat_by_path(ino, path, VfsNodeKind::File, now),
+            }
+        }
+        let size = self.local_entry_size(path, VfsNodeKind::File, None)?;
+        Ok(self.build_attr(ino, path, VfsNodeKind::File, size))
     }
 
     fn stat_by_path(
@@ -842,29 +1027,15 @@ impl EnforcedVfsEngine {
         self.ino_to_path.get(&ino).cloned().ok_or(VfsFault::Stale)
     }
 
-    fn alloc_handle(
-        &mut self,
-        ino: u64,
-        kind: VfsNodeKind,
-        writable: bool,
-        append: bool,
-    ) -> Result<u64, VfsFault> {
+    fn alloc_handle(&mut self, handle: OpenHandle) -> Result<u64, VfsFault> {
         let fh = self.next_handle;
         self.next_handle = self.next_handle.checked_add(1).ok_or(VfsFault::Limit)?;
-        self.handles.insert(
-            fh,
-            OpenHandle {
-                ino,
-                kind,
-                writable,
-                append,
-            },
-        );
+        self.handles.insert(fh, handle);
         Ok(fh)
     }
 
     fn require_handle(&self, ino: u64, fh: u64) -> Result<OpenHandle, VfsFault> {
-        let h = self.handles.get(&fh).copied().ok_or(VfsFault::Stale)?;
+        let h = self.handles.get(&fh).cloned().ok_or(VfsFault::Stale)?;
         if h.ino != ino {
             return Err(VfsFault::Stale);
         }

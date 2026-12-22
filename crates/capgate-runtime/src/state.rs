@@ -33,6 +33,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Controls whether JSONL prefix comparison scans from byte `0` or verifies the
+/// cached anchor line + tail incrementally between full scans (`Spec 0035 §3.1`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportVerifyMode {
+    Full,
+    Incremental,
+}
+
 /// Monotonic-anchored wall clock rejecting backward jumps and excessive drift (§4.D.2 item 1).
 /// Preserves subsecond precision through anchor + elapsed addition, then floors once to seconds.
 #[derive(Debug, Clone)]

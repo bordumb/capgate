@@ -3,7 +3,214 @@ use super::*;
 use capgate_crypto::ValidatedEpoch;
 use std::collections::BTreeMap;
 
+/// Phase 2 external adapter execution handle returned after Phase 1 commits
+/// `Authorization` + `DispatchClaimed` and quota reservation (`Spec 0035 §3.3`).
+pub(crate) struct DeferredAction {
+    pub auth_receipt_id: ObjectId,
+    pub decision: DecisionFrameV1,
+    invocation: AuthorizedInvocation,
+    adapter: Arc<dyn ResourceAdapter>,
+    lock_lease: Option<Arc<crate::state::DbInodeLock>>,
+}
+
+/// Result of Phase 2 execution before Phase 3 commits the terminal `Exec` record.
+pub(crate) struct DeferredExecResult {
+    pub auth_receipt_id: ObjectId,
+    pub decision: DecisionFrameV1,
+    pub outcome: ExecOutcome,
+    pub output: Option<Vec<u8>>,
+    pub effect_digest: Option<[u8; 64]>,
+    pub timed_out_worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DeferredAction {
+    /// Execute the claimed external adapter call **outside** the serialized gateway mutex.
+    pub fn execute(self) -> DeferredExecResult {
+        let exec_result = self.invocation.execute_adapter_with_timeout_leased(
+            self.adapter,
+            DEFAULT_EXEC_TIMEOUT,
+            self.lock_lease,
+        );
+        let (outcome, output, effect_digest, timed_out_worker) = match exec_result {
+            Ok(AdapterExecOutcome::Succeeded {
+                output,
+                effect_digest,
+            }) => (ExecOutcome::Succeeded, Some(output), effect_digest, None),
+            Ok(AdapterExecOutcome::PreconditionFailed {
+                observed_effect_digest,
+            }) => (
+                ExecOutcome::PreconditionFailed,
+                None,
+                observed_effect_digest,
+                None,
+            ),
+            Ok(AdapterExecOutcome::ConfirmedNoEffect(_)) => (ExecOutcome::Failed, None, None, None),
+            Ok(AdapterExecOutcome::Uncertain(_)) | Err(ExecutionTimeoutError::Failed(_)) => {
+                (ExecOutcome::Unknown, None, None, None)
+            }
+            Err(ExecutionTimeoutError::TimedOut(handle)) => {
+                (ExecOutcome::Unknown, None, None, Some(handle))
+            }
+        };
+        DeferredExecResult {
+            auth_receipt_id: self.auth_receipt_id,
+            decision: self.decision,
+            outcome,
+            output,
+            effect_digest,
+            timed_out_worker,
+        }
+    }
+}
+
+/// Phase 1 outcome for a principal-bound action submitted over [`crate::GatewayServer`].
+pub(crate) enum PreparedAction {
+    Immediate(ActionResult),
+    Deferred(Box<DeferredAction>),
+}
+
 impl<S: StateBackend> Gateway<S> {
+    /// Phase 1 of three-phase non-blocking action execution (`Spec 0035 §3.3`):
+    /// validates `peer_kid`, runs `Authorization` + `DispatchClaimed`, and either completes
+    /// fast local filesystem/denied/replayed requests inline or returns [`PreparedAction::Deferred`]
+    /// so external adapters run outside the gateway mutex.
+    pub(crate) fn prepare_action_as(
+        &mut self,
+        peer_kid: &[u8; 32],
+        submission_bytes: &[u8],
+    ) -> Result<PreparedAction, RuntimeError> {
+        let sub = ParsedAction::parse(submission_bytes)?;
+        if sub.submission.action().leaf_kid() != peer_kid {
+            return Err(RuntimeError::WrongPrincipal);
+        }
+        self.ensure_admitting_and_catchup()?;
+        let (auth_receipt_id, decision, replayed) = self.authorize_parsed_action_tx(&sub)?;
+        if replayed || decision.decision != DecisionKind::Allow {
+            return self.finish_non_executing_action(auth_receipt_id, decision, replayed);
+        }
+        self.claim_and_prepare_action(auth_receipt_id, decision, &sub)
+    }
+
+    fn finish_non_executing_action(
+        &self,
+        auth_receipt_id: ObjectId,
+        decision: DecisionFrameV1,
+        replayed: bool,
+    ) -> Result<PreparedAction, RuntimeError> {
+        if replayed
+            && decision.decision == DecisionKind::Allow
+            && self.inflight_attempts.contains(&auth_receipt_id)
+        {
+            return Err(RuntimeError::Conflict(
+                "authorized action is already executing in flight",
+            ));
+        }
+        let outcome = if replayed && decision.decision == DecisionKind::Allow {
+            Some(self.store.terminal_outcome(auth_receipt_id)?)
+        } else {
+            None
+        };
+        Ok(PreparedAction::Immediate(ActionResult {
+            auth_receipt_id,
+            decision,
+            replayed,
+            outcome,
+            output: None,
+        }))
+    }
+
+    fn claim_and_prepare_action(
+        &mut self,
+        auth_receipt_id: ObjectId,
+        decision: DecisionFrameV1,
+        sub: &ParsedAction,
+    ) -> Result<PreparedAction, RuntimeError> {
+        let uncertain = |source| RuntimeError::ExecutionUncertain {
+            receipt: Box::new(ActionResult {
+                auth_receipt_id,
+                decision: decision.clone(),
+                replayed: false,
+                outcome: None,
+                output: None,
+            }),
+            source: Box::new(source),
+        };
+        let Some(invocation) = self
+            .claim_dispatch_tx(auth_receipt_id, sub)
+            .map_err(&uncertain)?
+        else {
+            return Ok(PreparedAction::Immediate(ActionResult {
+                auth_receipt_id,
+                decision,
+                replayed: false,
+                outcome: Some(ExecOutcome::NotExecuted),
+                output: None,
+            }));
+        };
+        let ns = invocation.namespace_id();
+        if ns == capgate_protocol::NAMESPACE_FILESYSTEM {
+            let (outcome, output, effect_digest) = self.run_claimed_invocation(invocation);
+            self.record_exec_outcome_tx(auth_receipt_id, outcome, output.as_deref(), effect_digest)
+                .map_err(uncertain)?;
+            return Ok(PreparedAction::Immediate(ActionResult {
+                auth_receipt_id,
+                decision,
+                replayed: false,
+                outcome: Some(outcome),
+                output,
+            }));
+        }
+        let adapter = self.adapters.get(&ns).map(Arc::clone).ok_or_else(|| {
+            uncertain(RuntimeError::Executor(format!(
+                "unregistered adapter namespace_id {ns}"
+            )))
+        })?;
+        self.inflight_attempts.insert(auth_receipt_id);
+        Ok(PreparedAction::Deferred(Box::new(DeferredAction {
+            auth_receipt_id,
+            decision,
+            invocation,
+            adapter,
+            lock_lease: self.store.lock_lease(),
+        })))
+    }
+
+    /// Phase 3 of three-phase non-blocking action execution (`Spec 0035 §3.3`):
+    /// commits the terminal `Exec` record and clears the in-flight marker.
+    pub(crate) fn complete_deferred_action(
+        &mut self,
+        res: DeferredExecResult,
+    ) -> Result<ActionResult, RuntimeError> {
+        self.inflight_attempts.remove(&res.auth_receipt_id);
+        if let Some(handle) = res.timed_out_worker {
+            self.inflight_worker = Some(handle);
+        }
+        let uncertain = |source| RuntimeError::ExecutionUncertain {
+            receipt: Box::new(ActionResult {
+                auth_receipt_id: res.auth_receipt_id,
+                decision: res.decision.clone(),
+                replayed: false,
+                outcome: None,
+                output: None,
+            }),
+            source: Box::new(source),
+        };
+        self.record_exec_outcome_tx(
+            res.auth_receipt_id,
+            res.outcome,
+            res.output.as_deref(),
+            res.effect_digest,
+        )
+        .map_err(uncertain)?;
+        Ok(ActionResult {
+            auth_receipt_id: res.auth_receipt_id,
+            decision: res.decision,
+            replayed: false,
+            outcome: Some(res.outcome),
+            output: res.output,
+        })
+    }
+
     /// Principal-bound action submission (§4.A.3:103): requires the authenticated channel peer
     /// `peer_kid` to equal `Action.leaf_kid` before ANY state lookup, retry retrieval, or output
     /// delivery so captured signed submissions cannot retrieve receipts or outputs.

@@ -113,8 +113,14 @@ know that. Until §3.4 exists, say:
 Capgate stopped before it could save this session's changes. They are lost.
 ```
 
-This is a bug in ordinary sessions too. Fix it on its own, with a test that kills
-Capgate after a write.
+This is a bug in ordinary sessions too. Fix it on its own. To reproduce it on Linux:
+
+1. Run `capgate run --allow src -- sh -c 'echo work > /workspace/src/b.txt; sleep 60'`.
+2. Kill the `capgate` process with `SIGKILL` while the command sleeps.
+3. Run `capgate review`. It shows `0 changed path(s)` and freezes an empty review.
+
+It must show the message above, freeze nothing and exit with an error. A session that
+ended normally with no changes must still say so.
 
 ## 3. Normative contracts
 
@@ -334,6 +340,9 @@ job can wait for a slow read. It cannot be left running.
 
 ## 7. Acceptance and negative controls
 
+- [ ] **Lost work is never reported as no work (§2.1).** Turn the steps in §2.1 into a
+  test that fails today. Cover `run`, `review` and `session list`, with a normal session
+  that changed nothing as the control.
 - [ ] **One real night.** An unmodified coding agent works on real bugs for at least six
   hours on a rented Linux machine. The owner is asleep. They review and apply useful
   changes in the morning without reading a log file.

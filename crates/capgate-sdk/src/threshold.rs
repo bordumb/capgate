@@ -7,9 +7,9 @@ use capgate_crypto::{
     raw_sha512, sign_threshold_member_share,
 };
 use capgate_protocol::{
-    DelegationChain, Deployment, DomainId, EncodedKey, HopBody, HopV2Ext, MAX_CHAIN_BYTES,
-    MAX_HOPS, NAMESPACE_FILESYSTEM, PolicyRecord, ProtocolError, Reader, RevokeOrderBody,
-    RevokeSubmission, SuiteId, Writer,
+    DelegationChain, Deployment, DomainId, EncodedKey, HopBody, HopV2Ext, HopV3Ext,
+    MAX_CHAIN_BYTES, MAX_HOPS, NAMESPACE_FILESYSTEM, PolicyRecord, ProtocolError, Reader,
+    RevokeOrderBody, RevokeSubmission, SuiteId, TombstoneDependency, Writer,
 };
 
 const INTENT_MAGIC: &[u8; 4] = b"CGTH";
@@ -191,6 +191,11 @@ pub fn prepare_threshold_attenuation(
             "threshold parent public key does not match parent chain leaf",
         ));
     }
+    if !last.dependencies().is_empty() {
+        return Err(SdkError::InvalidInput(
+            "parent hop carries v3 cross-branch dependencies; use prepare_threshold_attenuation_v3",
+        ));
+    }
     check_parent_to_child_narrowing(
         parent_chain.hops(),
         &ChildHopSpec {
@@ -306,6 +311,86 @@ pub fn prepare_threshold_attenuation_v2(
         SuiteId::ThresholdV1,
         child,
         params,
+    )?;
+    Ok(ParsedThresholdIntent {
+        kind: ThresholdIntentKind::Attenuation,
+        threshold_key: threshold_parent_pub.clone(),
+        context_bytes: parent_chain.raw().to_vec(),
+        body_bytes,
+    }
+    .encode())
+}
+
+/// Prepare an unsigned `Hop.version = 3` root-grant intent for a `ThresholdV1` root authority (`Spec 0021`).
+pub fn prepare_threshold_root_grant_v3(
+    threshold_root_pub: &EncodedKey,
+    child: &EncodedKey,
+    deployment: Deployment,
+    params: GrantV2Params,
+    mut dependencies: Vec<TombstoneDependency>,
+) -> Result<Vec<u8>, SdkError> {
+    if child.suite == SuiteId::ThresholdV1 && !params.can_delegate {
+        return Err(SdkError::InvalidInput(
+            "ThresholdV1 child hop requires --can-delegate (leaf ActionPoP requires a base suite)",
+        ));
+    }
+    let _ = decode_canonical_threshold_key(threshold_root_pub)?;
+    let v2_ext = params.canonical_v2_ext()?;
+    let chain_id = random_object_id()?;
+    dependencies.sort_by_key(TombstoneDependency::to_bytes);
+    dependencies.dedup();
+    let v3_ext = HopV3Ext::new(chain_id, dependencies)?;
+    let body = HopBody {
+        chain_id,
+        index: 0,
+        revocation_id: random_object_id()?,
+        parent_kid: key_id(threshold_root_pub),
+        parent_suite: SuiteId::ThresholdV1,
+        child: child.clone(),
+        deployment,
+        scope: params.scope,
+        mask: params.mask,
+        can_delegate: params.can_delegate,
+        not_before: params.not_before,
+        exp: params.exp,
+        previous: [0u8; 64],
+    };
+    let body_bytes = body.to_v3_bytes(&v2_ext, &v3_ext)?;
+    Ok(ParsedThresholdIntent {
+        kind: ThresholdIntentKind::RootGrant,
+        threshold_key: threshold_root_pub.clone(),
+        context_bytes: Vec::new(),
+        body_bytes,
+    }
+    .encode())
+}
+
+/// Prepare an unsigned `Hop.version = 3` child-attenuation intent for a `ThresholdV1` parent (`Spec 0021`).
+pub fn prepare_threshold_attenuation_v3(
+    threshold_parent_pub: &EncodedKey,
+    parent_chain_bytes: &[u8],
+    child: &EncodedKey,
+    params: GrantV2Params,
+    extra_dependencies: Vec<TombstoneDependency>,
+) -> Result<Vec<u8>, SdkError> {
+    let _ = decode_canonical_threshold_key(threshold_parent_pub)?;
+    let parent_chain = DelegationChain::decode_exact(parent_chain_bytes)?;
+    let last = parent_chain
+        .hops()
+        .last()
+        .ok_or(SdkError::InvalidInput("empty parent chain"))?;
+    if &last.body().child != threshold_parent_pub {
+        return Err(SdkError::InvalidInput(
+            "threshold parent public key does not match parent chain leaf",
+        ));
+    }
+    let body_bytes = crate::build_attenuated_v3_hop_bytes(
+        &parent_chain,
+        key_id(threshold_parent_pub),
+        SuiteId::ThresholdV1,
+        child,
+        params,
+        extra_dependencies,
     )?;
     Ok(ParsedThresholdIntent {
         kind: ThresholdIntentKind::Attenuation,

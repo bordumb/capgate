@@ -727,11 +727,7 @@ fn verify_parent_trust_and_tombstones(
     now: u64,
 ) -> Result<(), RuntimeError> {
     let snap = load_trust_snapshot(tx, dep_slice, verified.root_kid, epoch, Some(parent_chain))?;
-    if let Some(&cut) = snap.revoked.get(&verified.root_kid)
-        && now >= cut
-    {
-        return Err(RuntimeError::Crypto(CryptoError::KeyRevoked { at: cut }));
-    }
+    verify_root_and_dep_root_cutoffs(epoch, verified, &snap.revoked, now)?;
     for h in parent_chain.hops() {
         for kid in expand_key_kids(&h.body().child) {
             if snap.trusted.contains(&kid) {
@@ -756,8 +752,38 @@ fn verify_parent_trust_and_tombstones(
             }
         }
     }
-    if any_tombstone_set(tx, dep_slice, &verified.tombstones)? {
+    if any_tombstone_set(tx, dep_slice, verified.revocation_tombstones())? {
         return Err(RuntimeError::Crypto(CryptoError::KeyRevoked { at: now }));
+    }
+    Ok(())
+}
+
+fn verify_root_and_dep_root_cutoffs(
+    epoch: &ValidatedEpoch,
+    verified: &capgate_crypto::VerifiedChain,
+    revoked_cutoffs: &std::collections::BTreeMap<[u8; 32], u64>,
+    now: u64,
+) -> Result<(), RuntimeError> {
+    check_trusted_root_entry_cutoffs(epoch, &verified.root_kid, revoked_cutoffs, now)?;
+    for dep_tk in verified.dependency_tombstones() {
+        check_trusted_root_entry_cutoffs(epoch, &dep_tk.root_kid, revoked_cutoffs, now)?;
+    }
+    Ok(())
+}
+
+fn check_trusted_root_entry_cutoffs(
+    epoch: &ValidatedEpoch,
+    root_kid: &[u8; 32],
+    revoked_cutoffs: &std::collections::BTreeMap<[u8; 32], u64>,
+    now: u64,
+) -> Result<(), RuntimeError> {
+    let entry = epoch.lookup_key(root_kid, TrustRole::Root, now)?;
+    for rkid in expand_key_kids(&entry.key) {
+        if let Some(&cut) = revoked_cutoffs.get(&rkid)
+            && now >= cut
+        {
+            return Err(RuntimeError::Crypto(CryptoError::KeyRevoked { at: cut }));
+        }
     }
     Ok(())
 }

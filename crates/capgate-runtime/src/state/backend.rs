@@ -69,7 +69,7 @@ impl StateWriteTx for SqliteWriteTx<'_> {
             });
         }
         let (state_seq, state_revoked) =
-            load_action_stream_state(&self.tx, &sk, &verified.chain().tombstones)?;
+            load_action_stream_state(&self.tx, &sk, verified.chain().revocation_tombstones())?;
         let hop_quota_used = if verified.requires_v2_eval() {
             quotas::for_chain(&self.tx, verified, None)?
         } else {
@@ -113,7 +113,7 @@ impl StateWriteTx for SqliteWriteTx<'_> {
         verified: &VerifiedAction,
         reserved_cost: [u64; MAX_QUOTA_SLOTS],
     ) -> Result<(bool, [[u64; MAX_QUOTA_SLOTS]; MAX_HOPS]), RuntimeError> {
-        let revoked = any_tombstone_set(&self.tx, &verified.chain().tombstones)?;
+        let revoked = any_tombstone_set(&self.tx, verified.chain().revocation_tombstones())?;
         let used = if verified.requires_v2_eval() {
             quotas::for_chain(&self.tx, verified, Some(reserved_cost))?
         } else {

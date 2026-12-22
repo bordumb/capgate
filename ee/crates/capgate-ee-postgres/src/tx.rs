@@ -84,8 +84,11 @@ impl StateWriteTx for CellPgWriteTx<'_> {
             });
         }
         let state_seq = load_stream_seq(&mut *tx, &self.dep_bytes, &sk)?;
-        let state_revoked =
-            any_tombstone_set(&mut tx, &self.dep_bytes, &verified.chain().tombstones)?;
+        let state_revoked = any_tombstone_set(
+            &mut tx,
+            &self.dep_bytes,
+            verified.chain().revocation_tombstones(),
+        )?;
         let hop_quota_used = if verified.requires_v2_eval() {
             quota_for_chain(&mut tx, &self.dep_bytes, verified, None)?
         } else {
@@ -135,7 +138,11 @@ impl StateWriteTx for CellPgWriteTx<'_> {
         reserved_cost: [u64; MAX_QUOTA_SLOTS],
     ) -> Result<(bool, [[u64; MAX_QUOTA_SLOTS]; MAX_HOPS]), RuntimeError> {
         let mut tx = self.tx.borrow_mut();
-        let revoked = any_tombstone_set(&mut tx, &self.dep_bytes, &verified.chain().tombstones)?;
+        let revoked = any_tombstone_set(
+            &mut tx,
+            &self.dep_bytes,
+            verified.chain().revocation_tombstones(),
+        )?;
         let used = if verified.requires_v2_eval() {
             quota_for_chain(&mut tx, &self.dep_bytes, verified, Some(reserved_cost))?
         } else {

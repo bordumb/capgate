@@ -107,6 +107,17 @@ pub(crate) fn for_chain(
     }
     for h in hops {
         keys.extend(capgate_crypto::expand_key_kids(&h.body().child));
+        for dep in h.dependencies() {
+            let dkid = *dep.root_kid();
+            keys.push(dkid);
+            if let Some(dre) = epoch
+                .entries()
+                .iter()
+                .find(|e| e.role == TrustRole::Root && capgate_crypto::key_id(&e.key) == dkid)
+            {
+                keys.extend(capgate_crypto::expand_key_kids(&dre.key));
+            }
+        }
     }
     lookup(conn, keys)
 }

@@ -149,6 +149,12 @@ impl<'a> ReplayHistory<'a> {
         for rkid in expand_key_kids(&root_entry.key) {
             self.check_cutoff(&rkid, at)?;
         }
+        for dep_tk in chain.dependency_tombstones() {
+            let dep_root = epoch.lookup_key(&dep_tk.root_kid, TrustRole::Root, at)?;
+            for rkid in expand_key_kids(&dep_root.key) {
+                self.check_cutoff(&rkid, at)?;
+            }
+        }
         for hop in hops {
             for ekid in expand_key_kids(&hop.body().child) {
                 if self.role_by_kid.contains_key(&ekid) {
@@ -204,11 +210,37 @@ impl<'a> ReplayHistory<'a> {
             }
             self.check_cutoff(issuer_kid, at)?;
             let target_idx = sub.order().index as usize;
-            for hop in sub.target_chain().hops().iter().take(target_idx) {
-                for ekid in expand_key_kids(&hop.body().child) {
-                    self.check_cutoff(&ekid, at)?;
-                }
+            self.check_revoke_prefix_cutoffs(&sub.target_chain().hops()[..target_idx], epoch, at)?;
+        }
+        Ok(())
+    }
+
+    fn check_revoke_prefix_cutoffs(
+        &self,
+        prefix_hops: &[ParsedSignedHop],
+        epoch: &ValidatedEpoch,
+        at: u64,
+    ) -> Result<(), CryptoError> {
+        for hop in prefix_hops {
+            for ekid in expand_key_kids(&hop.body().child) {
+                self.check_cutoff(&ekid, at)?;
             }
+            for dep in hop.dependencies() {
+                self.check_dep_root_cutoffs(epoch, dep.root_kid(), at)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_dep_root_cutoffs(
+        &self,
+        epoch: &ValidatedEpoch,
+        dep_root_kid: &[u8; 32],
+        at: u64,
+    ) -> Result<(), CryptoError> {
+        let dep_root = epoch.lookup_key(dep_root_kid, TrustRole::Root, at)?;
+        for rkid in expand_key_kids(&dep_root.key) {
+            self.check_cutoff(&rkid, at)?;
         }
         Ok(())
     }

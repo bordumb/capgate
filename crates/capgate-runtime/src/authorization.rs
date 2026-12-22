@@ -297,6 +297,12 @@ fn verify_action_against_snapshot(
     for rkid in capgate_crypto::expand_key_kids(&root_entry.key) {
         ensure_not_retroactively_revoked(&trust_state.revoked, &rkid, now)?;
     }
+    for dep_tk in verified.chain().dependency_tombstones() {
+        let dep_root = epoch.lookup_key(&dep_tk.root_kid, TrustRole::Root, now)?;
+        for rkid in capgate_crypto::expand_key_kids(&dep_root.key) {
+            ensure_not_retroactively_revoked(&trust_state.revoked, &rkid, now)?;
+        }
+    }
     let expanded_hop_kids: Vec<[u8; 32]> = sub
         .chain()
         .hops()

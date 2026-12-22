@@ -45,13 +45,26 @@ capgate cosign assemble --intent PATH --share PATH ... --out PATH",
             "Usage: capgate grant --root-key PATH --child-pub PATH --audience NAME --workspace ID \
 --match <exact|prefix> --scope PATH (--mask MASK | --ops read_file,list_directory,write_file) \
 --not-before SEC --exp SEC --out PATH [--can-delegate] [--namespace ID] \
-[--exclude-exact PATH ...] [--exclude-prefix PATH ...] [--quota SLOT:PER_CALL:TOTAL ...]",
+[--exclude-exact PATH ...] [--exclude-prefix PATH ...] [--quota SLOT:PER_CALL:TOTAL ...] \
+[--depends-on CHAIN[:HOP_INDEX] ...]",
         ),
         "attenuate" => Some(
             "Usage: capgate attenuate --parent-key PATH --parent-chain PATH --child-pub PATH \
 --match <exact|prefix> --scope PATH (--mask MASK | --ops read_file,list_directory,write_file) \
 --not-before SEC --exp SEC --out PATH [--can-delegate] [--namespace ID] \
-[--exclude-exact PATH ...] [--exclude-prefix PATH ...] [--quota SLOT:PER_CALL:TOTAL ...]",
+[--exclude-exact PATH ...] [--exclude-prefix PATH ...] [--quota SLOT:PER_CALL:TOTAL ...] \
+[--depends-on CHAIN[:HOP_INDEX] ...]",
+        ),
+        "access" => Some(
+            "Usage:\n  \
+capgate access request --store DIR --policy PATH --trust PATH --session-chain PATH --leaf-key PATH --scope PATH (--ops OPS | --mask MASK) --duration <SEC|Nm> [--namespace ID] [--reason TEXT] [--issued-at SEC] [--json]\n  \
+capgate access inspect --store DIR --request ID [--issued-at SEC] [--json]\n  \
+capgate access status --store DIR --request ID [--issued-at SEC] [--json]\n  \
+capgate access prepare-approve --store DIR --request ID --policy PATH --trust PATH --threshold-pub PATH --out PATH [--issuer-chain PATH] [--duration <SEC|Nm>] [--quota SLOT:PER_CALL:TOTAL ...] [--issued-at SEC]\n  \
+capgate access approve --store DIR --request ID --policy PATH --trust PATH (--issuer-key PATH | --threshold-pub PATH --intent PATH --share PATH ...) [--issuer-chain PATH] [--duration <SEC|Nm>] [--quota SLOT:PER_CALL:TOTAL ...] [--out PATH] [--issued-at SEC] [--json]\n  \
+capgate access deny --store DIR --request ID --policy PATH --trust PATH --decider-key PATH [--issuer-chain PATH] [--issued-at SEC] [--json]\n  \
+capgate access cancel --store DIR --request ID --leaf-key PATH [--issued-at SEC] [--json]\n  \
+capgate access install --store DIR --request ID --leaf-key PATH [--out PATH] [--issued-at SEC] [--json]",
         ),
         "revoke" => Some(
             "Usage: capgate revoke --issuer-key PATH --target-chain PATH --index <0..7> --policy PATH \

@@ -378,6 +378,7 @@ pub(super) fn host_env_allowlist() -> ScrubbedEnvAllowlist {
         std::env::var("LC_ALL").unwrap_or_default(),
         std::env::var("TERM").unwrap_or_default(),
     )
+    .with_git_ceiling(std::env::var("GIT_CEILING_DIRECTORIES").unwrap_or_default())
 }
 
 pub(super) fn run_session(rest: &[String]) -> CliResult<()> {

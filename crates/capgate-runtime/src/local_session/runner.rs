@@ -101,6 +101,7 @@ pub struct ScrubbedEnvAllowlist {
     lang: String,
     lc_all: String,
     term: String,
+    git_ceiling: Option<String>,
 }
 
 impl ScrubbedEnvAllowlist {
@@ -110,7 +111,17 @@ impl ScrubbedEnvAllowlist {
             lang: sanitize_token(lang, "C.UTF-8"),
             lc_all: sanitize_token(lc_all, "C.UTF-8"),
             term: sanitize_token(term, "dumb"),
+            git_ceiling: None,
         }
+    }
+
+    pub fn with_git_ceiling(mut self, raw: String) -> Self {
+        let cleaned: Vec<&str> = raw
+            .split(':')
+            .filter(|seg| seg.starts_with('/') && !seg.contains(".."))
+            .collect();
+        self.git_ceiling = (!cleaned.is_empty()).then(|| cleaned.join(":"));
+        self
     }
 
     /// Build the canonical scrubbed `(key, value)` environment variable set for a session child
@@ -359,6 +370,37 @@ pub fn test_frozen_candidate(
     Ok((latest.to_view(), exit_code))
 }
 
+const COOP_GIT_SHIM_SCRIPT: &[u8] = b"#!/bin/sh\n\
+if [ -e .git ]; then\n\
+    exec /usr/bin/git \"$@\"\n\
+fi\n\
+echo \"capgate: refusing 'git': .git is outside the allowed folder in this protected session.\" >&2\n\
+echo \"next: inspect and apply staged changes from the host with 'capgate review'.\" >&2\n\
+exit 126\n";
+
+fn git_ceiling_dirs(working_dir: &Path, caller_ceiling: Option<&str>) -> Option<String> {
+    let mut ceilings: Vec<String> = Vec::new();
+    if let Ok(real) = working_dir.canonicalize()
+        && let Some(parent) = real.parent()
+    {
+        ceilings.push(parent.display().to_string());
+    }
+    if let Some(parent) = working_dir.parent() {
+        let raw = parent.display().to_string();
+        if !ceilings.contains(&raw) {
+            ceilings.push(raw);
+        }
+    }
+    if let Some(existing) = caller_ceiling {
+        for entry in existing.split(':').filter(|s| !s.is_empty()) {
+            if !ceilings.iter().any(|c| c == entry) {
+                ceilings.push(entry.to_owned());
+            }
+        }
+    }
+    (!ceilings.is_empty()).then(|| ceilings.join(":"))
+}
+
 fn spawn_scrubbed_in_view(
     working_dir: &Path,
     session_id: ObjectId,
@@ -370,13 +412,64 @@ fn spawn_scrubbed_in_view(
     let tmp_dir = scratch.path().join("tmp");
     create_private_dir_exact(&home_dir, 0o700)?;
     create_private_dir_exact(&tmp_dir, 0o700)?;
-    let mut cmd = Command::new(&command[0]);
+    let install_git_shim = !working_dir.join(".git").exists();
+    let shim_bin_dir = scratch.path().join("bin");
+    let shim_git = shim_bin_dir.join("git");
+    if install_git_shim {
+        create_private_dir_exact(&shim_bin_dir, 0o755)?;
+        write_regular_file_exact(&shim_git, COOP_GIT_SHIM_SCRIPT, 0o555)?;
+    }
+    let exec_prog =
+        if install_git_shim && matches!(command[0].as_str(), "git" | "/usr/bin/git" | "/bin/git") {
+            shim_git.as_os_str()
+        } else {
+            std::ffi::OsStr::new(&command[0])
+        };
+    let mut cmd = Command::new(exec_prog);
     cmd.args(&command[1..]).current_dir(working_dir).env_clear();
     for (k, v) in allowlist.scrubbed_env_pairs(session_id, scratch.path(), &home_dir, &tmp_dir) {
-        cmd.env(k, v);
+        if k == "PATH" && install_git_shim {
+            cmd.env(k, format!("{}:{v}", shim_bin_dir.display()));
+        } else {
+            cmd.env(k, v);
+        }
+    }
+    if let Some(ceiling) = git_ceiling_dirs(working_dir, allowlist.git_ceiling.as_deref()) {
+        cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
     }
     let status = cmd.status().map_err(|e| {
         RuntimeError::Filesystem(format!("failed to execute '{}': {e}", command[0]))
     })?;
     Ok(status.code().unwrap_or(128))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cooperative_git_ceiling_blocks_parent_repo_walk_and_refuses_missing_git() {
+        let outer = EphemeralDirGuard::create_unique("cg-git-ceil").expect("outer");
+        create_private_dir_exact(&outer.path().join(".git"), 0o700).expect("outer git");
+        let view = outer.path().join("view");
+        create_private_dir_exact(&view, 0o700).expect("view");
+        let allowlist = ScrubbedEnvAllowlist::default().with_git_ceiling("/opt/extra".into());
+        let ceiling =
+            git_ceiling_dirs(&view, allowlist.git_ceiling.as_deref()).expect("ceiling set");
+        let real_outer = outer.path().canonicalize().expect("canon outer");
+        assert!(
+            ceiling
+                .split(':')
+                .any(|d| d == real_outer.to_string_lossy())
+        );
+        assert!(ceiling.split(':').any(|d| d == "/opt/extra"));
+        let code = spawn_scrubbed_in_view(
+            &view,
+            ObjectId::from_bytes([7u8; 16]).expect("id"),
+            &allowlist,
+            &["git".into(), "status".into()],
+        )
+        .expect("spawn");
+        assert_eq!(code, 126);
+    }
 }

@@ -24,6 +24,7 @@ from common import (
     detect_host_mode,
     disposable_dir,
     render_table,
+    resolve_session_command,
     resolve_session_python,
     run_capgate,
     run_cmd,
@@ -32,14 +33,25 @@ from common import (
 MANIFEST_PATH = Path(__file__).resolve().parent / "projects_manifest.json"
 
 
+def _git_ceiling_for(cwd: Path) -> str:
+    parents = {str(cwd.parent), str(cwd.parent.resolve())}
+    return ":".join(sorted(parents))
+
+
 def _git(cwd: Path, args: list[str]) -> None:
     env = {
         "GIT_AUTHOR_NAME": "Capgate Stress",
         "GIT_AUTHOR_EMAIL": "stress@example.invalid",
         "GIT_COMMITTER_NAME": "Capgate Stress",
         "GIT_COMMITTER_EMAIL": "stress@example.invalid",
+        "GIT_CEILING_DIRECTORIES": _git_ceiling_for(cwd),
     }
-    res = run_cmd(["git", *args], cwd=cwd, env=env, timeout=30.0)
+    res = run_cmd(
+        ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
+        cwd=cwd,
+        env=env,
+        timeout=30.0,
+    )
     if res.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {res.stderr or res.stdout}")
 
@@ -182,15 +194,17 @@ def _classify_failure(stderr: str, stdout: str, rc: int) -> str:
 
 def _first_line(res_stderr: str, res_stdout: str) -> str:
     for blob in (res_stderr, res_stdout):
-        for line in blob.splitlines():
-            s = line.strip()
-            if s and not s.startswith("[capgate] "):
-                return s[:160]
+        kept = [
+            line.strip()
+            for line in blob.splitlines()
+            if line.strip() and not line.strip().startswith("[capgate] ")
+        ]
+        if kept:
+            return " | ".join(kept[:5])[:320]
     for blob in (res_stderr, res_stdout):
-        for line in blob.splitlines():
-            s = line.strip()
-            if s:
-                return s[:160]
+        kept = [line.strip() for line in blob.splitlines() if line.strip()]
+        if kept:
+            return " | ".join(kept[:5])[:320]
     return ""
 
 
@@ -245,13 +259,20 @@ def _run_baseline_steps(proj_dir: Path, spec: dict[str, Any], target_rel: str) -
 
     git_script = (
         "import subprocess; "
-        "subprocess.run(['git', 'status', '--short'], check=True); "
-        "subprocess.run(['git', 'diff', '--stat'], check=True); "
-        "subprocess.run(['git', 'add', '-A'], check=True); "
-        "subprocess.run(['git', '-c', 'user.name=Stress', '-c', 'user.email=s@e.invalid', "
+        "base = ['git', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0']; "
+        "subprocess.run([*base, 'status', '--short'], check=True); "
+        "subprocess.run([*base, 'diff', '--stat'], check=True); "
+        "subprocess.run([*base, 'add', '-A'], check=True); "
+        "subprocess.run([*base, '-c', 'user.name=Stress', '-c', 'user.email=s@e.invalid', "
         "'commit', '-q', '-m', 'stress edit'], check=True)"
     )
-    git_res = record(run_cmd([sys.executable, "-c", git_script], cwd=proj_dir))
+    git_res = record(
+        run_cmd(
+            [sys.executable, "-c", git_script],
+            cwd=proj_dir,
+            env={"GIT_CEILING_DIRECTORIES": _git_ceiling_for(proj_dir)},
+        )
+    )
     build_res = record(run_cmd(spec["build_cmd"], cwd=proj_dir))
     test_res = record(run_cmd(spec["test_cmd"], cwd=proj_dir))
 
@@ -340,10 +361,20 @@ def _run_capgate_steps(
     session_py, py_program_flags = resolve_session_python(host_mode)
 
     def run_in_session(cmd: list[str], read_only: bool = True) -> Any:
-        args = ["run", "--allow", allow, *py_program_flags]
+        resolved_cmd, cmd_prog_flags = resolve_session_command(cmd, host_mode)
+        seen_progs: set[str] = set()
+        merged_prog_flags: list[str] = []
+        for flag_list in (py_program_flags, cmd_prog_flags):
+            for idx in range(0, len(flag_list), 2):
+                if idx + 1 < len(flag_list) and flag_list[idx] == "--program":
+                    pdir = flag_list[idx + 1]
+                    if pdir not in seen_progs:
+                        seen_progs.add(pdir)
+                        merged_prog_flags.extend(["--program", pdir])
+        args = ["run", "--allow", allow, *merged_prog_flags]
         if read_only:
             args.append("--read-only")
-        args.extend(["--", *cmd])
+        args.extend(["--", *resolved_cmd])
         return rec(run_capgate(bin_path, args, cwd=proj_dir, timeout=90.0))
 
     # 2. List
@@ -432,11 +463,14 @@ def _run_capgate_steps(
 
     # 5. Git (`git status`, `git diff`, local commit inside session)
     git_script = (
-        "import subprocess; "
-        "subprocess.run(['git', 'status', '--short'], check=True); "
-        "subprocess.run(['git', 'diff', '--stat'], check=True); "
-        "subprocess.run(['git', '-c', 'user.name=Stress', '-c', 'user.email=s@e.invalid', "
-        "'commit', '--allow-empty', '-q', '-m', 'stress session commit'], check=True)"
+        "import os, subprocess; "
+        "env = dict(os.environ); "
+        "env.setdefault('GIT_CEILING_DIRECTORIES', os.path.dirname(os.path.realpath(os.getcwd()))); "
+        "base = ['git', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0']; "
+        "subprocess.run([*base, 'status', '--short'], check=True, env=env); "
+        "subprocess.run([*base, 'diff', '--stat'], check=True, env=env); "
+        "subprocess.run([*base, '-c', 'user.name=Stress', '-c', 'user.email=s@e.invalid', "
+        "'commit', '--allow-empty', '-q', '-m', 'stress session commit'], check=True, env=env)"
     )
     git_res = run_in_session([session_py, "-c", git_script], read_only=False)
     if git_res.returncode == 0:
@@ -586,6 +620,15 @@ def run_trial(
         ],
         rows,
     )
+    failure_notes: list[str] = []
+    for pr in project_results:
+        st_map = pr["capgate"]["steps"]
+        why_map = pr["capgate"]["reasons"]
+        for step_name, outcome in st_map.items():
+            if outcome in ("fails", "wrong") and step_name in why_map:
+                failure_notes.append(f"  [{pr['id']}:{step_name}={outcome}] {why_map[step_name]}")
+    if failure_notes:
+        table = table + "\n" + "\n".join(failure_notes)
 
     neg_controls: list[dict[str, Any]] = []
     if verify_negative_controls:

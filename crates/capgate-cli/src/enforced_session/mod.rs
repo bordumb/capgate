@@ -351,12 +351,37 @@ fn run_enforced_on_linux(
     }
     let (forbidden_dirs, forbidden_files) =
         collect_forbidden_host_paths(&req, &ctl_guard, embedded_gw.as_ref(), &gw_sock);
-    let env_pairs = req.env_allowlist.scrubbed_env_pairs(
+    let mut env_pairs = req.env_allowlist.scrubbed_env_pairs(
         prepared.session_id,
         Path::new("/scratch"),
         Path::new("/scratch/home"),
         Path::new("/scratch/tmp"),
     );
+    let git_in_grant =
+        capgate_protocol::ResourceScope::parse_fs(capgate_protocol::MatchMode::Exact, ".git")
+            .is_ok_and(|scope| {
+                capgate_protocol::carve_out_rule_matches(
+                    &prepared.primary_include,
+                    &prepared.primary_excludes,
+                    &scope,
+                )
+            });
+    let git_in_snapshot = prepared
+        .base_snapshot
+        .entries()
+        .keys()
+        .any(|p| p == ".git" || p.starts_with(".git/"));
+    let install_git_refusal_shim = !git_in_grant && !git_in_snapshot;
+    if install_git_refusal_shim {
+        if let Some((_, path_val)) = env_pairs.iter_mut().find(|(k, _)| *k == "PATH") {
+            *path_val = format!("{}:{path_val}", linux_sys::GUEST_GIT_SHIM_DIR);
+        } else {
+            env_pairs.push((
+                "PATH",
+                format!("{}:/usr/bin:/bin", linux_sys::GUEST_GIT_SHIM_DIR),
+            ));
+        }
+    }
 
     // Fork the namespace child BEFORE spawning background threads in the supervisor process!
     let spawned = linux_sys::spawn_isolated_fuse_child(linux_sys::LinuxChildSpec {
@@ -366,6 +391,7 @@ fn run_enforced_on_linux(
         env_pairs,
         with_endpoint: req.channel.is_some(),
         with_terminal: owner_has_terminal(),
+        install_git_refusal_shim,
         programs: req.setup.programs.clone(),
         passed: req.setup.passed.clone(),
         command: req.command.to_vec(),
@@ -568,14 +594,15 @@ fn prepare_gateway_endpoint(
             export_paths,
             ..
         } => {
-            let ws_root = verify_backing_tree(*backing_tree, prepared)?;
+            let (bound_root, view_root) = verify_backing_tree(*backing_tree, prepared)?;
             let pub_key = gateway_key.public_key().clone();
             let gw_kp = KeyPair::from_secret_bytes(&gateway_key.to_secret_bytes())
                 .map_err(|e| e.to_string())?;
             let prep = PreparedEmbeddedGateway::bind(
                 state_path,
                 &req.epoch.policy().deployment,
-                ws_root,
+                bound_root,
+                view_root,
                 gw_kp,
                 export_paths.map(|(j, s)| ServerExportConfig {
                     jsonl_path: j.to_path_buf(),
@@ -588,17 +615,17 @@ fn prepare_gateway_endpoint(
     }
 }
 
-/// Resolve the served root and require it to equal the session snapshot over the bound extent.
+/// Resolve `(bound_root, materialized_view_root)` and require the live tree to equal the session
+/// snapshot over the bound extent. Keeps `bound_root` pinned for `WorkspaceChanged` detection
+/// while serving symlink-free regular files from `prepared.head.tree_path()`.
 #[cfg(target_os = "linux")]
 fn verify_backing_tree<'a>(
     tree: BackingTree<'a>,
     prepared: &'a PreparedEnforcedSession,
-) -> Result<&'a Path, String> {
-    let (root, live) = match tree {
-        BackingTree::ManagedHead => {
-            let root = prepared.head.tree_path();
-            (root, WorkspaceTreeSnapshot::scan_dir(root, false))
-        }
+) -> Result<(&'a Path, &'a Path), String> {
+    let head_root = prepared.head.tree_path();
+    let (bound_root, live) = match tree {
+        BackingTree::ManagedHead => (head_root, WorkspaceTreeSnapshot::scan_dir(head_root, false)),
         BackingTree::WholeDirectory(root) => (root, WorkspaceTreeSnapshot::scan_dir(root, false)),
         BackingTree::GrantedSubset(root) => (
             root,
@@ -614,7 +641,7 @@ fn verify_backing_tree<'a>(
             "provisioned workspace files disagree with the managed workspace head snapshot".into(),
         );
     }
-    Ok(root)
+    Ok((bound_root, head_root))
 }
 
 #[cfg(target_os = "linux")]
@@ -700,6 +727,7 @@ impl PreparedEmbeddedGateway {
         state_path: &Path,
         expected_deployment: &capgate_protocol::Deployment,
         workspace_root: &Path,
+        materialized_view_root: &Path,
         gateway_key: KeyPair,
         exports: Option<ServerExportConfig>,
     ) -> Result<Self, String> {
@@ -708,8 +736,9 @@ impl PreparedEmbeddedGateway {
             .map_err(|e| e.to_string())?;
         let hwm = store.clock_high_water().map_err(|e| e.to_string())?;
         let clock = AnchoredClock::from_system_checked(hwm).map_err(|e| e.to_string())?;
-        let exec = WorkspaceExecutor::open(
+        let exec = WorkspaceExecutor::open_with_materialized_view(
             workspace_root,
+            materialized_view_root,
             EnforcementMode::Enforced,
             "enforced-session-exec",
         )

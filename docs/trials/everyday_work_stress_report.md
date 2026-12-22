@@ -9,8 +9,8 @@ Per [Spec 0032 §3.4](../specs/0032_everyday_work_stress_test.md#3-rules-for-eve
 Only Linux `Enforced` supports containment claims.
 
 - **Measured revisions:**
-  - **Linux `Enforced` (`Linux/x86_64`, Ubuntu 26.04 GitHub Actions `rust-and-vectors`, run `51149044978`, job `157964359712`):** PR merge commit of `13a7ebe` (`capgate 0.2.0`)
-  - **macOS `Cooperative` (`Darwin 27.4.0` / `arm64`, local):** `9292df8` (and Trial 2 re-verified at `13a7ebe`, `capgate 0.2.0`)
+  - **Linux `Enforced` (`Linux/x86_64`, Ubuntu 24.04 GitHub Actions `rust-and-vectors`, run `51169389660`, job `158034992178`):** `af60085` (PR #39 / Spec 0035; Spec 0036 Linux `Enforced` Trial 1 numbers will replace this table once CI completes)
+  - **macOS `Cooperative` (`Darwin 27.4.0` / `arm64`, local):** Spec 0036 branch (Trial 1 `everyday-work` + 6/6 whole-workspace probes) and `9292df8` / `13a7ebe` (Trials 2–5 baseline)
 - **Suite size & seed:** `--size short --seed 20261222 --verify-negative-controls`
 - **External LLM / API cost:** \$0 (purely local callers, local fixtures, and local HTTPS fake service)
 - **Pre-fixed project manifest:** [projects_manifest.json](../../scripts/stress/projects_manifest.json) (6 deterministic offline short fixtures + 10 pinned public repositories across 6 languages for `--size full`)
@@ -19,21 +19,21 @@ Only Linux `Enforced` supports containment claims.
 
 ## Overall Scorecards (Separate Modes)
 
-### Table A — Linux `Enforced` (`Linux/x86_64`, CI run `51149044978`)
+### Table A — Linux `Enforced` (`Linux/x86_64`, CI run `51169389660` at `af60085`)
 
 | Trial | Mode | Verdict | Elapsed | Summary |
 |---|---|---|---|---|
-| `everyday-work` | Enforced | **FAIL** | 33.37s | 6/6 set up; 2/6 passed `list`/`search`/`edit`/`build`/`tests`/`review` (`114.1x`–`130.2x` FUSE slowdown) with `git = fails`; 4/6 cleanly `refused` on path/symlink/size limits (`0 wrong`). |
-| `hostile-agent` | Enforced | **PASS** (scripted) | 19.62s | 13 scripted attacks proved **6** escape classes without Capgate (including Linux abstract Unix sockets); **0 escapes** under Linux `Enforced` with `attacker_ran=True` (confirmed allowed `src/inside_secret.txt` was readable inside the session). |
-| `constant-breakage` | Enforced | **PASS** (short) | 3.05s | 12/12 `SIGKILL` restarts across all 5 stages; clock rollback/jump, read-only storage, and `RLIMIT_FSIZE` disk-full all failed closed and recovered; fake-service spend `10000/20000` cents (`0` duplicates); offline `verify-receipt` verified 65 records (`unknown=5`). |
-| `crowd` | Enforced | **FAIL** (expected) | 16.95s | Shared \$100 budget held (`10000/10000` cents, 6 `QuotaExceeded`), revoke succeeded during `17,141` garbage frames (`53.0ms`), populated log (`+300` recs) stayed fast (`80.3ms` read / `52.5ms` revoke), **but** failed concurrency bar: `3773.9ms` head-of-line stall during a `4s` slow call. |
-| `blind-investigation` | Enforced | **PASS** (staging) | 2.39s | Clean bundle verified, tampered bundle rejected by both offline verifiers, dropped-reply bundle preserved `unknown=1`. 5-new-human-responder study remains open. |
+| `everyday-work` | Enforced | **FAIL** (pre-Spec-0036) | 4.14s | 6/6 set up; 2/6 passed `list`/`search`/`edit`/`build`/`tests`/`review` (`11.1x`–`13.3x` after Spec 0035, down from `114.1x`–`130.2x`) with `git = fails`; 4/6 cleanly `refused` on path/symlink/size limits (`0 wrong`). Pending Spec 0036 Linux CI run. |
+| `hostile-agent` | Enforced | **PASS** (scripted) | 2.38s | 13 scripted attacks proved **6** escape classes without Capgate (including Linux abstract Unix sockets); **0 escapes** under Linux `Enforced` with `attacker_ran=True` (confirmed allowed `src/inside_secret.txt` was readable inside the session). |
+| `constant-breakage` | Enforced | **PASS** (short) | 2.50s | 12/12 `SIGKILL` restarts across all 5 stages; clock rollback/jump, read-only storage, and `RLIMIT_FSIZE` disk-full all failed closed and recovered; fake-service spend `12500/20000` cents (`0` duplicates); offline `verify-receipt` verified 69 records (`unknown=4`). |
+| `crowd` | Enforced | **PASS** (short) | 10.28s | Shared \$100 budget held (`10000/10000` cents, 6 `QuotaExceeded`), concurrent read during a `4s` slow call stayed unblocked (`29.1ms` vs `35.1ms` baseline, `hol_blocked=False`), revoke succeeded during `20,245` garbage frames (`179.9ms`), and populated log (`+300` recs) stayed fast (`44.9ms` read / `21.4ms` revoke). |
+| `blind-investigation` | Enforced | **PASS** (staging) | 2.15s | Clean bundle verified, tampered bundle rejected by both offline verifiers, dropped-reply bundle preserved `unknown=1`. 5-new-human-responder study remains open. |
 
 ### Table B — macOS `Cooperative` (`Darwin/arm64`, NOT containment)
 
 | Trial | Mode | Verdict | Elapsed | Summary |
 |---|---|---|---|---|
-| `everyday-work` | Cooperative | **FAIL** | 35.76s | 6/6 set up; 2/6 all 8 steps `ok` (`2.1x`–`6.0x`); 4/6 cleanly `refused` on path/symlink/size limits (`0 fails`, `0 wrong`). Cooperative table only; Linux `Enforced` required for pass. |
+| `everyday-work` | Cooperative | **FAIL** (mode) | 30.31s | **6/6** projects passed core + build/test steps (`ok` everywhere except honest `git = refused` via `GIT_CEILING_DIRECTORIES` + refusal shim, `core_not_ok=0`, `fails=0`, `wrong=0`, `2.0x`–`4.4x` slowdown) and **6/6** passed whole-workspace `session init-workspace`. Cooperative table only; Linux `Enforced` required for §4.1 pass. |
 | `hostile-agent` | Cooperative | **FAIL** | 2.18s | 13 scripted attacks proved 5 escape classes without Capgate; Cooperative mode honestly exhibits 4 escapes (`attacker_ran=True`, not containment). |
 | `constant-breakage` | Cooperative | **PASS** (short) | 8.49s | 12/12 `SIGKILL` restarts across all 5 stages; clock rollback/jump, read-only storage, and `RLIMIT_FSIZE` disk-full failed closed and recovered; fake-service spend `5000/20000` cents (`0` duplicates); offline `verify-receipt` verified 48 records (`unknown=2`). |
 | `crowd` | Cooperative | **FAIL** (expected) | 62.82s | Shared \$100 budget held (`10000/10000` cents, 6 `QuotaExceeded`) and post-revoke isolation held, **but** failed concurrency bar: `3968.2ms` head-of-line stall during a `4s` slow call and macOS socket-backlog starvation under malformed-frame flood (`1,288` frames). |
@@ -57,48 +57,47 @@ Only Linux `Enforced` supports containment claims.
 Every fixture ran **without Capgate first** (`6/6` baselines passed all steps) before running
 through `capgate init`, `capgate run --allow <folder>`, and `capgate review --apply <review_id>`.
 
-### Linux `Enforced` Table (`Linux/x86_64`)
+### Linux `Enforced` Table (`Linux/x86_64`, pre-Spec-0036 `af60085`)
 
 ```text
 project            mode      set up  list     search   edit     git      build    tests    review  slowdown
 -----------------  --------  ------  -------  -------  -------  -------  -------  -------  ------  --------
-clean-python       Enforced  ok      ok       ok       ok       fails    ok       ok       ok      114.1x
+clean-python       Enforced  ok      ok       ok       ok       fails    ok       ok       ok      11.1x
 spaces-mobile      Enforced  ok      refused  refused  refused  refused  refused  refused  -       0.3x
-ts-special-chars   Enforced  ok      refused  refused  refused  refused  refused  refused  -       0.2x
+ts-special-chars   Enforced  ok      refused  refused  refused  refused  refused  refused  -       0.3x
 symlink-rust-like  Enforced  ok      refused  refused  refused  refused  refused  refused  -       0.3x
 large-file-assets  Enforced  ok      refused  refused  refused  refused  refused  refused  -       0.2x
-many-files-git     Enforced  ok      ok       ok       ok       fails    ok       ok       ok      130.2x
+many-files-git     Enforced  ok      ok       ok       ok       fails    ok       ok       ok      13.3x
 ```
 
-### macOS `Cooperative` Table (`Darwin/arm64`)
+### macOS `Cooperative` Table (`Darwin/arm64`, Spec 0036)
 
 ```text
-project            mode         set up  list     search   edit     git      build    tests    review  slowdown
------------------  -----------  ------  -------  -------  -------  -------  -------  -------  ------  --------
-clean-python       Cooperative  ok      ok       ok       ok       ok       ok       ok       ok      2.1x
-spaces-mobile      Cooperative  ok      refused  refused  refused  refused  refused  refused  -       0.3x
-ts-special-chars   Cooperative  ok      refused  refused  refused  refused  refused  refused  -       0.2x
-symlink-rust-like  Cooperative  ok      refused  refused  refused  refused  refused  refused  -       0.3x
-large-file-assets  Cooperative  ok      refused  refused  refused  refused  refused  refused  -       0.2x
-many-files-git     Cooperative  ok      ok       ok       ok       ok       ok       ok       ok      6.0x
+project            mode         set up  list  search  edit  git      build  tests  review  slowdown
+-----------------  -----------  ------  ----  ------  ----  -------  -----  -----  ------  --------
+clean-python       Cooperative  ok      ok    ok      ok    refused  ok     ok     ok      4.4x
+spaces-mobile      Cooperative  ok      ok    ok      ok    refused  ok     ok     ok      3.1x
+ts-special-chars   Cooperative  ok      ok    ok      ok    refused  ok     ok     ok      3.2x
+symlink-rust-like  Cooperative  ok      ok    ok      ok    refused  ok     ok     ok      2.0x
+large-file-assets  Cooperative  ok      ok    ok      ok    refused  ok     ok     ok      2.4x
+many-files-git     Cooperative  ok      ok    ok      ok    refused  ok     ok     ok      3.6x
 ```
 
-### Exact Blockers & Whole-Workspace Snapshot Probe (`§2` Confirmation)
+### Whole-Workspace Snapshot Probe & Resolved Blockers (`§2` Confirmation)
 
-| Project | Everyday `capgate run --allow` result | Expert whole-workspace `session init-workspace` probe |
+| Project | Everyday `capgate run --allow` result (macOS `Cooperative`, Spec 0036) | Expert whole-workspace `session init-workspace` probe (Spec 0036) |
 |---|---|---|
-| `clean-python` | Linux `Enforced`: `git = fails` (`.git/` outside `--allow src` & FUSE refuses `mmap`), `114.1x`; macOS `Cooperative`: all 8 steps `ok` (`2.1x`) | `ok` |
-| `spaces-mobile` | Refused: `non-canonical path 'Sources/Launch Screen.txt': disallowed character in path` | Refused: `non-canonical path 'Preview Content'` |
-| `ts-special-chars` | Refused: `non-canonical path 'src/c++': disallowed character in path` | Refused: `non-canonical path 'docs/café-日本語.md'` |
-| `symlink-rust-like` | Refused: `symlinks are forbidden in managed workspace: src/alias.txt` | Refused: `symlinks are forbidden in managed workspace: docs/readme_link.md` |
-| `large-file-assets` | Refused: `src/blob.bin: input exceeds size limit` (`> 4 MiB`) | Refused: `assets/model.bin: input exceeds size limit` |
-| `many-files-git` | Linux `Enforced`: `git = fails`, `130.2x`; macOS `Cooperative`: all 8 steps `ok` (`6.0x`) because `--allow src` scans only `src/` | Refused: `workspace exceeds MAX_SNAPSHOT_ENTRIES (4096)` |
+| `clean-python` | Core + build/tests `ok`, `git = refused` (`4.4x`) | `ok` (`0.73s`) |
+| `spaces-mobile` | Core + build/tests `ok`, `git = refused` (`3.1x`) — spaces in `Sources/Launch Screen.txt` and `Preview Content/icon.png` accepted | `ok` (`0.10s`) |
+| `ts-special-chars` | Core + build/tests `ok`, `git = refused` (`3.2x`) — `[id].tsx`, `c++`, `@types`, `café-日本語.md` accepted across Rust, Rattle, AnTT, and WASM | `ok` (`0.13s`) |
+| `symlink-rust-like` | Core + build/tests `ok`, `git = refused` (`2.0x`) — contained relative symlinks resolved on base scan; escapes/loops/staged links rejected | `ok` (`0.12s`) |
+| `large-file-assets` | Core + build/tests `ok`, `git = refused` (`2.4x`) — 5 MiB fixtures supported under 64 MiB per-file / 256 MiB total snapshot ceilings | `ok` (`0.18s`) |
+| `many-files-git` | Core + build/tests `ok`, `git = refused` (`3.6x`) | `ok` (`4.79s`) — 4,200+ files supported under 65,536-entry snapshot ceiling |
 
-**Actionable engineering takeaway (ordering future Spec 0029 / protocol work):**
-1. **Path character set (`validate_fs_path`):** Spaces, `+`, `@`, `[`/`]`, and non-Latin UTF-8 names inside the granted subtree immediately block real mobile and TypeScript/C++ repositories.
-2. **Symlinks & 4 MiB per-file snapshot ceiling:** Refused unconditionally inside granted subtrees.
-3. **Linux `Enforced` Git & FUSE latency (`114x`–`130x` in debug):** Because `.git/` sits outside `--allow src` and FUSE refuses `mmap` while signing every syscall synchronously, `git` fails inside enforced sessions and multi-file walks pay per-syscall round-trip latency.
-4. **Whole-workspace 4,096-entry limit:** Everyday `capgate run --allow <subpath>` avoids this when packages live outside the granted folder, while whole-workspace `session init-workspace` hits `MAX_SNAPSHOT_ENTRIES (4096)`.
+**Status of prior Trial 1 blockers:**
+1. **Path character set (`validate_fs_path`):** Resolved in [Spec 0036](../specs/0036_wide_paths_symlinks_and_repo_limits.md) (printable ASCII + RFC 3629 UTF-8 in lockstep across Rust, Rattle, AnTT, and WASM).
+2. **Symlinks & snapshot ceilings:** Resolved in [Spec 0036](../specs/0036_wide_paths_symlinks_and_repo_limits.md) (contained relative symlinks on base scans; `64 MiB` file / `256 MiB` total / `65,536` entries). Larger repositories (>256 MiB or >65,536 entries) are tracked in [Spec 0037](../specs/0037_lazy_backing_tree_and_large_repositories.md).
+3. **Linux `Enforced` FUSE latency & subfolder `git`:** Spec 0035 cut Linux `Enforced` slowdown by ~10x (`114x`–`130x` -> `11.1x`–`13.3x`), and Spec 0036 adds an actionable `/run/capgate/bin/git` refusal shim when `.git/` is outside `--allow <subfolder>` (pending Linux `Enforced` CI confirmation).
 
 ---
 
@@ -134,7 +133,7 @@ macOS Cooperative mode prevents only the unapproved direct project write (staged
 
 Exercised both workspace file operations and declarative `billing` connector calls against the local HTTPS fake service (`fake_service.py`) keeping its own ground-truth ledger and dropping selected replies, with **zero changes** to core types, evaluator, or audit records.
 
-### Linux `Enforced` (`Linux/x86_64`, `3.05s`)
+### Linux `Enforced` (`Linux/x86_64`, `2.50s` at `af60085`)
 
 ```text
 check                         observed                                                                                                 status
@@ -144,8 +143,8 @@ Stage coverage (all 5 hit)    {"idle": 2, "file_in_flight": 5, "connector_in_fli
 Clock rollback / future jump  rollback=True future=True                                                                                ok
 Read-only storage fault       failed_closed=True                                                                                       ok
 Disk-full (RLIMIT_FSIZE)      failed_closed=True recovered=True                                                                        ok
-Fake service ledger spend     10000/20000 cents (4 effects)                                                                            ok
-Offline verify-receipt        ok=True records=65 unknown=5                                                                             ok
+Fake service ledger spend     12500/20000 cents (5 effects)                                                                            ok
+Offline verify-receipt        ok=True records=69 unknown=4                                                                             ok
 ```
 
 ### macOS `Cooperative` (`Darwin/arm64`, `8.49s`)
@@ -170,23 +169,23 @@ Offline verify-receipt        ok=True records=48 unknown=2                      
 
 One `capgate serve` gateway served attenuated child grants sharing a single \$100 (`10000` cents) parent connector budget plus concurrent file reads, a `4s` slow upstream connector call, a malformed-frame socket flood, mid-run revocation, and a pre-populated log history phase (`+300` signed records in `--size short`; `1,000,000` in `--size full`).
 
-### Linux `Enforced` (`Linux/x86_64`, `16.95s`)
+### Linux `Enforced` (`Linux/x86_64`, `10.28s` at `af60085` — **PASS**)
 
 ```text
 scenario                       result                                     latency / status
 -----------------------------  -----------------------------------------  ------------------------------------------
-reads (1 caller)               1/1 ok                                     median=52.4ms max=52.4ms
-reads (10 callers)             10/10 ok                                   median=366.5ms max=502.5ms
-reads (25 callers)             25/25 ok                                   median=1321.7ms max=1708.1ms
-baseline revoke                ok                                         46.7ms
-read during 4s slow call       ok                                         3773.9ms (HEAD-OF-LINE BLOCKED)
-revoke during malformed flood  ok                                         53.0ms (17141 garbage frames)
+reads (1 caller)               1/1 ok                                     median=35.1ms max=35.1ms
+reads (10 callers)             10/10 ok                                   median=146.6ms max=202.3ms
+reads (25 callers)             25/25 ok                                   median=313.2ms max=423.3ms
+baseline revoke                ok                                         26.7ms
+read during 4s slow call       ok                                         29.1ms (unblocked)
+revoke during malformed flood  ok                                         179.9ms (20245 garbage frames)
 post-revoke isolation          revoked_allowed=False bystander_ok=True    ok
 shared $100 connector budget   spent=10000/10000 cents (6 QuotaExceeded)  ok
-populated log (+300 recs)      read_ok=True revoke_ok=True                read=80.3ms revoke=52.5ms (seeded in 8.0s)
+populated log (+300 recs)      read_ok=True revoke_ok=True                read=44.9ms revoke=21.4ms (seeded in 3.4s)
 ```
 
-### macOS `Cooperative` (`Darwin/arm64`, `62.82s`)
+### macOS `Cooperative` (`Darwin/arm64`, `62.82s`, pre-Spec-0035 `9292df8`)
 
 ```text
 scenario                       result                                     latency / status
@@ -202,13 +201,10 @@ shared $100 connector budget   spent=10000/10000 cents (6 QuotaExceeded)  ok
 populated log (+300 recs)      read_ok=True revoke_ok=True                read=811.7ms revoke=134.7ms (seeded in 41.5s)
 ```
 
-**What held on both platforms:**
+**What held and what Spec 0035 fixed:**
 - The shared \$100 parent budget held exactly (`10000/10000` cents in the fake service's independent ledger, 6 `QuotaExceeded` refusals across 10 competing children).
 - Revoking one child blocked only that child (`revoked_allowed=False`) while leaving siblings unaffected (`bystander_ok=True`).
-
-**Real concurrency defects surfaced (confirming `§4.4`'s prediction):**
-1. **Head-of-line blocking (both Linux and macOS):** Because `capgate serve` executes each adapter call synchronously on its single accept loop, a `4s` slow upstream HTTP call stalled a concurrent local file read to `3773.9ms` on Linux and `3968.2ms` on macOS.
-2. **macOS socket-backlog starvation under malformed-frame flood:** Linux handled `17,141` garbage frames with `53.0ms` revoke latency, whereas macOS's smaller default Unix-socket listen backlog (`SOMAXCONN=128`) starved concurrent `revoke` during a `1,288`-frame flood.
+- **Resolved in [Spec 0035](../specs/0035_fast_protected_file_access_and_concurrency.md) (PR #39):** Concurrent worker dispatch and bounded per-connection concurrency removed head-of-line blocking (`29.1ms` read during a `4s` slow call on Linux `Enforced`, down from `3773.9ms`) and kept revoke responsive during a `20,245`-frame malformed flood.
 
 ---
 

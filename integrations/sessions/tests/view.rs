@@ -128,7 +128,7 @@ fn file_bound_is_inclusive_and_oversize_returns_no_prefix() {
 fn invalid_or_overfull_snapshots_reject_instead_of_hiding_entries() {
     let scope = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap();
     let mut bad = index();
-    bad.insert("src/auth/a b".into(), Kind::File);
+    bad.insert("src/auth/a\\b".into(), Kind::File);
     assert!(matches!(
         View::new(Answers(VecDeque::new()), &scope, bad),
         Err(Fault::Invalid)

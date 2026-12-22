@@ -150,12 +150,30 @@ fn framing_transcripts_match_vectors() {
 
 #[test]
 fn scope_grammar_and_containment_laws() {
-    for good in ["src", "src/auth", "src/auth/login.rs", "a_1-2.txt", ".env"] {
+    for good in [
+        "src",
+        "src/auth",
+        "src/auth/login.rs",
+        "a_1-2.txt",
+        ".env",
+        "...",
+    ] {
         validate_fs_path(good.as_bytes()).unwrap();
     }
     for bad in [
-        "", "/", "/src", "src/", "src//a", "./src", "../src", "src/./a", "src/../a", "src\\a",
-        "src/a b", "src/\0a", "café",
+        "",
+        "/",
+        "/src",
+        "src/",
+        "src//a",
+        "./src",
+        "../src",
+        "src/./a",
+        "src/../a",
+        "src\\a",
+        "src/\0a",
+        "src/\x1fa",
+        "src/\x7fa",
     ] {
         assert!(
             validate_fs_path(bad.as_bytes()).is_err(),
@@ -184,6 +202,41 @@ fn scope_grammar_and_containment_laws() {
     assert_eq!(m[6], 0);
     assert_eq!(m[7], ReasonCode::Malformed as u8);
     assert!(m[8..].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn wide_utf8_and_punctuation_scope_grammar() {
+    for good in [
+        "Preview Content/icon.png",
+        "Sources/Launch Screen.txt",
+        "src/routes/[id].tsx",
+        "node_modules/@types/node/index.d.ts",
+        "src/c++/bridge.txt",
+        "docs/café-日本語.md",
+        "emoji/🚀.txt",
+    ] {
+        validate_fs_path(good.as_bytes()).unwrap_or_else(|e| panic!("should accept {good:?}: {e}"));
+    }
+    let bad_utf8: &[&[u8]] = &[
+        b"src/\x80",
+        b"src/\xc0\xaf",
+        b"src/\xc1\xbf",
+        b"src/\xe0\x80\xaf",
+        b"src/\xed\xa0\x80",
+        b"src/\xed\xbf\xbf",
+        b"src/\xf0\x80\x80\x80",
+        b"src/\xf4\x90\x80\x80",
+        b"src/\xf5\x80\x80\x80",
+        b"src/\xc3",
+        b"src/\xc3/a",
+        b"src/\xe2\x82",
+        b"src/\xe2\x82/a",
+        b"src/\xf0\x9f\x9a",
+        b"src/\xf0\x9f\x9a/a",
+    ];
+    for &bad in bad_utf8 {
+        assert!(validate_fs_path(bad).is_err(), "should reject {bad:?}");
+    }
 }
 
 #[test]

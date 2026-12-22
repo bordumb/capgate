@@ -72,10 +72,46 @@ Reading the code suggests more trouble ahead. Confirm each point with a test:
 - Temporary storage is limited to 32 MiB, which is too small for many builds.
 - The gateway handles one request at a time, so a slow one may hold up the rest.
 
-One point is already measured. On 22 December 2026, in a local `aarch64` Linux
-container on a laptop, an optimized build took about 125 ms to look up a file,
-145 ms to open it and 25 ms to read it. The number of files made no difference. A
-search across 1,000 files would take minutes.
+### Files are slow, and get slower
+
+Measured on 22 December 2026 with
+[benchmark_session_files.py](../../scripts/verification/benchmark_session_files.py),
+in a local `aarch64` Linux container on a busy laptop. Each number is a median of
+nine, in milliseconds.
+
+| | Before | Now |
+|---|---|---|
+| Look up a file | 136 | 102 |
+| Open it | 165 | 141 |
+| Read it | 27 | 21 |
+| Search, per file | 529 | 460 |
+| Read it after about 750 operations | 86 | 73 |
+
+The gain comes from using one gateway connection for each check, not two, and from
+preparing the signing key once. No check changed. Searching 1,000 files would still
+take about eight minutes, so everyday work is not practical yet. Three causes are
+left. Each one is a rule in an earlier spec, so changing it is a decision:
+
+1. **The whole audit file is read again twice for each operation**
+   ([Spec 0015 §15.5](0015_remaining_runtime_gaps.md)). This is why a project gets
+   slower with use. Proposal: compare the whole file at the start and end of a
+   session and each time it has doubled in size, and only its newest part in
+   between. The cost: if someone with the owner's account edits an old line of the
+   copy, Capgate notices later. The signed original is not affected, and the
+   protected program cannot reach either.
+2. **One program call becomes many checks.** Opening a file takes six, because Linux
+   asks about each folder on the way and Capgate must answer each time
+   ([Spec 0026 §3.2](0026_linux_enforced_fuse_sessions_and_hot_reload.md)). Proposal:
+   authorize and record a file once when it is opened, and cancel that permission
+   the moment a grant is revoked or expires. The cost: the log shows which files
+   were opened, not each read.
+3. **A folder is checked again for each file found in it**
+   ([Spec 0005](0005_transparent_filesystem.md)). Proposal: when the file exists, its
+   own check is enough. The cost: fewer entries in the log, and a changed folder is
+   noticed only when it is listed.
+
+Do the first one first. It gives up the least, and without it the others stop
+helping as a project grows. The second needs its own spec.
 
 ## 3. Rules for every trial
 

@@ -46,11 +46,13 @@ impl GatewayOpener {
         }
         let key = &self.grant.leaf_key;
         let unavailable = |_| Refusal::GatewayUnavailable;
-        let mut client =
-            GatewayClient::connect(&self.gateway.0, &self.gateway.1, key).map_err(unavailable)?;
-        if client.policy() != &self.policy {
-            return Err(Refusal::GatewayUnavailable);
-        }
+        let mut client = GatewayClient::with_pinned_policy(
+            &self.gateway.0,
+            &self.gateway.1,
+            key,
+            self.policy.clone(),
+        )
+        .map_err(unavailable)?;
         let seq = client
             .next_seq(self.grant.chain.raw())
             .map_err(unavailable)?;

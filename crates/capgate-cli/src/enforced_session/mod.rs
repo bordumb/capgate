@@ -7,6 +7,8 @@ pub(crate) mod control;
 mod fuse_bridge;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod ipc_source;
+#[cfg(test)]
+mod ipc_source_tests;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_sys;
 #[cfg(any(target_os = "linux", test))]

@@ -136,11 +136,36 @@ pub fn unconfirmed(method: u8, source: IpcWireError) -> IpcWireError {
     }
 }
 
+/// What the caller already knows about the gateway's policy. It is compared after the gateway has
+/// proved its identity and before the request is sent, so a mismatch never has an effect.
+#[derive(Clone, Copy)]
+pub enum ExpectedPolicy<'a> {
+    /// First contact: accept the policy that the gateway presents.
+    Unknown,
+    /// Accept this policy or a later epoch of the same deployment.
+    AtLeast(&'a PolicyRecord),
+    /// Accept only this policy.
+    Exactly(&'a PolicyRecord),
+}
+
+impl ExpectedPolicy<'_> {
+    fn accepts(self, presented: &PolicyRecord) -> bool {
+        match self {
+            Self::Unknown => true,
+            Self::AtLeast(old) => {
+                old == presented
+                    || (old.deployment == presented.deployment && presented.epoch > old.epoch)
+            }
+            Self::Exactly(pinned) => pinned == presented,
+        }
+    }
+}
+
 pub fn ipc_client_exchange(
     socket: &Path,
     gateway: &EncodedKey,
     principal: &KeyPair,
-    previous: Option<&PolicyRecord>,
+    expected: ExpectedPolicy<'_>,
     call: Option<(u8, &[u8])>,
 ) -> Result<(PolicyRecord, Vec<u8>), IpcWireError> {
     let request = if let Some((method, payload)) = call {
@@ -177,11 +202,7 @@ pub fn ipc_client_exchange(
     r.finish()?;
     let mut transcript = hello_transcript(&client_nonce, &server_nonce, &policy, &key_id(gateway));
     verify_channel_auth(gateway, b"server-hello", &transcript, sig)?;
-    if let Some(old) = previous
-        && (old.deployment != policy.deployment
-            || policy.epoch < old.epoch
-            || (policy.epoch == old.epoch && old != &policy))
-    {
+    if !expected.accepts(&policy) {
         return Err(IpcWireError::PolicyConflict(
             "gateway deployment or policy history changed",
         ));
@@ -471,4 +492,48 @@ pub fn read_ipc_frame(
     let mut buf = vec![0; len];
     fill(&mut buf)?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capgate_protocol::{
+        CanonicalDigest64, CanonicalName, Deployment, EnforcementMode, HashAlgId, ObjectId,
+        ProfileId, SCHEMA_VERSION,
+    };
+
+    fn policy(audience: &str, epoch: u64, skew: u64) -> PolicyRecord {
+        PolicyRecord {
+            deployment: Deployment {
+                audience: CanonicalName::parse(audience).unwrap(),
+                workspace: ObjectId::from_bytes([7; 16]).unwrap(),
+            },
+            profile: ProfileId::Default,
+            mode: EnforcementMode::Cooperative,
+            epoch,
+            ttl_limit: 60,
+            skew,
+            schema: SCHEMA_VERSION,
+            trust_digest: CanonicalDigest64::zero(HashAlgId::Sha512),
+        }
+    }
+
+    #[test]
+    fn only_an_exact_expectation_refuses_a_later_epoch() {
+        let known = policy("a", 2, 5);
+        for (presented, at_least, exactly) in [
+            (policy("a", 2, 5), true, true),
+            (policy("a", 3, 5), true, false),
+            (policy("a", 1, 5), false, false),
+            (policy("a", 2, 6), false, false),
+            (policy("b", 3, 5), false, false),
+        ] {
+            assert!(ExpectedPolicy::Unknown.accepts(&presented));
+            assert_eq!(
+                ExpectedPolicy::AtLeast(&known).accepts(&presented),
+                at_least
+            );
+            assert_eq!(ExpectedPolicy::Exactly(&known).accepts(&presented), exactly);
+        }
+    }
 }

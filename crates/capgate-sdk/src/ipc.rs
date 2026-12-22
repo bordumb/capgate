@@ -6,8 +6,9 @@
 
 use crate::SdkError;
 use capgate_crypto::ipc_wire::{
-    IpcWireError, IpcWireReceipt, IpcWireReport, METHOD_ACTION_REPORT, METHOD_NEXT_SEQ,
-    METHOD_REVOKE_REPORT, decode_ipc_method_body, decode_ipc_report, ipc_client_exchange,
+    ExpectedPolicy, IpcWireError, IpcWireReceipt, IpcWireReport, METHOD_ACTION_REPORT,
+    METHOD_NEXT_SEQ, METHOD_REVOKE_REPORT, decode_ipc_method_body, decode_ipc_report,
+    ipc_client_exchange,
 };
 use capgate_crypto::{CryptoError, KeyPair};
 use capgate_protocol::{
@@ -175,9 +176,14 @@ impl<'a> CallerClient<'a> {
         let socket = std::path::absolute(socket_path).map_err(|e| {
             SdkError::Ipc(IpcClientError::Transport(format!("resolve socket: {e}")))
         })?;
-        let (policy, _) =
-            ipc_client_exchange(&socket, expected_gateway_pub, principal_key, None, None)
-                .map_err(|e| SdkError::Ipc(e.into()))?;
+        let (policy, _) = ipc_client_exchange(
+            &socket,
+            expected_gateway_pub,
+            principal_key,
+            ExpectedPolicy::Unknown,
+            None,
+        )
+        .map_err(|e| SdkError::Ipc(e.into()))?;
         Ok(Self {
             socket,
             gateway: expected_gateway_pub.clone(),
@@ -246,7 +252,7 @@ impl<'a> CallerClient<'a> {
             &self.socket,
             &self.gateway,
             self.principal,
-            Some(&self.policy),
+            ExpectedPolicy::AtLeast(&self.policy),
             Some((method, payload)),
         )?;
         let reply = decode_ipc_method_body(method, &body)?.to_vec();

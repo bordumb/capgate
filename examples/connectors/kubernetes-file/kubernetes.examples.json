@@ -1,0 +1,66 @@
+{
+  "operations": {
+    "restart": {
+      "fields": {
+        "namespace": "payments",
+        "deployment": "checkout-api",
+        "pods": 3
+      },
+      "check_reply": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "checkout-api",
+          "namespace": "payments",
+          "resourceVersion": "1042"
+        },
+        "spec": {
+          "replicas": 3
+        }
+      },
+      "send_reply": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "checkout-api",
+          "namespace": "payments",
+          "resourceVersion": "1043"
+        },
+        "spec": {
+          "replicas": 3
+        }
+      }
+    },
+    "scale": {
+      "fields": {
+        "namespace": "payments",
+        "deployment": "checkout-api",
+        "replicas": 5
+      },
+      "check_reply": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "checkout-api",
+          "namespace": "payments",
+          "resourceVersion": "1043"
+        },
+        "spec": {
+          "replicas": 3
+        }
+      },
+      "send_reply": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "checkout-api",
+          "namespace": "payments",
+          "resourceVersion": "1044"
+        },
+        "spec": {
+          "replicas": 5
+        }
+      }
+    }
+  }
+}

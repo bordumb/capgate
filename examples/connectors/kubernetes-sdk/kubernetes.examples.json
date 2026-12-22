@@ -1,0 +1,76 @@
+{
+  "operations": {
+    "restart": {
+      "fields": {
+        "namespace": "payments",
+        "deployment": "checkout-api",
+        "pods": 3
+      },
+      "check_reply": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "checkout-api",
+          "namespace": "payments",
+          "resourceVersion": "1042"
+        },
+        "spec": {
+          "replicas": 3
+        }
+      },
+      "send_reply": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "checkout-api",
+          "namespace": "payments",
+          "resourceVersion": "1043"
+        },
+        "spec": {
+          "replicas": 3
+        }
+      },
+      "find_match_rules": {
+        "spec.replicas": "{pods}",
+        "spec.template.metadata.annotations.capgate.io/restart-key": "{key}"
+      },
+      "no_effect_status": [404, 409, 422]
+    },
+    "scale": {
+      "fields": {
+        "namespace": "payments",
+        "deployment": "checkout-api",
+        "replicas": 5
+      },
+      "check_reply": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "checkout-api",
+          "namespace": "payments",
+          "resourceVersion": "1043"
+        },
+        "spec": {
+          "replicas": 3
+        }
+      },
+      "send_reply": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "checkout-api",
+          "namespace": "payments",
+          "resourceVersion": "1044"
+        },
+        "spec": {
+          "replicas": 5
+        }
+      },
+      "find_match_rules": {
+        "spec.replicas": "{replicas}",
+        "metadata.annotations.capgate.io/scale-key": "{key}"
+      },
+      "no_effect_status": [404, 409, 422]
+    }
+  }
+}

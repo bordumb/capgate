@@ -19,13 +19,20 @@ REPORT = ROOT / "compliance/cargo-licenses.csv"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 CACHE = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry/cache"
 LICENSE_SHA256 = "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
-LOCAL = {"capgate-" + name for name in ("cli", "crypto", "files", "protocol", "runtime", "sdk")}
+LOCAL = {
+    "capgate-" + name
+    for name in ("cli", "connector", "crypto", "files", "protocol", "runtime", "sdk")
+}
 
 # Approve complete published expressions. A new combination requires review,
 # even when it contains a familiar identifier. Keep every AND obligation.
 CHOICES = {
     "Apache-2.0": "Apache-2.0",
+    "Apache-2.0 AND ISC": "Apache-2.0 AND ISC",
+    "Apache-2.0 OR ISC OR MIT": "MIT",
+    "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT": "MIT",
     "BSD-3-Clause": "BSD-3-Clause",
+    "ISC": "ISC",
     "MIT": "MIT",
     "Apache-2.0 OR MIT": "MIT",
     "BSD-2-Clause OR Apache-2.0 OR MIT": "MIT",

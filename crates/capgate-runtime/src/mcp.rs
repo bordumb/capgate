@@ -1,23 +1,27 @@
 //! Shared newline-framed JSON-RPC session for cooperative and split gateways.
-use crate::classifier::{json_str, rpc_id_json};
+use crate::classifier::{
+    classify_mcp_message_with_dynamic, classify_multiplexed_mcp_message_with_dynamic, json_str,
+    rpc_id_json,
+};
 use crate::files::{MAX_INPUT_BYTES, ensure_outside_workspace, read_bounded_regular_file};
 use crate::operations::{Startup, finish_session, preflight, submit_and_publish};
 use crate::{
     ExportPaths, Gateway, GatewayConfig, JsonError, MAX_MCP_MESSAGE_BYTES, McpMessage,
-    MultiplexedMcpMessage, RpcId, RuntimeError, classify_mcp_message_with_id,
-    classify_multiplexed_mcp_message_with_id,
+    McpToolProvider, MultiplexedMcpMessage, ResourceAdapter, RpcId, RuntimeError,
 };
 use RuntimeError::{Filesystem, Mcp};
 use capgate_crypto::{KeyPair, key_id};
 use capgate_protocol::{
     CallOperation, CanonicalName, DecisionKind, DelegationChain, EnforcementMode, ExecOutcome,
-    MatchMode, PolicyRecord, Reader, ResourceScope, TypedToolCall, to_hex,
+    MatchMode, NAMESPACE_FILESYSTEM, PolicyRecord, Reader, ResourceScope, SuiteId, TypedToolCall,
+    to_hex,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Display,
     io::{BufRead, Write},
     path::Path,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -54,23 +58,24 @@ pub struct McpSession<'a> {
     endpoint: Endpoint<'a>,
     chains: Vec<ChainSlot>,
     exclusions: Vec<ResourceScope>,
+    tools: Option<Arc<dyn McpToolProvider>>,
     phase: Phase,
 }
 
 fn select_session_chain(
     chains: &[ChainSlot],
     exclusions: &[ResourceScope],
-    op: CallOperation,
+    namespace_id: u16,
+    req_bit: u64,
     target: &ResourceScope,
     now_unix_s: u64,
 ) -> Result<usize, &'static str> {
-    if exclusions.iter().any(|ex| ex.contains(target)) {
+    if namespace_id == NAMESPACE_FILESYSTEM && exclusions.iter().any(|ex| ex.contains(target)) {
         return Err("excluded by local --exclude-exact/--exclude-prefix guard");
     }
     if chains.len() == 1 {
         return Ok(0);
     }
-    let req_bit = op.required_mask();
     let mut best: Option<(usize, (bool, usize))> = None;
     let mut tied = false;
     for (idx, slot) in chains.iter().enumerate() {
@@ -79,7 +84,7 @@ fn select_session_chain(
         for hop in slot.chain.hops() {
             let b = hop.body();
             mask &= b.mask;
-            if hop.namespace_id() != capgate_protocol::NAMESPACE_FILESYSTEM
+            if hop.namespace_id() != namespace_id
                 || now_unix_s < b.not_before
                 || now_unix_s >= b.exp
                 || !capgate_protocol::carve_out_rule_matches(&b.scope, hop.excludes(), target)
@@ -174,6 +179,26 @@ impl<'a> McpSession<'a> {
         exclusions: Vec<ResourceScope>,
         load_key: impl Fn(&Path) -> Result<KeyPair, E>,
     ) -> Result<Self, RuntimeError> {
+        Self::local_keyring_with_adapters(
+            config,
+            chain_paths,
+            leaf_path,
+            start_seq,
+            exclusions,
+            Vec::new(),
+            load_key,
+        )
+    }
+
+    pub fn local_keyring_with_adapters<E: Display>(
+        config: &GatewayConfig<'a>,
+        chain_paths: &[&Path],
+        leaf_path: &Path,
+        start_seq: Option<u64>,
+        exclusions: Vec<ResourceScope>,
+        adapters: Vec<Arc<dyn ResourceAdapter>>,
+        load_key: impl Fn(&Path) -> Result<KeyPair, E>,
+    ) -> Result<Self, RuntimeError> {
         if chain_paths.is_empty() || chain_paths.len() > 64 {
             return Err(RuntimeError::Conflict(
                 "mcp-proxy keyring requires 1..=64 chains",
@@ -190,7 +215,8 @@ impl<'a> McpSession<'a> {
         }
         config.check_paths(&checks)?;
         ensure_outside_workspace("leaf key", leaf_path, config.workspace).map_err(Filesystem)?;
-        let gw = config.open_for_requests(&load_key, Startup::Caller)?;
+        let gw =
+            config.open_for_requests_with_adapters(false, adapters, &load_key, Startup::Caller)?;
         let epoch = gw.store().current_epoch()?;
         if epoch.policy().mode != EnforcementMode::Cooperative {
             return Err(RuntimeError::Conflict(
@@ -198,29 +224,7 @@ impl<'a> McpSession<'a> {
             ));
         }
         let leaf = load_key(leaf_path).map_err(|e| Filesystem(e.to_string()))?;
-        let mut seen_hops: BTreeSet<[u8; 64]> = BTreeSet::new();
-        let mut chains = Vec::with_capacity(chain_paths.len());
-        for &cp in chain_paths {
-            let chain = DelegationChain::decode_exact(
-                &read_bounded_regular_file(cp, MAX_INPUT_BYTES, "chain").map_err(Filesystem)?,
-            )?;
-            check_leaf(&chain, &leaf)?;
-            check_deployment(&chain, epoch.policy())?;
-            let hop_digest = capgate_crypto::terminal_hop_digest(&chain);
-            if !seen_hops.insert(hop_digest) {
-                return Err(RuntimeError::Conflict(
-                    "duplicate leaf grant in mcp-proxy keyring",
-                ));
-            }
-            let seq = match start_seq {
-                Some(seq) => seq,
-                None => gw.store().next_seq_for_chain(&chain, &leaf.kid())?,
-            };
-            chains.push(ChainSlot {
-                chain,
-                seq: Some(seq),
-            });
-        }
+        let chains = load_local_chains(&gw, epoch.policy(), chain_paths, &leaf, start_seq)?;
         Ok(Self {
             endpoint: Endpoint::Local {
                 gw: Box::new(gw),
@@ -229,8 +233,23 @@ impl<'a> McpSession<'a> {
             },
             chains,
             exclusions,
+            tools: None,
             phase: Phase::Uninitialized,
         })
+    }
+
+    /// Attach a domain-blind dynamic MCP tool provider (for non-filesystem adapters).
+    pub fn with_tool_provider(mut self, provider: Arc<dyn McpToolProvider>) -> Self {
+        self.tools = Some(provider);
+        self
+    }
+
+    fn leaf_suite(&self) -> SuiteId {
+        match &self.endpoint {
+            Endpoint::Local { leaf, .. } => leaf.suite(),
+            #[cfg(unix)]
+            Endpoint::Remote { leaf, .. } => leaf.suite(),
+        }
     }
 
     #[cfg(unix)]
@@ -293,6 +312,7 @@ impl<'a> McpSession<'a> {
             },
             chains,
             exclusions,
+            tools: None,
             phase: Phase::Uninitialized,
         })
     }
@@ -334,7 +354,8 @@ impl<'a> McpSession<'a> {
         out: &mut impl Write,
         sign: SignAction<E>,
     ) -> Result<(), RuntimeError> {
-        let msg = match classify_mcp_message_with_id(raw_line) {
+        let suite = self.leaf_suite();
+        let msg = match classify_session_line(raw_line, self.tools.as_deref(), suite) {
             Ok(m) => m,
             Err((maybe_id, e)) => {
                 let code = match e {
@@ -388,23 +409,17 @@ impl<'a> McpSession<'a> {
                 {
                     return submission_error(out, &id, e);
                 }
-                write_rpc_result(
-                    out,
-                    &id,
-                    "{\"tools\":[\
-                                {\"name\":\"read_file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}},\
-                                {\"name\":\"list_directory\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}},\
-                                {\"name\":\"write_file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}}\
-                            ]}",
-                )?;
+                let tools_json = render_tools_list_result(self.tools.as_deref(), false);
+                write_rpc_result(out, &id, &tools_json)?;
             }
             McpMessage::ToolsCall { id, call } => {
                 if self.phase != Phase::Ready {
                     return write_rpc_error(out, &id, -32002, "server not initialized");
                 }
-                let Some(op) = call.operation_opt() else {
+                let op_opt = call.operation_opt();
+                if op_opt.is_none() && self.tools.is_none() {
                     return write_rpc_error(out, &id, -32601, "unsupported non-filesystem tool");
-                };
+                }
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
@@ -412,7 +427,8 @@ impl<'a> McpSession<'a> {
                 let chain_idx = match select_session_chain(
                     &self.chains,
                     &self.exclusions,
-                    op,
+                    call.namespace_id(),
+                    call.requested_caps(),
                     call.resource(),
                     now,
                 ) {
@@ -485,7 +501,7 @@ impl<'a> McpSession<'a> {
                     return write_error_data(out, Some(&id), code, &msg, Some(&fields));
                 }
                 let out_bytes = res.output.as_deref().unwrap_or(&[]);
-                match format_tool_output(op, out_bytes) {
+                match format_call_output(op_opt, out_bytes) {
                     Ok(text) => {
                         write_rpc_result(
                             out,
@@ -709,6 +725,7 @@ enum MultiplexedEndpoint<'a> {
 /// key and tracking its sequence counter independently.
 pub struct MultiplexedMcpSession<'a> {
     endpoint: MultiplexedEndpoint<'a>,
+    tools: Option<Arc<dyn McpToolProvider>>,
     phase: Phase,
 }
 
@@ -716,6 +733,15 @@ impl<'a> MultiplexedMcpSession<'a> {
     pub fn local<E: Display>(
         config: &GatewayConfig<'a>,
         bindings: &[(CanonicalName, &Path, &Path)],
+        load_key: impl Fn(&Path) -> Result<KeyPair, E>,
+    ) -> Result<Self, RuntimeError> {
+        Self::local_with_adapters(config, bindings, Vec::new(), load_key)
+    }
+
+    pub fn local_with_adapters<E: Display>(
+        config: &GatewayConfig<'a>,
+        bindings: &[(CanonicalName, &Path, &Path)],
+        adapters: Vec<Arc<dyn ResourceAdapter>>,
         load_key: impl Fn(&Path) -> Result<KeyPair, E>,
     ) -> Result<Self, RuntimeError> {
         if bindings.is_empty() || bindings.len() > MAX_MULTIPLEXED_PRINCIPALS {
@@ -731,45 +757,42 @@ impl<'a> MultiplexedMcpSession<'a> {
                 .map_err(Filesystem)?;
         }
         config.check_paths(&path_checks)?;
-        let gw = config.open_for_requests(&load_key, Startup::Caller)?;
+        let gw =
+            config.open_for_requests_with_adapters(false, adapters, &load_key, Startup::Caller)?;
         let epoch = gw.store().current_epoch()?;
         if epoch.policy().mode != EnforcementMode::Cooperative {
             return Err(RuntimeError::Conflict(
                 "combined mcp-proxy holds leaf and gateway keys; enforced mode requires separate principals",
             ));
         }
-        let mut principals = BTreeMap::new();
-        for (name, chain_path, leaf_path) in bindings {
-            if principals.contains_key(name) {
-                return Err(RuntimeError::Conflict(
-                    "duplicate principal name in multiplexed mcp-proxy",
-                ));
-            }
-            let chain = DelegationChain::decode_exact(
-                &read_bounded_regular_file(chain_path, MAX_INPUT_BYTES, "chain")
-                    .map_err(Filesystem)?,
-            )?;
-            let leaf = load_key(leaf_path).map_err(|e| Filesystem(e.to_string()))?;
-            check_leaf(&chain, &leaf)?;
-            check_deployment(&chain, epoch.policy())?;
-            let seq = gw.store().next_seq_for_chain(&chain, &leaf.kid())?;
-            principals.insert(
-                name.clone(),
-                LocalPrincipalSlot {
-                    chain,
-                    leaf,
-                    seq: Some(seq),
-                },
-            );
-        }
+        let principals = load_local_principals(&gw, epoch.policy(), bindings, &load_key)?;
         Ok(Self {
             endpoint: MultiplexedEndpoint::Local {
                 gw: Box::new(gw),
                 exports: config.exports,
                 principals,
             },
+            tools: None,
             phase: Phase::Uninitialized,
         })
+    }
+
+    /// Attach a domain-blind dynamic MCP tool provider (for non-filesystem adapters).
+    pub fn with_tool_provider(mut self, provider: Arc<dyn McpToolProvider>) -> Self {
+        self.tools = Some(provider);
+        self
+    }
+
+    fn principal_suite(&self, principal: &CanonicalName) -> Option<SuiteId> {
+        match &self.endpoint {
+            MultiplexedEndpoint::Local { principals, .. } => {
+                principals.get(principal).map(|s| s.leaf.suite())
+            }
+            #[cfg(unix)]
+            MultiplexedEndpoint::Remote { principals } => {
+                principals.get(principal).map(|s| s.leaf.suite())
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -806,6 +829,7 @@ impl<'a> MultiplexedMcpSession<'a> {
         }
         Ok(Self {
             endpoint: MultiplexedEndpoint::Remote { principals },
+            tools: None,
             phase: Phase::Uninitialized,
         })
     }
@@ -846,7 +870,9 @@ impl<'a> MultiplexedMcpSession<'a> {
         out: &mut impl Write,
         sign: SignAction<E>,
     ) -> Result<(), RuntimeError> {
-        let msg = match classify_multiplexed_mcp_message_with_id(raw_line) {
+        let msg = match classify_multiplexed_line(raw_line, self.tools.as_deref(), |p| {
+            self.principal_suite(p)
+        }) {
             Ok(m) => m,
             Err((maybe_id, e)) => {
                 let code = match e {
@@ -900,15 +926,8 @@ impl<'a> MultiplexedMcpSession<'a> {
                 {
                     return submission_error(out, &id, e);
                 }
-                write_rpc_result(
-                    out,
-                    &id,
-                    "{\"tools\":[\
-                        {\"name\":\"read_file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"principal\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"principal\",\"path\"],\"additionalProperties\":false}},\
-                        {\"name\":\"list_directory\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"principal\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"principal\",\"path\"],\"additionalProperties\":false}},\
-                        {\"name\":\"write_file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"principal\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"principal\",\"path\",\"content\"],\"additionalProperties\":false}}\
-                    ]}",
-                )?;
+                let tools_json = render_tools_list_result(self.tools.as_deref(), true);
+                write_rpc_result(out, &id, &tools_json)?;
             }
             MultiplexedMcpMessage::ToolsCall {
                 id,
@@ -922,9 +941,10 @@ impl<'a> MultiplexedMcpSession<'a> {
                     .duration_since(UNIX_EPOCH)
                     .map_err(|_| RuntimeError::Clock("system clock before UNIX epoch"))?
                     .as_secs();
-                let Some(op) = call.operation_opt() else {
+                let op_opt = call.operation_opt();
+                if op_opt.is_none() && self.tools.is_none() {
                     return write_rpc_error(out, &id, -32601, "unsupported non-filesystem tool");
-                };
+                }
                 let (submit, seq_slot) = match &mut self.endpoint {
                     MultiplexedEndpoint::Local {
                         gw,
@@ -1011,7 +1031,7 @@ impl<'a> MultiplexedMcpSession<'a> {
                     return write_error_data(out, Some(&id), code, &msg, Some(&fields));
                 }
                 let out_bytes = res.output.as_deref().unwrap_or(&[]);
-                match format_tool_output(op, out_bytes) {
+                match format_call_output(op_opt, out_bytes) {
                     Ok(text) => {
                         write_rpc_result(
                             out,
@@ -1035,5 +1055,136 @@ impl<'a> MultiplexedMcpSession<'a> {
             }
         }
         Ok(())
+    }
+}
+
+fn load_local_chains(
+    gw: &Gateway,
+    policy: &PolicyRecord,
+    chain_paths: &[&Path],
+    leaf: &KeyPair,
+    start_seq: Option<u64>,
+) -> Result<Vec<ChainSlot>, RuntimeError> {
+    let mut seen_hops: BTreeSet<[u8; 64]> = BTreeSet::new();
+    let mut chains = Vec::with_capacity(chain_paths.len());
+    for &cp in chain_paths {
+        let chain = DelegationChain::decode_exact(
+            &read_bounded_regular_file(cp, MAX_INPUT_BYTES, "chain").map_err(Filesystem)?,
+        )?;
+        check_leaf(&chain, leaf)?;
+        check_deployment(&chain, policy)?;
+        if !seen_hops.insert(capgate_crypto::terminal_hop_digest(&chain)) {
+            return Err(RuntimeError::Conflict(
+                "duplicate leaf grant in mcp-proxy keyring",
+            ));
+        }
+        let seq = match start_seq {
+            Some(seq) => seq,
+            None => gw.store().next_seq_for_chain(&chain, &leaf.kid())?,
+        };
+        chains.push(ChainSlot {
+            chain,
+            seq: Some(seq),
+        });
+    }
+    Ok(chains)
+}
+
+fn load_local_principals<E: Display>(
+    gw: &Gateway,
+    policy: &PolicyRecord,
+    bindings: &[(CanonicalName, &Path, &Path)],
+    load_key: &impl Fn(&Path) -> Result<KeyPair, E>,
+) -> Result<BTreeMap<CanonicalName, LocalPrincipalSlot>, RuntimeError> {
+    let mut principals = BTreeMap::new();
+    for (name, chain_path, leaf_path) in bindings {
+        if principals.contains_key(name) {
+            return Err(RuntimeError::Conflict(
+                "duplicate principal name in multiplexed mcp-proxy",
+            ));
+        }
+        let chain = DelegationChain::decode_exact(
+            &read_bounded_regular_file(chain_path, MAX_INPUT_BYTES, "chain").map_err(Filesystem)?,
+        )?;
+        let leaf = load_key(leaf_path).map_err(|e| Filesystem(e.to_string()))?;
+        check_leaf(&chain, &leaf)?;
+        check_deployment(&chain, policy)?;
+        let seq = gw.store().next_seq_for_chain(&chain, &leaf.kid())?;
+        principals.insert(
+            name.clone(),
+            LocalPrincipalSlot {
+                chain,
+                leaf,
+                seq: Some(seq),
+            },
+        );
+    }
+    Ok(principals)
+}
+
+fn classify_session_line(
+    raw_line: &[u8],
+    tools: Option<&dyn McpToolProvider>,
+    suite: SuiteId,
+) -> Result<McpMessage, (Option<RpcId>, JsonError)> {
+    match tools {
+        Some(provider) => {
+            let f =
+                |name: &str, args: &[(String, crate::JsonValue)], _p: Option<&CanonicalName>| {
+                    provider.classify_call(suite, name, args)
+                };
+            classify_mcp_message_with_dynamic(raw_line, Some(&f))
+        }
+        None => classify_mcp_message_with_dynamic(raw_line, None),
+    }
+}
+
+fn classify_multiplexed_line(
+    raw_line: &[u8],
+    tools: Option<&dyn McpToolProvider>,
+    suite_for: impl Fn(&CanonicalName) -> Option<SuiteId>,
+) -> Result<MultiplexedMcpMessage, (Option<RpcId>, JsonError)> {
+    match tools {
+        Some(provider) => {
+            let f = |name: &str, args: &[(String, crate::JsonValue)], p: Option<&CanonicalName>| {
+                let pname =
+                    p.ok_or_else(|| JsonError::InvalidParams("missing string principal".into()))?;
+                let suite = suite_for(pname).ok_or_else(|| {
+                    JsonError::InvalidParams(format!("unknown principal: {}", pname.as_str()))
+                })?;
+                provider.classify_call(suite, name, args)
+            };
+            classify_multiplexed_mcp_message_with_dynamic(raw_line, Some(&f))
+        }
+        None => classify_multiplexed_mcp_message_with_dynamic(raw_line, None),
+    }
+}
+
+fn render_tools_list_result(tools: Option<&dyn McpToolProvider>, multiplexed: bool) -> String {
+    let mut entries: Vec<String> = if multiplexed {
+        vec![
+            r#"{"name":"read_file","inputSchema":{"type":"object","properties":{"principal":{"type":"string"},"path":{"type":"string"}},"required":["principal","path"],"additionalProperties":false}}"#.to_owned(),
+            r#"{"name":"list_directory","inputSchema":{"type":"object","properties":{"principal":{"type":"string"},"path":{"type":"string"}},"required":["principal","path"],"additionalProperties":false}}"#.to_owned(),
+            r#"{"name":"write_file","inputSchema":{"type":"object","properties":{"principal":{"type":"string"},"path":{"type":"string"},"content":{"type":"string"}},"required":["principal","path","content"],"additionalProperties":false}}"#.to_owned(),
+        ]
+    } else {
+        vec![
+            r#"{"name":"read_file","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}"#.to_owned(),
+            r#"{"name":"list_directory","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}"#.to_owned(),
+            r#"{"name":"write_file","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}"#.to_owned(),
+        ]
+    };
+    if let Some(provider) = tools {
+        entries.extend(provider.tool_list_json_entries(multiplexed));
+    }
+    format!("{{\"tools\":[{}]}}", entries.join(","))
+}
+
+fn format_call_output(op: Option<CallOperation>, bytes: &[u8]) -> Result<String, String> {
+    match op {
+        Some(fs_op) => format_tool_output(fs_op, bytes),
+        None => core::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| "adapter output is not valid UTF-8".to_owned()),
     }
 }

@@ -1,6 +1,8 @@
 # Spec 0034 — Connector files, a connector SDK, and a trial between them
 
-**Status** Draft.
+**Status** In progress. Declarative `[http]` connectors, subprocess `[program]` connectors + `@capgate/sdk`, CLI/offline-audit wiring, Stripe & Kubernetes examples, live disposable `kind` Kubernetes verification, and the two-order comparative trial are implemented and verified (selecting §5.4 Row 1: files as default, SDK kept small for imperative/non-HTTP services). Remaining external/human gates: live Stripe test-mode execution with an operator-supplied `sk_test_...` key (§7 bullet 10) and human-owner afternoon validation (§5.2.3, §7 bullet 13).
+
+**Evidence** Verified by [connector_invariants.rs](../../crates/capgate-connector/tests/connector_invariants.rs), [sdk.test.mjs](../../packages/sdk/test/sdk.test.mjs), [test_connectors_kind.py](../../scripts/verification/test_connectors_kind.py), [test_connectors_stripe.py](../../scripts/verification/test_connectors_stripe.py) (`--self-test`), [connector_files_vs_sdk.md](../trials/connector_files_vs_sdk.md), `capgate connector test` across [stripe-refunds.toml](../../examples/connectors/stripe-refunds/stripe-refunds.toml) (16/16), [kubernetes-file/kubernetes.toml](../../examples/connectors/kubernetes-file/kubernetes.toml) (32/32), and [kubernetes-sdk/kubernetes.toml](../../examples/connectors/kubernetes-sdk/kubernetes.toml) (32/32).
 
 A connector lets an agent use an outside service within limits its owner set. This
 specification defines two ways to build one: a short file, or a small program
@@ -335,42 +337,42 @@ folder, without seeing our versions.
 
 ## 7. Acceptance and negative controls
 
-- [ ] **Cost cannot be misstated.** Try to send a separate cost, omit the amount,
+- [x] **Cost cannot be misstated.** Try to send a separate cost, omit the amount,
   send zero, and change the amount after signing. Require a refusal and no
   request to the service. Read the cost from a second field in a test build and
   require this test to fail.
-- [ ] **A shared limit holds.** Give three callers one $200 budget. Lose a reply for
+- [x] **A shared limit holds.** Give three callers one $200 budget. Lose a reply for
   $40. Require that money to stay held, valid requests that fit to pass, and the
   rest to be refused.
-- [ ] **Nothing happens twice.** Kill the gateway and the SDK program before, during
+- [x] **Nothing happens twice.** Kill the gateway and the SDK program before, during
   and after sending. Compare the service's own record with the log. Require at
   most one effect for each authorized call.
-- [ ] **Absence stays uncertain.** Delay a request until after its lookup finds
+- [x] **Absence stays uncertain.** Delay a request until after its lookup finds
   nothing. Require the budget to stay held. Release it on absence in a test build
   and require this test to fail.
-- [ ] **Revocation works.** Revoke before sending and require no request. Revoke after
+- [x] **Revocation works.** Revoke before sending and require no request. Revoke after
   a lost reply and require lookup only, never another send.
-- [ ] **The credential stays out.** Search tool output, errors, logs, state and
+- [x] **The credential stays out.** Search tool output, errors, logs, state and
   evidence for a synthetic credential, in raw and encoded forms.
-- [ ] **Values cannot escape their place.** Use field values that try to change the
+- [x] **Values cannot escape their place.** Use field values that try to change the
   path, add a parameter, add a header or alter JSON. Require a refusal or exact
   delivery as plain data.
-- [ ] **A bad program is contained.** Have an SDK connector crash, hang, flood its
+- [x] **A bad program is contained.** Have an SDK connector crash, hang, flood its
   output, answer twice and ask for another credential. Require an uncertain or
   refused result and a gateway that still serves other callers.
-- [ ] **An auditor needs no connector code.** On another machine, recalculate every
+- [x] **An auditor needs no connector code.** On another machine, recalculate every
   cost from the log and the connector files. Change one count rule and require a
   mismatch.
 - [ ] **The real test systems agree.** Run Stripe in test mode and Kubernetes on a
   disposable cluster. Refuse to run this suite with a live Stripe key. Repeat the
-  lost reply and version conflict cases there.
-- [ ] **The core stays unaware.** Add both services with no change to core types, the
+  lost reply and version conflict cases there. *(Kubernetes live `kind` + `409` verified via [test_connectors_kind.py](../../scripts/verification/test_connectors_kind.py); live Stripe `sk_test_...` run awaiting operator test key.)*
+- [x] **The core stays unaware.** Add both services with no change to core types, the
   evaluator or stored state, and no service name in the file reader.
-- [ ] **The trial was followed.** Publish the results for every measure in §5.3,
-  including failed attempts, and name the row chosen from §5.4.
+- [x] **The trial was followed.** Publish the results for every measure in §5.3,
+  including failed attempts, and name the row chosen from §5.4. *(Coding-agent builders per §5.2.3; results in [connector_files_vs_sdk.md](../trials/connector_files_vs_sdk.md).)*
 - [ ] **Come back to the owner.** Give someone their own API, the built-in help and an
   afternoon. Require a working connector. Record where they stopped, and whether
-  they can say what happens to the budget when a reply is lost.
+  they can say what happens to the budget when a reply is lost. *(Human-owner trial open.)*
 
 ## 8. Decisions
 

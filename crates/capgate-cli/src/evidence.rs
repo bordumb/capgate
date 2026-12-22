@@ -6,7 +6,7 @@ use capgate_sdk::{ReceiptBundle, UnitCatalog, VerificationRequirements};
 use serde_json::json;
 
 pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
-    let p = ParsedArgs::parse(
+    let p = ParsedArgs::parse_with_multi(
         rest,
         &[
             "--jsonl",
@@ -23,6 +23,7 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
             "--unit-catalog",
             "--omission-manifest",
         ],
+        &["--connector"],
         &[
             "--strict-verdict",
             "--require-anchor",
@@ -66,6 +67,7 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
     };
 
     let units = load_unit_catalog(&p)?;
+    let cost_verifiers = super::connector::build_connector_cost_verifiers(p.multi("--connector"))?;
     let jsonl_path = p.path("--jsonl")?;
     let bundle = ReceiptBundle {
         jsonl: jsonl_path,
@@ -92,7 +94,7 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
             &p.deployment()?,
             reqs,
             (witness_proof_opt, release_manifest_opt),
-            std::collections::BTreeMap::new(),
+            cost_verifiers,
         )?;
         let executable_verified = reqs.strict_verdict && release_manifest_opt.is_some();
         if p.has("--json") {
@@ -140,19 +142,36 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
         reqs,
         witness_proof_opt,
         release_manifest_opt,
-        std::collections::BTreeMap::new(),
+        cost_verifiers,
     )?;
     let executable_verified = reqs.strict_verdict && release_manifest_opt.is_some();
-    if p.has("--json") {
+    emit_verified_report(
+        &report,
+        &units,
+        p.has("--require-final-anchor"),
+        executable_verified,
+        p.has("--json"),
+    );
+    Ok(())
+}
+
+fn emit_verified_report(
+    report: &capgate_sdk::AuditVerificationReport,
+    units: &UnitCatalog,
+    require_final_anchor: bool,
+    executable_verified: bool,
+    as_json: bool,
+) {
+    if as_json {
         let out = format_verify_receipt_json(
-            &report,
-            &units,
-            p.has("--require-final-anchor"),
+            report,
+            units,
+            require_final_anchor,
             executable_verified,
             false,
         );
         println!("{out}");
-        return Ok(());
+        return;
     }
     println!(
         "VERIFIED records={} allowed={} denied={} revoked={} succeeded={} failed={} not_executed={} unknown={} pending={} verified_outputs={} checkpoints={} anchored={} unanchored_suffix={} effective_intervals=verified backends={:?} head={}",
@@ -172,7 +191,6 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
         report.backends_seen,
         to_hex(&report.head_hash)
     );
-    Ok(())
 }
 
 fn build_quota_pools_json(

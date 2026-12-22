@@ -47,6 +47,9 @@ SECRET_PATTERNS = (
 MACOS_ALLOWED_DYLIBS = {
     "/usr/lib/libSystem.B.dylib",
     "/usr/lib/libiconv.2.dylib",
+    # Apple system frameworks linked by rustls-native-certs for OS root trust store lookup.
+    "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+    "/System/Library/Frameworks/Security.framework/Versions/A/Security",
 }
 LINUX_ALLOWED_SOLIBS = {
     "ld-linux-aarch64.so.1",

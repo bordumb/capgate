@@ -79,9 +79,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Check the standalone session, broker, and zero-import WASM workspaces
+      - name: Check the standalone session, broker, zero-import WASM, and CUA workspaces
         run: |
-          for project in sessions broker capgate-wasm; do
+          for project in sessions broker capgate-wasm cua; do
             manifest="integrations/$project/Cargo.toml"
             cargo fetch --locked --manifest-path "$manifest"
             cargo fmt --manifest-path "$manifest" --all -- --check
@@ -139,6 +139,7 @@ jobs:
       - run: python3 scripts/verification/benchmark_epochs.py HEAD --require-bounded
       - run: python3 scripts/verification/benchmark_history.py HEAD --require-bounded
       - run: python3 scripts/verification/benchmark_checkpoint_reopen.py HEAD --require-bounded
+      - run: python3 scripts/verification/benchmark_cua_streaming.py HEAD --require-bounded
 
   packaged-cli:
     runs-on: ${{ matrix.os }}

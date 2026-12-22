@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "capgate-cua-stress-test"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+capgate-crypto = { path = "../../crates/capgate-crypto" }
+capgate-protocol = { path = "../../crates/capgate-protocol" }
+capgate-runtime = { path = "../../crates/capgate-runtime" }
+capgate-sdk = { path = "../../crates/capgate-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.dev.package.keccak]
+opt-level = 2
+
+[profile.dev.package.shake]
+opt-level = 2

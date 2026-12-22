@@ -18,11 +18,13 @@ WORKSPACE_LOCKFILES = (
     Path("integrations/sessions/Cargo.lock"),
     Path("integrations/broker/Cargo.lock"),
     Path("integrations/capgate-wasm/Cargo.lock"),
+    Path("integrations/cua/Cargo.lock"),
     Path("ee/Cargo.lock"),
 )
 
 OPTIONAL_LOCKFILES = {
     Path("integrations/capgate-wasm/Cargo.lock"),
+    Path("integrations/cua/Cargo.lock"),
     Path("ee/Cargo.lock"),
 }
 

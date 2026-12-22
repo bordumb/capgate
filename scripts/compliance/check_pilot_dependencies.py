@@ -20,9 +20,9 @@ def inventory(offline):
     known = {(p["name"], p["version"]): p["checksum"]
              for p in packages(ROOT / "Cargo.lock") if "source" in p}
     extra = {}
-    for folder in ("sessions", "broker", "capgate-wasm"):
+    for folder in ("sessions", "broker", "capgate-wasm", "cua"):
         workspace = ROOT / "integrations" / folder
-        if folder == "capgate-wasm" and not (workspace / "Cargo.toml").is_file():
+        if folder in ("capgate-wasm", "cua") and not (workspace / "Cargo.toml").is_file():
             continue
         manifest = tomllib.loads((workspace / "Cargo.toml").read_text())["package"]
         if manifest.get("publish") is not False or manifest["license"] != "Apache-2.0":

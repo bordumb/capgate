@@ -156,7 +156,7 @@ def resolve_session_command(cmd: list[str], host_mode: str) -> tuple[list[str], 
     if not found:
         return list(cmd), []
     real = Path(found).resolve()
-    if str(real).startswith(("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/")):
+    if str(real).startswith(("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/")):
         return [str(real), *cmd[1:]], []
     prog_dir = (
         real.parent.parent

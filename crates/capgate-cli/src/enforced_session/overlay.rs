@@ -215,18 +215,21 @@ impl PrivateReviewOverlay {
         Ok(target)
     }
 
-    pub fn rename_same_dir(
+    pub fn rename_entry(
         &mut self,
-        parent_path: &str,
+        from_parent: &str,
         from_name: &str,
+        to_parent: &str,
         to_name: &str,
         no_replace: bool,
     ) -> Result<(String, String), VfsFault> {
         if self.frozen {
             return Err(VfsFault::ReadOnlyFs);
         }
-        let src_path = join_and_authorize_editable(self, parent_path, from_name)?;
-        let dst_path = join_and_authorize_editable(self, parent_path, to_name)?;
+        self.verify_parent_dir_exists(from_parent)?;
+        self.verify_parent_dir_exists(to_parent)?;
+        let src_path = join_and_authorize_editable(self, from_parent, from_name)?;
+        let dst_path = join_and_authorize_editable(self, to_parent, to_name)?;
         if src_path == dst_path {
             return Ok((src_path, dst_path));
         }

@@ -632,9 +632,78 @@ mod linux_kernel_acceptance {
         fs::write(&grant_b, &chain_b).unwrap();
         save_secret_key(&key_b, &worker_b).unwrap();
 
+        struct SentinelFileGuard(PathBuf);
+        impl Drop for SentinelFileGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        // Host secret file placed OUTSIDE `/tmp` to prove `pivot_root` hides non-`/tmp` host paths!
+        let outside_dir = std::env::current_dir().unwrap().join("target");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_secret = SentinelFileGuard(outside_dir.join(format!(
+            "cg-outside-tmp-secret-{}.txt",
+            &to_hex(random_object_id().unwrap().as_bytes())[..12]
+        )));
+        fs::write(&outside_secret.0, b"HOST_SECRET_OUTSIDE_TMP\n").unwrap();
+        let outer_serve_pid = env._serve.0.as_ref().unwrap().id();
+        let outer_test_pid = std::process::id();
+
+        // Negative control (`Spec 0005 §5`): redirecting stdin from a regular host file (`S_IFREG`
+        // on fd 0) MUST fail closed before `execve`!
+        let bad_stdin = fs::File::open(&outside_secret.0).unwrap();
+        let bad_stdio_out = Command::new(capgate_bin())
+            .args([
+                "run",
+                "--workspace",
+                "repo",
+                "--session-store",
+                env.session_store.to_str().unwrap(),
+                "--grant",
+                grant_a.to_str().unwrap(),
+                "--leaf-key",
+                key_a.to_str().unwrap(),
+                "--policy",
+                env.policy_path.to_str().unwrap(),
+                "--trust",
+                env.trust_path.to_str().unwrap(),
+                "--socket",
+                env.gw_sock.to_str().unwrap(),
+                "--gateway-pub",
+                env.gw_pub_path.to_str().unwrap(),
+                "--mode",
+                "enforced",
+                "--",
+                "/bin/sh",
+                "-c",
+                "echo MUST_NOT_RUN",
+            ])
+            .stdin(Stdio::from(bad_stdin))
+            .output()
+            .unwrap();
+        assert!(
+            !bad_stdio_out.status.success(),
+            "regular file on stdin must fail closed"
+        );
+        assert!(
+            !String::from_utf8_lossy(&bad_stdio_out.stdout).contains("MUST_NOT_RUN"),
+            "child must not execute with readable host file on fd 0"
+        );
+
         let py_probe = format!(
             r#"
 import errno, mmap, os, sys
+# 0. Verify pivot_root jail geometry: `/workspace`, zero `/dev/fuse`, outside-`/tmp` host secret absent, outer PIDs invisible:
+assert os.getcwd() == "/workspace", f"unexpected cwd: {{os.getcwd()}}"
+assert not os.path.exists("/dev/fuse"), "/dev/fuse must not exist in guest"
+assert os.listdir(".") == ["src"], f"expected root readdir ['src'], got {{os.listdir('.')}}"
+try:
+    open({outside:?}, "rb")
+    sys.exit(90)
+except OSError as e:
+    assert e.errno == errno.ENOENT, f"expected ENOENT for host file outside /tmp, got {{e.errno}}"
+for outer_pid in [{serve_pid}, {test_pid}]:
+    assert not os.path.exists(f"/proc/{{outer_pid}}/fd"), f"outer host PID {{outer_pid}} visible in /proc!"
 # 1. Host backing workspace, DB, and keys must be inaccessible:
 for forbidden in [{ws:?}, {db:?}, {rk:?}]:
     try:
@@ -679,6 +748,9 @@ except OSError as e:
 os.close(fd)
 print("REVOKED_FD_DENIED_OK", flush=True)
 "#,
+            outside = outside_secret.0.display().to_string(),
+            serve_pid = outer_serve_pid,
+            test_pid = outer_test_pid,
             ws = env.ws_dir.display().to_string(),
             db = env.state_db.display().to_string(),
             rk = env.root_key_path.display().to_string(),
@@ -1200,10 +1272,10 @@ print("FROZEN_WRITER_DENIED_OK", flush=True)
         assert!(sess.wait().unwrap().success());
 
         // Stop `capgate serve` so `session apply`, `checkpoint`, `verify-receipt`, and `audit explain --effect-for` run cleanly!
-        drop(env._serve.0.take().map(|mut c| {
+        if let Some(mut c) = env._serve.0.take() {
             let _ = c.kill();
             let _ = c.wait();
-        }));
+        }
 
         let diff_out = Command::new(capgate_bin())
             .args([

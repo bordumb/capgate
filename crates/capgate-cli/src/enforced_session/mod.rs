@@ -85,7 +85,6 @@ pub(crate) fn install_chain_into_live_session(
     session_store: &LocalSessionStore,
     session_id: ObjectId,
     chain_bytes: &[u8],
-    now: u64,
 ) -> Result<(), String> {
     let view = session_store
         .inspect_session(session_id)
@@ -104,7 +103,7 @@ pub(crate) fn install_chain_into_live_session(
         .read_active_enforced_control_socket(session_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "enforced session has no active supervisor control socket".to_owned())?;
-    control::send_control_install_chain(&sock, chain_bytes, now)
+    control::send_control_install_chain(&sock, chain_bytes)
 }
 
 /// Notify a live running `Enforced` `--changes review` supervisor (if still mounted) to flip its
@@ -218,6 +217,7 @@ fn run_enforced_on_linux(
     req: EnforcedSessionRequest<'_>,
     primary_chain: DelegationChain,
 ) -> Result<LocalSessionView, String> {
+    linux_sys::harden_supervisor_dumpable()?;
     linux_sys::validate_stdio_descriptors()?;
     let (ctl_guard, ctl_listener) = ControlEndpointGuard::bind_private()?;
     let (live_state_opt, bound_dep) = open_preflight_state(&req)?;
@@ -243,9 +243,9 @@ fn run_enforced_on_linux(
         collect_forbidden_host_paths(&req, &ctl_guard, embedded_gw.as_ref(), &gw_sock);
     let env_pairs = req.env_allowlist.scrubbed_env_pairs(
         prepared.session_id,
-        Path::new("/tmp/capgate-scratch"),
-        Path::new("/tmp/capgate-scratch/home"),
-        Path::new("/tmp/capgate-scratch/tmp"),
+        Path::new("/scratch"),
+        Path::new("/scratch/home"),
+        Path::new("/scratch/tmp"),
     );
 
     // Fork the namespace child BEFORE spawning background threads in the supervisor process!
@@ -275,32 +275,22 @@ fn run_enforced_supervisor_threads(
     (embedded_gw, gw_sock, gw_pub): (Option<PreparedEmbeddedGateway>, PathBuf, EncodedKey),
     spawned: linux_sys::SpawnedLinuxChild,
 ) -> Result<LocalSessionView, String> {
-    use std::sync::Mutex;
-
     let mut embedded_running = embedded_gw.map(PreparedEmbeddedGateway::spawn_serve_thread);
-    let source = KeyringGatewaySource::connect_primary(SourceConnectParams {
-        leaf_key: req.leaf_key,
+    let session_id = prepared.session_id;
+    let engine = init_enforced_vfs_engine(
+        req.leaf_key,
         primary_chain,
-        epoch: req.epoch.clone(),
-        gateway_pub: gw_pub,
-        gateway_socket: gw_sock,
-        now: req.now,
-    })?;
-    let engine = Arc::new(Mutex::new(EnforcedVfsEngine::new(VfsInitParams {
-        source,
-        base_snapshot: prepared.base_snapshot,
-        primary_include: prepared.primary_include,
-        primary_excludes: prepared.primary_excludes,
-        review_overlay: req.changes == SessionChangesMode::Review,
-        budgets: OverlayBudgets::default(),
-    })?));
-
+        req.epoch,
+        (gw_pub, gw_sock, req.now),
+        prepared,
+        req.changes == SessionChangesMode::Review,
+    )?;
     let mut ctl_srv = RunningControlServer::spawn(
         ctl_guard,
         ctl_listener,
         Arc::clone(&engine),
         req.store.clone(),
-        prepared.session_id,
+        session_id,
     );
     let (fuse_done, fuse_join) = spawn_fuse_worker(
         Arc::clone(&engine),
@@ -308,7 +298,6 @@ fn run_enforced_supervisor_threads(
         spawned.host_uid,
         spawned.host_gid,
     );
-
     let (exit_code, child_detach) = linux_sys::supervise_child_until_exit(
         spawned.ready_writer,
         spawned.seccomp_sock,
@@ -316,7 +305,6 @@ fn run_enforced_supervisor_threads(
         spawned.blocked_dev,
         spawned.host_uid,
     )?;
-
     ctl_srv.shutdown();
     let degraded_detach = child_detach || !wait_for_fuse_drain(&fuse_done, fuse_join);
     if let Some(mut emb) = embedded_running.take() {
@@ -329,12 +317,40 @@ fn run_enforced_supervisor_threads(
         .map_err(|e| e.to_string())?;
     req.store
         .finish_enforced_session(
-            prepared.session_id,
+            session_id,
             final_overlay.as_ref(),
             exit_code,
             degraded_detach,
         )
         .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn init_enforced_vfs_engine(
+    leaf_key: KeyPair,
+    primary_chain: DelegationChain,
+    epoch: &ValidatedEpoch,
+    (gateway_pub, gateway_socket, now): (EncodedKey, PathBuf, u64),
+    prepared: capgate_runtime::local_session::PreparedEnforcedSession,
+    review_overlay: bool,
+) -> Result<Arc<std::sync::Mutex<EnforcedVfsEngine>>, String> {
+    let source = KeyringGatewaySource::connect_primary(SourceConnectParams {
+        leaf_key,
+        primary_chain,
+        epoch: epoch.clone(),
+        gateway_pub,
+        gateway_socket,
+        now,
+    })?;
+    let engine = EnforcedVfsEngine::new(VfsInitParams {
+        source,
+        base_snapshot: prepared.base_snapshot,
+        primary_include: prepared.primary_include,
+        primary_excludes: prepared.primary_excludes,
+        review_overlay,
+        budgets: OverlayBudgets::default(),
+    })?;
+    Ok(Arc::new(std::sync::Mutex::new(engine)))
 }
 
 #[cfg(target_os = "linux")]
@@ -499,7 +515,7 @@ impl PreparedEmbeddedGateway {
         let sock_path = dir.join("gw.sock");
         let store = StateStore::open_existing(state_path, expected_deployment)
             .map_err(|e| e.to_string())?;
-        let hwm = store.clock_high_water_mark().map_err(|e| e.to_string())?;
+        let hwm = store.clock_high_water().map_err(|e| e.to_string())?;
         let clock = AnchoredClock::from_system_checked(hwm).map_err(|e| e.to_string())?;
         let exec = WorkspaceExecutor::open(
             workspace_root,

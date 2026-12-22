@@ -222,6 +222,7 @@ jobs:
       - name: Verify EE manifest hygiene, non-copyleft compliance, and multi-replica PostgreSQL fleet suite
         if: hashFiles('ee/Cargo.toml') != ''
         run: |
+          cargo fetch --locked
           cargo fetch --locked --manifest-path ee/Cargo.toml
           python3 ee/compliance/test_ee_compliance.py
           python3 ee/compliance/check_ee_compliance.py --offline

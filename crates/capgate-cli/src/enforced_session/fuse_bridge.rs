@@ -123,10 +123,14 @@ impl Filesystem for LinuxFuseBridge {
 
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
         let acc = flags.0 & libc::O_ACCMODE;
+        if acc != libc::O_RDONLY && acc != libc::O_WRONLY && acc != libc::O_RDWR {
+            return reply.error(Errno::EINVAL);
+        }
         let writable = acc == libc::O_WRONLY || acc == libc::O_RDWR;
         let truncate = (flags.0 & libc::O_TRUNC) != 0;
+        let append = (flags.0 & libc::O_APPEND) != 0;
         let res = self.with_engine(req, |g| {
-            let fh = g.open(ino.0, writable, truncate)?;
+            let fh = g.open(ino.0, writable, truncate, append)?;
             Ok((fh, g.generation()))
         });
         match res {
@@ -207,15 +211,16 @@ impl Filesystem for LinuxFuseBridge {
         entry: &OsStr,
         mode: Mode,
         _: Mode,
-        _: OpenFlags,
+        flags: OpenFlags,
         _: bool,
         _: Owner,
         _: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
+        let append = (flags.0 & libc::O_APPEND) != 0;
         let res = self.with_engine(req, |g| {
             let s = entry.to_str().ok_or(VfsFault::Invalid)?;
-            let (attr, fh) = g.create(dir.0, s, u32::from(mode.bits()))?;
+            let (attr, fh) = g.create(dir.0, s, u32::from(mode.bits()), append)?;
             Ok(((attr, fh), g.generation()))
         });
         match res {
@@ -350,7 +355,10 @@ impl Filesystem for LinuxFuseBridge {
         }
     }
 
-    fn flush(&self, _: &Request, _: INodeNo, _: FileHandle, _: LockOwner, reply: ReplyEmpty) {
+    fn flush(&self, req: &Request, _: INodeNo, _: FileHandle, _: LockOwner, reply: ReplyEmpty) {
+        if req.uid() != Some(self.expected_uid) {
+            return reply.error(Errno::EACCES);
+        }
         reply.ok();
     }
 
@@ -389,7 +397,10 @@ impl Filesystem for LinuxFuseBridge {
         self.finish_handle(ino, fh, reply);
     }
 
-    fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
+    fn statfs(&self, req: &Request, _: INodeNo, reply: ReplyStatfs) {
+        if req.uid() != Some(self.expected_uid) {
+            return reply.error(Errno::EACCES);
+        }
         reply.statfs(0, 0, 0, 0, 0, 4096, 255, 4096);
     }
 }
@@ -435,7 +446,6 @@ const fn map_vfs_errno(fault: VfsFault) -> Errno {
         VfsFault::ReadOnlyFs => Errno::EROFS,
         VfsFault::NoSpace => Errno::ENOSPC,
         VfsFault::Stale => Errno::ESTALE,
-        VfsFault::CrossDevice => Errno::EXDEV,
         VfsFault::Invalid => Errno::EINVAL,
         VfsFault::Limit => Errno::EOVERFLOW,
         VfsFault::Unavailable => Errno::ENOTCONN,

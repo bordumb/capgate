@@ -317,7 +317,7 @@ fn run_install(tail: &[String]) -> CliResult<()> {
         let (_, preview_chain) =
             store.load_approved_chain_for_install(request_id, &leaf_key, now)?;
         let session_store = LocalSessionStore::open_or_init(sstore_dir)?;
-        install_chain_into_live_session(&session_store, session_id, &preview_chain, now)?;
+        install_chain_into_live_session(&session_store, session_id, &preview_chain)?;
     }
     let (view, chain_bytes) = store.record_installed(request_id, &leaf_key, now)?;
     if let Some(out_path) = p.opt_path("--out") {

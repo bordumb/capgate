@@ -1638,8 +1638,7 @@ fn three_enclave_disconnected_merge_across_two_domains_and_fault_injected_negati
         )
         .unwrap();
         let ns2_chain = DelegationChain::decode_exact(&ns2_chain_raw).unwrap();
-        let mut seq2 = 1u64;
-        for &(mode, units) in ns2_calls {
+        for (seq2, &(mode, units)) in (1u64..).zip(ns2_calls.iter()) {
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -1658,7 +1657,6 @@ fn three_enclave_disconnected_merge_across_two_domains_and_fault_injected_negati
             let sub =
                 sign_typed_action(&ns2_chain, &leaf_ns2, &active_policy, seq2, ts, call).unwrap();
             let _ = gw.submit_action(&sub).unwrap();
-            seq2 += 1;
         }
 
         let (cp_idx, cp_hash) = gw.append_checkpoint().unwrap();

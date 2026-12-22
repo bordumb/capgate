@@ -4,9 +4,9 @@
 
 use super::types::{MAX_VFS_READ_FILE_BYTES, VfsFault};
 use capgate_protocol::{
-    CallOperation, DecisionKind, DelegationChain, EncodedKey, ExecOutcome, NAMESPACE_FILESYSTEM,
-    PolicyRecord, ReadSlice, Reader, ReasonCode, ResourceScope, SCHEMA_VERSION_V2,
-    TombstoneDependency, TypedToolCall, decode_read_slice_output,
+    CallOperation, DecisionKind, DelegationChain, EncodedKey, ExecOutcome, MatchMode,
+    NAMESPACE_FILESYSTEM, PolicyRecord, ReadSlice, Reader, ReasonCode, ResourceScope,
+    SCHEMA_VERSION_V2, TombstoneDependency, TypedToolCall, decode_read_slice_output,
 };
 use capgate_runtime::{GatewayClient, PublishedSubmission, RuntimeError};
 use capgate_sdk::{
@@ -246,22 +246,31 @@ impl KeyringGatewaySource {
         Ok((total, out, tree_changed || evicted_now))
     }
 
-    /// Re-verify primary grant liveness over `GatewayServer` IPC before private-overlay operations.
+    /// Re-verify primary grant liveness over `GatewayServer` IPC before private-overlay or
+    /// virtual-root operations. When `allow_absent_exec_fail` is true (synthetic probe on an
+    /// initially empty subtree), `(Allow, ExecOutcome::Failed)` proves authorization & tombstones
+    /// passed while `Deny` (`Revoked`/`Expired`) returns `VfsFault::Denied`.
     pub fn probe_primary_liveness(
         &mut self,
-        anchor: &(CallOperation, ResourceScope),
+        op: CallOperation,
+        scope: ResourceScope,
+        allow_absent_exec_fail: bool,
         now: u64,
     ) -> Result<(), VfsFault> {
-        let call = match anchor.0 {
+        let call = match op {
             CallOperation::ReadFile if self.epoch.policy().schema == SCHEMA_VERSION_V2 => {
                 let probe = ReadSlice::new(0, 0).map_err(|_| VfsFault::Invalid)?;
-                TypedToolCall::new_read_slice(anchor.1, probe).map_err(|_| VfsFault::Invalid)?
+                TypedToolCall::new_read_slice(scope, probe).map_err(|_| VfsFault::Invalid)?
             }
-            op => TypedToolCall::new_with_schema(self.epoch.policy().schema, op, anchor.1, None)
+            other => TypedToolCall::new_with_schema(self.epoch.policy().schema, other, scope, None)
                 .map_err(|_| VfsFault::Invalid)?,
         };
         let (res, _) = self.submit_on_route(0, call, now);
-        res.map(|_| ())
+        match res {
+            Ok(_) => Ok(()),
+            Err(VfsFault::ExecutionFailed) if allow_absent_exec_fail => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
     fn select_route_or_primary(
@@ -358,6 +367,15 @@ fn validate_supplemental_tether(
         .ok_or_else(|| "empty supplemental chain".to_owned())?;
     if leaf.namespace_id() != NAMESPACE_FILESYSTEM {
         return Err("supplemental FUSE chain must target filesystem namespace_id = 1".into());
+    }
+    if leaf.body().scope.match_mode() != MatchMode::Exact {
+        return Err("supplemental FUSE chain must use MatchMode::Exact scope".into());
+    }
+    if leaf.body().can_delegate {
+        return Err("supplemental FUSE chain must not set can_delegate".into());
+    }
+    if (leaf.body().mask & CallOperation::WriteFile.required_mask()) != 0 {
+        return Err("supplemental FUSE chain must be read-only (WriteFile disallowed)".into());
     }
     if (leaf.body().mask & CallOperation::ReadFile.required_mask()) == 0 {
         return Err("supplemental FUSE chain must grant at least ReadFile".into());

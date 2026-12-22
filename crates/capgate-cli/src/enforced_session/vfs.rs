@@ -24,6 +24,13 @@ struct OpenHandle {
     ino: u64,
     kind: VfsNodeKind,
     writable: bool,
+    append: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PrimaryLivenessProbe {
+    Existing(CallOperation, ResourceScope),
+    SyntheticAbsentFile(ResourceScope),
 }
 
 pub(crate) struct VfsInitParams {
@@ -40,7 +47,7 @@ pub(crate) struct EnforcedVfsEngine {
     base_snapshot: WorkspaceTreeSnapshot,
     primary_include: ResourceScope,
     primary_excludes: Vec<ResourceScope>,
-    primary_anchor: Option<(CallOperation, ResourceScope)>,
+    primary_probe: PrimaryLivenessProbe,
     overlay: Option<PrivateReviewOverlay>,
     overlay_dirty_paths: BTreeSet<String>,
     path_to_ino: BTreeMap<String, u64>,
@@ -49,6 +56,7 @@ pub(crate) struct EnforcedVfsEngine {
     visible_tree: BTreeMap<String, VfsNodeKind>,
     handles: BTreeMap<u64, OpenHandle>,
     next_handle: u64,
+    #[cfg(test)]
     clock_override: Option<u64>,
 }
 
@@ -57,11 +65,11 @@ impl EnforcedVfsEngine {
         if p.base_snapshot.entries().len() > MAX_VFS_NODES {
             return Err("workspace snapshot exceeds MAX_VFS_NODES (100000)".into());
         }
-        let primary_anchor = select_primary_liveness_anchor(
+        let primary_probe = select_primary_liveness_probe(
             &p.base_snapshot,
             &p.primary_include,
             &p.primary_excludes,
-        );
+        )?;
         let overlay = if p.review_overlay {
             Some(PrivateReviewOverlay::from_base_projection(
                 &p.base_snapshot,
@@ -77,7 +85,7 @@ impl EnforcedVfsEngine {
             base_snapshot: p.base_snapshot,
             primary_include: p.primary_include,
             primary_excludes: p.primary_excludes,
-            primary_anchor,
+            primary_probe,
             overlay,
             overlay_dirty_paths: BTreeSet::new(),
             path_to_ino: BTreeMap::from([(String::new(), INO_ROOT)]),
@@ -86,6 +94,7 @@ impl EnforcedVfsEngine {
             visible_tree: BTreeMap::new(),
             handles: BTreeMap::new(),
             next_handle: 1,
+            #[cfg(test)]
             clock_override: None,
         };
         let now = engine.sample_now().map_err(|_| "system clock error")?;
@@ -130,15 +139,8 @@ impl EnforcedVfsEngine {
         ov.freeze().map_err(|e| e.to_string())
     }
 
-    pub fn install_supplemental_chain(
-        &mut self,
-        chain_bytes: &[u8],
-        now_arg: Option<u64>,
-    ) -> Result<usize, String> {
-        let now = match now_arg {
-            Some(ts) => ts,
-            None => self.sample_now().map_err(|_| "clock unavailable")?,
-        };
+    pub fn install_supplemental_chain(&mut self, chain_bytes: &[u8]) -> Result<usize, String> {
+        let now = self.sample_now().map_err(|_| "clock unavailable")?;
         let idx = self.source.install_supplemental_chain(chain_bytes, now)?;
         self.rebuild_visible_tree(now)?;
         Ok(idx)
@@ -191,7 +193,13 @@ impl EnforcedVfsEngine {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    pub fn open(&mut self, ino: u64, writable: bool, truncate: bool) -> Result<u64, VfsFault> {
+    pub fn open(
+        &mut self,
+        ino: u64,
+        writable: bool,
+        truncate: bool,
+        append: bool,
+    ) -> Result<u64, VfsFault> {
         let now = self.refresh_expiry()?;
         if self.handles.len() >= MAX_VFS_OPEN_HANDLES {
             return Err(VfsFault::Limit);
@@ -206,7 +214,7 @@ impl EnforcedVfsEngine {
         } else {
             let _ = self.stat_by_path(ino, &path, VfsNodeKind::File, now)?;
         }
-        self.alloc_handle(ino, VfsNodeKind::File, writable)
+        self.alloc_handle(ino, VfsNodeKind::File, writable, append)
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -221,7 +229,7 @@ impl EnforcedVfsEngine {
             return Err(VfsFault::NotDirectory);
         }
         let _ = self.stat_by_path(ino, &path, VfsNodeKind::Directory, now)?;
-        self.alloc_handle(ino, VfsNodeKind::Directory, false)
+        self.alloc_handle(ino, VfsNodeKind::Directory, false, false)
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -266,10 +274,14 @@ impl EnforcedVfsEngine {
             return Err(VfsFault::NotDirectory);
         }
         let dir_path = self.path_for_ino(ino)?;
-        if !self.is_granted_list_dir(&dir_path, now) {
-            return Err(VfsFault::Denied);
+        if dir_path.is_empty() {
+            self.probe_primary_live(now)?;
+        } else {
+            if !self.is_granted_list_dir(&dir_path, now) {
+                return Err(VfsFault::Denied);
+            }
+            self.verify_directory_access(&dir_path, now)?;
         }
-        self.verify_directory_access(&dir_path, now)?;
         let all_entries = self.collect_visible_dir_entries(&dir_path)?;
         let start = usize::try_from(offset)
             .unwrap_or(all_entries.len())
@@ -283,6 +295,7 @@ impl EnforcedVfsEngine {
         parent_ino: u64,
         name: &str,
         mode: u32,
+        append: bool,
     ) -> Result<(VfsAttr, u64), VfsFault> {
         let now = self.refresh_expiry()?;
         if self.handles.len() >= MAX_VFS_OPEN_HANDLES {
@@ -301,7 +314,7 @@ impl EnforcedVfsEngine {
         self.visible_tree
             .insert(created_path.clone(), VfsNodeKind::File);
         let ino = self.ensure_ino(&created_path)?;
-        let fh = self.alloc_handle(ino, VfsNodeKind::File, true)?;
+        let fh = self.alloc_handle(ino, VfsNodeKind::File, true, append)?;
         let attr = self.build_attr(ino, &created_path, VfsNodeKind::File, 0);
         Ok((attr, fh))
     }
@@ -341,11 +354,19 @@ impl EnforcedVfsEngine {
         }
         self.probe_primary_live(now)?;
         let path = self.path_for_ino(ino)?;
+        let write_offset = if handle.append {
+            self.overlay
+                .as_ref()
+                .and_then(|ov| ov.get(&path))
+                .map_or(offset, |obj| obj.content().len() as u64)
+        } else {
+            offset
+        };
         let _ = self
             .overlay
             .as_mut()
             .ok_or(VfsFault::ReadOnlyFs)?
-            .write_at(&path, offset, data)?;
+            .write_at(&path, write_offset, data)?;
         self.overlay_dirty_paths.insert(path);
         Ok(data.len() as u32)
     }
@@ -418,20 +439,18 @@ impl EnforcedVfsEngine {
         to_name: &str,
         no_replace: bool,
     ) -> Result<(), VfsFault> {
-        if parent_ino != new_parent_ino {
-            return Err(VfsFault::CrossDevice);
-        }
         let now = self.refresh_expiry()?;
         validate_entry_component(from_name)?;
         validate_entry_component(to_name)?;
-        let parent_path = self.path_for_ino(parent_ino)?;
+        let from_parent = self.path_for_ino(parent_ino)?;
+        let to_parent = self.path_for_ino(new_parent_ino)?;
         self.ensure_overlay_writable()?;
         self.probe_primary_live(now)?;
         let (src_path, dst_path) = self
             .overlay
             .as_mut()
             .ok_or(VfsFault::ReadOnlyFs)?
-            .rename_same_dir(&parent_path, from_name, to_name, no_replace)?;
+            .rename_entry(&from_parent, from_name, &to_parent, to_name, no_replace)?;
         if src_path != dst_path {
             self.rebind_renamed_inode(&src_path, &dst_path);
             self.overlay_dirty_paths.insert(src_path);
@@ -553,7 +572,10 @@ impl EnforcedVfsEngine {
         if dir_path.is_empty() {
             return Ok(());
         }
-        if self.overlay.is_some() && self.overlay_dirty_paths.contains(dir_path) {
+        if self.overlay.is_some()
+            && (self.overlay_dirty_paths.contains(dir_path)
+                || !self.base_snapshot.entries().contains_key(dir_path))
+        {
             return self.probe_primary_live(now);
         }
         let dir_scope =
@@ -665,11 +687,15 @@ impl EnforcedVfsEngine {
     }
 
     fn probe_primary_live(&mut self, now: u64) -> Result<(), VfsFault> {
-        let Some(ref anchor) = self.primary_anchor else {
-            return Ok(());
-        };
-        let anchor_copy = *anchor;
-        self.source.probe_primary_liveness(&anchor_copy, now)
+        match self.primary_probe {
+            PrimaryLivenessProbe::Existing(op, scope) => {
+                self.source.probe_primary_liveness(op, scope, false, now)
+            }
+            PrimaryLivenessProbe::SyntheticAbsentFile(scope) => {
+                self.source
+                    .probe_primary_liveness(CallOperation::ReadFile, scope, true, now)
+            }
+        }
     }
 
     fn probe_denied_path_for_audit(
@@ -735,6 +761,7 @@ impl EnforcedVfsEngine {
     }
 
     fn sample_now(&self) -> Result<u64, VfsFault> {
+        #[cfg(test)]
         if let Some(ts) = self.clock_override {
             return Ok(ts);
         }
@@ -820,6 +847,7 @@ impl EnforcedVfsEngine {
         ino: u64,
         kind: VfsNodeKind,
         writable: bool,
+        append: bool,
     ) -> Result<u64, VfsFault> {
         let fh = self.next_handle;
         self.next_handle = self.next_handle.checked_add(1).ok_or(VfsFault::Limit)?;
@@ -829,6 +857,7 @@ impl EnforcedVfsEngine {
                 ino,
                 kind,
                 writable,
+                append,
             },
         );
         Ok(fh)
@@ -843,11 +872,11 @@ impl EnforcedVfsEngine {
     }
 }
 
-fn select_primary_liveness_anchor(
+fn select_primary_liveness_probe(
     base_snapshot: &WorkspaceTreeSnapshot,
     include: &ResourceScope,
     excludes: &[ResourceScope],
-) -> Option<(CallOperation, ResourceScope)> {
+) -> Result<PrimaryLivenessProbe, String> {
     for (path, obj) in base_snapshot.entries() {
         let Ok(exact) = ResourceScope::parse_fs(MatchMode::Exact, path) else {
             continue;
@@ -856,7 +885,10 @@ fn select_primary_liveness_anchor(
             continue;
         }
         if obj.kind() == SnapshotEntryKind::File {
-            return Some((CallOperation::ReadFile, exact));
+            return Ok(PrimaryLivenessProbe::Existing(
+                CallOperation::ReadFile,
+                exact,
+            ));
         }
     }
     for (path, obj) in base_snapshot.entries() {
@@ -865,10 +897,40 @@ fn select_primary_liveness_anchor(
         };
         if obj.kind() == SnapshotEntryKind::Dir && carve_out_rule_matches(include, excludes, &exact)
         {
-            return Some((CallOperation::ListDirectory, exact));
+            return Ok(PrimaryLivenessProbe::Existing(
+                CallOperation::ListDirectory,
+                exact,
+            ));
         }
     }
-    None
+    synthesize_absent_liveness_probe(include, excludes)
+}
+
+fn synthesize_absent_liveness_probe(
+    include: &ResourceScope,
+    excludes: &[ResourceScope],
+) -> Result<PrimaryLivenessProbe, String> {
+    if include.match_mode() == MatchMode::Exact {
+        if carve_out_rule_matches(include, excludes, include) {
+            return Ok(PrimaryLivenessProbe::SyntheticAbsentFile(*include));
+        }
+        return Err("primary exact grant is completely excluded by carve-outs".into());
+    }
+    let base = include.path_str();
+    for idx in 0..=32u32 {
+        let candidate = if base.is_empty() {
+            format!(".__capgate_live_{idx}")
+        } else {
+            format!("{base}/.__capgate_live_{idx}")
+        };
+        let Ok(scope) = ResourceScope::parse_fs(MatchMode::Exact, &candidate) else {
+            continue;
+        };
+        if carve_out_rule_matches(include, excludes, &scope) {
+            return Ok(PrimaryLivenessProbe::SyntheticAbsentFile(scope));
+        }
+    }
+    Err("unable to construct in-scope gateway liveness probe for primary grant".into())
 }
 
 const fn map_snapshot_kind(k: SnapshotEntryKind) -> VfsNodeKind {

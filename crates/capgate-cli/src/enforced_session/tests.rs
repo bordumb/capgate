@@ -283,6 +283,13 @@ fn held_handle_revocation_carve_out_denial_and_v1_v2_read_slice_parity() {
     })
     .unwrap();
 
+    // Virtual root (`INO_ROOT`) `readdir` returns top-level synthetic prefix (`src`) so `ls .` / `rg` work:
+    let root_dh = vfs_a.opendir(INO_ROOT).unwrap();
+    let root_entries = vfs_a.readdir(INO_ROOT, root_dh, 0).unwrap();
+    assert_eq!(root_entries.len(), 1);
+    assert_eq!(root_entries[0].name, "src");
+    vfs_a.release(INO_ROOT, root_dh).unwrap();
+
     // Synthetic ancestor `src` allows traversal to `auth`, but denies `readdir` (`ls src`) and `private.rs`:
     let src_attr = vfs_a.lookup(INO_ROOT, "src").unwrap();
     assert_eq!(src_attr.kind, VfsNodeKind::Directory);
@@ -312,21 +319,27 @@ fn held_handle_revocation_carve_out_denial_and_v1_v2_read_slice_parity() {
 
     // Open `src/auth/login.rs` on BOTH sibling engines, read a slice (`ReadSlice` offset=7, size=5):
     let login_a = vfs_a.lookup(auth_attr.ino, "login.rs").unwrap();
-    let fh_a = vfs_a.open(login_a.ino, false, false).unwrap();
+    let fh_a = vfs_a.open(login_a.ino, false, false, false).unwrap();
     assert_eq!(vfs_a.read(login_a.ino, fh_a, 7, 5).unwrap(), b"login");
 
     let src_b = vfs_b.lookup(INO_ROOT, "src").unwrap();
     let auth_b = vfs_b.lookup(src_b.ino, "auth").unwrap();
     let login_b = vfs_b.lookup(auth_b.ino, "login.rs").unwrap();
-    let fh_b = vfs_b.open(login_b.ino, false, false).unwrap();
+    let fh_b = vfs_b.open(login_b.ino, false, false, false).unwrap();
     assert_eq!(vfs_b.read(login_b.ino, fh_b, 0, 6).unwrap(), b"pub fn");
 
     // Revoke `chain_a` live while `fh_a` is HELD OPEN!
     fx.revoke_chain_hop(&chain_a, 0);
 
-    // Very next `read` on ALREADY-OPEN `fh_a` MUST fail with `VfsFault::Denied` (`EACCES`),
+    // Very next `read` on ALREADY-OPEN `fh_a` AND `readdir(INO_ROOT)` MUST fail with `VfsFault::Denied` (`EACCES`),
     // `release` MUST still succeed without leaking handles, and sibling `vfs_b` stays readable!
     assert_eq!(vfs_a.read(login_a.ino, fh_a, 0, 16), Err(VfsFault::Denied));
+    let rev_root_dh = vfs_a.opendir(INO_ROOT).unwrap();
+    assert_eq!(
+        vfs_a.readdir(INO_ROOT, rev_root_dh, 0),
+        Err(VfsFault::Denied)
+    );
+    vfs_a.release(INO_ROOT, rev_root_dh).unwrap();
     assert_eq!(vfs_a.open_handle_count(), 1);
     vfs_a.release(login_a.ino, fh_a).unwrap();
     assert_eq!(vfs_a.open_handle_count(), 0);
@@ -373,7 +386,7 @@ fn held_handle_revocation_carve_out_denial_and_v1_v2_read_slice_parity() {
     let s1 = vfs_v1.lookup(INO_ROOT, "src").unwrap();
     let a1 = vfs_v1.lookup(s1.ino, "auth").unwrap();
     let l1 = vfs_v1.lookup(a1.ino, "login.rs").unwrap();
-    let h1 = vfs_v1.open(l1.ino, false, false).unwrap();
+    let h1 = vfs_v1.open(l1.ino, false, false, false).unwrap();
     assert_eq!(vfs_v1.read(l1.ino, h1, 7, 5).unwrap(), b"login");
     vfs_v1.release(l1.ino, h1).unwrap();
 }
@@ -463,7 +476,7 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
         },
     )
     .unwrap();
-    assert!(send_control_install_chain(&ctl_sock, &untethered_v2, fx.now).is_err());
+    assert!(send_control_install_chain(&ctl_sock, &untethered_v2).is_err());
 
     // Negative control 2: `Hop.version = 3` tethered to a DIFFERENT unrelated chain MUST be rejected!
     let decoy_raw = mint_root_grant_v2(
@@ -501,7 +514,44 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
         decoy_deps,
     )
     .unwrap();
-    assert!(send_control_install_chain(&ctl_sock, &wrong_tether_v3, fx.now).is_err());
+    assert!(send_control_install_chain(&ctl_sock, &wrong_tether_v3).is_err());
+
+    // Negative controls 3-5: tethered `Hop.version = 3` chains with `PrefixSubtree`, `can_delegate`,
+    // or `WriteFile` bit set MUST all be rejected on `ctl.sock`!
+    let (primary_deps_nc, _) =
+        extract_chain_dependencies(&[(&primary_raw, None)], &fx.deployment).unwrap();
+    for (bad_scope, bad_mask, bad_del) in [
+        (
+            ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/payments").unwrap(),
+            CallOperation::ReadFile.required_mask(),
+            false,
+        ),
+        (stripe_scope, CallOperation::ReadFile.required_mask(), true),
+        (
+            stripe_scope,
+            CallOperation::ReadFile.required_mask() | CallOperation::WriteFile.required_mask(),
+            false,
+        ),
+    ] {
+        let bad_v3 = mint_root_grant_v3(
+            &fx.root_kp,
+            &worker.public_key(),
+            fx.deployment.clone(),
+            GrantV2Params {
+                namespace_id: NAMESPACE_FILESYSTEM,
+                scope: bad_scope,
+                excludes: Vec::new(),
+                quotas: Vec::new(),
+                mask: bad_mask,
+                can_delegate: bad_del,
+                not_before: fx.now - 10,
+                exp: fx.now + 300,
+            },
+            primary_deps_nc.clone(),
+        )
+        .unwrap();
+        assert!(send_control_install_chain(&ctl_sock, &bad_v3).is_err());
+    }
 
     // Positive: `AccessStore` `request -> approve` produces a `Hop.version = 3` chain tethered to `primary_raw`;
     // hot-installing over `ctl_sock` immediately unlocks `src/payments/stripe.rs`!
@@ -536,7 +586,7 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
             },
         )
         .unwrap();
-    send_control_install_chain(&ctl_sock, &approved_stripe_raw, fx.now).unwrap();
+    send_control_install_chain(&ctl_sock, &approved_stripe_raw).unwrap();
 
     // Also install a second tethered `Hop v3` grant for `src/billing/ledger.rs` (`exp = fx.now + 600`):
     let ledger_scope = ResourceScope::parse_fs(MatchMode::Exact, "src/billing/ledger.rs").unwrap();
@@ -560,7 +610,7 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
     )
     .unwrap();
     let ledger_chain = DelegationChain::decode_exact(&approved_ledger_raw).unwrap();
-    send_control_install_chain(&ctl_sock, &approved_ledger_raw, fx.now).unwrap();
+    send_control_install_chain(&ctl_sock, &approved_ledger_raw).unwrap();
 
     let (login_ino, fh_login, stripe_ino, fh_stripe, ledger_ino, fh_ledger) = {
         let mut g = engine.lock().unwrap();
@@ -573,7 +623,7 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
         assert_eq!(g.lookup(pay.ino, "other.rs"), Err(VfsFault::Denied));
 
         let stripe = g.lookup(pay.ino, "stripe.rs").unwrap();
-        let fh_s = g.open(stripe.ino, false, false).unwrap();
+        let fh_s = g.open(stripe.ino, false, false, false).unwrap();
         assert_eq!(
             g.read(stripe.ino, fh_s, 0, 64).unwrap(),
             b"pub fn charge_cents() -> u64 { 500 }\n"
@@ -581,7 +631,7 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
 
         let bill = g.lookup(src.ino, "billing").unwrap();
         let ledger = g.lookup(bill.ino, "ledger.rs").unwrap();
-        let fh_l = g.open(ledger.ino, false, false).unwrap();
+        let fh_l = g.open(ledger.ino, false, false, false).unwrap();
         assert_eq!(
             g.read(ledger.ino, fh_l, 0, 64).unwrap(),
             b"pub struct Ledger;\n"
@@ -589,7 +639,7 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
 
         let auth = g.lookup(src.ino, "auth").unwrap();
         let login = g.lookup(auth.ino, "login.rs").unwrap();
-        let fh_a = g.open(login.ino, false, false).unwrap();
+        let fh_a = g.open(login.ino, false, false, false).unwrap();
         (login.ino, fh_a, stripe.ino, fh_s, ledger.ino, fh_l)
     };
 
@@ -630,13 +680,13 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
             .0,
     )
     .unwrap();
-    send_control_install_chain(&ctl_sock, &ledger_re_raw, fx.now + 5).unwrap();
+    send_control_install_chain(&ctl_sock, &ledger_re_raw).unwrap();
     let (stripe2_ino, fh_stripe2) = {
         let mut g = engine.lock().unwrap();
         let src = g.lookup(INO_ROOT, "src").unwrap();
         let pay = g.lookup(src.ino, "payments").unwrap();
         let st = g.lookup(pay.ino, "stripe.rs").unwrap();
-        let fh = g.open(st.ino, false, false).unwrap();
+        let fh = g.open(st.ino, false, false, false).unwrap();
         (st.ino, fh)
     };
     fx.revoke_chain_hop(&ledger_chain, 0);
@@ -703,8 +753,8 @@ fn private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_r
 
     // Tight deterministic budgets to test `ENOSPC` rollback without allocating 32 MiB:
     let tight_budgets = OverlayBudgets {
-        max_events: 20,
-        max_entries: 6, // projected entries: `src`, `src/auth`, `src/auth/login.rs` (3) -> room for 3 more
+        max_events: 28,
+        max_entries: 7, // projected entries: `src`, `src/auth`, `src/auth/login.rs` (3) -> room for 4 more
         max_file_bytes: 128,
         max_total_bytes: 256,
     };
@@ -767,19 +817,24 @@ fn private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_r
         let mut g = engine.lock().unwrap();
         let src = g.lookup(INO_ROOT, "src").unwrap();
         // Writing outside granted `src/auth` or to carved-out `src/auth/.env` MUST fail with `Denied`:
-        assert_eq!(g.create(src.ino, "escape.rs", 0o644), Err(VfsFault::Denied));
+        assert_eq!(
+            g.create(src.ino, "escape.rs", 0o644, false),
+            Err(VfsFault::Denied)
+        );
         let auth = g.lookup(src.ino, "auth").unwrap();
-        assert_eq!(g.create(auth.ino, ".env", 0o644), Err(VfsFault::Denied));
+        assert_eq!(
+            g.create(auth.ino, ".env", 0o644, false),
+            Err(VfsFault::Denied)
+        );
 
-        // 1. Atomic editor save: `create("login.rs.tmp")` -> `write` -> `truncate` -> `chmod(0o755)` -> `fsync` -> `release` -> `rename("login.rs.tmp", "login.rs")`
+        // 1. Atomic editor save + cross-directory regular-file rename + `O_APPEND`:
         let sub_dir = g.mkdir(auth.ino, "subdir").unwrap();
         assert_eq!(
             g.getattr(sub_dir.ino, None).unwrap().kind,
             VfsNodeKind::Directory
         );
-        g.rmdir(auth.ino, "subdir").unwrap();
 
-        let (tmp_attr, tmp_fh) = g.create(auth.ino, "login.rs.tmp", 0o644).unwrap();
+        let (tmp_attr, tmp_fh) = g.create(sub_dir.ino, "login.rs.tmp", 0o644, false).unwrap();
         let new_code = b"pub fn login() -> bool { false }\nTRAILING";
         assert_eq!(
             g.write(tmp_attr.ino, tmp_fh, 0, new_code).unwrap(),
@@ -790,8 +845,10 @@ fn private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_r
         let _ = g.chmod(tmp_attr.ino, 0o755).unwrap();
         g.fsync(tmp_attr.ino, tmp_fh).unwrap();
         g.release(tmp_attr.ino, tmp_fh).unwrap();
-        g.rename(auth.ino, "login.rs.tmp", auth.ino, "login.rs", false)
+        // Cross-directory move from `src/auth/subdir/login.rs.tmp` -> `src/auth/login.rs`:
+        g.rename(sub_dir.ino, "login.rs.tmp", auth.ino, "login.rs", false)
             .unwrap();
+        g.rmdir(auth.ino, "subdir").unwrap();
         assert!(g.export_review_overlay().unwrap().is_some());
 
         // Backing workspace file MUST remain completely untouched!
@@ -800,13 +857,14 @@ fn private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_r
             b"pub fn login() -> bool { true }\n"
         );
 
-        // 2. Delete-and-recreate (`create("scratch.rs")` -> `unlink` -> `Missing` -> `create("scratch.rs")` -> `write`):
-        let (sc_attr, sc_fh) = g.create(auth.ino, "scratch.rs", 0o644).unwrap();
+        // 2. Delete-and-recreate + `O_APPEND` writes (`offset` ignored, appended to EOF):
+        let (sc_attr, sc_fh) = g.create(auth.ino, "scratch.rs", 0o644, false).unwrap();
         g.release(sc_attr.ino, sc_fh).unwrap();
         g.unlink(auth.ino, "scratch.rs").unwrap();
         assert_eq!(g.lookup(auth.ino, "scratch.rs"), Err(VfsFault::Missing));
-        let (sc2_attr, sc2_fh) = g.create(auth.ino, "scratch.rs", 0o644).unwrap();
-        g.write(sc2_attr.ino, sc2_fh, 0, b"// recreated\n").unwrap();
+        let (sc2_attr, sc2_fh) = g.create(auth.ino, "scratch.rs", 0o644, true).unwrap();
+        g.write(sc2_attr.ino, sc2_fh, 0, b"// rec").unwrap();
+        g.write(sc2_attr.ino, sc2_fh, 0, b"reated\n").unwrap();
 
         // 3. `ENOSPC` (`VfsFault::NoSpace`) budget exhaustion MUST preserve prior staged state untouched!
         let big_payload = vec![b'x'; 200]; // > max_file_bytes (128)
@@ -814,7 +872,7 @@ fn private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_r
             g.write(sc2_attr.ino, sc2_fh, 0, &big_payload),
             Err(VfsFault::NoSpace)
         );
-        let read_fh = g.open(sc2_attr.ino, false, false).unwrap();
+        let read_fh = g.open(sc2_attr.ino, false, false, false).unwrap();
         assert_eq!(
             g.read(sc2_attr.ino, read_fh, 0, 64).unwrap(),
             b"// recreated\n"
@@ -823,6 +881,35 @@ fn private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_r
 
         (auth.ino, sc2_attr.ino, sc2_fh)
     };
+
+    // 3b. Pre-validation negative control: `validate_freeze_preflight` with mismatched policy
+    //     MUST fail closed BEFORE signaling `ctl.sock`, leaving the live overlay writable!
+    let wrong_epoch = Provisioning {
+        deployment: Deployment {
+            audience: CanonicalName::parse("wrong-audience").unwrap(),
+            workspace: fx.deployment.workspace,
+        },
+        profile: ProfileId::Default,
+        mode: fx.epoch.policy().mode,
+        epoch: 1,
+        ttl_limit: 7_200,
+        skew: 30,
+        root: fx.root_kp.public_key(),
+        gateway: fx.gw_pub.clone(),
+        valid_from: fx.now - 300,
+        valid_until: fx.now + 14_400,
+    }
+    .build_with_schema(SCHEMA_VERSION_V2)
+    .unwrap();
+    assert!(
+        session_store
+            .validate_freeze_preflight(session_id, &wrong_epoch, None, fx.now)
+            .is_err()
+    );
+    assert!(engine.lock().unwrap().is_writable_mount());
+    session_store
+        .validate_freeze_preflight(session_id, &fx.epoch, None, fx.now)
+        .unwrap();
 
     // 4. Live `send_control_freeze` (`capgate session freeze`) flips generation and immediately
     //    blocks ALREADY-OPEN writable `sc2_fh` (`VfsFault::Frozen` -> `EACCES`) and new `create` (`ReadOnlyFs` -> `EROFS`)!
@@ -841,7 +928,7 @@ fn private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_r
             Err(VfsFault::Frozen)
         );
         assert_eq!(
-            g.create(open_writer_handle.0, "late.rs", 0o644),
+            g.create(open_writer_handle.0, "late.rs", 0o644, false),
             Err(VfsFault::ReadOnlyFs)
         );
         g.release(open_writer_handle.1, open_writer_handle.2)
@@ -896,7 +983,7 @@ fn private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_r
     .unwrap();
     let s2 = vfs2.lookup(INO_ROOT, "src").unwrap();
     let a2 = vfs2.lookup(s2.ino, "auth").unwrap();
-    let (f_attr, f_wfh) = vfs2.create(a2.ino, "live.rs", 0o644).unwrap();
+    let (f_attr, f_wfh) = vfs2.create(a2.ino, "live.rs", 0o644, false).unwrap();
     vfs2.write(f_attr.ino, f_wfh, 0, b"ok").unwrap();
     fx.revoke_chain_hop(&w2_chain, 0);
     assert_eq!(
@@ -908,6 +995,69 @@ fn private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_r
         Err(VfsFault::Denied)
     );
     vfs2.release(f_attr.ino, f_wfh).unwrap();
+}
+
+#[test]
+fn empty_subtree_review_overlay_revokes_held_writer_over_gateway() {
+    let fx = LiveGatewayFixture::start("empty-sub", SCHEMA_VERSION_V2);
+    let worker = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    // `src/new_feature` does NOT exist in `base_snapshot` (zero pre-existing entries in subtree!):
+    let scope_new = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/new_feature").unwrap();
+    let mask_rlw = CallOperation::ReadFile.required_mask()
+        | CallOperation::ListDirectory.required_mask()
+        | CallOperation::WriteFile.required_mask();
+    let raw = mint_root_grant_v2(
+        &fx.root_kp,
+        &worker.public_key(),
+        fx.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: scope_new,
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: mask_rlw,
+            can_delegate: false,
+            not_before: fx.now - 60,
+            exp: fx.now + 3600,
+        },
+    )
+    .unwrap();
+    let chain = DelegationChain::decode_exact(&raw).unwrap();
+    let mut vfs = EnforcedVfsEngine::new(VfsInitParams {
+        source: KeyringGatewaySource::connect_primary(SourceConnectParams {
+            leaf_key: worker,
+            primary_chain: chain.clone(),
+            epoch: fx.epoch.clone(),
+            gateway_pub: fx.gw_pub.clone(),
+            gateway_socket: fx.sock_path.clone(),
+            now: fx.now,
+        })
+        .unwrap(),
+        base_snapshot: fx.base_snapshot.clone(),
+        primary_include: scope_new,
+        primary_excludes: Vec::new(),
+        review_overlay: true,
+        budgets: OverlayBudgets::default(),
+    })
+    .unwrap();
+
+    let src = vfs.lookup(INO_ROOT, "src").unwrap();
+    let feat = vfs.lookup(src.ino, "new_feature").unwrap();
+    let (file_attr, wfh) = vfs.create(feat.ino, "mod.rs", 0o644, false).unwrap();
+    assert_eq!(
+        vfs.write(file_attr.ino, wfh, 0, b"pub fn v1() {}\n"),
+        Ok(15)
+    );
+
+    // Revoke the empty-subtree primary grant live!
+    fx.revoke_chain_hop(&chain, 0);
+    // Synthetic in-scope gateway liveness probe MUST catch revocation and return `Denied` (`EACCES`)!
+    assert_eq!(
+        vfs.write(file_attr.ino, wfh, 15, b"post-revoke"),
+        Err(VfsFault::Denied)
+    );
+    assert_eq!(vfs.read(file_attr.ino, wfh, 0, 15), Err(VfsFault::Denied));
+    vfs.release(file_attr.ino, wfh).unwrap();
 }
 
 #[test]

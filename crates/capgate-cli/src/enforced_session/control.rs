@@ -137,10 +137,9 @@ impl Drop for RunningControlServer {
 pub(crate) fn send_control_install_chain(
     socket_path: &Path,
     chain_bytes: &[u8],
-    now: u64,
 ) -> Result<(), String> {
     verify_control_socket_file(socket_path)?;
-    send_raw_control_request(socket_path, CMD_INSTALL_CHAIN, now, chain_bytes)
+    send_raw_control_request(socket_path, CMD_INSTALL_CHAIN, 0, chain_bytes)
 }
 
 /// Send an atomic `freeze` RPC to a running `Enforced` `--changes review` session supervisor.
@@ -219,8 +218,12 @@ fn dispatch_control_command(
         .map_err(|_| "supervisor VFS mutex poisoned".to_owned())?;
     match cmd {
         CMD_INSTALL_CHAIN => {
-            let now_opt = (ts != 0).then_some(ts);
-            let _ = guard.install_supplemental_chain(payload, now_opt)?;
+            if ts != 0 {
+                return Err(
+                    "unexpected non-zero timestamp field on install control command".into(),
+                );
+            }
+            let _ = guard.install_supplemental_chain(payload)?;
             Ok(())
         }
         CMD_FREEZE_OVERLAY => {

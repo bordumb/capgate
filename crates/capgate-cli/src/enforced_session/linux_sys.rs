@@ -1,7 +1,9 @@
-//! Single audited `unsafe` Linux kernel syscall boundary for unprivileged user/mount/network
-//! namespace isolation, `/dev/fuse` mounting, host backing-path masking, pre-exec containment
-//! self-probing, and `seccomp_unotify` `mmap` supervision (`Spec 0005 §5`, `Spec 0026 §3.1, §3.4`).
+//! Single audited `unsafe` Linux kernel syscall boundary for unprivileged user/mount/network/PID
+//! namespace isolation, `pivot_root` minimal rootfs jail, `/dev/fuse` mounting, pre-exec
+//! containment self-probing, `SIGINT`/`SIGTERM` teardown, and `seccomp_unotify` `mmap` supervision
+//! (`Spec 0005 §5`, `Spec 0026 §3.1, §3.4`).
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -9,6 +11,7 @@ use std::mem::{MaybeUninit, size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 #[cfg(target_arch = "aarch64")]
 const AUDIT_ARCH: u32 = 0xc000_00b7;
@@ -20,10 +23,13 @@ compile_error!("unsupported Linux seccomp architecture");
 const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
 const FUSE_CTL_SUPER_MAGIC: u64 = 0x6573_5543;
 const CONTROL_PROBE_TEXT: &[u8] = b"outside the protected workspace\n";
-const GUEST_WORKSPACE_MOUNT: &str = "/tmp/capgate-workspace";
-const GUEST_SCRATCH_DIR: &str = "/tmp/capgate-scratch";
-const GUEST_CONTROL_DIR: &str = "/tmp/capgate-control";
-const GUEST_CONTROL_FILE: &str = "/tmp/capgate-control/control.txt";
+const STAGING_TMP_ROOT: &str = "/tmp";
+const STAGING_NEW_ROOT: &str = "/tmp/cg-root";
+const GUEST_WORKSPACE_MOUNT: &str = "/workspace";
+const GUEST_SCRATCH_DIR: &str = "/scratch";
+const GUEST_CONTROL_FILE: &str = "/run/capgate/control.txt";
+
+static TERMINATION_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 const fn seccomp_iow<T>(nr: u32) -> libc::c_ulong {
     ((1u32 << 30) | ((size_of::<T>() as u32) << 16) | (0x21u32 << 8) | nr) as libc::c_ulong
@@ -55,6 +61,47 @@ pub(crate) struct SpawnedLinuxChild {
     pub ready_writer: File,
 }
 
+struct SignalHandlerGuard {
+    old_int: libc::sigaction,
+    old_term: libc::sigaction,
+}
+
+extern "C" fn handle_termination_signal(sig: libc::c_int) {
+    TERMINATION_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+impl SignalHandlerGuard {
+    fn install() -> io::Result<Self> {
+        TERMINATION_SIGNAL.store(0, Ordering::SeqCst);
+        // SAFETY: installs an async-signal-safe atomic handler for `SIGINT` and `SIGTERM`.
+        unsafe {
+            let mut action: libc::sigaction = zeroed();
+            action.sa_sigaction = handle_termination_signal as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            let mut old_int: libc::sigaction = zeroed();
+            let mut old_term: libc::sigaction = zeroed();
+            check_rc(libc::sigaction(libc::SIGINT, &action, &mut old_int) as _)?;
+            if let Err(err) = check_rc(libc::sigaction(libc::SIGTERM, &action, &mut old_term) as _)
+            {
+                let _ = libc::sigaction(libc::SIGINT, &old_int, core::ptr::null_mut());
+                return Err(err);
+            }
+            Ok(Self { old_int, old_term })
+        }
+    }
+}
+
+impl Drop for SignalHandlerGuard {
+    fn drop(&mut self) {
+        // SAFETY: restores the prior `SIGINT` and `SIGTERM` dispositions saved at install time.
+        unsafe {
+            let _ = libc::sigaction(libc::SIGINT, &self.old_int, core::ptr::null_mut());
+            let _ = libc::sigaction(libc::SIGTERM, &self.old_term, core::ptr::null_mut());
+        }
+    }
+}
+
 fn check_rc(rc: libc::c_long) -> io::Result<libc::c_long> {
     if rc < 0 {
         Err(io::Error::last_os_error())
@@ -68,6 +115,19 @@ pub(crate) fn current_uid_gid() -> (u32, u32) {
     unsafe { (libc::geteuid(), libc::getegid()) }
 }
 
+/// Mark the outer supervisor non-dumpable (`PR_SET_DUMPABLE = 0`) so same-UID processes cannot
+/// inspect `/proc/<supervisor_pid>/fd` or `/proc/<supervisor_pid>/mem`.
+pub(crate) fn harden_supervisor_dumpable() -> Result<(), String> {
+    // SAFETY: `PR_SET_DUMPABLE` takes a boolean integer value `0`.
+    unsafe {
+        check_rc(libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) as _)
+            .map_err(|e| format!("PR_SET_DUMPABLE=0: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Reject inherited directories, readable host files, sockets, and `O_PATH` descriptors on
+/// standard slots `0..=2` (`Spec 0005 §5`).
 pub(crate) fn validate_stdio_descriptors() -> Result<(), String> {
     let null_dev = fs::metadata("/dev/null")
         .map_err(|e| format!("stat /dev/null: {e}"))?
@@ -85,10 +145,10 @@ pub(crate) fn validate_stdio_descriptors() -> Result<(), String> {
         };
         let kind = info.st_mode & libc::S_IFMT;
         let allowed = match kind {
-            libc::S_IFIFO | libc::S_IFREG => true,
+            libc::S_IFIFO => true,
+            libc::S_IFREG => fd != 0 && (flags & libc::O_ACCMODE) == libc::O_WRONLY,
             // SAFETY: `isatty` inspects `fd` without side effects.
             libc::S_IFCHR => info.st_rdev == null_dev || unsafe { libc::isatty(fd) == 1 },
-            libc::S_IFSOCK => true,
             _ => false,
         };
         if !allowed || (flags & libc::O_PATH) != 0 {
@@ -100,9 +160,9 @@ pub(crate) fn validate_stdio_descriptors() -> Result<(), String> {
     Ok(())
 }
 
-/// Fork the single-threaded namespace child, isolate user/mount/network namespaces, mount
-/// `/dev/fuse`, mask all host backing/key/state/control paths, and return the FUSE `/dev/fuse`
-/// descriptor to the parent supervisor.
+/// Fork the single-threaded namespace bootstrapper, isolate user/mount/network/PID namespaces,
+/// fork inner PID 1 inside the isolated PID namespace, build the minimal `pivot_root` jail,
+/// mount `/dev/fuse` at `/workspace`, and return the `/dev/fuse` descriptor to the supervisor.
 pub(crate) fn spawn_isolated_fuse_child(spec: LinuxChildSpec) -> Result<SpawnedLinuxChild, String> {
     let (host_uid, host_gid) = current_uid_gid();
     // SAFETY: `getpid` reads the calling process ID.
@@ -117,7 +177,7 @@ pub(crate) fn spawn_isolated_fuse_child(spec: LinuxChildSpec) -> Result<SpawnedL
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(format!(
-            "fork enforced session child: {}",
+            "fork enforced session bootstrapper: {}",
             io::Error::last_os_error()
         ));
     }
@@ -125,7 +185,7 @@ pub(crate) fn spawn_isolated_fuse_child(spec: LinuxChildSpec) -> Result<SpawnedL
         drop(parent_fuse);
         drop(parent_seccomp);
         drop(ready_w);
-        run_forked_child_or_exit(
+        run_bootstrap_or_exit(
             parent_pid,
             (host_uid, host_gid),
             child_fuse,
@@ -158,32 +218,73 @@ pub(crate) fn spawn_isolated_fuse_child(spec: LinuxChildSpec) -> Result<SpawnedL
     })
 }
 
-fn run_forked_child_or_exit(
-    parent_pid: libc::pid_t,
+fn run_bootstrap_or_exit(
+    supervisor_pid: libc::pid_t,
     (host_uid, host_gid): (u32, u32),
     child_fuse: OwnedFd,
     child_seccomp: OwnedFd,
     ready_r: OwnedFd,
     spec: LinuxChildSpec,
 ) -> ! {
-    let code = match child_namespace_entry(
-        parent_pid,
-        host_uid,
-        host_gid,
+    let code = match bootstrap_pid_namespace(
+        supervisor_pid,
+        (host_uid, host_gid),
         child_fuse,
         child_seccomp,
         ready_r,
         spec,
     ) {
-        Ok(()) => 0,
+        Ok(status_code) => status_code,
         Err(msg) => {
             let _ = io::stderr()
                 .write_all(format!("capgate enforced launch error: {msg}\n").as_bytes());
             126
         }
     };
-    // SAFETY: `_exit` terminates the forked child without running parent atexit handlers.
+    // SAFETY: `_exit` terminates the forked bootstrapper without running parent atexit handlers.
     unsafe { libc::_exit(code) }
+}
+
+fn bootstrap_pid_namespace(
+    supervisor_pid: libc::pid_t,
+    (host_uid, host_gid): (u32, u32),
+    child_fuse: OwnedFd,
+    child_seccomp: OwnedFd,
+    ready_r: OwnedFd,
+    spec: LinuxChildSpec,
+) -> Result<i32, String> {
+    configure_pdeath_and_pgid(supervisor_pid)?;
+    enter_user_mount_net_pid_namespaces(host_uid, host_gid)?;
+    // SAFETY: `getpid` reads the bootstrapper's outer PID before forking inner PID 1.
+    let bootstrap_pid = unsafe { libc::getpid() };
+    // SAFETY: single-threaded bootstrapper forks inner PID 1 into the new PID namespace.
+    let inner_pid = unsafe { libc::fork() };
+    if inner_pid < 0 {
+        return Err(format!("fork inner PID 1: {}", io::Error::last_os_error()));
+    }
+    if inner_pid == 0 {
+        let code = match inner_pid1_entry(
+            bootstrap_pid,
+            (host_uid, host_gid),
+            child_fuse,
+            child_seccomp,
+            ready_r,
+            spec,
+        ) {
+            Ok(()) => 0,
+            Err(msg) => {
+                let _ = io::stderr()
+                    .write_all(format!("capgate enforced launch error: {msg}\n").as_bytes());
+                126
+            }
+        };
+        // SAFETY: exiting inner PID 1 instructs the kernel to SIGKILL every task in this PID ns.
+        unsafe { libc::_exit(code) };
+    }
+    drop(child_fuse);
+    drop(child_seccomp);
+    drop(ready_r);
+    Ok(wait_blocking_pid(inner_pid))
 }
 
 pub(crate) fn supervise_child_until_exit(
@@ -193,6 +294,8 @@ pub(crate) fn supervise_child_until_exit(
     blocked_dev: u64,
     host_uid: u32,
 ) -> Result<(i32, bool), String> {
+    let _sig_guard = SignalHandlerGuard::install()
+        .map_err(|e| format!("install SIGINT/SIGTERM supervisor handler: {e}"))?;
     ready_writer
         .write_all(b"R")
         .map_err(|e| format!("signal FUSE readiness to child: {e}"))?;
@@ -200,7 +303,6 @@ pub(crate) fn supervise_child_until_exit(
     let (listener, _) = match recv_fd_with_u64(&seccomp_sock) {
         Ok(p) => p,
         Err(e) => {
-            kill_session_pgid(child_pid);
             reap_failed_child(child_pid);
             return Err(format!("receive seccomp_unotify listener fd: {e}"));
         }
@@ -212,20 +314,17 @@ pub(crate) fn supervise_child_until_exit(
     Ok((code, false))
 }
 
-fn child_namespace_entry(
-    parent_pid: libc::pid_t,
-    host_uid: u32,
-    host_gid: u32,
+fn inner_pid1_entry(
+    bootstrap_pid: libc::pid_t,
+    (host_uid, host_gid): (u32, u32),
     child_fuse: OwnedFd,
     child_seccomp: OwnedFd,
     mut ready_r: OwnedFd,
     spec: LinuxChildSpec,
 ) -> Result<(), String> {
-    configure_child_pdeath_and_pgid(parent_pid)?;
-    enter_user_mount_net_namespaces(host_uid, host_gid)?;
-    setup_private_tmp_and_masks(&spec.forbidden_dirs, &spec.forbidden_files)?;
-    let (fuse_fd, blocked_dev) = mount_guest_fuse(host_uid, host_gid, spec.read_only_mount)?;
-    mask_guest_dev_fuse()?;
+    configure_inner_pdeath(bootstrap_pid)?;
+    let (fuse_fd, blocked_dev) =
+        build_pivot_root_jail(host_uid, host_gid, spec.read_only_mount, &spec)?;
     send_fd_with_u64(&child_fuse, fuse_fd.as_raw_fd(), blocked_dev)
         .map_err(|e| format!("handoff /dev/fuse fd: {e}"))?;
     drop(fuse_fd);
@@ -235,7 +334,7 @@ fn child_namespace_entry(
     drop(ready_r);
 
     drop_all_linux_capabilities()?;
-    let listener = install_mount_scoped_filter(Some(parent_pid))
+    let listener = install_mount_scoped_filter()
         .map_err(|e| format!("install seccomp_unotify filter: {e}"))?;
     send_fd_with_u64(&child_seccomp, listener.as_raw_fd(), 0)
         .map_err(|e| format!("handoff seccomp listener fd: {e}"))?;
@@ -247,9 +346,8 @@ fn child_namespace_entry(
     exec_scrubbed_guest(&spec.command, &spec.env_pairs)
 }
 
-fn configure_child_pdeath_and_pgid(parent_pid: libc::pid_t) -> Result<(), String> {
-    // SAFETY: places child into its own process group, sets SIGKILL on parent death, and
-    // authorizes `parent_pid` under Yama for `pidfd_getfd`.
+fn configure_pdeath_and_pgid(parent_pid: libc::pid_t) -> Result<(), String> {
+    // SAFETY: places bootstrapper in its own process group and terminates on supervisor exit.
     unsafe {
         let _ = libc::setpgid(0, 0);
         check_rc(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) as _)
@@ -257,17 +355,31 @@ fn configure_child_pdeath_and_pgid(parent_pid: libc::pid_t) -> Result<(), String
         if libc::getppid() != parent_pid {
             return Err("parent supervisor exited during fork".into());
         }
-        let _ = libc::prctl(libc::PR_SET_PTRACER, parent_pid as libc::c_ulong, 0, 0, 0);
     }
     Ok(())
 }
 
-fn enter_user_mount_net_namespaces(host_uid: u32, host_gid: u32) -> Result<(), String> {
-    let initial_mnt = fs::read_link("/proc/self/ns/mnt").map_err(|e| e.to_string())?;
-    // SAFETY: single-threaded child unshares user, mount, and loopback-only network namespaces.
+fn configure_inner_pdeath(bootstrap_pid: libc::pid_t) -> Result<(), String> {
+    // SAFETY: terminates inner PID 1 (and therefore the entire PID namespace) if bootstrapper dies.
     unsafe {
-        check_rc(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWNET) as _)
-            .map_err(|e| format!("unshare(CLONE_NEWUSER|CLONE_NEWNS|CLONE_NEWNET): {e}"))?;
+        check_rc(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) as _)
+            .map_err(|e| format!("inner PR_SET_PDEATHSIG: {e}"))?;
+        // Inside the new PID namespace `getppid()` is `0` while bootstrapper lives outside it.
+        if bootstrap_pid <= 0 {
+            return Err("invalid bootstrapper PID".into());
+        }
+    }
+    Ok(())
+}
+
+fn enter_user_mount_net_pid_namespaces(host_uid: u32, host_gid: u32) -> Result<(), String> {
+    let initial_mnt = fs::read_link("/proc/self/ns/mnt").map_err(|e| e.to_string())?;
+    // SAFETY: single-threaded bootstrapper unshares user, mount, network, and PID namespaces.
+    unsafe {
+        check_rc(libc::unshare(
+            libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWNET | libc::CLONE_NEWPID,
+        ) as _)
+        .map_err(|e| format!("unshare(USER|NS|NET|PID): {e}"))?;
     }
     fs::write("/proc/self/setgroups", b"deny\n")
         .map_err(|e| format!("write /proc/self/setgroups: {e}"))?;
@@ -292,44 +404,192 @@ fn enter_user_mount_net_namespaces(host_uid: u32, host_gid: u32) -> Result<(), S
     Ok(())
 }
 
-fn setup_private_tmp_and_masks(
-    forbidden_dirs: &[PathBuf],
-    forbidden_files: &[PathBuf],
-) -> Result<(), String> {
-    mount_tmpfs_at("/tmp", "size=67108864,mode=0700", false)?;
-    if Path::new("/var/tmp").is_dir() {
-        let _ = mount_tmpfs_at("/var/tmp", "size=4194304,mode=0700", false);
+fn build_pivot_root_jail(
+    host_uid: u32,
+    host_gid: u32,
+    read_only_mount: bool,
+    spec: &LinuxChildSpec,
+) -> Result<(OwnedFd, u64), String> {
+    mount_tmpfs_at(STAGING_TMP_ROOT, "size=67108864,mode=0755", false)?;
+    create_guest_dir(STAGING_NEW_ROOT, 0o755)?;
+    mount_tmpfs_at(STAGING_NEW_ROOT, "size=33554432,mode=0755", false)?;
+    create_jail_skeleton(STAGING_NEW_ROOT)?;
+    mount_minimal_dev(STAGING_NEW_ROOT)?;
+    let (fuse_fd, blocked_dev) = mount_guest_fuse(
+        &format!("{STAGING_NEW_ROOT}{GUEST_WORKSPACE_MOUNT}"),
+        host_uid,
+        host_gid,
+        read_only_mount,
+    )?;
+    mount_readonly_runtime_roots(STAGING_NEW_ROOT, spec)?;
+    mount_fresh_inner_proc(STAGING_NEW_ROOT);
+    execute_pivot_root(STAGING_NEW_ROOT)?;
+    mount_guest_scratch_and_tmp()?;
+    Ok((fuse_fd, blocked_dev))
+}
+
+fn create_jail_skeleton(root: &str) -> Result<(), String> {
+    for (sub, mode) in [
+        ("workspace", 0o700),
+        ("tmp", 0o700),
+        ("scratch", 0o700),
+        ("run", 0o755),
+        ("run/capgate", 0o755),
+        ("dev", 0o755),
+        ("proc", 0o555),
+        ("etc", 0o755),
+        (".old_root", 0o700),
+    ] {
+        create_guest_dir(&format!("{root}/{sub}"), mode)?;
     }
-    create_guest_dir(GUEST_WORKSPACE_MOUNT, 0o700)?;
-    create_guest_dir(GUEST_SCRATCH_DIR, 0o700)?;
+    let ctl_path = format!("{root}{GUEST_CONTROL_FILE}");
+    fs::write(&ctl_path, CONTROL_PROBE_TEXT)
+        .map_err(|e| format!("write control probe fixture: {e}"))?;
+    set_path_mode(&ctl_path, 0o444)?;
+    set_path_mode(&format!("{root}/run/capgate"), 0o555)?;
+    Ok(())
+}
+
+fn mount_minimal_dev(root: &str) -> Result<(), String> {
+    let dev_dst = format!("{root}/dev");
+    mount_tmpfs_at(&dev_dst, "size=1048576,mode=0755", false)?;
+    for node in ["null", "zero", "random", "urandom"] {
+        let host_node = format!("/dev/{node}");
+        if Path::new(&host_node).exists() {
+            let dst = format!("{dev_dst}/{node}");
+            fs::write(&dst, b"").map_err(|e| format!("create {dst}: {e}"))?;
+            bind_mount_path(&host_node, &dst, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn mount_readonly_runtime_roots(root: &str, spec: &LinuxChildSpec) -> Result<(), String> {
+    for sys_dir in [
+        "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
+    ] {
+        mirror_readonly_host_entry(root, sys_dir)?;
+    }
+    for etc_entry in [
+        "/etc/ld.so.cache",
+        "/etc/ld.so.conf",
+        "/etc/ld.so.conf.d",
+        "/etc/alternatives",
+        "/etc/localtime",
+        "/etc/passwd",
+        "/etc/group",
+    ] {
+        mirror_readonly_host_entry(root, etc_entry)?;
+    }
+    for opt_root in collect_opt_toolchain_roots(spec) {
+        mirror_readonly_host_entry(root, &opt_root)?;
+    }
+    Ok(())
+}
+
+fn collect_opt_toolchain_roots(spec: &LinuxChildSpec) -> BTreeSet<String> {
+    let mut roots = BTreeSet::new();
+    let mut inspect_path = |raw: &str| {
+        if let Some(rest) = raw.strip_prefix("/opt/")
+            && let Some(first) = rest.split('/').next()
+            && !first.is_empty()
+            && first != "."
+            && first != ".."
+        {
+            roots.insert(format!("/opt/{first}"));
+        }
+    };
+    if let Some(cmd0) = spec.command.first() {
+        inspect_path(cmd0);
+    }
+    for (k, v) in &spec.env_pairs {
+        if *k == "PATH" {
+            for entry in v.split(':') {
+                inspect_path(entry);
+            }
+        }
+    }
+    roots
+}
+
+fn mirror_readonly_host_entry(root: &str, host_path: &str) -> Result<(), String> {
+    let Ok(meta) = fs::symlink_metadata(host_path) else {
+        return Ok(());
+    };
+    let rel = host_path.trim_start_matches('/');
+    let dst = format!("{root}/{rel}");
+    if let Some(parent) = Path::new(&dst).parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(host_path).map_err(|e| format!("readlink {host_path}: {e}"))?;
+        std::os::unix::fs::symlink(&target, &dst)
+            .map_err(|e| format!("symlink {dst} -> {}: {e}", target.display()))?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(&dst).map_err(|e| format!("mkdir {dst}: {e}"))?;
+        bind_mount_path(host_path, &dst, true)?;
+        remount_bind_readonly(&dst)?;
+        return Ok(());
+    }
+    if meta.is_file() {
+        fs::write(&dst, b"").map_err(|e| format!("touch {dst}: {e}"))?;
+        bind_mount_path(host_path, &dst, false)?;
+        remount_bind_readonly(&dst)?;
+    }
+    Ok(())
+}
+
+fn mount_fresh_inner_proc(root: &str) {
+    let dst = match CString::new(format!("{root}/proc")) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    // SAFETY: attempts to mount an isolated inner-PID-namespace `proc`; if a nested container
+    // denies fresh `proc`, leaves `/proc` as an empty `0555` directory (never host `/proc`).
+    unsafe {
+        let _ = libc::mount(
+            c"proc".as_ptr(),
+            dst.as_ptr(),
+            c"proc".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            core::ptr::null(),
+        );
+    }
+}
+
+fn execute_pivot_root(new_root: &str) -> Result<(), String> {
+    std::env::set_current_dir(new_root).map_err(|e| format!("chdir {new_root}: {e}"))?;
+    // SAFETY: `new_root` is its own `tmpfs` mountpoint and `.old_root` is a subdirectory under it.
+    unsafe {
+        check_rc(libc::syscall(
+            libc::SYS_pivot_root,
+            c".".as_ptr(),
+            c".old_root".as_ptr(),
+        ))
+        .map_err(|e| format!("pivot_root: {e}"))?;
+    }
+    std::env::set_current_dir("/").map_err(|e| format!("chdir /: {e}"))?;
+    // SAFETY: detaches and removes the host's old root filesystem from the guest mount namespace.
+    unsafe {
+        check_rc(libc::umount2(c"/.old_root".as_ptr(), libc::MNT_DETACH) as _)
+            .map_err(|e| format!("umount2 /.old_root: {e}"))?;
+    }
+    fs::remove_dir("/.old_root").map_err(|e| format!("rmdir /.old_root: {e}"))?;
+    Ok(())
+}
+
+fn mount_guest_scratch_and_tmp() -> Result<(), String> {
+    mount_tmpfs_at("/tmp", "size=33554432,mode=0700", false)?;
+    mount_tmpfs_at(GUEST_SCRATCH_DIR, "size=33554432,mode=0700", false)?;
     create_guest_dir(&format!("{GUEST_SCRATCH_DIR}/home"), 0o700)?;
     create_guest_dir(&format!("{GUEST_SCRATCH_DIR}/tmp"), 0o700)?;
-    create_guest_dir(GUEST_CONTROL_DIR, 0o755)?;
-    fs::write(GUEST_CONTROL_FILE, CONTROL_PROBE_TEXT)
-        .map_err(|e| format!("write control probe fixture: {e}"))?;
-
-    let mask_file = "/tmp/.cg_mask_empty";
-    fs::write(mask_file, b"").map_err(|e| format!("create mask file: {e}"))?;
-    set_path_mode(mask_file, 0o000)?;
-    for dir in forbidden_dirs {
-        if !dir.starts_with("/tmp") && dir.is_dir() {
-            if let Some(s) = dir.to_str() {
-                mount_tmpfs_at(s, "size=4096,mode=000", true)?;
-            }
-        }
-    }
-    for file in forbidden_files {
-        if !file.starts_with("/tmp") && fs::symlink_metadata(file).is_ok() {
-            if let Some(s) = file.to_str() {
-                bind_mount_path(mask_file, s)?;
-            }
-        }
-    }
-    let _ = fs::remove_file(mask_file);
     Ok(())
 }
 
 fn mount_guest_fuse(
+    mountpoint: &str,
     host_uid: u32,
     host_gid: u32,
     read_only_mount: bool,
@@ -345,7 +605,7 @@ fn mount_guest_fuse(
         fuse_fd.as_raw_fd()
     ))
     .map_err(|e| e.to_string())?;
-    let dst = CString::new(GUEST_WORKSPACE_MOUNT).map_err(|e| e.to_string())?;
+    let dst = CString::new(mountpoint).map_err(|e| e.to_string())?;
     let mut flags = libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
     if read_only_mount {
         flags |= libc::MS_RDONLY;
@@ -359,9 +619,9 @@ fn mount_guest_fuse(
             flags,
             opts.as_ptr().cast(),
         ) as _)
-        .map_err(|e| format!("mount fuse at {GUEST_WORKSPACE_MOUNT}: {e}"))?;
+        .map_err(|e| format!("mount fuse at {mountpoint}: {e}"))?;
     }
-    let blocked_dev = query_mount_dev_from_mountinfo(GUEST_WORKSPACE_MOUNT)?;
+    let blocked_dev = query_mount_dev_from_mountinfo(mountpoint)?;
     Ok((fuse_fd, blocked_dev))
 }
 
@@ -386,13 +646,6 @@ fn query_mount_dev_from_mountinfo(mountpoint: &str) -> Result<u64, String> {
         }
     }
     Err("mounted FUSE workspace missing from /proc/self/mountinfo".into())
-}
-
-fn mask_guest_dev_fuse() -> Result<(), String> {
-    if Path::new("/dev/fuse").exists() {
-        bind_mount_path("/dev/null", "/dev/fuse")?;
-    }
-    Ok(())
 }
 
 fn wait_for_supervisor_ready(ready_r: &mut OwnedFd) -> Result<(), String> {
@@ -463,6 +716,9 @@ fn run_pre_exec_self_probe(
     if ctl != CONTROL_PROBE_TEXT {
         return Err("pre-exec control fixture content mismatch".into());
     }
+    if Path::new("/dev/fuse").exists() {
+        return Err("pre-exec containment failure: /dev/fuse remained present in guest".into());
+    }
     for dir in forbidden_dirs {
         if fs::read_dir(dir).is_ok() {
             return Err(format!(
@@ -508,6 +764,7 @@ fn exec_scrubbed_guest(
         cmd.env(k, val);
     }
     cmd.env("CAPGATE_CONTROL_FILE", GUEST_CONTROL_FILE);
+    cmd.env("PWD", GUEST_WORKSPACE_MOUNT);
     let err = cmd.exec();
     Err(format!("exec '{}': {err}", command[0]))
 }
@@ -533,19 +790,67 @@ fn mount_tmpfs_at(target: &str, opts_str: &str, read_only: bool) -> Result<(), S
     Ok(())
 }
 
-fn bind_mount_path(src_str: &str, dst_str: &str) -> Result<(), String> {
+fn bind_mount_path(src_str: &str, dst_str: &str, recursive: bool) -> Result<(), String> {
     let src = CString::new(src_str).map_err(|e| e.to_string())?;
     let dst = CString::new(dst_str).map_err(|e| e.to_string())?;
-    // SAFETY: `src` and `dst` are valid C strings inside private mount namespace.
+    let flags = if recursive {
+        libc::MS_BIND | libc::MS_REC
+    } else {
+        libc::MS_BIND
+    };
+    // SAFETY: `src` and `dst` are valid C strings inside the private mount namespace.
     unsafe {
         check_rc(libc::mount(
             src.as_ptr(),
             dst.as_ptr(),
             core::ptr::null(),
-            libc::MS_BIND,
+            flags,
             core::ptr::null(),
         ) as _)
-        .map_err(|e| format!("bind-mask {dst_str}: {e}"))?;
+        .map_err(|e| format!("bind-mount {src_str} -> {dst_str}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn remount_bind_readonly(dst_str: &str) -> Result<(), String> {
+    let dst = CString::new(dst_str).map_err(|e| e.to_string())?;
+    let mut vfs = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: reads existing locked mount flags via `statvfs` before `MS_REMOUNT | MS_RDONLY`.
+    let flags = unsafe {
+        let mut preserved = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY;
+        if libc::statvfs(dst.as_ptr(), vfs.as_mut_ptr()) == 0 {
+            let f = vfs.assume_init().f_flag;
+            if (f & libc::ST_NOSUID) != 0 {
+                preserved |= libc::MS_NOSUID;
+            }
+            if (f & libc::ST_NODEV) != 0 {
+                preserved |= libc::MS_NODEV;
+            }
+            if (f & libc::ST_NOEXEC) != 0 {
+                preserved |= libc::MS_NOEXEC;
+            }
+            if (f & libc::ST_NOATIME) != 0 {
+                preserved |= libc::MS_NOATIME;
+            }
+            if (f & libc::ST_NODIRATIME) != 0 {
+                preserved |= libc::MS_NODIRATIME;
+            }
+            if (f & libc::ST_RELATIME) != 0 {
+                preserved |= libc::MS_RELATIME;
+            }
+        }
+        preserved
+    };
+    // SAFETY: remounts the bind mount read-only preserving any parent-locked mount flags.
+    unsafe {
+        check_rc(libc::mount(
+            core::ptr::null(),
+            dst.as_ptr(),
+            core::ptr::null(),
+            flags,
+            core::ptr::null(),
+        ) as _)
+        .map_err(|e| format!("remount read-only {dst_str}: {e}"))?;
     }
     Ok(())
 }
@@ -696,8 +1001,8 @@ fn recv_fd_with_u64(sock: &OwnedFd) -> io::Result<(OwnedFd, u64)> {
     }
 }
 
-fn install_mount_scoped_filter(supervisor_pid: Option<libc::pid_t>) -> io::Result<OwnedFd> {
-    verify_seccomp_abi_and_ptracer(supervisor_pid)?;
+fn install_mount_scoped_filter() -> io::Result<OwnedFd> {
+    verify_seccomp_abi()?;
     let mut program = build_mount_scoped_bpf();
     let filter = libc::sock_fprog {
         len: u16::try_from(program.len()).map_err(|_| io::Error::other("BPF program too long"))?,
@@ -715,13 +1020,10 @@ fn install_mount_scoped_filter(supervisor_pid: Option<libc::pid_t>) -> io::Resul
     }
 }
 
-fn verify_seccomp_abi_and_ptracer(supervisor_pid: Option<libc::pid_t>) -> io::Result<()> {
-    // SAFETY: sets `PR_SET_NO_NEW_PRIVS`, optional Yama ptracer, and checks kernel `seccomp_notif` sizes.
+fn verify_seccomp_abi() -> io::Result<()> {
+    // SAFETY: sets `PR_SET_NO_NEW_PRIVS` and checks kernel `seccomp_notif` ABI sizes.
     unsafe {
         check_rc(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as _)?;
-        if let Some(pid) = supervisor_pid {
-            let _ = libc::prctl(libc::PR_SET_PTRACER, pid as libc::c_ulong, 0, 0, 0);
-        }
         let mut sizes: libc::seccomp_notif_sizes = zeroed();
         check_rc(libc::syscall(
             libc::SYS_seccomp,
@@ -911,6 +1213,11 @@ fn supervise_mmap_loop(
         check_rc(libc::fcntl(listener_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) as _)?;
     }
     loop {
+        let sig = TERMINATION_SIGNAL.load(Ordering::SeqCst);
+        if sig != 0 {
+            reap_failed_child(child_pid);
+            return Ok(128 + sig);
+        }
         drain_mmap_notifications(listener_fd, blocked_dev, client_uid)?;
         if let Some(code) = try_reap_pid(child_pid)? {
             return Ok(code);
@@ -977,7 +1284,8 @@ fn decode_status(status: libc::c_int) -> i32 {
 
 fn kill_session_pgid(child_pid: libc::pid_t) {
     if child_pid > 1 {
-        // SAFETY: sends `SIGKILL` to the child's dedicated process group (`-child_pid`).
+        // SAFETY: sends `SIGKILL` to the bootstrapper's process group (`-child_pid`), triggering
+        // `PR_SET_PDEATHSIG` on inner PID 1 so the kernel kills every process in the PID namespace.
         unsafe {
             let _ = libc::kill(-child_pid, libc::SIGKILL);
         }

@@ -410,13 +410,11 @@ fn cmd_freeze(flags: &[String]) -> CliResult<()> {
     let epoch = load_validated_epoch(p.path("--policy")?, p.path("--trust")?)?;
     let live_state = open_optional_state(&p, &epoch)?;
     let session_id = parse_id(p.req("--session")?)?;
+    let now = p.issued_at()?;
+    store.validate_freeze_preflight(session_id, &epoch, live_state.as_ref(), now)?;
     let _ = notify_live_session_freeze_if_active(&store, session_id)?;
-    let (view, manifest, rendered) = store.freeze_or_diff_session(
-        session_id,
-        Some(&epoch),
-        live_state.as_ref(),
-        Some(p.issued_at()?),
-    )?;
+    let (view, manifest, rendered) =
+        store.freeze_or_diff_session(session_id, Some(&epoch), live_state.as_ref(), Some(now))?;
     print_manifest_diff(&view, &manifest, &rendered, p.has("--json"))
 }
 

@@ -590,6 +590,35 @@ impl LocalSessionStore {
         Ok((rec.to_view(), view_dir))
     }
 
+    /// Pre-validate policy digest, bound state deployment, and live worker chain before signaling
+    /// an active `Enforced` supervisor to flip its writable review overlay to frozen.
+    pub fn validate_freeze_preflight(
+        &self,
+        session_id: ObjectId,
+        epoch: &ValidatedEpoch,
+        live_state: Option<&StateStore>,
+        now: u64,
+    ) -> Result<(), RuntimeError> {
+        let _guard = self.lock_exclusive()?;
+        let rec = self.read_session_record(session_id)?;
+        if rec.changes != SessionChangesMode::Review {
+            return Err(RuntimeError::Conflict(
+                "read-only session has no staged review changes to freeze or diff",
+            ));
+        }
+        if rec.status != LocalSessionLifecycle::Active {
+            return Ok(());
+        }
+        if *policy_digest(epoch.policy()).as_bytes() != rec.policy_digest {
+            return Err(RuntimeError::Conflict(
+                "supplied policy disagrees with session's pinned policy digest",
+            ));
+        }
+        verify_bound_state_on_freeze(&rec, live_state)?;
+        let _ = verify_worker_chain_live(&rec.worker_chain_bytes, epoch, live_state, now, true)?;
+        Ok(())
+    }
+
     /// Freeze a `review` session into an immutable [`FrozenCandidateManifest`] and verify 1-for-1
     /// rendered diff completeness (`Spec 0007 §4`, `Spec 0023 §3.1.3`).
     pub fn freeze_or_diff_session(

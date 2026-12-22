@@ -25,7 +25,6 @@ pub enum VfsFault {
     Frozen,
     NoSpace,
     Stale,
-    CrossDevice,
     Invalid,
     Limit,
     Unavailable,

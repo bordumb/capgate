@@ -1,6 +1,6 @@
 {
   "name": "@capgate/mcp",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "license": "Apache-2.0",
   "type": "module",
   "description": "Drop-in Node wrapper launching `capgate mcp-proxy` over stdio with bundled native binaries.",
@@ -22,9 +22,9 @@
     "capgate-mcp": "./src/cli.mjs"
   },
   "optionalDependencies": {
-    "@capgate/cli-darwin-arm64": "0.1.1",
-    "@capgate/cli-linux-arm64": "0.1.1",
-    "@capgate/cli-linux-x64": "0.1.1"
+    "@capgate/cli-darwin-arm64": "0.2.0",
+    "@capgate/cli-linux-arm64": "0.2.0",
+    "@capgate/cli-linux-x64": "0.2.0"
   },
   "engines": {
     "node": ">=22"

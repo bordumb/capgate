@@ -1,6 +1,6 @@
 {
   "name": "@capgate/verifier-wasm",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Zero-import WebAssembly offline evidence and delegation chain verifier for Capgate.",
   "license": "Apache-2.0",
   "type": "module",

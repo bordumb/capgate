@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "capgate-crypto"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "capgate-protocol",
  "digest",
@@ -47,18 +47,18 @@ dependencies = [
 
 [[package]]
 name = "capgate-files"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "capgate-protocol"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "capgate-runtime"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "capgate-crypto",
  "capgate-files",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "capgate-sdk"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "capgate-crypto",
  "capgate-files",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "capgate-session"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "capgate-crypto",
  "capgate-files",

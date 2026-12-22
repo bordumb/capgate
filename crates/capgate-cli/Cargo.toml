@@ -13,14 +13,14 @@ path = "src/main.rs"
 [dependencies]
 libc = "0.2"
 serde_json = "1"
-capgate-files = { version = "0.1.1", path = "../capgate-files" }
-capgate-protocol = { version = "0.1.1", path = "../capgate-protocol" }
-capgate-runtime = { version = "0.1.1", path = "../capgate-runtime" }
-capgate-sdk = { version = "0.1.1", path = "../capgate-sdk" }
+capgate-files = { version = "0.2.0", path = "../capgate-files" }
+capgate-protocol = { version = "0.2.0", path = "../capgate-protocol" }
+capgate-runtime = { version = "0.2.0", path = "../capgate-runtime" }
+capgate-sdk = { version = "0.2.0", path = "../capgate-sdk" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = "=0.23.0"
 
 [dev-dependencies]
-capgate-crypto = { version = "0.1.1", path = "../capgate-crypto" }
+capgate-crypto = { version = "0.2.0", path = "../capgate-crypto" }
 sha2 = "0.11"

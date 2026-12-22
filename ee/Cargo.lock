@@ -122,7 +122,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "capgate-crypto"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "capgate-protocol",
  "digest",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "capgate-ee-broker"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "capgate-crypto",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "capgate-ee-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "capgate-crypto",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "capgate-ee-postgres"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "capgate-crypto",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "capgate-ee-sessions"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "capgate-crypto",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "capgate-ee-siem"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "capgate-crypto",
  "capgate-ee-broker",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "capgate-ee-witness"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "capgate-crypto",
  "capgate-ee-broker",
@@ -252,18 +252,18 @@ dependencies = [
 
 [[package]]
 name = "capgate-files"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "capgate-protocol"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "capgate-runtime"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "capgate-crypto",
  "capgate-files",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "capgate-sdk"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "capgate-crypto",
  "capgate-files",

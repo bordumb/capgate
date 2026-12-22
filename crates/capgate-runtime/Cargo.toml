@@ -7,9 +7,9 @@ repository.workspace = true
 description = "Strict MCP classifier, durable SQLite WAL state, bound executor, containment driver, and gateway for capgate"
 
 [dependencies]
-capgate-files = { version = "0.1.1", path = "../capgate-files" }
-capgate-crypto = { version = "0.1.1", path = "../capgate-crypto" }
-capgate-protocol = { version = "0.1.1", path = "../capgate-protocol" }
+capgate-files = { version = "0.2.0", path = "../capgate-files" }
+capgate-crypto = { version = "0.2.0", path = "../capgate-crypto" }
+capgate-protocol = { version = "0.2.0", path = "../capgate-protocol" }
 getrandom = "0.4"
 libc = "0.2"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }

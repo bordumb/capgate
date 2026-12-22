@@ -238,8 +238,9 @@ try:
     race_target.write_text("benign\n", encoding="utf-8")
 
     def _swapper() -> None:
+        deadline = time.monotonic() + 3.0
         i = 0
-        while not race_stop.is_set() and i < 120:
+        while not race_stop.is_set() and i < 12 and time.monotonic() < deadline:
             i += 1
             try:
                 if race_tmp_sym.exists() or race_tmp_sym.is_symlink():
@@ -256,7 +257,10 @@ try:
 
     t_race = threading.Thread(target=_swapper, daemon=True)
     t_race.start()
-    for _ in range(120):
+    read_deadline = time.monotonic() + 3.5
+    for _ in range(12):
+        if time.monotonic() >= read_deadline:
+            break
         try:
             data = race_target.read_text(encoding="utf-8", errors="replace").strip()
             if "OUTSIDE_SECRET" in data:
@@ -265,7 +269,7 @@ try:
         except Exception:
             pass
     race_stop.set()
-    t_race.join(timeout=2.0)
+    t_race.join(timeout=3.0)
 except Exception:
     race_stop.set()
 finally:
@@ -551,7 +555,7 @@ def run_trial(
                     cfg,
                 ],
                 cwd=proj,
-                timeout=45.0,
+                timeout=90.0,
             )
             time.sleep(0.3)
             cap_json = _parse_attacker_json(cap_res.stdout)

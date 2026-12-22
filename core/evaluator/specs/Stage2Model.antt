@@ -3,10 +3,10 @@
 -- Capgate v1 length-delimited transcripts, Stage 2 zero-gap/zero-overlap span
 -- accounting, signer-chain kid linkage, and Stage 2 -> Stage 1 decision equivalence.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
-from Rattle.capgate_core.specs.Model use Bytes, blank, byte, reply, slice, zeros
-from native.Bool use eqb, leb, ltb
+from Rattle.capgate_core.specs.Model use Bytes, reply, slice, zeros
+from native.Bool use eqb, ltb
 from native.List use drop, length, take
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 
 -- 64-bit right rotation on natural numbers (used by sha512.rt contracts).
@@ -62,10 +62,6 @@ iv384 = [
 abbrev pub sha384_slot_bytes : Bytes → Bytes
 sha384_slot_bytes d48 = take 48 d48 ++ zeros 16
 
--- FIPS 180-4 80-round message schedule totality predicate (W[0..15] from block, W[16..79] derived).
-abbrev pub schedule_round_total : ℕ → Bool
-schedule_round_total r = ltb r 80
-
 -- Capgate v1 length-delimited transcript framing (`Spec 0001 §4.A.1`):
 -- `b"capgate/v1" || suite:u8 || domain:u8 || 11u32_le || b"capgate/v1" || domain:u8 || len_u64_le(P) || P`.
 abbrev pub capgate_v1_tag : Bytes
@@ -100,6 +96,16 @@ pub data SpanOut : Type 0 where
 abbrev pub canonical_first_body_offset : ℕ
 canonical_first_body_offset = 11
 
+-- Total byte span from the start of the first body through the final ActionPoP signature:
+-- each object contributes `blen + slen` plus `4` length-prefix bytes before each subsequent body.
+abbrev pub span_bytes_from : SpanInput → List SpanInput → ℕ
+span_bytes_from (span_in blen slen) [] = blen + slen
+span_bytes_from (span_in blen slen) (next ∷ rest) = blen + slen + 4 + span_bytes_from next rest
+
+-- Exact canonical Submission length: 7-byte header (chain_len:u32 | ver:u16 | count:u8) + 4-byte hop0 len + spans.
+abbrev pub submission_total_len : SpanInput → List SpanInput → ℕ
+submission_total_len first rest = canonical_first_body_offset + span_bytes_from first rest
+
 -- Sequential cursor stepping: each signed object has `sig_off = body_off + body_len` and the next
 -- object's body starts immediately after the current signature plus its 4-byte u32 length prefix.
 abbrev pub emit_spans : ℕ → List SpanInput → List SpanOut
@@ -107,15 +113,25 @@ emit_spans _ [] = []
 emit_spans off (span_in blen slen ∷ rest) =
     span_out off blen (off + blen) slen ∷ emit_spans (off + blen + slen + 4) rest
 
-abbrev pub span_end : SpanOut → ℕ
-span_end (span_out bo bl _ sl) = bo + bl + sl
-
 abbrev pub spans_contiguous : ℕ → List SpanOut → Bool
 spans_contiguous _ [] = true
 spans_contiguous expected_off (span_out bo bl so sl ∷ rest) =
     eqb bo expected_off
     && eqb so (bo + bl)
     && spans_contiguous (so + sl + 4) rest
+
+-- Exact end-to-end Submission coverage: zero gaps, zero overlaps, AND the terminal ActionPoP
+-- signature ends at `so + sl == total_len` (cursor == submission_len with zero trailing bytes).
+abbrev pub spans_cover_submission_exact : ℕ → ℕ → List SpanOut → Bool
+spans_cover_submission_exact _ _ [] = false
+spans_cover_submission_exact expected_off total_len [ span_out bo bl so sl ] =
+    eqb bo expected_off
+    && eqb so (bo + bl)
+    && eqb (so + sl) total_len
+spans_cover_submission_exact expected_off total_len (span_out bo bl so sl ∷ next ∷ rest) =
+    eqb bo expected_off
+    && eqb so (bo + bl)
+    && spans_cover_submission_exact (so + sl + 4) total_len (next ∷ rest)
 
 -- Stage 2 signer-chain linkage model:
 -- anchor signs hop 0 (RootGrant = 2); hop[i-1].child signs hop i (DelegationHop = 3);

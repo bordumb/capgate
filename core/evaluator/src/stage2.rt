@@ -1163,7 +1163,7 @@ fn parse_call(
         cur += 64;
         let body_len = rd_u32(b, cur) as usize;
         cur += 4;
-        if body_len > MAX_CALL_BYTES || cur + body_len != call_end {
+        if body_len > MAX_CALL_BYTES || body_len != call_end - cur {
             return false;
         }
         if ns == 1 {
@@ -1207,7 +1207,7 @@ fn parse_call(
     }
     let content_len = rd_u32(b, scope_off + 132) as usize;
     let content_off = scope_off + 136;
-    if content_len > MAX_CALL_BYTES || content_off + content_len != call_end {
+    if content_len > MAX_CALL_BYTES || content_len != call_end - content_off {
         return false;
     }
     if op_raw == 1 {
@@ -1249,10 +1249,10 @@ pub fn evaluate_raw_chain_v2(payload: &[u8], out: &mut [u8]) -> usize
     }
     let pol_len = rd_u32(payload, 34) as usize;
     let pol_start = 38;
-    let pol_end = pol_start + pol_len;
-    if pol_len > MAX_STAGE2_POLICY_BYTES || pol_end > plen {
+    if pol_len > MAX_STAGE2_POLICY_BYTES || pol_len > plen - pol_start {
         return 0;
     }
+    let pol_end = pol_start + pol_len;
 
     let mut pol_dep_start: usize = 0;
     let mut pol_dep_end: usize = 0;
@@ -1308,7 +1308,7 @@ pub fn evaluate_raw_chain_v2(payload: &[u8], out: &mut [u8]) -> usize
     }
     let sub_len = rd_u32(payload, cur) as usize;
     let sub_start = cur + 4;
-    if sub_len > MAX_STAGE2_SUBMISSION_BYTES || sub_start + sub_len != plen {
+    if sub_len > MAX_STAGE2_SUBMISSION_BYTES || sub_len != plen - sub_start {
         return 0;
     }
     let sub_end = plen;
@@ -1317,7 +1317,7 @@ pub fn evaluate_raw_chain_v2(payload: &[u8], out: &mut [u8]) -> usize
         return 0;
     }
     let chain_len = rd_u32(payload, sub_start) as usize;
-    if chain_len < 3 || chain_len > MAX_CHAIN_BYTES || 4 + chain_len > sub_len {
+    if chain_len < 3 || chain_len > MAX_CHAIN_BYTES || chain_len > sub_len - 4 {
         return 0;
     }
     let chain_start = sub_start + 4;
@@ -1378,10 +1378,10 @@ pub fn evaluate_raw_chain_v2(payload: &[u8], out: &mut [u8]) -> usize
         }
         let body_len = rd_u32(payload, sc) as usize;
         let body_start = sc + 4;
-        let body_end = body_start + body_len;
-        if body_len == 0 || body_len > MAX_CHAIN_BYTES || body_end > chain_end {
+        if body_len == 0 || body_len > MAX_CHAIN_BYTES || body_len > chain_end - body_start {
             return 0;
         }
+        let body_end = body_start + body_len;
         let sig_start = body_end;
         let sig_len = parse_sig_len(payload, sig_start, chain_end, prev_suite);
         if sig_len == 0 || sig_start + sig_len > chain_end {
@@ -1632,10 +1632,10 @@ pub fn evaluate_raw_chain_v2(payload: &[u8], out: &mut [u8]) -> usize
     }
     let act_len = rd_u32(payload, sc) as usize;
     let act_body_start = sc + 4;
-    let act_body_end = act_body_start + act_len;
-    if act_len == 0 || act_len > MAX_ACTION_BODY_BYTES || act_body_end > sub_end {
+    if act_len == 0 || act_len > MAX_ACTION_BODY_BYTES || act_len > sub_end - act_body_start {
         return 0;
     }
+    let act_body_end = act_body_start + act_len;
     let act_sig_start = act_body_end;
     let act_sig_len = fixed_sig_len(prev_suite);
     if act_sig_len == 0 || act_sig_start + act_sig_len != sub_end {
@@ -1686,7 +1686,7 @@ pub fn evaluate_raw_chain_v2(payload: &[u8], out: &mut [u8]) -> usize
     }
     let call_len = rd_u32(payload, adep_end + 208) as usize;
     let call_start = adep_end + 212;
-    if call_len > MAX_CALL_BYTES || call_start + call_len != act_body_end {
+    if call_len > MAX_CALL_BYTES || call_len != act_body_end - call_start {
         return 0;
     }
 

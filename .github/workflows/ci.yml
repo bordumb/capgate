@@ -56,8 +56,6 @@ jobs:
       - run: cargo test --release -p capgate-protocol --locked
       - run: "cargo test --release --locked -p capgate-cli --test library_workflow offline:: -- --include-ignored"
       - run: python3 scripts/verification/offline_mutations.py
-      - name: Run Rattle Stage 1 + Stage 2 differential, NIST CAVP SHA-512/384, and --strict-verdict checks
-        run: python3 scripts/verification/rattle/ci_verify_rattle.py
       - run: node scripts/verification/check_vectors.mjs
       - run: node --check packages/mcp-proxy/src/cli.mjs
       - run: python3 scripts/release/prepare_release.py --check
@@ -88,10 +86,38 @@ jobs:
           done
       - run: python3 scripts/compliance/check_pilot_dependencies.py --offline --require-approved
       - run: python3 integrations/broker/check_mutations.py
-      - name: Compare Stage 1, Stage 2, and NIST CAVP SHA-512/384 projections with Rust reference
+
+  rattle-verification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect Rattle / Stage 2 relevant changes
+        id: paths
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base="origin/${{ github.base_ref }}"
+          changed=$(git diff --name-only "$base...HEAD" || true)
+          if grep -Eq '^(core/|scripts/verification/rattle/|crates/capgate-protocol/|crates/capgate-crypto/src/stage2\.rs$|crates/capgate-crypto/tests/stage2_|toolchain\.lock\.json$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "No Rattle/Stage 2 paths changed; skipping redundant differential run."
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.paths.outputs.run == 'true'
+      - name: Run Rattle Stage 1 + Stage 2 differential and NIST CAVP SHA-512/384 checks
+        if: steps.paths.outputs.run == 'true'
         run: |
           cargo fetch --locked
-          python3 scripts/verification/rattle/differential.py
+          python3 scripts/verification/rattle/ci_verify_rattle.py --skip-strict-verdict
 
   history:
     runs-on: ubuntu-latest

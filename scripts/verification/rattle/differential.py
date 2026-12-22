@@ -465,6 +465,11 @@ def main():
         action="store_true",
         help="run only Stage 1 CPGE comparison (for Stage 1 ELF-only runners)",
     )
+    parser.add_argument(
+        "--skip-stage2-cargo-test",
+        action="store_true",
+        help="skip cargo test -p capgate-crypto --test stage2_differential when already run in workspace suite",
+    )
     args = parser.parse_args()
     artifacts = [args.baseline, args.o3, args.model_runner]
     if any(artifacts) and not all(artifacts):
@@ -500,7 +505,8 @@ def main():
         print("Twelve scripted transfer traces passed on the Rust projection only.")
         if not args.stage1_only:
             cavp_and_sha512_checks(work)
-            stage2_differential(work)
+            if not args.skip_stage2_cargo_test:
+                stage2_differential(work)
 
 
 if __name__ == "__main__":

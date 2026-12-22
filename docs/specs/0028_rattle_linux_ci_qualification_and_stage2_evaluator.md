@@ -1,8 +1,8 @@
 # Spec 0028 — Pure-Rattle Stage 2 raw-chain evaluator, verified SHA-512/384 obligations and automated Linux CI qualification
 
-**Status** Complete. Pure-Rattle `sha512.rt` (`SHA-512` / `SHA-384` + streaming transcripts), pure-Rattle Stage 2 (`stage2.rt` + `stage2_main.rt`, `CPGE kind = 4 -> 5`), zero-axiom AnTT Stage 2 specifications & proofs (`Stage2Model.antt`, `Stage2Laws.antt`), NIST CAVP / RFC 6234 + `>= 2,000`-exchange Stage 2 differential parity, `--strict-verdict` negative controls, and automated CI verification (`ci_verify_rattle.py`, `.github/workflows/ci.yml`) are implemented and verified. Native Linux `x86-64` AVX2 ELF `IsBuiltFrom` release qualification remains honestly gated under `qualify_stage1_linux.sh` / `ci_verify_rattle.py --require-rattle-toolchain` pending the upstream `rattle` `read` descriptor-limit patch and Linux `x86-64` AVX2 release runner per [Spec 0000 §3](0000_design_philosophy.md#3-make-the-smallest-honest-promise).
+**Status** In progress. Pure-Rattle `sha512.rt` (`SHA-512` / `SHA-384` + streaming transcripts), pure-Rattle Stage 2 (`stage2.rt` + `stage2_main.rt`, `CPGE kind = 4 -> 5`), zero-axiom AnTT Stage 2 specifications & proofs (`Stage2Model.antt`, `Stage2Trace.antt`, `Stage2Adapter.antt`, `Stage2Laws.antt`), NIST CAVP / RFC 6234 + `2,435`-exchange Stage 2 differential parity, `--strict-verdict` negative controls, and path-scoped CI verification (`ci_verify_rattle.py`, `.github/workflows/ci.yml`) are implemented and verified. Remaining release gate: native Linux `x86-64` AVX2 Rattle `theorem`/`verdict` (`IsBuiltFrom`) ELF qualification and `Invariants.antt` discharge on a bootstrapped Linux `x86-64` Rattle toolchain (gated fail-closed under `qualify_stage1_linux.sh` / `ci_verify_rattle.py --require-rattle-toolchain` pending the upstream `rattle` `read` descriptor-limit patch per [Spec 0000 §3](0000_design_philosophy.md#3-make-the-smallest-honest-promise)).
 
-**Evidence** Verified by [sha512.rt](../../core/evaluator/src/sha512.rt), [stage2.rt](../../core/evaluator/src/stage2.rt), [stage2_main.rt](../../core/evaluator/src/stage2_main.rt), [BUILD.bazel](../../core/evaluator/BUILD.bazel), [Stage2Model.antt](../../core/evaluator/specs/Stage2Model.antt), [Stage2Laws.antt](../../core/evaluator/proofs/Stage2Laws.antt), [check_grammar.py](../../scripts/verification/rattle/check_grammar.py), [check_logic.py](../../scripts/verification/rattle/check_logic.py), [differential.py](../../scripts/verification/rattle/differential.py), [ci_verify_rattle.py](../../scripts/verification/rattle/ci_verify_rattle.py), [stage2_differential.rs](../../crates/capgate-crypto/tests/stage2_differential.rs), [stage2_and_manifest.rs](../../crates/capgate-crypto/tests/stage2_and_manifest.rs), [evidence.rs](../../crates/capgate-cli/tests/scaffold/evidence.rs), and [.github/workflows/ci.yml](../../.github/workflows/ci.yml).
+**Evidence** Verified by [sha512.rt](../../core/evaluator/src/sha512.rt), [stage2.rt](../../core/evaluator/src/stage2.rt), [stage2_main.rt](../../core/evaluator/src/stage2_main.rt), [core/evaluator/BUILD.bazel](../../core/evaluator/BUILD.bazel), [core/stage2_evaluator/BUILD.bazel](../../core/stage2_evaluator/BUILD.bazel), [Stage2Model.antt](../../core/evaluator/specs/Stage2Model.antt), [Stage2Trace.antt](../../core/evaluator/specs/Stage2Trace.antt), [Stage2Adapter.antt](../../core/evaluator/specs/Stage2Adapter.antt), [Stage2Laws.antt](../../core/evaluator/proofs/Stage2Laws.antt), [check_grammar.py](../../scripts/verification/rattle/check_grammar.py), [check_logic.py](../../scripts/verification/rattle/check_logic.py), [differential.py](../../scripts/verification/rattle/differential.py), [ci_verify_rattle.py](../../scripts/verification/rattle/ci_verify_rattle.py), [stage2_differential.rs](../../crates/capgate-crypto/tests/stage2_differential.rs), [stage2_and_manifest.rs](../../crates/capgate-crypto/tests/stage2_and_manifest.rs), [evidence.rs](../../crates/capgate-cli/tests/scaffold/evidence.rs), and [.github/workflows/ci.yml](../../.github/workflows/ci.yml).
 
 This specification advances the proved Rattle decision core at `core/evaluator/`
 from fixed-width Stage 1 pre-parsed frames (`kinds = 1, 2, 6`) to pure-Rattle
@@ -74,10 +74,12 @@ unrelated `ResourcePath` (`namespace_id >= 2`) `AdapterCallV2` adapters.
 
 1. **CPGE `kind = 4` → `kind = 5` dispatch.**
    Add `core/evaluator/src/stage2.rt` and dedicated Stage 2 targets
-   `capgate_core.stage2` / `capgate_core.stage2.unopt` (`root = "src/stage2_main.rt"`,
-   `stack_size = 524288`) alongside Stage 1 (`capgate_core` / `capgate_core.unopt`,
-   preserving Stage 1's `6,237`-byte stack, `#![never_panics]`, `always io`,
-   `ensures io`, `limited_to` on `fd 0`/`fd 1` and `Guarantee.antt` `refl`):
+   `capgate_core_stage2` / `capgate_core_stage2.unopt` (`root = "//core/evaluator:src/stage2_main.rt"`,
+   `stack_size = 524288` in separate package `core/stage2_evaluator/BUILD.bazel`)
+   alongside Stage 1 (`core/evaluator/BUILD.bazel`, preserving Stage 1's
+   `6,237`-byte stack, `#![never_panics]`, `always io`, `ensures io`,
+   `limited_to` on `fd 0`/`fd 1`, `Invariants.antt`, and `Guarantee.antt` `refl`,
+   while binding `stage2_main.rt` to `Stage2Trace.antt` / `Stage2Adapter.antt`):
    - Decode `EvaluateRawChainV2` (`CPGE kind = 4`, `version = 2`): `nonce: [u8; 32]`,
      `Policy` (`schema = 1` or `schema = 2`), tagged `anchor: Key` (`SuiteId`
      `1..=4` and `ThresholdV1 = 5`), `now: u64`, `leaf_seq: u64`,

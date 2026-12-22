@@ -76,7 +76,7 @@ def run_antt_checks(antt, antt_core, require_toolchain):
         raise SystemExit(
             "error (--require-rattle-toolchain): Linux dual-kernel verification requires --antt-core"
         )
-    run_step("Verify Stage 1 and Stage 2 AnTT proofs and 20 mutation controls", logic_cmd)
+    run_step("Verify Stage 1 and Stage 2 AnTT proofs and 22 mutation controls", logic_cmd)
 
 
 def run_strict_verdict_controls():
@@ -122,13 +122,21 @@ def main():
         action="store_true",
         help="skip cargo strict-verdict test invocations",
     )
+    parser.add_argument(
+        "--skip-stage2-cargo-test",
+        action="store_true",
+        help="skip cargo stage2_differential test when already executed by workspace test job",
+    )
     args = parser.parse_args()
 
     check_lockfile()
     run_antt_checks(args.antt, args.antt_core, args.require_rattle_toolchain)
+    diff_cmd = [sys.executable, str(HERE / "differential.py")]
+    if args.skip_stage2_cargo_test:
+        diff_cmd.append("--skip-stage2-cargo-test")
     run_step(
         "Run Stage 1 + Stage 2 (>= 2,000 exchanges) + NIST CAVP SHA-512/384 differential parity",
-        [sys.executable, str(HERE / "differential.py")],
+        diff_cmd,
     )
     if not args.skip_strict_verdict:
         run_strict_verdict_controls()

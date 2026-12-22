@@ -1519,11 +1519,11 @@ fn gate3_checkpoint_snapshot_reopen_parity_and_corruption_rejection() {
 
     mutate_and_assert_rejected(
         "snapshot-bytes-flip",
-        "UPDATE checkpoint_snapshots SET snapshot_bytes = CAST(X'ff' || substr(snapshot_bytes, 2) AS BLOB);",
+        "UPDATE checkpoint_snapshots SET snapshot_bytes = CAST((CASE WHEN hex(substr(snapshot_bytes, 1, 1)) = 'FF' THEN X'00' ELSE X'ff' END) || substr(snapshot_bytes, 2) AS BLOB);",
     );
     mutate_and_assert_rejected(
         "signature-flip",
-        "UPDATE checkpoint_snapshots SET signature = CAST(X'ff' || substr(signature, 2) AS BLOB);",
+        "UPDATE checkpoint_snapshots SET signature = CAST((CASE WHEN hex(substr(signature, 1, 1)) = 'FF' THEN X'00' ELSE X'ff' END) || substr(signature, 2) AS BLOB);",
     );
     mutate_and_assert_rejected(
         "head-hash-flip",
@@ -1537,7 +1537,7 @@ fn gate3_checkpoint_snapshot_reopen_parity_and_corruption_rejection() {
     mutate_and_assert_rejected("decrement-stream", "UPDATE streams SET seq = 0;");
     mutate_and_assert_rejected(
         "tail-record-flip",
-        "UPDATE log SET record_bytes = CAST(substr(record_bytes, 1, length(record_bytes) - 1) || X'ff' AS BLOB) WHERE log_index = (SELECT MAX(log_index) FROM log);",
+        "UPDATE log SET record_bytes = CAST(substr(record_bytes, 1, length(record_bytes) - 1) || (CASE WHEN hex(substr(record_bytes, length(record_bytes), 1)) = 'FF' THEN X'00' ELSE X'ff' END) AS BLOB) WHERE log_index = (SELECT MAX(log_index) FROM log);",
     );
 }
 
@@ -1700,7 +1700,7 @@ fn round2_pre_checkpoint_action_order_and_reconcile_rollback_tamper_rejected() {
     fs::copy(&db_path, &db_a).unwrap();
     sqlite_exec(
         &db_a,
-        "UPDATE action_ids SET auth_record = CAST(substr(auth_record, 1, length(auth_record) - 1) || X'ff' AS BLOB);",
+        "UPDATE action_ids SET auth_record = CAST(substr(auth_record, 1, length(auth_record) - 1) || (CASE WHEN hex(substr(auth_record, length(auth_record), 1)) = 'FF' THEN X'00' ELSE X'ff' END) AS BLOB);",
     );
     let mut gw_a = open_gw_with_custom_adapter(&db_a, &ws, &deployment, &gw_key_path, false);
     assert!(
@@ -1713,7 +1713,7 @@ fn round2_pre_checkpoint_action_order_and_reconcile_rollback_tamper_rejected() {
     fs::copy(&db_path, &db_b).unwrap();
     sqlite_exec(
         &db_b,
-        "UPDATE order_ids SET auth_record = CAST(substr(auth_record, 1, length(auth_record) - 1) || X'ff' AS BLOB);",
+        "UPDATE order_ids SET auth_record = CAST(substr(order_ids.auth_record, 1, length(order_ids.auth_record) - 1) || (CASE WHEN hex(substr(order_ids.auth_record, length(order_ids.auth_record), 1)) = 'FF' THEN X'00' ELSE X'ff' END) AS BLOB);",
     );
     let mut gw_b = open_gw_with_custom_adapter(&db_b, &ws, &deployment, &gw_key_path, false);
     assert!(

@@ -393,6 +393,24 @@ struct ChainBuildSpec {
     narrow_mask: bool,
 }
 
+impl ChainBuildSpec {
+    fn fs(profile: ProfileId, schema: u16, depth: usize, hver: u16, ex_q: bool) -> Self {
+        Self {
+            profile,
+            schema,
+            hop_count: depth,
+            hop_version: hver,
+            namespace_id: NAMESPACE_FILESYSTEM,
+            with_excludes: ex_q,
+            with_quotas: ex_q,
+            base_nb: 1000,
+            base_exp: 3000,
+            mask_start: 7,
+            narrow_mask: false,
+        }
+    }
+}
+
 struct EvalStateParams {
     now: u64,
     issued_at: u64,
@@ -588,28 +606,15 @@ struct BuiltStage2Case {
     epoch: ValidatedEpoch,
 }
 
-fn build_signed_stage2_case(
-    root: &RootSigner<'_>,
-    gw_kp: &KeyPair,
-    hop_keys: &[&KeyPair],
-    spec: ChainBuildSpec,
+fn encode_signed_submission(
+    epoch: &ValidatedEpoch,
+    chain_id: ObjectId,
+    chain_raw: &[u8],
+    leaf_kp: &KeyPair,
     call: TypedToolCall,
-    st: EvalStateParams,
-) -> BuiltStage2Case {
-    let root_pub = root.public_key();
-    let epoch = make_epoch(
-        spec.profile,
-        spec.schema,
-        root_pub.clone(),
-        gw_kp.public_key(),
-    );
-    let mut cid = [0x11u8.wrapping_add(st.nonce_seed); 16];
-    cid[0] |= 1;
-    let chain_id = ObjectId::from_bytes(cid).unwrap();
-    let chain_raw = build_signed_chain(root, hop_keys, spec, chain_id, st.nonce_seed);
-
-    let leaf_kp = hop_keys[spec.hop_count - 1];
-    let chain_digest = digest_slot(leaf_kp.suite(), DomainId::ChainDigest, &chain_raw);
+    st: &EvalStateParams,
+) -> Vec<u8> {
+    let chain_digest = digest_slot(leaf_kp.suite(), DomainId::ChainDigest, chain_raw);
     let pol_digest = policy_digest(epoch.policy());
     let mut aid = [0x99u8.wrapping_add(st.nonce_seed); 16];
     aid[0] |= 1;
@@ -629,11 +634,35 @@ fn build_signed_stage2_case(
     let action_sig = sign_domain_verified(leaf_kp, DomainId::ActionPoP, &action_bytes).unwrap();
     let mut sub_bytes = Vec::new();
     sub_bytes.extend_from_slice(&(chain_raw.len() as u32).to_le_bytes());
-    sub_bytes.extend_from_slice(&chain_raw);
+    sub_bytes.extend_from_slice(chain_raw);
     sub_bytes.extend_from_slice(&(action_bytes.len() as u32).to_le_bytes());
     sub_bytes.extend_from_slice(&action_bytes);
     sub_bytes.extend_from_slice(&action_sig);
     let _ = ActionSubmission::decode_exact(&sub_bytes).unwrap();
+    sub_bytes
+}
+
+fn build_signed_stage2_case(
+    root: &RootSigner<'_>,
+    gw_kp: &KeyPair,
+    hop_keys: &[&KeyPair],
+    spec: ChainBuildSpec,
+    call: TypedToolCall,
+    st: EvalStateParams,
+) -> BuiltStage2Case {
+    let root_pub = root.public_key();
+    let epoch = make_epoch(
+        spec.profile,
+        spec.schema,
+        root_pub.clone(),
+        gw_kp.public_key(),
+    );
+    let mut cid = [0x11u8.wrapping_add(st.nonce_seed); 16];
+    cid[0] |= 1;
+    let chain_id = ObjectId::from_bytes(cid).unwrap();
+    let chain_raw = build_signed_chain(root, hop_keys, spec, chain_id, st.nonce_seed);
+    let leaf_kp = hop_keys[spec.hop_count - 1];
+    let sub_bytes = encode_signed_submission(&epoch, chain_id, &chain_raw, leaf_kp, call, &st);
 
     let mut nonce = [0u8; 32];
     nonce[0] = st.nonce_seed.max(1);
@@ -809,10 +838,30 @@ impl SuiteKeyPools {
     }
 }
 
-fn run_v1_matrix(batch: &mut BatchClient, pools: &SuiteKeyPools) -> usize {
-    let ed_hops: Vec<&KeyPair> = pools.ed[1..9].iter().collect();
+fn v1_depth_calls(depth: usize) -> [TypedToolCall; 4] {
+    let target_in = make_scope_for_depth(NAMESPACE_FILESYSTEM, depth, true);
+    let target_out = ResourceScope::parse_fs(MatchMode::Exact, "other/denied.txt").unwrap();
+    [
+        TypedToolCall::new(CallOperation::ReadFile, target_in, None).unwrap(),
+        TypedToolCall::new(CallOperation::ListDirectory, target_in, None).unwrap(),
+        TypedToolCall::new(
+            CallOperation::WriteFile,
+            target_in,
+            Some("hello utf8".into()),
+        )
+        .unwrap(),
+        TypedToolCall::new(CallOperation::ReadFile, target_out, None).unwrap(),
+    ]
+}
+
+fn run_v1_depth_cases(
+    batch: &mut BatchClient,
+    pools: &SuiteKeyPools,
+    ed_hops: &[&KeyPair],
+    depth: usize,
+) -> usize {
     let root = RootSigner::Base(&pools.ed[0]);
-    let mut count = 0;
+    let calls = v1_depth_calls(depth);
     let states = [
         (1500u64, 1500u64, 0u64, 1u64, false, false),
         (1500, 1490, 5, 6, false, false),
@@ -822,60 +871,44 @@ fn run_v1_matrix(batch: &mut BatchClient, pools: &SuiteKeyPools) -> usize {
         (1500, 1500, 0, 1, true, false),
         (1500, 1500, 0, 1, false, true),
     ];
-    for depth in 1..=MAX_HOPS {
-        let target_in = make_scope_for_depth(NAMESPACE_FILESYSTEM, depth, true);
-        let target_out = ResourceScope::parse_fs(MatchMode::Exact, "other/denied.txt").unwrap();
-        let calls = [
-            TypedToolCall::new(CallOperation::ReadFile, target_in, None).unwrap(),
-            TypedToolCall::new(CallOperation::ListDirectory, target_in, None).unwrap(),
-            TypedToolCall::new(
-                CallOperation::WriteFile,
-                target_in,
-                Some("hello utf8".into()),
-            )
-            .unwrap(),
-            TypedToolCall::new(CallOperation::ReadFile, target_out, None).unwrap(),
-        ];
-        for (ci, call) in calls.iter().enumerate() {
-            for (ti, &(now, issued_at, leaf_seq, action_seq, revoked, narrow_mask)) in
-                states.iter().enumerate()
-            {
-                let spec = ChainBuildSpec {
-                    profile: ProfileId::Ed25519Compat,
-                    schema: SCHEMA_VERSION,
-                    hop_count: depth,
-                    hop_version: 1,
-                    namespace_id: NAMESPACE_FILESYSTEM,
-                    with_excludes: false,
-                    with_quotas: false,
-                    base_nb: 1000,
-                    base_exp: 2000,
-                    mask_start: 7,
-                    narrow_mask,
-                };
-                let st = EvalStateParams {
-                    now,
-                    issued_at,
-                    leaf_seq,
-                    action_seq,
-                    revoked,
-                    req_cost: [0, 0],
-                    hop_quota_used: [[0; 2]; 8],
-                    nonce_seed: ((depth * 13 + ci * 3 + ti) & 0xff) as u8,
-                };
-                let built =
-                    build_signed_stage2_case(&root, &pools.gw_ed, &ed_hops, spec, call.clone(), st);
-                let resp = compare_stage2(batch, "v1-ed-matrix", &built.req_env).unwrap();
-                if ci == 0 && ti == 0 {
-                    let verified =
-                        verify_stage2_obligations(&built.req_env, &resp, &built.epoch).unwrap();
-                    assert_eq!(verified.obligations_verified(), depth + 1);
-                }
-                count += 1;
+    let mut count = 0;
+    for (ci, call) in calls.iter().enumerate() {
+        for (ti, &(now, issued_at, leaf_seq, action_seq, revoked, narrow_mask)) in
+            states.iter().enumerate()
+        {
+            let mut spec =
+                ChainBuildSpec::fs(ProfileId::Ed25519Compat, SCHEMA_VERSION, depth, 1, false);
+            spec.base_exp = 2000;
+            spec.narrow_mask = narrow_mask;
+            let st = EvalStateParams {
+                now,
+                issued_at,
+                leaf_seq,
+                action_seq,
+                revoked,
+                req_cost: [0, 0],
+                hop_quota_used: [[0; 2]; 8],
+                nonce_seed: ((depth * 13 + ci * 3 + ti) & 0xff) as u8,
+            };
+            let built =
+                build_signed_stage2_case(&root, &pools.gw_ed, ed_hops, spec, call.clone(), st);
+            let resp = compare_stage2(batch, "v1-ed-matrix", &built.req_env).unwrap();
+            if ci == 0 && ti == 0 {
+                let verified =
+                    verify_stage2_obligations(&built.req_env, &resp, &built.epoch).unwrap();
+                assert_eq!(verified.obligations_verified(), depth + 1);
             }
+            count += 1;
         }
     }
     count
+}
+
+fn run_v1_matrix(batch: &mut BatchClient, pools: &SuiteKeyPools) -> usize {
+    let ed_hops: Vec<&KeyPair> = pools.ed[1..9].iter().collect();
+    (1..=MAX_HOPS)
+        .map(|depth| run_v1_depth_cases(batch, pools, &ed_hops, depth))
+        .sum()
 }
 
 fn build_v2_calls(ns: u16, depth: usize) -> Vec<TypedToolCall> {
@@ -909,6 +942,47 @@ fn build_v2_calls(ns: u16, depth: usize) -> Vec<TypedToolCall> {
     calls
 }
 
+fn eval_v2_v3_quota_row(
+    batch: &mut BatchClient,
+    pools: &SuiteKeyPools,
+    ed_hops: &[&KeyPair],
+    spec: ChainBuildSpec,
+    call: &TypedToolCall,
+    ci: usize,
+    row: (u64, u64, u64, u64, bool, u64),
+) {
+    let (cost0, cost1, used0, used1, revoked, action_seq) = row;
+    let mut hqu = [[0u64; 2]; 8];
+    for slot in hqu.iter_mut().take(spec.hop_count) {
+        slot[0] = used0;
+        slot[1] = used1;
+    }
+    let st = EvalStateParams {
+        now: 1500,
+        issued_at: 1500,
+        leaf_seq: 0,
+        action_seq,
+        revoked,
+        req_cost: [cost0, cost1],
+        hop_quota_used: hqu,
+        nonce_seed: ((spec.hop_count * 7 + ci * 5 + spec.hop_version as usize) & 0xff) as u8,
+    };
+    let root = RootSigner::Base(&pools.ed[0]);
+    let built = build_signed_stage2_case(&root, &pools.gw_ed, ed_hops, spec, call.clone(), st);
+    let resp = compare_stage2(batch, "v2-v3-matrix", &built.req_env).unwrap();
+    if spec.hop_version == 2
+        && ci == 0
+        && cost0 == 1
+        && used0 == 0
+        && !revoked
+        && action_seq == 1
+        && spec.hop_count <= 3
+    {
+        let verified = verify_stage2_obligations(&built.req_env, &resp, &built.epoch).unwrap();
+        assert_eq!(verified.obligations_verified(), spec.hop_count + 1);
+    }
+}
+
 fn run_v2_v3_case_sweep(
     batch: &mut BatchClient,
     pools: &SuiteKeyPools,
@@ -917,8 +991,20 @@ fn run_v2_v3_case_sweep(
     ns: u16,
 ) -> usize {
     let ed_hops: Vec<&KeyPair> = pools.ed[1..9].iter().collect();
-    let root = RootSigner::Base(&pools.ed[0]);
     let calls = build_v2_calls(ns, depth);
+    let spec = ChainBuildSpec {
+        profile: ProfileId::Ed25519Compat,
+        schema: SCHEMA_VERSION_V2,
+        hop_count: depth,
+        hop_version: hver,
+        namespace_id: ns,
+        with_excludes: true,
+        with_quotas: true,
+        base_nb: 1000,
+        base_exp: 3000,
+        mask_start: 7,
+        narrow_mask: false,
+    };
     let quota_states = [
         (1u64, 64u64, 0u64, 0u64, false, 1u64),
         (1, 64, 80, 1000, false, 1),
@@ -929,54 +1015,158 @@ fn run_v2_v3_case_sweep(
     ];
     let mut count = 0;
     for (ci, call) in calls.iter().enumerate() {
-        for &(cost0, cost1, used0, used1, revoked, action_seq) in &quota_states {
-            let mut hqu = [[0u64; 2]; 8];
-            for row in hqu.iter_mut().take(depth) {
-                row[0] = used0;
-                row[1] = used1;
-            }
-            let spec = ChainBuildSpec {
-                profile: ProfileId::Ed25519Compat,
-                schema: SCHEMA_VERSION_V2,
-                hop_count: depth,
-                hop_version: hver,
-                namespace_id: ns,
-                with_excludes: true,
-                with_quotas: true,
-                base_nb: 1000,
-                base_exp: 3000,
-                mask_start: 7,
-                narrow_mask: false,
-            };
-            let st = EvalStateParams {
-                now: 1500,
-                issued_at: 1500,
-                leaf_seq: 0,
-                action_seq,
-                revoked,
-                req_cost: [cost0, cost1],
-                hop_quota_used: hqu,
-                nonce_seed: ((depth * 7 + ci * 5 + hver as usize) & 0xff) as u8,
-            };
-            let built =
-                build_signed_stage2_case(&root, &pools.gw_ed, &ed_hops, spec, call.clone(), st);
-            let resp = compare_stage2(batch, "v2-v3-matrix", &built.req_env).unwrap();
-            if hver == 2
-                && ci == 0
-                && cost0 == 1
-                && used0 == 0
-                && !revoked
-                && action_seq == 1
-                && depth <= 3
-            {
-                let verified =
-                    verify_stage2_obligations(&built.req_env, &resp, &built.epoch).unwrap();
-                assert_eq!(verified.obligations_verified(), depth + 1);
-            }
+        for &row in &quota_states {
+            eval_v2_v3_quota_row(batch, pools, &ed_hops, spec, call, ci, row);
             count += 1;
         }
     }
     count
+}
+
+fn verify_if_sample(
+    label: &str,
+    batch: &mut BatchClient,
+    built: BuiltStage2Case,
+    sample: bool,
+    one_shot_samples: &mut Vec<Vec<u8>>,
+) {
+    let resp = compare_stage2(batch, label, &built.req_env).unwrap();
+    if sample {
+        verify_stage2_obligations(&built.req_env, &resp, &built.epoch).unwrap();
+        one_shot_samples.push(built.req_env);
+    }
+}
+
+fn run_pq_base_depth_ver(
+    batch: &mut BatchClient,
+    pools: &SuiteKeyPools,
+    depth: usize,
+    hver: u16,
+    one_shot_samples: &mut Vec<Vec<u8>>,
+) -> usize {
+    let hyb_hops: Vec<&KeyPair> = pools.hyb[1..9].iter().collect();
+    let cnsa_hops: Vec<&KeyPair> = pools.cnsa[1..9].iter().collect();
+    let target = make_scope_for_depth(NAMESPACE_FILESYSTEM, depth, true);
+    let v1_call = TypedToolCall::new(CallOperation::ReadFile, target, None).unwrap();
+    let v2_call = TypedToolCall::new_with_schema(
+        SCHEMA_VERSION_V2,
+        CallOperation::WriteFile,
+        target,
+        Some("pq-write".into()),
+    )
+    .unwrap();
+    let schema = if hver == 1 {
+        SCHEMA_VERSION
+    } else {
+        SCHEMA_VERSION_V2
+    };
+    let hyb_spec = ChainBuildSpec::fs(ProfileId::Default, schema, depth, hver, hver == 2);
+    let hyb_case = build_signed_stage2_case(
+        &RootSigner::Base(&pools.hyb[0]),
+        &pools.gw_hyb,
+        &hyb_hops,
+        hyb_spec,
+        if hver == 1 { v1_call.clone() } else { v2_call },
+        default_eval_state(if hver == 2 { [1, 8] } else { [0, 0] }, (depth as u8) + 10),
+    );
+    verify_if_sample(
+        "hybrid-suite1",
+        batch,
+        hyb_case,
+        depth <= 2,
+        one_shot_samples,
+    );
+    let cnsa_spec = ChainBuildSpec {
+        profile: ProfileId::Cnsa2,
+        ..hyb_spec
+    };
+    let cnsa_case = build_signed_stage2_case(
+        &RootSigner::Base(&pools.cnsa[0]),
+        &pools.gw_cnsa,
+        &cnsa_hops,
+        cnsa_spec,
+        make_cnsa_call(hver, target, &v1_call),
+        default_eval_state(if hver == 2 { [1, 17] } else { [0, 0] }, (depth as u8) + 40),
+    );
+    verify_if_sample(
+        "cnsa2-sha384",
+        batch,
+        cnsa_case,
+        depth <= 2,
+        one_shot_samples,
+    );
+    2
+}
+
+fn run_pq_base_depth(
+    batch: &mut BatchClient,
+    pools: &SuiteKeyPools,
+    depth: usize,
+    one_shot_samples: &mut Vec<Vec<u8>>,
+) -> usize {
+    run_pq_base_depth_ver(batch, pools, depth, 1, one_shot_samples)
+        + run_pq_base_depth_ver(batch, pools, depth, 2, one_shot_samples)
+}
+
+fn default_eval_state(req_cost: [u64; MAX_QUOTA_SLOTS], nonce_seed: u8) -> EvalStateParams {
+    EvalStateParams {
+        now: 1500,
+        issued_at: 1500,
+        leaf_seq: 0,
+        action_seq: 1,
+        revoked: false,
+        req_cost,
+        hop_quota_used: [[0; 2]; 8],
+        nonce_seed,
+    }
+}
+
+fn run_threshold_depth(
+    batch: &mut BatchClient,
+    pools: &SuiteKeyPools,
+    depth: usize,
+    one_shot_samples: &mut Vec<Vec<u8>>,
+) -> usize {
+    let ed_hops: Vec<&KeyPair> = pools.ed[1..9].iter().collect();
+    let hyb_hops: Vec<&KeyPair> = pools.hyb[1..9].iter().collect();
+    let th_ed_signers: [&KeyPair; 2] = [&pools.ed[9], &pools.ed[10]];
+    let th_hyb_signers: [&KeyPair; 2] = [&pools.hyb[9], &pools.hyb[10]];
+    let target = make_scope_for_depth(NAMESPACE_FILESYSTEM, depth, true);
+    let v2_call = TypedToolCall::new_with_schema(
+        SCHEMA_VERSION_V2,
+        CallOperation::WriteFile,
+        target,
+        Some("pq-write".into()),
+    )
+    .unwrap();
+    for is_hybrid in [false, true] {
+        let (root, gw, hops, profile) = if is_hybrid {
+            (
+                RootSigner::Threshold(&pools.th_hyb, &th_hyb_signers),
+                &pools.gw_hyb,
+                &hyb_hops,
+                ProfileId::Default,
+            )
+        } else {
+            (
+                RootSigner::Threshold(&pools.th_ed, &th_ed_signers),
+                &pools.gw_ed,
+                &ed_hops,
+                ProfileId::Ed25519Compat,
+            )
+        };
+        let spec = ChainBuildSpec::fs(profile, SCHEMA_VERSION_V2, depth, 2, true);
+        let built = build_signed_stage2_case(
+            &root,
+            gw,
+            hops,
+            spec,
+            v2_call.clone(),
+            default_eval_state([1, 8], (depth as u8) + 80 + u8::from(is_hybrid)),
+        );
+        verify_if_sample("threshold-v1", batch, built, depth == 2, one_shot_samples);
+    }
+    2
 }
 
 fn run_multisuite_matrix(
@@ -984,155 +1174,12 @@ fn run_multisuite_matrix(
     pools: &SuiteKeyPools,
     one_shot_samples: &mut Vec<Vec<u8>>,
 ) -> usize {
-    let ed_hops: Vec<&KeyPair> = pools.ed[1..9].iter().collect();
-    let hyb_hops: Vec<&KeyPair> = pools.hyb[1..9].iter().collect();
-    let cnsa_hops: Vec<&KeyPair> = pools.cnsa[1..9].iter().collect();
-    let th_ed_signers: [&KeyPair; 2] = [&pools.ed[9], &pools.ed[10]];
-    let th_hyb_signers: [&KeyPair; 2] = [&pools.hyb[9], &pools.hyb[10]];
     let mut count = 0;
-
     for depth in 1..=MAX_HOPS {
-        let target = make_scope_for_depth(NAMESPACE_FILESYSTEM, depth, true);
-        let v1_call = TypedToolCall::new(CallOperation::ReadFile, target, None).unwrap();
-        let v2_call = TypedToolCall::new_with_schema(
-            SCHEMA_VERSION_V2,
-            CallOperation::WriteFile,
-            target,
-            Some("pq-write".into()),
-        )
-        .unwrap();
-
-        for hver in [1u16, 2u16] {
-            let schema = if hver == 1 {
-                SCHEMA_VERSION
-            } else {
-                SCHEMA_VERSION_V2
-            };
-            let hyb_spec = ChainBuildSpec {
-                profile: ProfileId::Default,
-                schema,
-                hop_count: depth,
-                hop_version: hver,
-                namespace_id: NAMESPACE_FILESYSTEM,
-                with_excludes: hver == 2,
-                with_quotas: hver == 2,
-                base_nb: 1000,
-                base_exp: 3000,
-                mask_start: 7,
-                narrow_mask: false,
-            };
-            let hyb_case = build_signed_stage2_case(
-                &RootSigner::Base(&pools.hyb[0]),
-                &pools.gw_hyb,
-                &hyb_hops,
-                hyb_spec,
-                if hver == 1 {
-                    v1_call.clone()
-                } else {
-                    v2_call.clone()
-                },
-                EvalStateParams {
-                    now: 1500,
-                    issued_at: 1500,
-                    leaf_seq: 0,
-                    action_seq: 1,
-                    revoked: false,
-                    req_cost: if hver == 2 { [1, 8] } else { [0, 0] },
-                    hop_quota_used: [[0; 2]; 8],
-                    nonce_seed: (depth as u8) + 10,
-                },
-            );
-            let resp = compare_stage2(batch, "hybrid-suite1", &hyb_case.req_env).unwrap();
-            if depth <= 2 {
-                verify_stage2_obligations(&hyb_case.req_env, &resp, &hyb_case.epoch).unwrap();
-                one_shot_samples.push(hyb_case.req_env);
-            }
-            count += 1;
-
-            let cnsa_call = make_cnsa_call(hver, target, &v1_call);
-            let cnsa_spec = ChainBuildSpec {
-                profile: ProfileId::Cnsa2,
-                ..hyb_spec
-            };
-            let cnsa_case = build_signed_stage2_case(
-                &RootSigner::Base(&pools.cnsa[0]),
-                &pools.gw_cnsa,
-                &cnsa_hops,
-                cnsa_spec,
-                cnsa_call,
-                EvalStateParams {
-                    now: 1500,
-                    issued_at: 1500,
-                    leaf_seq: 0,
-                    action_seq: 1,
-                    revoked: false,
-                    req_cost: if hver == 2 { [1, 17] } else { [0, 0] },
-                    hop_quota_used: [[0; 2]; 8],
-                    nonce_seed: (depth as u8) + 40,
-                },
-            );
-            let resp = compare_stage2(batch, "cnsa2-sha384", &cnsa_case.req_env).unwrap();
-            if depth <= 2 {
-                verify_stage2_obligations(&cnsa_case.req_env, &resp, &cnsa_case.epoch).unwrap();
-                one_shot_samples.push(cnsa_case.req_env);
-            }
-            count += 1;
-        }
-
-        for is_hybrid in [false, true] {
-            let root = if is_hybrid {
-                RootSigner::Threshold(&pools.th_hyb, &th_hyb_signers)
-            } else {
-                RootSigner::Threshold(&pools.th_ed, &th_ed_signers)
-            };
-            let built = build_signed_stage2_case(
-                &root,
-                if is_hybrid {
-                    &pools.gw_hyb
-                } else {
-                    &pools.gw_ed
-                },
-                if is_hybrid { &hyb_hops } else { &ed_hops },
-                ChainBuildSpec {
-                    profile: if is_hybrid {
-                        ProfileId::Default
-                    } else {
-                        ProfileId::Ed25519Compat
-                    },
-                    schema: SCHEMA_VERSION_V2,
-                    hop_count: depth,
-                    hop_version: 2,
-                    namespace_id: NAMESPACE_FILESYSTEM,
-                    with_excludes: true,
-                    with_quotas: true,
-                    base_nb: 1000,
-                    base_exp: 3000,
-                    mask_start: 7,
-                    narrow_mask: false,
-                },
-                v2_call.clone(),
-                EvalStateParams {
-                    now: 1500,
-                    issued_at: 1500,
-                    leaf_seq: 0,
-                    action_seq: 1,
-                    revoked: false,
-                    req_cost: [1, 8],
-                    hop_quota_used: [[0; 2]; 8],
-                    nonce_seed: (depth as u8) + 80 + u8::from(is_hybrid),
-                },
-            );
-            let resp = compare_stage2(batch, "threshold-v1", &built.req_env).unwrap();
-            if depth == 2 {
-                verify_stage2_obligations(&built.req_env, &resp, &built.epoch).unwrap();
-                one_shot_samples.push(built.req_env);
-            }
-            count += 1;
-        }
+        count += run_pq_base_depth(batch, pools, depth, one_shot_samples);
+        count += run_threshold_depth(batch, pools, depth, one_shot_samples);
     }
-
-    count += run_slh_dsa_cases(batch, pools, one_shot_samples);
-    count
+    count + run_slh_dsa_cases(batch, pools, one_shot_samples)
 }
 
 fn make_cnsa_call(hver: u16, target: ResourceScope, v1_call: &TypedToolCall) -> TypedToolCall {
@@ -1243,45 +1290,43 @@ fn sweep_frame_mutations(batch: &mut BatchClient, tag: &str, base: &[u8]) -> usi
     count
 }
 
+fn make_seed_frame(
+    root: &RootSigner<'_>,
+    gw: &KeyPair,
+    hops: &[&KeyPair],
+    spec: ChainBuildSpec,
+    call: TypedToolCall,
+    cost: [u64; MAX_QUOTA_SLOTS],
+    nonce_seed: u8,
+) -> Vec<u8> {
+    build_signed_stage2_case(
+        root,
+        gw,
+        hops,
+        spec,
+        call,
+        default_eval_state(cost, nonce_seed),
+    )
+    .req_env
+}
+
 fn build_mutation_seeds(pools: &SuiteKeyPools) -> [Vec<u8>; 3] {
     let ed_hops: Vec<&KeyPair> = pools.ed[1..9].iter().collect();
     let cnsa_hops: Vec<&KeyPair> = pools.cnsa[1..9].iter().collect();
-    let base_v1 = build_signed_stage2_case(
+    let base_v1 = make_seed_frame(
         &RootSigner::Base(&pools.ed[0]),
         &pools.gw_ed,
         &ed_hops,
-        ChainBuildSpec {
-            profile: ProfileId::Ed25519Compat,
-            schema: SCHEMA_VERSION,
-            hop_count: 3,
-            hop_version: 1,
-            namespace_id: NAMESPACE_FILESYSTEM,
-            with_excludes: false,
-            with_quotas: false,
-            base_nb: 1000,
-            base_exp: 3000,
-            mask_start: 7,
-            narrow_mask: false,
-        },
+        ChainBuildSpec::fs(ProfileId::Ed25519Compat, SCHEMA_VERSION, 3, 1, false),
         TypedToolCall::new(
             CallOperation::WriteFile,
             make_scope_for_depth(NAMESPACE_FILESYSTEM, 3, true),
             Some("mutation-seed".into()),
         )
         .unwrap(),
-        EvalStateParams {
-            now: 1500,
-            issued_at: 1500,
-            leaf_seq: 0,
-            action_seq: 1,
-            revoked: false,
-            req_cost: [0, 0],
-            hop_quota_used: [[0; 2]; 8],
-            nonce_seed: 200,
-        },
-    )
-    .req_env;
-
+        [0, 0],
+        200,
+    );
     let body = b"v3-mut-seed".to_vec();
     let args_d = digest_slot(SuiteId::Ed25519Compat, DomainId::CallArgs, &body).into_bytes();
     let v3_call = TypedToolCall::new_adapter_v2(
@@ -1296,54 +1341,22 @@ fn build_mutation_seeds(pools: &SuiteKeyPools) -> [Vec<u8>; 3] {
         .unwrap(),
     )
     .unwrap();
-    let base_v3 = build_signed_stage2_case(
+    let mut v3_spec = ChainBuildSpec::fs(ProfileId::Ed25519Compat, SCHEMA_VERSION_V2, 3, 3, true);
+    v3_spec.namespace_id = 9;
+    let base_v3 = make_seed_frame(
         &RootSigner::Base(&pools.ed[0]),
         &pools.gw_ed,
         &ed_hops,
-        ChainBuildSpec {
-            profile: ProfileId::Ed25519Compat,
-            schema: SCHEMA_VERSION_V2,
-            hop_count: 3,
-            hop_version: 3,
-            namespace_id: 9,
-            with_excludes: true,
-            with_quotas: true,
-            base_nb: 1000,
-            base_exp: 3000,
-            mask_start: 7,
-            narrow_mask: false,
-        },
+        v3_spec,
         v3_call,
-        EvalStateParams {
-            now: 1500,
-            issued_at: 1500,
-            leaf_seq: 0,
-            action_seq: 1,
-            revoked: false,
-            req_cost: [1, 11],
-            hop_quota_used: [[0; 2]; 8],
-            nonce_seed: 201,
-        },
-    )
-    .req_env;
-
-    let base_cnsa = build_signed_stage2_case(
+        [1, 11],
+        201,
+    );
+    let base_cnsa = make_seed_frame(
         &RootSigner::Base(&pools.cnsa[0]),
         &pools.gw_cnsa,
         &cnsa_hops,
-        ChainBuildSpec {
-            profile: ProfileId::Cnsa2,
-            schema: SCHEMA_VERSION_V2,
-            hop_count: 2,
-            hop_version: 2,
-            namespace_id: NAMESPACE_FILESYSTEM,
-            with_excludes: true,
-            with_quotas: true,
-            base_nb: 1000,
-            base_exp: 3000,
-            mask_start: 7,
-            narrow_mask: false,
-        },
+        ChainBuildSpec::fs(ProfileId::Cnsa2, SCHEMA_VERSION_V2, 2, 2, true),
         TypedToolCall::new_with_schema(
             SCHEMA_VERSION_V2,
             CallOperation::ReadFile,
@@ -1351,18 +1364,9 @@ fn build_mutation_seeds(pools: &SuiteKeyPools) -> [Vec<u8>; 3] {
             None,
         )
         .unwrap(),
-        EvalStateParams {
-            now: 1500,
-            issued_at: 1500,
-            leaf_seq: 0,
-            action_seq: 1,
-            revoked: false,
-            req_cost: [1, 0],
-            hop_quota_used: [[0; 2]; 8],
-            nonce_seed: 202,
-        },
-    )
-    .req_env;
+        [1, 0],
+        202,
+    );
     [base_v1, base_v3, base_cnsa]
 }
 

@@ -1,0 +1,36 @@
+# Candidate Stage 2 raw-chain + SHA-512/384 obligation binary package (CPGE kind 4 -> kind 5).
+# Kept in a separate Bazel package so Stage 2's crate name (`capgate_core_stage2`) and its
+# future 262,157-byte stack `Invariants.antt` / `Guarantee.antt` never collide with Stage 1's
+# `capgate_core` (6,237-byte stack) in //core/evaluator.
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+_STAGE2_SRCS = [
+    "//core/evaluator:src/stage2_main.rt",
+    "//core/evaluator:src/stage2.rt",
+    "//core/evaluator:src/sha512.rt",
+    "//core/evaluator:src/policy.rt",
+    "//core/evaluator:src/resource.rt",
+    "//core/evaluator:src/wire.rt",
+]
+
+rattle_binary(
+    name = "capgate_core_stage2",
+    root = "//core/evaluator:src/stage2_main.rt",
+    srcs = _STAGE2_SRCS,
+    fallback = False,
+    o3 = True,
+    stack_size = 524288,
+    tags = ["manual"],
+    whole_program = True,
+    deps = ["@rattle//library/std"],
+)
+
+rattle_binary(
+    name = "capgate_core_stage2.unopt",
+    root = "//core/evaluator:src/stage2_main.rt",
+    srcs = _STAGE2_SRCS,
+    baseline = True,
+    stack_size = 524288,
+    tags = ["manual"],
+    deps = ["@rattle//library/std"],
+)

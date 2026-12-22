@@ -7,16 +7,28 @@ _STAGE1_SRCS = [
     "src/wire.rt",
 ]
 
-_STAGE2_SRCS = [
-    "src/stage2_main.rt",
-    "src/stage2.rt",
-    "src/sha512.rt",
+exports_files([
     "src/policy.rt",
     "src/resource.rt",
+    "src/sha512.rt",
+    "src/stage2.rt",
+    "src/stage2_main.rt",
     "src/wire.rt",
-]
+    "specs/Allows.antt",
+    "specs/Adapter.antt",
+    "specs/Lib.antt",
+    "specs/Model.antt",
+    "specs/Stage2Adapter.antt",
+    "specs/Stage2Model.antt",
+    "specs/Stage2Trace.antt",
+    "specs/Trace.antt",
+    "proofs/Codec.antt",
+    "proofs/Laws.antt",
+    "proofs/Loops.antt",
+    "proofs/Stage2Laws.antt",
+])
 
-# Candidate Stage 1 binary. All targets share Rattle.capgate_core.*.
+# Candidate Stage 1 binary. Both targets share Rattle.capgate_core.* and core/evaluator/proofs/Invariants.antt.
 # Crate-level #![never_panics] on the I/O root, plus explicit main I/O
 # clauses and limit. Pure helpers are total under default-deny allowances.
 rattle_binary(
@@ -32,28 +44,5 @@ rattle_binary(
     name = "capgate_core.unopt",
     srcs = _STAGE1_SRCS,
     baseline = True,
-    deps = ["@rattle//library/std"],
-)
-
-# Candidate Stage 2 raw-chain + SHA-512/384 obligation binary (CPGE kind 4 -> kind 5).
-# Separate stack sizing keeps Stage 1's 6,237-byte stack untouched while accommodating
-# the 256 KiB EvaluateRawChainV2 payload buffer without heap allocation.
-rattle_binary(
-    name = "capgate_core.stage2",
-    root = "src/stage2_main.rt",
-    srcs = _STAGE2_SRCS,
-    fallback = False,
-    o3 = True,
-    stack_size = 524288,
-    whole_program = True,
-    deps = ["@rattle//library/std"],
-)
-
-rattle_binary(
-    name = "capgate_core.stage2.unopt",
-    root = "src/stage2_main.rt",
-    srcs = _STAGE2_SRCS,
-    baseline = True,
-    stack_size = 524288,
     deps = ["@rattle//library/std"],
 )

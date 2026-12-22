@@ -8,8 +8,9 @@ from Rattle.capgate_core.specs.Model use Bytes, blank, byte, reply, zeros
 from Rattle.capgate_core.specs.Stage2Model use
     SpanInput, be_encode, canonical_first_body_offset, capgate_v1_tag, emit_signers, emit_spans,
     iv384, iv512, key_id_from_digest, le_encode, obligation_domain, pad_total_len, pad_zero_count,
-    sha384_slot_bytes, sha512_pad, signer_at, span_in, spans_contiguous, stage2_decision,
-    suite_uses_sha384, transcript_bytes
+    sha384_slot_bytes, sha512_pad, signer_at, span_bytes_from, span_in, spans_contiguous,
+    spans_cover_submission_exact, stage2_decision, submission_total_len, suite_uses_sha384,
+    transcript_bytes
 from native.Bool use all_below_of_forall, eqb
 from native.List use drop, get_or, length, length-append, length-take_of_le, take
 from std.Bool use false, true
@@ -189,6 +190,24 @@ pub canonical_spans_start_at_11 :
     (inputs : List SpanInput)
     → spans_contiguous canonical_first_body_offset (emit_spans 11 inputs) ≡ true
 canonical_spans_start_at_11 inputs = spans_zero_gap_zero_overlap 11 inputs
+
+pub spans_cover_submission_exact_ok :
+    (off : ℕ) (first : SpanInput) (rest : List SpanInput)
+    → spans_cover_submission_exact off (off + span_bytes_from first rest) (emit_spans off (first ∷ rest)) ≡ true
+spans_cover_submission_exact_ok off (span_in blen slen) [] = grind_qf
+spans_cover_submission_exact_ok off (span_in blen slen) (next ∷ rest) =
+    let next_off = off + blen + slen + 4 in
+    let tail = spans_cover_submission_exact_ok next_off next rest in
+    let assoc : off + span_bytes_from (span_in blen slen) (next ∷ rest) ≡ next_off + span_bytes_from next rest = omega in
+    let tail2 : spans_cover_submission_exact next_off (off + span_bytes_from (span_in blen slen) (next ∷ rest)) (emit_spans next_off (next ∷ rest)) ≡ true =
+      ap (λ tot. spans_cover_submission_exact next_off tot (emit_spans next_off (next ∷ rest))) assoc ∙ tail in
+    grind_qf only (tail2)
+
+pub canonical_spans_cover_submission_exact :
+    (first : SpanInput) (rest : List SpanInput)
+    → spans_cover_submission_exact canonical_first_body_offset (submission_total_len first rest) (emit_spans 11 (first ∷ rest)) ≡ true
+canonical_spans_cover_submission_exact first rest =
+    spans_cover_submission_exact_ok 11 first rest
 
 -- 5. Stage 2 signer-chain kid linkage (anchor -> hop[0] -> ... -> hop[k-1] -> ActionPoP).
 pub obligation_domains_valid :

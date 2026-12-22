@@ -16,8 +16,8 @@ use std::os::linux;
 
 fn main() -> u8
     spec { λ run. limited_to (λ _. call_on "read" 0 ∪ call_on "write" 1) this-clauses run }
-    always io { specs.Own specs.ExchangePrefix io.log }
-    ensures io { specs.Exits result (specs.all_calls io.log) }
+    always io { specs.Own specs.Stage2ExchangePrefix io.log }
+    ensures io { specs.Stage2Exits result (specs.all_calls io.log) }
 {
     let mut request = [0u8; 262157];
     let mut used = 0;

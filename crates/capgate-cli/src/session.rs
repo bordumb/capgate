@@ -125,6 +125,12 @@ fn execute_enforced_run(
     host_caps: &HostContainmentCapabilities,
     command: &[String],
 ) -> CliResult<LocalSessionView> {
+    if p.has("--demo") {
+        return Err(
+            "--demo synthetic workspace applies only to cooperative sessions; enforced FUSE sessions require --workspace NAME"
+                .into(),
+        );
+    }
     let grant_path = p.path("--grant")?;
     let grant_bytes = read_input(grant_path)?;
     let leaf_key_path = p.opt_path("--leaf-key").ok_or(

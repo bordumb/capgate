@@ -325,11 +325,17 @@ fn honest_containment_preflight_zero_silent_downgrade_and_cooperative_projection
             "true",
         ],
     );
-    assert!(
-        run_enf_err.contains("refusing silent fallback")
-            || run_enf_err.contains("enforced kernel mount supervisor is not attached"),
-        "unexpected run_enf_err: {run_enf_err}"
-    );
+    if host_enforced_ready {
+        assert!(
+            run_enf_err.contains("--demo") || run_enf_err.contains("--leaf-key"),
+            "unexpected enforced-ready run_enf_err: {run_enf_err}"
+        );
+    } else {
+        assert!(
+            run_enf_err.contains("refusing silent fallback"),
+            "unexpected run_enf_err: {run_enf_err}"
+        );
+    }
     assert!(!dir.join("enf_store").exists());
 
     // Direct library check with `full_linux` (`enforced_ready == true`): `run_bounded_subprocess_session`

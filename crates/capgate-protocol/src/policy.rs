@@ -223,9 +223,11 @@ pub fn evaluate_envelope(bytes: &[u8]) -> Result<Vec<u8>, ProtocolError> {
             Ok(req) => evaluate_revoke(&req),
             Err(_) => DecisionFrameV1::malformed(),
         },
-        EnvelopeKind::DecisionV1 => {
+        EnvelopeKind::DecisionV1
+        | EnvelopeKind::EvaluateRawChainV2
+        | EnvelopeKind::ObligationsV2 => {
             return Err(ProtocolError::InvalidEnvelope(
-                "DecisionV1 is a response, not a request",
+                "non-Stage-1 request envelope kind",
             ));
         }
     };

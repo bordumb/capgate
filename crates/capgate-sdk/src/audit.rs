@@ -11,7 +11,10 @@ use capgate_protocol::{
     decode_envelope,
 };
 use sha2::{Digest, Sha512};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 impl ReceiptBundle<'_> {
     /// Replay the complete log before building any index or applying a query.
@@ -53,8 +56,34 @@ impl ReceiptBundle<'_> {
         supplied_inputs: BTreeMap<ObjectId, Vec<u8>>,
         supplied_effects: BTreeMap<ObjectId, Vec<u8>>,
     ) -> Result<Investigation, SdkError> {
-        let mut verified =
-            self.verify_inputs_with_effects(deployment, requirements, outputs, supplied_effects)?;
+        self.investigate_with_release_manifest(
+            deployment,
+            requirements,
+            None,
+            outputs,
+            supplied_inputs,
+            supplied_effects,
+        )
+    }
+
+    /// Replay the complete log for forensic investigation with an optional
+    /// `(release_manifest_path, publisher_key_path)` pair for `--strict-verdict` (`Spec 0020 §3.3`).
+    pub fn investigate_with_release_manifest(
+        &self,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        release_manifest: Option<(&Path, &Path)>,
+        outputs: BTreeMap<ObjectId, Vec<u8>>,
+        supplied_inputs: BTreeMap<ObjectId, Vec<u8>>,
+        supplied_effects: BTreeMap<ObjectId, Vec<u8>>,
+    ) -> Result<Investigation, SdkError> {
+        let mut verified = self.verify_inputs_with_release_manifest(
+            deployment,
+            requirements,
+            release_manifest,
+            outputs,
+            supplied_effects,
+        )?;
         verified.fingerprints.inputs = supplied_inputs
             .iter()
             .map(|(&k, v)| (k, Sha512::digest(v).into()))
@@ -227,6 +256,7 @@ pub struct Query {
 pub struct Investigation {
     report: AuditVerificationReport,
     inputs: Fingerprints,
+    executable_verified: bool,
     events: Vec<Event>,
     actions: BTreeMap<ObjectId, Action>,
     verified_inputs: BTreeSet<ObjectId>,
@@ -239,6 +269,9 @@ impl Investigation {
     }
     pub fn report(&self) -> &AuditVerificationReport {
         &self.report
+    }
+    pub const fn executable_verified(&self) -> bool {
+        self.executable_verified
     }
     pub fn verified_input_ids(&self) -> &BTreeSet<ObjectId> {
         &self.verified_inputs
@@ -325,6 +358,7 @@ impl Investigation {
         let mut audit = Self {
             report: input.report,
             inputs: input.fingerprints,
+            executable_verified: input.executable_verified,
             actions: BTreeMap::new(),
             events: Vec::with_capacity(input.records.len()),
             verified_inputs: BTreeSet::new(),

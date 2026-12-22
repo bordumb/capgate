@@ -164,7 +164,7 @@ pub(super) fn verify_log_inner(
     options: &VerifyOptions,
     current: &mut Option<u64>,
 ) -> Result<AuditVerificationReport, CryptoError> {
-    if options.strict_verdict {
+    if options.strict_verdict && options.strict_manifest.is_none() {
         return Err(CryptoError::StrictVerdictUnavailable);
     }
     if records.is_empty() {
@@ -218,6 +218,9 @@ impl Replay {
             return Err(CryptoError::LogVerificationFailed(format!(
                 "record {expected_index}: verified backend missing host_flags 0x07"
             )));
+        }
+        if options.strict_verdict {
+            verify_strict_auth_backend(&auth, expected_index, options)?;
         }
         self.host_assertions.push(format!(
             "record {expected_index}: backend={} host_flags=0x{:02x}",
@@ -1087,4 +1090,44 @@ impl Replay {
         }
         Ok(())
     }
+}
+
+fn verify_strict_auth_backend(
+    auth: &AuthRecordBody,
+    expected_index: u64,
+    options: &VerifyOptions,
+) -> Result<(), CryptoError> {
+    let manifest = options
+        .strict_manifest
+        .as_ref()
+        .ok_or(CryptoError::StrictVerdictUnavailable)?;
+    if auth.backend != BackendId::VerifiedRattleElf {
+        return Err(CryptoError::StrictVerdictRejected(format!(
+            "record {expected_index}: backend {:?} is not VerifiedRattleElf",
+            auth.backend
+        )));
+    }
+    if auth.host_flags != HOST_FLAGS_ENFORCED_ALL {
+        return Err(CryptoError::StrictVerdictRejected(format!(
+            "record {expected_index}: missing enforced host_flags 0x07"
+        )));
+    }
+    if auth.elf_sha256 == [0u8; 32] || auth.elf_sha512 == [0u8; 64] {
+        return Err(CryptoError::StrictVerdictRejected(format!(
+            "record {expected_index}: zero ELF digest under strict_verdict"
+        )));
+    }
+    if !manifest.matches_elf(&auth.elf_sha256, &auth.elf_sha512) {
+        return Err(CryptoError::StrictVerdictRejected(format!(
+            "record {expected_index}: recorded ELF digest does not match verified release manifest"
+        )));
+    }
+    let (eval_kind, _) = decode_envelope(&auth.eval_request)?;
+    if !manifest.supports_cpge_kind(eval_kind) {
+        return Err(CryptoError::StrictVerdictRejected(format!(
+            "record {expected_index}: release manifest does not cover CPGE kind {}",
+            eval_kind as u8
+        )));
+    }
+    Ok(())
 }

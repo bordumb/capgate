@@ -316,6 +316,54 @@ fn write_private_custody_file(path: &Path, bytes: &[u8]) -> Result<(), SdkError>
     Ok(())
 }
 
+type ManifestHashes = (Option<[u8; 64]>, Option<[u8; 64]>);
+
+fn load_strict_release_manifest(
+    release_manifest: Option<(&Path, &Path)>,
+) -> Result<
+    (
+        Option<capgate_crypto::VerifiedReleaseManifest>,
+        ManifestHashes,
+    ),
+    SdkError,
+> {
+    let Some((manifest_path, publisher_key_path)) = release_manifest else {
+        return Ok((None, (None, None)));
+    };
+    let manifest_bytes = read_input(manifest_path).map_err(|cause| SdkError::EvidenceSource {
+        label: "release_manifest",
+        cause: Box::new(cause),
+    })?;
+    let publisher_key_bytes =
+        read_input(publisher_key_path).map_err(|cause| SdkError::EvidenceSource {
+            label: "publisher_key",
+            cause: Box::new(cause),
+        })?;
+    let publisher_key = decode_exact_public_key(&publisher_key_bytes)?;
+    let verified = capgate_crypto::verify_release_manifest(&manifest_bytes, &publisher_key)?;
+    Ok((
+        Some(verified),
+        (
+            Some(Sha512::digest(&manifest_bytes).into()),
+            Some(Sha512::digest(&publisher_key_bytes).into()),
+        ),
+    ))
+}
+
+fn decode_exact_public_key(bytes: &[u8]) -> Result<capgate_protocol::EncodedKey, SdkError> {
+    let mut r = capgate_protocol::Reader::new(bytes);
+    let key =
+        capgate_protocol::EncodedKey::decode(&mut r).map_err(|e| SdkError::EvidenceSource {
+            label: "publisher_key",
+            cause: Box::new(SdkError::Protocol(e)),
+        })?;
+    r.finish().map_err(|e| SdkError::EvidenceSource {
+        label: "publisher_key",
+        cause: Box::new(SdkError::Protocol(e)),
+    })?;
+    Ok(key)
+}
+
 /// Untrusted records and sidecar, paired with separately supplied trust inputs.
 pub struct ReceiptBundle<'a> {
     pub jsonl: &'a Path,
@@ -349,10 +397,23 @@ impl ReceiptBundle<'_> {
         requirements: VerificationRequirements,
         adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
     ) -> Result<AuditVerificationReport, SdkError> {
+        self.verify_with_release_manifest(deployment, requirements, None, adapter_cost_verifiers)
+    }
+
+    /// Replay and verify the log with an optional `(release_manifest_path, publisher_key_path)` pair
+    /// for `--strict-verdict` Rattle ELF qualification (`Spec 0020 §3.3`).
+    pub fn verify_with_release_manifest(
+        &self,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        release_manifest: Option<(&Path, &Path)>,
+        adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
+    ) -> Result<AuditVerificationReport, SdkError> {
         Ok(self
             .verify_inputs_full(
                 deployment,
                 requirements,
+                release_manifest,
                 BTreeMap::new(),
                 BTreeMap::new(),
                 adapter_cost_verifiers,
@@ -364,16 +425,18 @@ impl ReceiptBundle<'_> {
             .report)
     }
 
-    pub(crate) fn verify_inputs_with_effects(
+    pub(crate) fn verify_inputs_with_release_manifest(
         &self,
         deployment: &Deployment,
         requirements: VerificationRequirements,
+        release_manifest: Option<(&Path, &Path)>,
         supplied_outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
         supplied_effects: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
     ) -> Result<VerifiedInputs, SdkError> {
         self.verify_inputs_full(
             deployment,
             requirements,
+            release_manifest,
             supplied_outputs,
             supplied_effects,
             BTreeMap::new(),
@@ -384,10 +447,52 @@ impl ReceiptBundle<'_> {
         &self,
         deployment: &Deployment,
         requirements: VerificationRequirements,
+        release_manifest: Option<(&Path, &Path)>,
         supplied_outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
         supplied_effects: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
         adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
     ) -> Result<VerifiedInputs, SdkError> {
+        let core = self.read_core_sources()?;
+        let outputs = hash_supplied_map(&supplied_outputs);
+        let effects = hash_supplied_map(&supplied_effects);
+        let (strict_manifest, manifest_hashes) = load_strict_release_manifest(release_manifest)?;
+        let executable_verified = requirements.strict_verdict && strict_manifest.is_some();
+        let mut opts = VerifyOptions {
+            strict_verdict: requirements.strict_verdict,
+            strict_manifest,
+            require_anchor: requirements.require_anchor,
+            require_final_anchor: requirements.require_final_anchor,
+            effective_intervals: Some(core.intervals),
+            supplied_outputs,
+            supplied_effects,
+            adapter_cost_verifiers,
+            ..Default::default()
+        };
+        let anchor = load_independent_anchor(self.anchor, &mut opts)?;
+        let report = replay_with_location(&core.records, deployment, &core.trusted_hist, &opts)
+            .map_err(|failure| match failure.record {
+                Some(record) => SdkError::Replay {
+                    record,
+                    cause: failure.cause,
+                },
+                None => SdkError::Crypto(failure.cause),
+            })?;
+        let fingerprints = build_verified_fingerprints(
+            (core.journal, core.sidecar, core.history, anchor),
+            manifest_hashes,
+            (outputs, effects),
+            deployment,
+            &core.windows,
+        );
+        Ok(VerifiedInputs {
+            report,
+            records: core.records,
+            fingerprints,
+            executable_verified,
+        })
+    }
+
+    fn read_core_sources(&self) -> Result<CoreSources, SdkError> {
         let (records, journal) = read_source("audit.jsonl", self.jsonl, |file| {
             parse_canonical_jsonl(file)
         })?;
@@ -403,44 +508,31 @@ impl ReceiptBundle<'_> {
             })?;
         let intervals = parse_effective_intervals(&windows).map_err(SdkError::Evidence)?;
         verify_sidecar_against_trusted_history(&records, &sidecar_hist, &trusted_hist)?;
-        let outputs = hash_supplied_map(&supplied_outputs);
-        let effects = hash_supplied_map(&supplied_effects);
-        let mut opts = VerifyOptions {
-            strict_verdict: requirements.strict_verdict,
-            require_anchor: requirements.require_anchor,
-            require_final_anchor: requirements.require_final_anchor,
-            effective_intervals: Some(intervals),
-            supplied_outputs,
-            supplied_effects,
-            adapter_cost_verifiers,
-            ..Default::default()
-        };
-        let anchor = load_independent_anchor(self.anchor, &mut opts)?;
-        let report = replay_with_location(&records, deployment, &trusted_hist, &opts).map_err(
-            |failure| match failure.record {
-                Some(record) => SdkError::Replay {
-                    record,
-                    cause: failure.cause,
-                },
-                None => SdkError::Crypto(failure.cause),
-            },
-        )?;
-        let fingerprints = build_verified_fingerprints(
-            (journal, sidecar, history, anchor),
-            (outputs, effects),
-            deployment,
-            &windows,
-        );
-        Ok(VerifiedInputs {
-            report,
+        Ok(CoreSources {
             records,
-            fingerprints,
+            trusted_hist,
+            windows,
+            intervals,
+            journal,
+            sidecar,
+            history,
         })
     }
 }
 
+struct CoreSources {
+    records: Vec<Vec<u8>>,
+    trusted_hist: BTreeMap<u64, ValidatedEpoch>,
+    windows: Vec<u8>,
+    intervals: Vec<capgate_crypto::EpochInterval>,
+    journal: [u8; 64],
+    sidecar: [u8; 64],
+    history: [u8; 64],
+}
+
 fn build_verified_fingerprints(
     sources: ([u8; 64], [u8; 64], [u8; 64], Option<[u8; 64]>),
+    manifest_hashes: (Option<[u8; 64]>, Option<[u8; 64]>),
     supplied: (
         BTreeMap<capgate_protocol::ObjectId, [u8; 64]>,
         BTreeMap<capgate_protocol::ObjectId, [u8; 64]>,
@@ -453,6 +545,8 @@ fn build_verified_fingerprints(
         sidecar: sources.1,
         history: sources.2,
         anchor: sources.3,
+        release_manifest: manifest_hashes.0,
+        publisher_key: manifest_hashes.1,
         outputs: supplied.0,
         inputs: BTreeMap::new(),
         effects: supplied.1,

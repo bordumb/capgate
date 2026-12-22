@@ -5,8 +5,9 @@
 
 use crate::{CryptoError, digest_slot, key_id, raw_sha512};
 use capgate_protocol::{
-    DomainId, EncodedKey, SuiteId, ThresholdPublicKeyPayload, ThresholdSignaturePayload,
-    build_transcript,
+    DomainId, EncodedKey, EnvelopeKind, SuiteId, ThresholdPublicKeyPayload,
+    ThresholdSignaturePayload, build_transcript,
+    stage2::{RELEASE_MANIFEST_PREFIX, RattleReleaseManifest, RattleReleaseManifestBody},
 };
 use ed25519_dalek::{Signature as EdSig, Signer as _, SigningKey as EdSk, VerifyingKey as EdVk};
 use ml_dsa::{
@@ -28,6 +29,10 @@ const IPC: TranscriptDomain = TranscriptDomain {
 const BROKER: TranscriptDomain = TranscriptDomain {
     prefix: b"CAPGATE-BROKER-RECORD-V1\0",
     context: b"capgate.broker.record.v1",
+};
+const RELEASE_MANIFEST: TranscriptDomain = TranscriptDomain {
+    prefix: RELEASE_MANIFEST_PREFIX,
+    context: b"capgate.release.manifest.v1",
 };
 
 const MLDSA65_PK_LEN: usize = 1952;
@@ -320,6 +325,22 @@ pub fn verify_broker_record(
     signature: &[u8],
 ) -> Result<(), CryptoError> {
     verify_framed(&BROKER, key, role_tag, payload, signature)
+}
+
+/// Verify a publisher-signed Rattle release qualification manifest (`Spec 0020 §3.3`),
+/// strictly disjoint from protocol domains `1..=20`, IPC handshakes, and broker records.
+pub fn verify_release_manifest_body(
+    publisher_key: &EncodedKey,
+    manifest_body: &[u8],
+    signature: &[u8],
+) -> Result<(), CryptoError> {
+    verify_framed(
+        &RELEASE_MANIFEST,
+        publisher_key,
+        b"stage1-elf-manifest",
+        manifest_body,
+        signature,
+    )
 }
 
 fn verify_framed(
@@ -720,6 +741,11 @@ impl KeyPair {
         self.sign_framed(&BROKER, role_tag, payload)
     }
 
+    /// Sign a canonical `RattleReleaseManifestBody` byte payload under `b"capgate/release-manifest/v1\0"`.
+    pub fn sign_release_manifest_body(&self, manifest_body: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.sign_framed(&RELEASE_MANIFEST, b"stage1-elf-manifest", manifest_body)
+    }
+
     fn sign_framed(
         &self,
         domain: &TranscriptDomain,
@@ -763,6 +789,104 @@ impl KeyPair {
             }
         }
     }
+}
+
+/// Sign a canonical [`RattleReleaseManifestBody`] with a publisher [`KeyPair`] (`Spec 0020 §3.3`).
+pub fn sign_release_manifest(
+    publisher: &KeyPair,
+    body: &RattleReleaseManifestBody,
+) -> Result<RattleReleaseManifest, CryptoError> {
+    let body_bytes = body.to_bytes();
+    let signature = publisher.sign_release_manifest_body(&body_bytes)?;
+    Ok(RattleReleaseManifest::from_signed_parts(
+        publisher.suite(),
+        body_bytes,
+        signature,
+    )?)
+}
+
+/// Cryptographically verified Rattle release qualification manifest (`Spec 0020 §3.3`).
+/// Constructed solely via [`verify_release_manifest`] so unverified manifests cannot enter `--strict-verdict`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedReleaseManifest {
+    publisher_kid: [u8; 32],
+    body: RattleReleaseManifestBody,
+}
+
+impl VerifiedReleaseManifest {
+    pub const fn publisher_kid(&self) -> &[u8; 32] {
+        &self.publisher_kid
+    }
+
+    pub const fn body(&self) -> &RattleReleaseManifestBody {
+        &self.body
+    }
+
+    pub fn matches_elf(&self, elf_sha256: &[u8; 32], elf_sha512: &[u8; 64]) -> bool {
+        (elf_sha256 == self.body.opt_elf_sha256() && elf_sha512 == self.body.opt_elf_sha512())
+            || (elf_sha256 == self.body.unopt_elf_sha256()
+                && elf_sha512 == self.body.unopt_elf_sha512())
+    }
+
+    pub fn supports_cpge_kind(&self, kind: EnvelopeKind) -> bool {
+        self.body.supported_cpge_kinds().contains(&(kind as u8))
+    }
+}
+
+/// Verify a signed `RattleReleaseManifest` against an externally pinned publisher `EncodedKey`
+/// and enforce all Stage 1 qualification attestations (`Spec 0020 §3.3`).
+pub fn verify_release_manifest(
+    raw_manifest: &[u8],
+    publisher_key: &EncodedKey,
+) -> Result<VerifiedReleaseManifest, CryptoError> {
+    if !publisher_key.suite.is_base_suite() {
+        return Err(CryptoError::KeyRoleMismatch);
+    }
+    let manifest = RattleReleaseManifest::decode_exact(raw_manifest)?;
+    if manifest.publisher_suite() != publisher_key.suite {
+        return Err(CryptoError::KeyRoleMismatch);
+    }
+    verify_release_manifest_body(publisher_key, manifest.body_bytes(), manifest.signature())?;
+    let body = manifest.body();
+    validate_release_manifest_attestations(body)?;
+    Ok(VerifiedReleaseManifest {
+        publisher_kid: key_id(publisher_key),
+        body: body.clone(),
+    })
+}
+
+fn validate_release_manifest_attestations(
+    body: &RattleReleaseManifestBody,
+) -> Result<(), CryptoError> {
+    if body.target_triple() != "x86_64-linux" {
+        return Err(CryptoError::StrictVerdictRejected(format!(
+            "unsupported manifest target_triple {:?} (expected \"x86_64-linux\")",
+            body.target_triple()
+        )));
+    }
+    for (flag, msg) in [
+        (
+            body.zero_axioms(),
+            "release manifest does not attest zero_axioms=true",
+        ),
+        (
+            body.full_executable_is_built_from(),
+            "release manifest does not attest full_executable_is_built_from=true",
+        ),
+        (
+            body.antt_core_both(),
+            "release manifest does not attest antt_core_both=true",
+        ),
+        (
+            body.require_guarantee_pin(),
+            "release manifest does not attest require_guarantee_pin=true",
+        ),
+    ] {
+        if !flag {
+            return Err(CryptoError::StrictVerdictRejected(msg.into()));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

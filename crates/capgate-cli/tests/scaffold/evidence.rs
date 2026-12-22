@@ -840,3 +840,349 @@ fn serve_events_jsonl_streams_live_metadata_without_leaking_write_payloads() {
         Some(2)
     );
 }
+
+#[test]
+fn strict_verdict_cli_verifies_signed_release_manifest_and_fails_closed_on_faults() {
+    use capgate_crypto::{sign_log_record, sign_release_manifest};
+    use capgate_protocol::{
+        AuthRecordBody, BackendId, CheckpointRecordBody, HOST_FLAGS_ENFORCED_ALL, ParsedRecord,
+        RecordDomain, SuiteId, parse_lower_hex,
+        stage2::{RattleReleaseManifestBody, ReleaseManifestParams},
+        to_hex,
+    };
+
+    let CliScenario {
+        aud,
+        ws_hex,
+        dir,
+        jsonl,
+        sidecar,
+        intervals_file,
+        ..
+    } = audited();
+
+    let publisher = capgate_crypto::KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let wrong_pub = capgate_crypto::KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let pub_path = dir.join("publisher.pub");
+    let wrong_pub_path = dir.join("wrong_publisher.pub");
+    capgate_sdk::save_public_key(&pub_path, &publisher.public_key()).unwrap();
+    capgate_sdk::save_public_key(&wrong_pub_path, &wrong_pub.public_key()).unwrap();
+
+    let make_manifest = |kinds: Vec<u8>, zero_axioms: bool| -> Vec<u8> {
+        let body = RattleReleaseManifestBody::new(ReleaseManifestParams {
+            target_triple: "x86_64-linux".into(),
+            source_git_oid: [0x11; 20],
+            rattle_git_oid: [0x22; 20],
+            antt_git_oid: [0x33; 20],
+            x86_model_git_oid: [0x44; 20],
+            guarantee_claim_sha512: [0x55; 64],
+            opt_elf_sha256: [0xc1; 32],
+            opt_elf_sha512: [0xc2; 64],
+            unopt_elf_sha256: [0xd1; 32],
+            unopt_elf_sha512: [0xd2; 64],
+            supported_cpge_kinds: kinds,
+            zero_axioms,
+            full_executable_is_built_from: true,
+            antt_core_both: true,
+            require_guarantee_pin: true,
+        })
+        .unwrap();
+        sign_release_manifest(&publisher, &body).unwrap().to_bytes()
+    };
+
+    let manifest_path = dir.join("release.manifest");
+    std::fs::write(&manifest_path, make_manifest(vec![1, 2, 6], true)).unwrap();
+
+    // 1. ReferenceRust log MUST fail closed under --strict-verdict even with a valid signed manifest!
+    let ref_out = capgate()
+        .args([
+            "verify-receipt",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--jsonl",
+            jsonl.to_str().unwrap(),
+            "--sidecar",
+            sidecar.to_str().unwrap(),
+            "--trusted-history",
+            sidecar.to_str().unwrap(),
+            "--effective-intervals",
+            intervals_file.to_str().unwrap(),
+            "--strict-verdict",
+            "--release-manifest",
+            manifest_path.to_str().unwrap(),
+            "--publisher-key",
+            pub_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ref_out.status.code(), Some(2));
+
+    // Re-sign the scenario journal with BackendId::VerifiedRattleElf + matching opt_elf digests
+    // using the gateway's receipt-signing key so every record hash link stays cryptographically valid.
+    let gw_kp =
+        capgate_crypto::KeyPair::from_secret_bytes(&std::fs::read(dir.join("gw.key")).unwrap())
+            .unwrap();
+    let orig_lines = std::fs::read_to_string(&jsonl).unwrap();
+    let mut prev_hash = [0u8; 64];
+    let mut rattle_jsonl = String::new();
+    for line in orig_lines.lines() {
+        let hex = line
+            .strip_prefix("{\"record\":\"")
+            .unwrap()
+            .strip_suffix("\"}")
+            .unwrap();
+        let raw = parse_lower_hex(hex).unwrap();
+        let (domain, body_bytes, _) = ParsedRecord::peek_header(&raw).unwrap();
+        let new_body = match domain {
+            RecordDomain::Auth => {
+                let mut auth = AuthRecordBody::decode_exact(&body_bytes).unwrap();
+                auth.common.previous_record_hash = prev_hash;
+                auth.backend = BackendId::VerifiedRattleElf;
+                auth.elf_sha256 = [0xc1; 32];
+                auth.elf_sha512 = [0xc2; 64];
+                auth.host_flags = HOST_FLAGS_ENFORCED_ALL;
+                auth.to_bytes()
+            }
+            RecordDomain::Dispatch => {
+                let mut d =
+                    capgate_protocol::DispatchRecordBody::decode_exact(&body_bytes).unwrap();
+                d.common.previous_record_hash = prev_hash;
+                d.to_bytes()
+            }
+            RecordDomain::Exec => {
+                let mut e = capgate_protocol::ExecRecordBody::decode_exact(&body_bytes).unwrap();
+                e.common.previous_record_hash = prev_hash;
+                e.to_bytes()
+            }
+            RecordDomain::Checkpoint => {
+                let mut cp = CheckpointRecordBody::decode_exact(&body_bytes).unwrap();
+                cp.common.previous_record_hash = prev_hash;
+                cp.head_record_hash = prev_hash;
+                cp.to_bytes()
+            }
+            RecordDomain::Reconcile => unreachable!(),
+        };
+        let (signed_rec, rec_hash) = sign_log_record(&gw_kp, domain, &new_body).unwrap();
+        prev_hash = rec_hash.into_bytes();
+        rattle_jsonl.push_str(&format!("{{\"record\":\"{}\"}}\n", to_hex(&signed_rec)));
+    }
+    let rattle_jsonl_path = dir.join("rattle_audit.jsonl");
+    std::fs::write(&rattle_jsonl_path, &rattle_jsonl).unwrap();
+
+    // 2. Positive: VerifiedRattleElf log + valid publisher-signed manifest succeeds!
+    let ok_out = capgate()
+        .args([
+            "verify-receipt",
+            "--audience",
+            aud,
+            "--workspace",
+            ws_hex,
+            "--jsonl",
+            rattle_jsonl_path.to_str().unwrap(),
+            "--sidecar",
+            sidecar.to_str().unwrap(),
+            "--trusted-history",
+            sidecar.to_str().unwrap(),
+            "--effective-intervals",
+            intervals_file.to_str().unwrap(),
+            "--strict-verdict",
+            "--release-manifest",
+            manifest_path.to_str().unwrap(),
+            "--publisher-key",
+            pub_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "strict-verdict failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ok_out.stdout).contains("backends={2}"));
+
+    // 3. Wrong publisher key OR zero_axioms=false OR missing flags MUST fail closed (exit 2).
+    assert_eq!(
+        capgate()
+            .args([
+                "verify-receipt",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--jsonl",
+                rattle_jsonl_path.to_str().unwrap(),
+                "--sidecar",
+                sidecar.to_str().unwrap(),
+                "--trusted-history",
+                sidecar.to_str().unwrap(),
+                "--effective-intervals",
+                intervals_file.to_str().unwrap(),
+                "--strict-verdict",
+                "--release-manifest",
+                manifest_path.to_str().unwrap(),
+                "--publisher-key",
+                wrong_pub_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+
+    let unproved_manifest = dir.join("unproved.manifest");
+    std::fs::write(&unproved_manifest, make_manifest(vec![1, 2, 6], false)).unwrap();
+    assert_eq!(
+        capgate()
+            .args([
+                "verify-receipt",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--jsonl",
+                rattle_jsonl_path.to_str().unwrap(),
+                "--sidecar",
+                sidecar.to_str().unwrap(),
+                "--trusted-history",
+                sidecar.to_str().unwrap(),
+                "--effective-intervals",
+                intervals_file.to_str().unwrap(),
+                "--strict-verdict",
+                "--release-manifest",
+                unproved_manifest.to_str().unwrap(),
+                "--publisher-key",
+                pub_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+
+    // 4. Sibling forensic entrypoint `capgate audit explain`:
+    //    - ReferenceRust incident fails closed under `--strict-verdict`.
+    //    - VerifiedRattleElf incident without `--strict-verdict` reports `"executable_verified": false`.
+    //    - VerifiedRattleElf incident with `--strict-verdict --release-manifest --publisher-key`
+    //      reports `"executable_verified": true` and records `release_manifest` & `publisher_key` SHA-512!
+    let ref_inc = dir.join("ref_incident");
+    let rattle_inc = dir.join("rattle_incident");
+    let custody_dir = dir.join("strict_custody");
+    std::fs::create_dir_all(&ref_inc).unwrap();
+    std::fs::create_dir_all(&rattle_inc).unwrap();
+    std::fs::copy(&jsonl, ref_inc.join("audit.jsonl")).unwrap();
+    std::fs::copy(&sidecar, ref_inc.join("sidecar.bin")).unwrap();
+    std::fs::copy(&rattle_jsonl_path, rattle_inc.join("audit.jsonl")).unwrap();
+    std::fs::copy(&sidecar, rattle_inc.join("sidecar.bin")).unwrap();
+
+    let interval_line = std::fs::read_to_string(&intervals_file).unwrap();
+    let interval_parts: Vec<&str> = interval_line.split_whitespace().collect();
+    let (valid_from, valid_until) = (interval_parts[2], interval_parts[3]);
+
+    assert!(
+        capgate()
+            .args([
+                "custody",
+                "init",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--policy",
+                dir.join("policy.bin").to_str().unwrap(),
+                "--trust",
+                dir.join("trust.bin").to_str().unwrap(),
+                "--valid-from",
+                valid_from,
+                "--valid-until",
+                valid_until,
+                "--out",
+                custody_dir.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 4a. ReferenceRust incident MUST fail closed under `audit explain --strict-verdict`!
+    assert_eq!(
+        capgate()
+            .args([
+                "audit",
+                "explain",
+                ref_inc.to_str().unwrap(),
+                "--trust",
+                custody_dir.to_str().unwrap(),
+                "--strict-verdict",
+                "--release-manifest",
+                manifest_path.to_str().unwrap(),
+                "--publisher-key",
+                pub_path.to_str().unwrap(),
+                "--json",
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+
+    // 4b. Without `--strict-verdict`, `executable_verified` MUST remain `false`.
+    let non_strict_explain = capgate()
+        .args([
+            "audit",
+            "explain",
+            rattle_inc.to_str().unwrap(),
+            "--trust",
+            custody_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(non_strict_explain.status.success());
+    let non_strict_json: serde_json::Value =
+        serde_json::from_slice(&non_strict_explain.stdout).unwrap();
+    assert_eq!(non_strict_json["coverage"]["executable_verified"], false);
+    assert!(non_strict_json["inputs_sha512"]["release_manifest"].is_null());
+
+    // 4c. With `--strict-verdict --release-manifest --publisher-key`, `executable_verified` is `true`
+    //     and `inputs_sha512` records 128-hex-char SHA-512 digests for both inputs!
+    let strict_explain = capgate()
+        .args([
+            "audit",
+            "explain",
+            rattle_inc.to_str().unwrap(),
+            "--trust",
+            custody_dir.to_str().unwrap(),
+            "--strict-verdict",
+            "--release-manifest",
+            manifest_path.to_str().unwrap(),
+            "--publisher-key",
+            pub_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        strict_explain.status.success(),
+        "audit explain strict-verdict failed: {}",
+        String::from_utf8_lossy(&strict_explain.stderr)
+    );
+    let strict_json: serde_json::Value = serde_json::from_slice(&strict_explain.stdout).unwrap();
+    assert_eq!(strict_json["coverage"]["executable_verified"], true);
+    assert_eq!(strict_json["options"]["strict_verdict"], true);
+    assert_eq!(
+        strict_json["inputs_sha512"]["release_manifest"]
+            .as_str()
+            .unwrap()
+            .len(),
+        128
+    );
+    assert_eq!(
+        strict_json["inputs_sha512"]["publisher_key"]
+            .as_str()
+            .unwrap()
+            .len(),
+        128
+    );
+}

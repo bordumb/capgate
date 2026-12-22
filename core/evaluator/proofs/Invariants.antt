@@ -1,14 +1,14 @@
 -- SPDX-License-Identifier: Apache-2.0
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use min, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 use Rattle.capgate_core.crate.given as given
 use Rattle.capgate_core.specs.Model as M
 use Rattle.capgate_core.specs.Trace as T
 from Rattle.capgate_core.specs use monitor
-from native.Bool use all_below
+from native.Bool use all_below, eqb
 from native.List use drop, length, take
-from std.Bool use true
+from std.Bool use not, true, ◌&&◌, ◌||◌
 from std.List use []
 from std.Logic use ◌⊎◌
 from std.Path use ◌≡◌
@@ -23,6 +23,42 @@ wire-zeros = record {
 abbrev pub wire-action {𝓁} : given.wire-action-given {𝓁, _}
 wire-action = record {
   loop-i = λ now. (now.i ≤ now.count) × (all_below now.i (M.hop now.bytes.now) ≡ true);
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub wire-valid_excludes_v2 {𝓁} : given.wire-valid_excludes_v2-given {𝓁, _}
+wire-valid_excludes_v2 = record {
+  loop-j = λ now.
+    let xs = now.bytes.now in
+    (now.cnt ≤ 4) × (now.j ≤ now.cnt)
+    × (all_below now.j (λ k.
+        let s = now.base + 132 * k in
+        M.scope_kind xs s now.kind false
+        && M.contains_v2 xs now.inc s
+        && not (M.same_scope xs now.inc s)) ≡ true)
+    × (all_below (now.j - 1) (λ k.
+        M.scope_lt xs (now.base + 132 * k) (now.base + 132 * suc k)) ≡ true);
+  loop-j-measure = λ now. now.cnt - now.j;
+  loop-a = λ now.
+    let xs = now.bytes.now in
+    (now.cnt ≤ 4) × (now.a ≤ now.cnt)
+    × (M.scopes_any xs now.base now.cnt ≡ true)
+    × (all_below now.a (λ a.
+        all_below now.cnt (λ b.
+          eqb a b || not (M.contains_v2 xs (now.base + 132 * a) (now.base + 132 * b)))) ≡ true);
+  loop-a-measure = λ now. now.cnt - now.a;
+  loop-b = λ now.
+    let xs = now.bytes.now in
+    (now.cnt ≤ 4) × (now.a < now.cnt) × (now.b ≤ now.cnt)
+    × (M.scopes_any xs now.base now.cnt ≡ true)
+    × (all_below now.b (λ b.
+        eqb now.a b || not (M.contains_v2 xs (now.base + 132 * now.a) (now.base + 132 * b))) ≡ true);
+  loop-b-measure = λ now. now.cnt - now.b;
+}
+
+abbrev pub wire-action_v2 {𝓁} : given.wire-action_v2-given {𝓁, _}
+wire-action_v2 = record {
+  loop-i = λ now. (now.i ≤ now.count) × (all_below now.i (M.hop_v2 now.bytes.now) ≡ true);
   loop-i-measure = λ now. now.count - now.i;
 }
 
@@ -44,17 +80,55 @@ Progress xs at n i state =
     × (M.path 0 0 (M.slice xs start n)
         ≡ M.path state (min 2 state) (M.slice xs (start + consumed) (n - consumed)))
 
-abbrev pub resource-valid {𝓁} : given.resource-valid-given {𝓁, _}
-resource-valid = record {
+abbrev pub resource-valid_kind {𝓁} : given.resource-valid_kind-given {𝓁, _}
+resource-valid_kind = record {
   loop-i = λ now. Progress now.bytes.now now.at now.size now.i now.component;
   loop-i-measure = λ now. 128 - now.i;
 }
 
-abbrev pub resource-contains {𝓁} : given.resource-contains-given {𝓁, _}
-resource-contains = record {
+abbrev pub resource-contains_inner {𝓁} : given.resource-contains_inner-given {𝓁, _}
+resource-contains_inner = record {
   loop-i = λ now. (now.i ≤ now.n) × (now.n ≤ now.m) × (now.m ≤ 128)
     × (M.equal_path now.bytes.now now.parent now.child now.i ≡ true);
   loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub resource-same_scope {𝓁} : given.resource-same_scope-given {𝓁, _}
+resource-same_scope = record {
+  loop-i = λ now. (now.i ≤ 132)
+    × (all_below now.i (λ j. eqb (M.byte now.bytes.now (now.a + j)) (M.byte now.bytes.now (now.b + j))) ≡ true);
+  loop-i-measure = λ now. 132 - now.i;
+}
+
+abbrev pub resource-scope_lt {𝓁} : given.resource-scope_lt-given {𝓁, _}
+resource-scope_lt = record {
+  loop-i = λ now.
+    let xs = now.bytes.now in
+    (now.i ≤ now.limit) × (now.limit ≡ min now.n now.m) × (now.n ≤ 128) × (now.m ≤ 128)
+    × (M.lex_lt (M.slice xs (now.a + 4) now.n) (M.slice xs (now.b + 4) now.m)
+        ≡ M.lex_lt (M.slice xs (now.a + 4 + now.i) (now.n - now.i))
+            (M.slice xs (now.b + 4 + now.i) (now.m - now.i)));
+  loop-i-measure = λ now. now.limit - now.i;
+}
+
+abbrev pub resource-none_contain {𝓁} : given.resource-none_contain-given {𝓁, _}
+resource-none_contain = record {
+  loop-j = λ now. (now.j ≤ now.ex_cnt)
+    × (M.none_contain now.bytes.now now.ex_base now.j now.target ≡ true);
+  loop-j-measure = λ now. now.ex_cnt - now.j;
+}
+
+abbrev pub resource-carve_out_contains {𝓁} : given.resource-carve_out_contains-given {𝓁, _}
+resource-carve_out_contains = record {
+  loop-p = λ now.
+    let xs = now.bytes.now in
+    (now.p ≤ now.p_cnt)
+    × (all_below now.p (λ p.
+        let p_slot = now.p_ex + 132 * p in
+        not (M.contains_v2 xs p_slot now.c_inc)
+        && (not (M.contains_v2 xs now.c_inc p_slot)
+            || not (M.none_contain xs now.c_ex now.c_cnt p_slot))) ≡ true);
+  loop-p-measure = λ now. now.p_cnt - now.p;
 }
 
 abbrev pub policy-reason {𝓁} : given.policy-reason-given {𝓁, _}
@@ -71,12 +145,24 @@ policy-reason = record {
   loop-i-measure = λ now. now.count - now.i;
 }
 
+abbrev pub policy-quotas_fit {𝓁} : given.policy-quotas_fit-given {𝓁, _}
+policy-quotas_fit = record {
+  loop-i = λ now. (now.i ≤ now.count) × (M.quotas_ok now.bytes.now now.i ≡ true);
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub policy-reason_v2 {𝓁} : given.policy-reason_v2-given {𝓁, _}
+policy-reason_v2 = record {
+  loop-i = λ now. (now.i < now.count) × (all_below now.i (M.narrows_v2 now.bytes.now) ≡ true);
+  loop-i-measure = λ now. now.count - now.i;
+}
+
 abbrev pub main {𝓁} : given.main-given {𝓁, _}
 main = record {
   intake = λ now.
     let prefix = take now.used now.request in
-    (length now.request ≡ 1597) × (now.used ≤ now.target)
-    × ((now.target ≡ 12) ⊎ (now.target ≡ 172) ⊎ (now.target ≡ 1596))
+    (length now.request ≡ 6237) × (now.used ≤ now.target)
+    × ((now.target ≡ 12) ⊎ (now.target ≡ 172) ⊎ (now.target ≡ 1596) ⊎ (now.target ≡ 6236))
     × (now.target ≡ T.goal prefix) × ((now.target ≡ 12) → now.used < 12)
     × (monitor (T.reading []) now.io.now ≡ T.reading prefix);
   loop-sent = λ now.

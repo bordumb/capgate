@@ -2,7 +2,7 @@
 //! Policy runs only on a structurally accepted action. The first failing rule wins.
 
 use crate::resource;
-use crate::wire::word;
+use crate::wire::{halfword, word};
 
 #[total]
 fn successor(previous: u64, proposed: u64) -> bool
@@ -65,6 +65,125 @@ pub fn reason(bytes: &[u8]) -> u8
     }
     if !resource::contains(bytes, scope, 48) {
         return 7;
+    }
+    0
+}
+
+#[total]
+fn quota_narrows_slot(bytes: &[u8], parent: usize, child: usize, s: usize) -> bool
+    requires { length bytes.now ≡ 6224 × parent < 8 × child < 8 × s < 2 }
+    ensures { result ≡ specs.Model.quota_narrows_slot bytes.now parent child s }
+{
+    if bytes[5696 + 2 * parent + s] != 1 {
+        return true;
+    }
+    bytes[5696 + 2 * child + s] == 1
+        && word(bytes, 5712 + 16 * child + 8 * s) <= word(bytes, 5712 + 16 * parent + 8 * s)
+        && word(bytes, 5840 + 16 * child + 8 * s) <= word(bytes, 5840 + 16 * parent + 8 * s)
+}
+
+#[total]
+fn edge_narrows_v2(bytes: &[u8], parent: usize) -> bool
+    requires bounds { length bytes.now ≡ 6224 × parent + 1 < 8 }
+    requires valid { specs.Model.hop_v2 bytes.now parent ≡ true × specs.Model.hop_v2 bytes.now (parent + 1) ≡ true }
+    ensures { result ≡ specs.Model.narrows_v2 bytes.now parent }
+{
+    let child = parent + 1;
+    if halfword(bytes, 200 + 2 * child) != halfword(bytes, 200 + 2 * parent)
+        || !subset(word(bytes, 216 + 8 * child), word(bytes, 216 + 8 * parent))
+        || word(bytes, 280 + 8 * child) < word(bytes, 280 + 8 * parent)
+        || word(bytes, 344 + 8 * child) > word(bytes, 344 + 8 * parent)
+    {
+        return false;
+    }
+    let p_cnt = bytes[1464 + parent] as usize;
+    let c_cnt = bytes[1464 + child] as usize;
+    resource::carve_out_contains(
+        bytes,
+        408 + 132 * parent,
+        1472 + 528 * parent,
+        p_cnt,
+        408 + 132 * child,
+        1472 + 528 * child,
+        c_cnt,
+    ) && quota_narrows_slot(bytes, parent, child, 0)
+        && quota_narrows_slot(bytes, parent, child, 1)
+}
+
+#[total]
+fn quota_slot_fits(bytes: &[u8], hop: usize, s: usize) -> bool
+    requires { length bytes.now ≡ 6224 × hop < 8 × s < 2 }
+    ensures { result ≡ specs.Model.quota_slot_ok bytes.now hop s }
+{
+    if bytes[5696 + 2 * hop + s] != 1 {
+        return true;
+    }
+    let cost = word(bytes, 48 + 8 * s);
+    let pc = word(bytes, 5712 + 16 * hop + 8 * s);
+    let tot = word(bytes, 5840 + 16 * hop + 8 * s);
+    let used = word(bytes, 5968 + 16 * hop + 8 * s);
+    cost <= pc && used <= tot && cost <= tot - used
+}
+
+#[total]
+fn quotas_fit(bytes: &[u8], count: usize) -> bool
+    requires { length bytes.now ≡ 6224 × count ≤ 8 }
+    ensures { result ≡ specs.Model.quotas_ok bytes.now count }
+{
+    let mut i = 0;
+    while i < count {
+        if !quota_slot_fits(bytes, i, 0) || !quota_slot_fits(bytes, i, 1) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+pub fn reason_v2(bytes: &[u8]) -> u8
+    requires { length bytes.now ≡ 6224 × specs.Model.action_v2 bytes.now ≡ true }
+    ensures { result ≡ specs.Model.reason_v2 bytes.now }
+{
+    if bytes[10] != 0 {
+        return 2;
+    }
+    if !successor(word(bytes, 24), word(bytes, 32)) {
+        return 3;
+    }
+    let count = bytes[6] as usize;
+    let mut i = 0;
+    while i + 1 < count {
+        if !edge_narrows_v2(bytes, i) {
+            return 8;
+        }
+        i += 1;
+    }
+    let leaf = count - 1;
+    let now = word(bytes, 16);
+    if now < word(bytes, 280 + 8 * leaf) {
+        return 4;
+    }
+    if now >= word(bytes, 344 + 8 * leaf) {
+        return 5;
+    }
+    if !subset(word(bytes, 40), word(bytes, 216 + 8 * leaf)) {
+        return 6;
+    }
+    let leaf_ex_cnt = bytes[1464 + leaf] as usize;
+    if halfword(bytes, 8) != halfword(bytes, 200 + 2 * leaf)
+        || !resource::carve_out_matches(
+            bytes,
+            408 + 132 * leaf,
+            1472 + 528 * leaf,
+            leaf_ex_cnt,
+            64,
+        )
+    {
+        return 7;
+    }
+    if !quotas_fit(bytes, count) {
+        return 10;
     }
     0
 }

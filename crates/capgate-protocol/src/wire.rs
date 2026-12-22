@@ -38,7 +38,14 @@ impl EnvelopeHeader {
         })?;
         r.read_zeros(1)?;
         let payload_len = r.read_u32()? as usize;
-        if payload_len > MAX_PAYLOAD_BYTES || payload_len != kind.payload_len() {
+        if payload_len == 0 || payload_len > MAX_PAYLOAD_BYTES {
+            return Err(ProtocolError::InvalidEnvelope(
+                "payload length out of bounds",
+            ));
+        }
+        if let Some(expected_len) = kind.fixed_payload_len()
+            && payload_len != expected_len
+        {
             return Err(ProtocolError::InvalidEnvelope(
                 "payload length does not match kind",
             ));
@@ -59,7 +66,14 @@ impl EnvelopeHeader {
 
 /// Encode a CPGE message (`Header | payload`).
 pub fn encode_envelope(kind: EnvelopeKind, payload: &[u8]) -> Result<Vec<u8>, ProtocolError> {
-    if payload.len() != kind.payload_len() {
+    if payload.is_empty() || payload.len() > MAX_PAYLOAD_BYTES {
+        return Err(ProtocolError::InvalidEnvelope(
+            "payload length out of bounds",
+        ));
+    }
+    if let Some(expected_len) = kind.fixed_payload_len()
+        && payload.len() != expected_len
+    {
         return Err(ProtocolError::InvalidEnvelope("payload length mismatch"));
     }
     let header = EnvelopeHeader {
@@ -73,7 +87,7 @@ pub fn encode_envelope(kind: EnvelopeKind, payload: &[u8]) -> Result<Vec<u8>, Pr
 }
 
 fn encode_fixed_envelope<const N: usize>(kind: EnvelopeKind, payload: &[u8; N]) -> Vec<u8> {
-    debug_assert_eq!(N, kind.payload_len());
+    debug_assert_eq!(Some(N), kind.fixed_payload_len());
     let header = EnvelopeHeader {
         kind,
         payload_len: N,

@@ -15,6 +15,8 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
             "--audience",
             "--workspace",
             "--anchor",
+            "--release-manifest",
+            "--publisher-key",
         ],
         &[
             "--strict-verdict",
@@ -30,6 +32,23 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
             .into(),
     );
     }
+    let release_manifest_opt = match (
+        p.opt_path("--release-manifest"),
+        p.opt_path("--publisher-key"),
+    ) {
+        (Some(m), Some(k)) => {
+            if !p.has("--strict-verdict") {
+                return Err(
+                    "--release-manifest and --publisher-key require --strict-verdict".into(),
+                );
+            }
+            Some((m, k))
+        }
+        (None, None) => None,
+        _ => {
+            return Err("--release-manifest and --publisher-key must be supplied together".into());
+        }
+    };
 
     let report = ReceiptBundle {
         jsonl: p.path("--jsonl")?,
@@ -38,13 +57,15 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
         effective_intervals: p.path("--effective-intervals")?,
         anchor: p.opt_path("--anchor"),
     }
-    .verify(
+    .verify_with_release_manifest(
         &p.deployment()?,
         VerificationRequirements {
             strict_verdict: p.has("--strict-verdict"),
             require_anchor: p.has("--require-anchor"),
             require_final_anchor: p.has("--require-final-anchor"),
         },
+        release_manifest_opt,
+        std::collections::BTreeMap::new(),
     )?;
     if p.has("--json") {
         let out = format_verify_receipt_json(&report, p.has("--require-final-anchor"));

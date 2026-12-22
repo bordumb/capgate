@@ -5,6 +5,7 @@ import hashlib
 import io
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tarfile
@@ -17,6 +18,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bootstrap_npm_packages
 import prepare_release
+import require_ci
 import verify_release_bundle as vrb
 
 
@@ -313,6 +315,97 @@ class ReleaseAutomationTests(unittest.TestCase):
         self.assertEqual([name for name, _ in selected], ["@capgate/verifier-wasm"])
         with self.assertRaises(ValueError):
             bootstrap_npm_packages.select_packages(["@capgate/nonexistent"])
+
+
+SHA = "a" * 40
+
+
+def ci_run(number=1, **changes):
+    run = {
+        "head_sha": SHA,
+        "event": "push",
+        "head_branch": "main",
+        "status": "completed",
+        "conclusion": "success",
+        "run_number": number,
+        "html_url": f"https://example.invalid/{number}",
+    }
+    return {**run, **changes}
+
+
+class ReleaseCiGateTests(unittest.TestCase):
+    def verdict(self, *runs):
+        return require_ci.decide(runs, SHA)[0]
+
+    def wait(self, *responses, timeout=100, grace=30):
+        """Replay API responses, repeating the last one, on a fake clock."""
+        now = [0]
+        pending = list(responses)
+
+        def fetch():
+            response = pending.pop(0) if len(pending) > 1 else pending[0]
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        return require_ci.wait_for_ci(
+            fetch, SHA, timeout, grace, 10, clock=lambda: now[0], sleep=sleep
+        )
+
+    def test_accepts_main_and_manual_runs_of_the_exact_commit(self):
+        self.assertIs(self.verdict(ci_run()), require_ci.Verdict.PASSED)
+        manual = ci_run(event="workflow_dispatch", head_branch="v0.2.0")
+        self.assertIs(self.verdict(manual), require_ci.Verdict.PASSED)
+
+    def test_ignores_runs_that_did_not_test_the_release_commit(self):
+        for changes in (
+            {"head_sha": "b" * 40},
+            {"event": "pull_request", "head_branch": "feature"},
+            {"head_branch": "feature"},
+            {"conclusion": "cancelled"},
+        ):
+            with self.subTest(changes=changes):
+                self.assertIs(self.verdict(ci_run(**changes)), require_ci.Verdict.MISSING)
+
+    def test_only_success_passes(self):
+        for conclusion in ("failure", "timed_out", "skipped", "neutral", "startup_failure", None):
+            with self.subTest(conclusion=conclusion):
+                self.assertIs(self.verdict(ci_run(conclusion=conclusion)), require_ci.Verdict.FAILED)
+
+    def test_newest_usable_run_decides(self):
+        failed = {"conclusion": "failure"}
+        self.assertIs(self.verdict(ci_run(1, **failed), ci_run(2)), require_ci.Verdict.PASSED)
+        self.assertIs(self.verdict(ci_run(1), ci_run(2, **failed)), require_ci.Verdict.FAILED)
+        running = ci_run(2, status="in_progress", conclusion=None)
+        self.assertIs(self.verdict(ci_run(1), running), require_ci.Verdict.RUNNING)
+
+    def test_waits_for_a_run_then_passes_or_fails(self):
+        running = [ci_run(status="in_progress", conclusion=None)]
+        self.assertTrue(self.wait([], running, [ci_run()]))
+        self.assertFalse(self.wait([], running, [ci_run(conclusion="failure")]))
+
+    def test_missing_stuck_or_unreadable_ci_fails_closed(self):
+        self.assertFalse(self.wait([]))
+        self.assertFalse(self.wait([ci_run(status="queued", conclusion=None)]))
+        error = subprocess.CalledProcessError(1, "gh")
+        self.assertFalse(self.wait(error))
+        self.assertTrue(self.wait(error, [ci_run()]))
+
+    def test_every_publishing_job_waits_for_ci(self):
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
+        jobs = re.split(r"^  (?=[\w-]+:$)", workflow.read_text().split("\njobs:\n")[1], flags=re.M)
+        publishing = [job for job in jobs if "\n    environment: release\n" in job]
+        self.assertEqual(len(publishing), 3)
+        for job in publishing:
+            with self.subTest(job=job.split(":")[0]):
+                self.assertRegex(job, r"\n    needs: \[.*\bci-passed\b.*\]\n")
+                self.assertNotIn("always()", job)
+        for job in jobs:
+            if re.search(r"(contents|id-token): write", job):
+                self.assertIn(job, publishing)
 
 
 if __name__ == "__main__":

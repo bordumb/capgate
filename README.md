@@ -1,35 +1,62 @@
 # Capgate
 
-Capgate lets an agent read, list or write files under a delegated grant. A caller signs the exact operation and path. A local gateway checks the grant, records the decision, and records the outcome separately. An offline verifier can replay the decisions from the signed log.
+Capgate lets an agent read, list, write or invoke external resource adapters under a delegated capability grant. A caller signs the exact operation, target scope and sequence counter with a post-quantum leaf key. A local gateway checks the grant chain, records the authorization decision, and records the execution outcome separately. An offline verifier replays every decision from the signed log without trusting or contacting the gateway.
 
 **Experimental Rust implementation for macOS and Linux.** The [candidate evaluator and independent model](docs/0002_acceptance.md) have local checks. Executable verification remains open. The current backend uses Rust. Treat this as a development preview.
 
-## Try it locally
+## Try it in 30 seconds
 
-From a checkout, use stable Rust, a C compiler for bundled SQLite, Node.js 22 or newer and Python 3.11 or newer. The demo installs no global packages.
+Requires only stable Rust and a C compiler for bundled SQLite—no cloud account, no external database, no Node setup for the first command and no model API key:
 
 ```sh
 cargo build --locked -p capgate-cli
-python3 scripts/cli/demo.py
+./target/debug/capgate demo --keep /tmp/capgate-try
 ```
 
-The [demo](scripts/cli/demo.py) creates temporary keys, delegates read access from `src` to `src/auth`, starts a separate gateway, and sends reads through the Node MCP adapter. It revokes the child grant and repeats the first read.
+In under five seconds, `capgate demo` mints real `ML-DSA-65 + Ed25519` and `2-of-2` `ThresholdV1` delegation chains, executes five capability workflows across three `ResourceAdapter` domains in SQLite `WAL`, deletes the gateway database, and replays the exported log from genesis:
 
 ```text
-ALLOW  src/auth/login.rs  pub fn login() {}
-DENY   src/private.rs  ResourceDenied
-DENY   src/auth/login.rs  Revoked
+[capgate demo] host=macos mode=cooperative enforced_ready=false (in-process quickstart mediates gateway & staged-session calls; Linux enforced FUSE/openat2/seccomp_unotify closes direct-filesystem bypass)
+
+[1/5] Same-folder secret carve-out (namespace=1 FsPath, ML-DSA-65 + Ed25519)
+  ALLOW  read_file src/checkout/tax.rs              outcome=Succeeded
+  DENY   read_file src/checkout/.env.production     reason=ResourceDenied (file exists on disk; 0 secret bytes disclosed)
+
+[2/5] Subagent swarm budget-amplification defense (namespace=2 ResourcePath, 5000 usd_cent pool)
+  ALLOW  subagent-1 refund 2500 usd_cent  reason=Ok remaining=2500 usd_cent
+  ALLOW  subagent-2 refund 2500 usd_cent  reason=Ok remaining=0 usd_cent
+  DENY   subagent-3 refund 1000 usd_cent  reason=QuotaExceeded remaining=0 usd_cent
+
+[3/5] Private staged edit & concurrent clobber CAS (namespace=4 LocalWorkspaceRevision)
+  ALLOW  reviewer apply agent-a (r1->r2)            outcome=Succeeded pre_state=.. effect=..
+  CAS    reviewer apply racing agent-b (stale r1)   outcome=PreconditionFailed observed=.. (0 bytes clobbered)
+
+[4/5] 2-of-2 ThresholdV1 break-glass & cross-branch revocation cascade (Hop v3)
+  ALLOW  read_file src/treasury/wire.rs             outcome=Succeeded (2-of-2 leads co-signed, tethered to checkout session)
+  REVOKE primary src/checkout session               decision=RevokedAck (single revocation order)
+  DENY   read_file src/checkout/tax.rs              reason=Revoked (primary session killed)
+  DENY   read_file src/treasury/wire.rs             reason=Revoked (cross-branch break-glass killed automatically)
+
+[5/5] Serverless post-quantum offline replay (gateway closed & state DB deleted)
+  VERIFIED records=22 allowed=7 denied=4 revoked=1 succeeded=6 precondition_failed=1 anchored=true unanchored_suffix=0 settled=5000/5000 usd_cent rev2_effect_verified=true
 ```
 
-The last line starts with `VERIFIED` and includes `pending=0`, `anchored=true` and `unanchored_suffix=0`. The demo checks the returned text, keeps the provisioned trust history separate from the log export, then removes its temporary directory. Its checkpoint lives on the same host. Protect checkpoints independently in a real deployment.
+`capgate demo --keep /tmp/capgate-try` prints three copy-paste challenges pinned to your generated workspace ID:
 
-## Review a narrower grant offline
+1. **Corrupt one byte in a copy of the signed log** (`/tmp/capgate-try/audit-tampered`) and watch `capgate verify-receipt --require-final-anchor` catch the exact tampered record while keeping `/tmp/capgate-try/audit` intact.
+2. **Reconstruct the incident, `usd_cent` budget & verified `rev2.snapshot` effect timeline offline** with `./target/debug/capgate audit explain '/tmp/capgate-try/audit' --trust '/tmp/capgate-try/trust' --unit-catalog '/tmp/capgate-try/audit/unit-catalog.toml' --effect-for <APPLY_RECEIPT> --effect '/tmp/capgate-try/audit/rev2.snapshot' --require-final-anchor --show-paths`.
+3. **Run an isolated command inside the carved-out checkout view** with `./target/debug/capgate run` (confirming `tax.rs` is visible while `.env.production` is absent from the projected directory).
 
-Run `python3 scripts/cli/offline_demo.py` after building. Two sample reviews
-read login code. A third needs a shared cookie file. The [offline
-guide](docs/offline-review.md) shows how to find the first changed decision,
-check checkpoint coverage and inspect the additional files exposed by a
-prefix. The proposal never changes a running gateway.
+### Split Unix-socket MCP demo & offline policy simulation
+
+To exercise the split-process `capgate serve` Unix-socket daemon with the Node.js MCP proxy adapter (requires Node.js 22+ and Python 3.11+):
+
+```sh
+python3 scripts/cli/demo.py
+python3 scripts/cli/offline_demo.py
+```
+
+[demo.py](scripts/cli/demo.py) delegates read access from `src` to `src/auth`, sends JSON-RPC `2025-03-26` tool calls through `packages/mcp-proxy`, revokes the child grant mid-session, and verifies the anchored export offline. [offline_demo.py](scripts/cli/offline_demo.py) synthesizes and simulates a narrower least-privilege candidate grant against recorded task history without touching a running gateway (see the [offline guide](docs/offline-review.md)).
 
 ## Try a real client
 
@@ -62,21 +89,21 @@ See [operations](docs/operations.md) for recovery and Linux isolation.
 
 ## Deployment boundaries
 
-- **Cooperative mode** runs on macOS and Linux. The demo uses this mode. A caller with independent filesystem access can bypass the gateway.
+- **Cooperative mode** runs on macOS and Linux. A caller with independent filesystem access can bypass the gateway.
 - **Enforced mode** requires Linux `openat2`, an isolated workspace, separate principals and no alternate path to the files. The operator supplies that isolation. See the [threat boundary](docs/specs/0001_initial_spec.md#1-threat-boundary).
 - **Socket transport** uses one authenticated Unix socket connection per call. Upgrade the daemon and clients together for IPC v2. Clients pin the gateway public key. Requests and replies are signed and include fresh challenges from both peers. Local filesystem permissions and OS isolation protect confidentiality. Keep the socket in a trusted directory outside the workspace, without group or other write access. Use mode `0600` by default or `0660` with a dedicated group.
-- **Evidence** separates authorization from execution. A signed outcome is a gateway assertion. Offline replay checks the signed history against independently supplied policy history and activation intervals. Only a trusted checkpoint bounds truncation. `--strict-verdict` and `--check-host-claim` fail closed until verified release evidence is available.
+- **Evidence** separates authorization from execution. A signed outcome is a gateway assertion. Offline replay checks the signed history against independently supplied policy history and activation intervals. Only a trusted checkpoint bounds truncation. `--strict-verdict` requires a publisher-signed `RattleReleaseManifest` (`--release-manifest` and `--publisher-key`); `--check-host-claim` fails closed until authenticated host markers are supplied.
 
 ## Components
 
 | Component | Responsibility |
 | --- | --- |
-| [Files](crates/capgate-files) | Bounded input reads and shared file metadata checks |
+| [Files](crates/capgate-files) | Bounded input reads, host containment preflight and shared file metadata checks |
 | [Protocol](crates/capgate-protocol) | Canonical codecs, resource scopes and the pure Rust evaluator |
-| [Crypto](crates/capgate-crypto) | Hybrid ML-DSA-65 + Ed25519 by default, ML-DSA-87 and Ed25519 compatibility profiles, signed log replay and [interop fixtures](docs/vectors/README.md) |
-| [SDK](crates/capgate-sdk) | Caller keys, provisioning inputs, delegation, signed submissions and offline verification |
-| [Runtime](crates/capgate-runtime) | Gateway startup and recovery, MCP sessions, SQLite WAL state, dispatch, revocation, checkpoints and exports |
-| [CLI](crates/capgate-cli) | Command arguments, standard streams, result formatting and exit status |
+| [Crypto](crates/capgate-crypto) | Hybrid ML-DSA-65 + Ed25519 by default, ML-DSA-87, SLH-DSA-SHAKE-256f, Ed25519 compatibility and ThresholdV1 profiles, signed log replay and [interop fixtures](docs/vectors/README.md) |
+| [SDK](crates/capgate-sdk) | Caller keys, provisioning inputs, delegation, access elevation, policy simulation, multi-enclave merge and offline verification |
+| [Runtime](crates/capgate-runtime) | Gateway startup and recovery, MCP sessions, local staged CoW workspaces, SQLite WAL state, dispatch, revocation, checkpoints and exports |
+| [CLI](crates/capgate-cli) | Command arguments, `capgate demo`, `capgate run`/`session`, standard streams, result formatting and exit status |
 | [Node adapter](packages/mcp-proxy) | Launches `capgate mcp-proxy` over standard input and output |
 
 Rust callers can use `capgate-sdk` without the gateway or SQLite. The [Rust workflow test](crates/capgate-cli/tests/library_workflow.rs) shows how to provision a gateway, submit signed requests and verify an anchored export with independently pinned trust inputs. Check the receipt, checkpoint and export results separately. A failed export can follow a committed action.
@@ -134,6 +161,11 @@ and research requirements.
 - [Spec 0017 — Leaf-grant stream identity and verifiable event cursors](docs/specs/0017_leaf_streams_and_verifiable_event_cursors.md)
 - [Spec 0018 — Stateless threshold quorum public keys (`SuiteId::ThresholdV1`)](docs/specs/0018_threshold_quorum_keys.md)
 - [Spec 0019 — Schema v2 composable protocol: domain-blind calls, carve-out scopes, subtree quotas, CAS, and effect commitments](docs/specs/0019_schema_v2_composable_protocol.md)
+- [Spec 0020 — Rattle `EvaluateActionV2` evaluator, Stage 2 obligations and release-manifest verification](docs/specs/0020_rattle_v2_evaluator_and_stage2_obligations.md)
+- [Spec 0021 — Cross-branch revocation dependencies and dynamic access elevation](docs/specs/0021_cross_branch_revocation_dependencies_and_elevation.md)
+- [Spec 0022 — Schema-v2 policy discovery, counterfactual quota simulation and FIPS 205 `SlhDsaShake256f`](docs/specs/0022_schema_v2_policy_simulation_and_slh_dsa_profile.md)
+- [Spec 0023 — Unified single-host session CLI, staged CoW workspace lifecycle and disconnected edge enclave merge](docs/specs/0023_unified_session_cli_cow_workspaces_and_edge_merge.md)
+- [Spec 0024 — Thirty-second local developer quickstart and README front door](docs/specs/0024_thirty_second_developer_quickstart.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)
 

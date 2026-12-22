@@ -3,7 +3,10 @@
 use super::{
     CliResult,
     args::ParsedArgs,
-    audit::{load_deployment_from_custody, verify_independent_history_file},
+    audit::{
+        load_deployment_from_custody, resolve_custody_intervals_path, resolve_evidence_jsonl_path,
+        resolve_optional_anchor_path, verify_independent_history_file,
+    },
     policy::load_unit_catalog,
 };
 use capgate_protocol::{CanonicalName, MAX_QUOTA_SLOTS, NAMESPACE_FILESYSTEM, to_hex};
@@ -212,19 +215,16 @@ fn resolve_single_enclave(
     let sidecar = ev_root.join("sidecar.bin");
     verify_independent_history_file(&history, &sidecar)?;
     let deployment = load_deployment_from_custody(&tr_root)?;
-    let anchor_path = tr_root.join("anchor");
-    let anchor = match anchor_path.symlink_metadata() {
-        Ok(_) => Some(anchor_path),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
+    let jsonl = resolve_evidence_jsonl_path(&ev_root)?;
+    let intervals = resolve_custody_intervals_path(&tr_root)?;
+    let anchor = resolve_optional_anchor_path(&tr_root)?;
     Ok(ResolvedEnclavePaths {
         label,
         deployment,
-        jsonl: ev_root.join("audit.jsonl"),
+        jsonl,
         sidecar,
         history,
-        intervals: tr_root.join("intervals.txt"),
+        intervals,
         anchor,
     })
 }

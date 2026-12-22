@@ -5,6 +5,7 @@ mod audit_merge;
 mod caller;
 mod custody;
 mod delegate;
+mod demo;
 mod evidence;
 mod gateway;
 mod help;
@@ -22,6 +23,7 @@ const HELP: &str = "Capgate — signed filesystem grants and offline receipt ver
 
 Usage: capgate <command> [flags]
 
+Quickstart demo
 Setup      keygen, threshold-key, provision, custody init, migrate-epoch-windows
 Delegate   grant, attenuate, revoke, cosign, access
 Gateway    serve, checkpoint
@@ -57,7 +59,7 @@ fn run(args: &[String]) -> CliResult<()> {
         }
     }
     let cmd = args.first().map(String::as_str).ok_or(
-        "usage: capgate <keygen|threshold-key|provision|custody|migrate-epoch-windows|serve|run|session|grant|attenuate|revoke|cosign|access|sign-action|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt|audit|policy> [flags]",
+        "usage: capgate <demo|keygen|threshold-key|provision|custody|migrate-epoch-windows|serve|run|session|grant|attenuate|revoke|cosign|access|sign-action|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt|audit|policy> [flags]",
     )?;
     let rest = &args[1..];
     if help::is_help(rest)
@@ -67,6 +69,7 @@ fn run(args: &[String]) -> CliResult<()> {
     }
 
     match cmd {
+        "demo" => demo::run(rest),
         "keygen" => setup::keygen(rest),
         "threshold-key" => threshold::threshold_key(rest),
         "migrate-epoch-windows" => setup::migrate_windows(rest),

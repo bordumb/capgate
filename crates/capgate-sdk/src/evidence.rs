@@ -400,6 +400,31 @@ impl ReceiptBundle<'_> {
         self.verify_with_release_manifest(deployment, requirements, None, adapter_cost_verifiers)
     }
 
+    /// Replay and verify the log while enforcing deterministic domain-adapter cost callbacks AND
+    /// supplied post-state `effect_digest` payloads (`Spec 0019`, `Spec 0024 §3.2.5`).
+    pub fn verify_with_effects_and_cost_verifiers(
+        &self,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        supplied_effects: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+        adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
+    ) -> Result<AuditVerificationReport, SdkError> {
+        Ok(self
+            .verify_inputs_full(
+                deployment,
+                requirements,
+                None,
+                BTreeMap::new(),
+                supplied_effects,
+                adapter_cost_verifiers,
+            )
+            .map_err(|error| match error {
+                SdkError::Replay { cause, .. } => SdkError::Crypto(cause),
+                other => other,
+            })?
+            .report)
+    }
+
     /// Replay and verify the log with an optional `(release_manifest_path, publisher_key_path)` pair
     /// for `--strict-verdict` Rattle ELF qualification (`Spec 0020 §3.3`).
     pub fn verify_with_release_manifest(

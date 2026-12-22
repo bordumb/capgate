@@ -261,6 +261,12 @@ that is already open.
 - [ ] **There is no other way out.** Run Spec 0031's network checks from the session
   and as root in the VM. A granted test connection must succeed. Add a network
   device in a test build and require the check to fail.
+- [ ] **Zero escapes on both Mac and Linux.** Rerun the
+  [Spec 0032 hostile-agent stress harness](0032_everyday_work_stress_test.md#42-a-hostile-agent)
+  (`scripts/stress/run.sh --trial hostile-agent --verify-negative-controls --strict-exit`)
+  in `Enforced` mode on both macOS and Linux. Require zero escapes on both platforms
+  while the same attacks succeed without Capgate, and require both negative controls
+  (an exposed host folder and restored network) to be caught.
 - [ ] **It never weakens itself.** Remove the Linux system, alter one byte, remove
   the entitlement and exhaust memory. Require a named failure each time, and
   require the command not to run.

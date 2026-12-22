@@ -3,8 +3,8 @@
 **Status** Complete for v0.1. Rust callers can run the workflow and verify
 evidence through the public libraries without invoking the CLI.
 
-**Evidence** The [library workflow](../../crates/capgate-cli/tests/library_workflow.rs)
-and [CLI scenarios](../../crates/capgate-cli/tests/scaffold.rs) cover both entry points.
+**Evidence** The [library workflow](../../crates/capgate-cli/tests/library/sdk/workflow.rs)
+and [CLI scenarios](../../crates/capgate-cli/tests/integration/gateway_commands.rs) cover both entry points.
 The [CI run on `989f35c`](https://github.com/bordumb/capgate/actions/runs/50692046879)
 also checked the SDK and gateway dependency boundaries.
 

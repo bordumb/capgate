@@ -144,11 +144,11 @@ authorization for a live trial. Neither command issues a grant.
 ## Reproduce the checks
 
 ~~~sh
-cargo test --release --locked -p capgate-cli --test library_workflow offline:: -- --include-ignored
+cargo test --release --locked -p capgate-cli --test library sdk::offline_review:: -- --include-ignored
 python3 scripts/verification/offline_mutations.py
 ~~~
 
-All 17 [offline tests](../crates/capgate-cli/tests/library_workflow/offline.rs)
+All 17 [offline tests](../crates/capgate-cli/tests/library/sdk/offline_review.rs)
 passed on macOS ARM64 and Alpine Linux ARM64 kernel 6.18.60 in a local VM.
 They cover signed uncertainty, truncated prefixes, revocation outside
 the visible window, redaction, signatures, outputs, role retirement, new
@@ -171,6 +171,6 @@ accepts only v1 records. Other journals require their own verifiers.
 The Linux musl run also exposed a transient inherited lock between parallel
 tests that started a subprocess and reopened a gateway. The harness now
 keeps fork and exec outside other tests' provisioning and reopen steps.
-The [workflow tests](../crates/capgate-cli/tests/library_workflow.rs) passed
+The [workflow tests](../crates/capgate-cli/tests/library/sdk/workflow.rs) passed
 eight consecutive Linux runs with twelve test threads and an additional
 run including the thousand-denial check. Production locking is unchanged.

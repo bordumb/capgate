@@ -89,15 +89,15 @@ The following tests exercise the v0.1 requirements.
 
 | Requirement | Evidence |
 | --- | --- |
-| Hybrid grants, narrowing, sibling access after revocation, both denied paths and independent verification | [Runtime scenario](../../crates/capgate-runtime/tests/runtime_tests.rs) and [split CLI](../../crates/capgate-cli/tests/scaffold.rs) |
-| Key, branch and signature substitution, independent framing and interop | [Crypto tests](../../crates/capgate-crypto/tests/crypto_vectors.rs), [concurrent branches](../../crates/capgate-runtime/tests/acceptance.rs) and [fixtures](../vectors/README.md) |
-| Same sequence competition, sibling concurrency, issuer-scoped revocation and order IDs, unauthorized and repeated orders | [Concurrent sibling test](../../crates/capgate-runtime/tests/acceptance.rs) |
-| Exact denial retry after revocation and restart, conflicting action and order IDs, stale sequence | [Concurrent sibling test](../../crates/capgate-runtime/tests/acceptance.rs) |
-| Exclusivity of expiration, rollback at restart, active epoch windows and key cutoffs | [Dispatch tests](../../crates/capgate-runtime/src/recovery_tests.rs) and [epoch and clock tests](../../crates/capgate-runtime/tests/runtime_tests/epochs.rs) |
-| Counter exhaustion, malformed frames, error precedence and canonical path boundaries | [Protocol tests](../../crates/capgate-protocol/tests/vectors.rs) |
-| Unsupported MCP methods, metadata constraints, duplicate keys and tool argument types | [Classifier tests](../../crates/capgate-runtime/tests/runtime_tests/mcp.rs) and [metadata tests](../../crates/capgate-runtime/tests/acceptance.rs) |
-| Signed but substituted authorization, truncated anchors, missing history and invalid schedules | [Replay tests](../../crates/capgate-crypto/tests/crypto_vectors.rs), [CLI scenarios](../../crates/capgate-cli/tests/scaffold.rs) and [SDK parity](../../crates/capgate-cli/tests/library_workflow.rs) |
-| Torn JSONL, failed publication, uncommitted SQLite transactions and interruption during export | [Export tests](../../crates/capgate-runtime/tests/runtime_tests/exports.rs), [publication tests](../../crates/capgate-runtime/src/recovery_tests/publication.rs) and [process exits](../../crates/capgate-runtime/src/recovery_tests.rs) |
+| Hybrid grants, narrowing, sibling access after revocation, both denied paths and independent verification | [Runtime scenario](../../crates/capgate-runtime/tests/integration/gateway_workflow.rs) and [split CLI](../../crates/capgate-cli/tests/integration/gateway_commands.rs) |
+| Key, branch and signature substitution, independent framing and interop | [Crypto tests](../../crates/capgate-crypto/tests/integration/vectors.rs), [concurrent branches](../../crates/capgate-runtime/tests/integration/concurrent_callers.rs) and [fixtures](../vectors/README.md) |
+| Same sequence competition, sibling concurrency, issuer-scoped revocation and order IDs, unauthorized and repeated orders | [Concurrent sibling test](../../crates/capgate-runtime/tests/integration/concurrent_callers.rs) |
+| Exact denial retry after revocation and restart, conflicting action and order IDs, stale sequence | [Concurrent sibling test](../../crates/capgate-runtime/tests/integration/concurrent_callers.rs) |
+| Exclusivity of expiration, rollback at restart, active epoch windows and key cutoffs | [Dispatch tests](../../crates/capgate-runtime/src/recovery_tests.rs) and [epoch and clock tests](../../crates/capgate-runtime/tests/integration/epochs.rs) |
+| Counter exhaustion, malformed frames, error precedence and canonical path boundaries | [Protocol tests](../../crates/capgate-protocol/tests/integration/vectors.rs) |
+| Unsupported MCP methods, metadata constraints, duplicate keys and tool argument types | [Classifier tests](../../crates/capgate-runtime/tests/integration/mcp.rs) and [metadata tests](../../crates/capgate-runtime/tests/integration/concurrent_callers.rs) |
+| Signed but substituted authorization, truncated anchors, missing history and invalid schedules | [Replay tests](../../crates/capgate-crypto/tests/integration/vectors.rs), [CLI scenarios](../../crates/capgate-cli/tests/integration/gateway_commands.rs) and [SDK parity](../../crates/capgate-cli/tests/library/sdk/workflow.rs) |
+| Torn JSONL, failed publication, uncommitted SQLite transactions and interruption during export | [Export tests](../../crates/capgate-runtime/tests/integration/exports.rs), [publication tests](../../crates/capgate-runtime/src/recovery_tests/publication.rs) and [process exits](../../crates/capgate-runtime/src/recovery_tests.rs) |
 
 There is no separate static chain cache to invalidate. The same-session and
 post-restart checks require current revocation state even for previously valid

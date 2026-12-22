@@ -17,7 +17,7 @@ its target directly. The [accepted-head check](../../integrations/sessions/src/r
 samples the workspace clock under its write reservation before the protected
 callback. A clock rollback prevents that callback from running. Schema-v2
 `expected_pre_state` compare-and-swap preconditions and `effect_digest`
-post-state commitments in [library_workflow.rs](../../crates/capgate-cli/tests/library_workflow.rs)
+post-state commitments in [library/sdk/limits_and_resources.rs](../../crates/capgate-cli/tests/library/sdk/limits_and_resources.rs)
 allow external adapters to bind reviewed workspace state transitions into
 canonical signed gateway receipts verifiable offline.
 

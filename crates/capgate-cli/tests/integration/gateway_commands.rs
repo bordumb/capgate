@@ -1,17 +1,7 @@
-#[path = "scaffold/evidence.rs"]
-mod evidence;
-#[path = "scaffold/fixtures.rs"]
-mod fixtures;
-#[path = "scaffold/flags.rs"]
-mod flags;
-#[path = "scaffold/paths.rs"]
-mod paths;
-#[path = "scaffold/proxy.rs"]
-mod proxy;
+//! The whole path through separate commands: keys, grants, a gateway, actions and evidence.
 
-use fixtures::*;
+use super::*;
 
-use std::process::Command;
 #[cfg(unix)]
 #[test]
 fn split_gateway_and_leaf_adapter_end_to_end() {

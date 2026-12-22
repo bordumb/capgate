@@ -1,117 +1,19 @@
 //! Acceptance, parity, and negative-control tests for Spec 0029
 //! (`docs/specs/0029_ergonomic_cli_porcelain_and_deployment_homes.md`).
 
+use crate::linked_projects::*;
 use capgate_crypto::{KeyPair, ValidatedEpoch, verify_chain_time_window};
-use capgate_files::{account_home_dir, lock_private_file_exclusive};
+use capgate_files::account_home_dir;
 use capgate_protocol::{
     CallOperation, CanonicalName, DelegationChain, Deployment, EnforcementMode, MatchMode,
-    ObjectId, ProfileId, ResourceScope, SuiteId, resolve_hex_id_prefix, to_hex,
+    ObjectId, ProfileId, ResourceScope, SuiteId, resolve_hex_id_prefix,
 };
 use capgate_sdk::{GrantParams, Provisioning, attenuate_grant, mint_root_grant};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_capgate")
-}
-
-fn run_capgate(cwd: Option<&Path>, args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(bin());
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env_remove("CAPGATE_SESSION_ID");
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    cmd.output().expect("spawn capgate")
-}
-
-fn json_out(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout).expect("stdout json")
-}
-
-fn json_err(out: &Output) -> Value {
-    serde_json::from_slice(&out.stderr).expect("stderr json")
-}
-
-struct TempDirGuard(PathBuf);
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        let id = capgate_runtime::random_object_id().expect("random id");
-        let dir =
-            std::env::temp_dir().join(format!("cg-s29-{tag}-{}", &to_hex(id.as_bytes())[..12]));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-struct LinkedProjectCleanup {
-    project_path: PathBuf,
-    home_dirs: Vec<PathBuf>,
-}
-impl LinkedProjectCleanup {
-    fn new(project_path: &Path) -> Self {
-        Self {
-            project_path: project_path
-                .canonicalize()
-                .unwrap_or_else(|_| project_path.to_path_buf()),
-            home_dirs: Vec::new(),
-        }
-    }
-    fn track_home(&mut self, home: PathBuf) {
-        self.home_dirs.push(home);
-    }
-}
-impl Drop for LinkedProjectCleanup {
-    fn drop(&mut self) {
-        let Ok(acct) = account_home_dir() else { return };
-        let reg_root = acct.join(".capgate");
-        let _lock = lock_private_file_exclusive(&reg_root.join("projects.lock")).ok();
-        let reg_path = reg_root.join("projects.json");
-        if let Ok(raw) = fs::read(&reg_path)
-            && let Ok(mut doc) = serde_json::from_slice::<Value>(&raw)
-            && let Some(arr) = doc.get_mut("projects").and_then(Value::as_array_mut)
-        {
-            arr.retain(|item| {
-                let matched = item
-                    .get("project_path")
-                    .and_then(Value::as_str)
-                    .map(Path::new)
-                    == Some(self.project_path.as_path());
-                if matched && let Some(h) = item.get("home_dir").and_then(Value::as_str) {
-                    let _ = fs::remove_dir_all(h);
-                }
-                !matched
-            });
-            if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
-                let _ = fs::write(&reg_path, bytes);
-            }
-        }
-        for dir in &self.home_dirs {
-            let _ = fs::remove_dir_all(dir);
-        }
-    }
-}
-
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -305,19 +207,6 @@ fn apply_expert_session(
     run_capgate(None, &args, &[])
 }
 
-fn setup_dirty_project(tmp: &Path) -> (PathBuf, LinkedProjectCleanup) {
-    let proj = tmp.join("myproj");
-    for sub in ["src/auth", ".git", "docs", "assets", ".capgate"] {
-        fs::create_dir_all(proj.join(sub)).expect("dir");
-    }
-    fs::write(proj.join(".git/HEAD"), "ref: refs/heads/main\n").expect("git");
-    fs::write(proj.join("src/auth/login.rs"), "pub fn login() {}\n").expect("login");
-    fs::write(proj.join("assets/big.bin"), vec![0x42u8; 5 * 1024 * 1024]).expect("5mib");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("/etc/hosts", proj.join("docs/link")).expect("symlink");
-    (proj.clone(), LinkedProjectCleanup::new(&proj))
-}
-
 fn spawn_home_server(home: &Path, sock: &Path) -> Child {
     let server = Command::new(bin())
         .args([
@@ -353,10 +242,6 @@ fn socket_ready(sock: &Path) -> bool {
     {
         sock.exists()
     }
-}
-
-fn lock_registry() -> std::sync::MutexGuard<'static, ()> {
-    REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn run_capgate_with_stdin(cwd: Option<&Path>, args: &[&str], stdin_bytes: &[u8]) -> Output {
@@ -1378,201 +1263,4 @@ fn sec32_connect_is_refused_in_cooperative_mode_before_the_command_runs() {
     let err = String::from_utf8_lossy(&refused.stderr);
     assert!(err.contains("--connect needs a protected session"), "{err}");
     assert!(run(&[]).status.success(), "the same run without --connect");
-}
-
-/// Everyday `run --allow` on a real enforced Linux host (`Spec 0029 §2.2`).
-#[cfg(target_os = "linux")]
-mod enforced_everyday {
-    use super::*;
-    use std::io::{BufRead, BufReader};
-
-    fn enforced_ready() -> bool {
-        let caps = capgate_files::HostContainmentCapabilities::probe();
-        let required = std::env::var("CAPGATE_REQUIRE_LINUX_ENFORCED").as_deref() == Ok("1");
-        assert!(
-            caps.enforced_ready() || !required,
-            "missing enforced prerequisites: {:?}",
-            caps.missing_enforced_prerequisites()
-        );
-        caps.enforced_ready()
-    }
-
-    /// Project with a secret, a sibling folder and a symlink outside the allowed `src/auth`.
-    fn link_enforced_project(tmp: &Path) -> (PathBuf, LinkedProjectCleanup) {
-        let (proj, mut cleanup) = setup_dirty_project(tmp);
-        fs::write(proj.join(".env"), "PROD_KEY=do-not-leak\n").expect("env");
-        fs::create_dir_all(proj.join("src/other")).expect("sibling");
-        fs::write(proj.join("src/other/private.rs"), "TOP_SECRET\n").expect("private");
-        let init = run_capgate(Some(&proj), &["init", "--mode", "enforced", "--json"], &[]);
-        assert!(init.status.success(), "{}", stderr_of(&init));
-        cleanup.track_home(PathBuf::from(json_out(&init)["home_dir"].as_str().unwrap()));
-        (proj, cleanup)
-    }
-
-    fn stderr_of(out: &Output) -> String {
-        String::from_utf8_lossy(&out.stderr).into_owned()
-    }
-
-    fn run_sh(proj: &Path, script: &str) -> Output {
-        run_capgate(
-            Some(proj),
-            &["run", "--allow", "src/auth", "--", "/bin/sh", "-c", script],
-            &[],
-        )
-    }
-
-    /// Run `script` successfully and return the short session id from the banner.
-    fn run_ok(proj: &Path, script: &str) -> (String, Output) {
-        let out = run_sh(proj, script);
-        let err = stderr_of(&out);
-        assert!(out.status.success(), "{err}");
-        let sid = err.split("session=").nth(1).expect("banner")[..8].to_owned();
-        (sid, out)
-    }
-
-    fn apply(proj: &Path, sid: &str) -> Output {
-        let review = json_err(&run_capgate(Some(proj), &["review", sid, "--json"], &[]));
-        let rev = review["next_command"][4].as_str().expect("review id");
-        run_capgate(Some(proj), &["review", sid, "--apply", rev, "--json"], &[])
-    }
-
-    #[test]
-    fn sec22_enforced_run_allow_starts_when_project_has_files_outside_allowed_folder() {
-        if !enforced_ready() {
-            return;
-        }
-        let _serial = lock_registry();
-        let tmp = TempDirGuard::new("enforced-everyday");
-        let (proj, _cleanup) = link_enforced_project(tmp.path());
-        let (sid, out) = run_ok(
-            &proj,
-            &format!(
-                "cat src/auth/login.rs; ls -A . src; \
-                 ! cat .env && ! cat src/other/private.rs && ! cat '{}/.env' && \
-                 echo '// ok' >> src/auth/login.rs",
-                proj.display()
-            ),
-        );
-        let seen = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(seen.contains("pub fn login()"), "{seen}");
-        for hidden in ["do-not-leak", "TOP_SECRET", ".env", "other"] {
-            assert!(!seen.contains(hidden), "leaked {hidden}: {seen}");
-        }
-        let applied = apply(&proj, &sid);
-        assert!(applied.status.success(), "{}", stderr_of(&applied));
-        assert_eq!(
-            fs::read_to_string(proj.join("src/auth/login.rs")).unwrap(),
-            "pub fn login() {}\n// ok\n"
-        );
-        assert_eq!(
-            fs::read_to_string(proj.join(".env")).unwrap(),
-            "PROD_KEY=do-not-leak\n"
-        );
-    }
-
-    #[test]
-    fn sec22_owner_edit_during_enforced_run_is_a_conflict_at_apply() {
-        if !enforced_ready() {
-            return;
-        }
-        let _serial = lock_registry();
-        let tmp = TempDirGuard::new("enforced-live-edit");
-        let (proj, _cleanup) = link_enforced_project(tmp.path());
-        let (sid, _) = run_ok(&proj, "echo '// agent' >> src/auth/login.rs");
-        fs::write(proj.join("src/auth/login.rs"), "// owner\n").unwrap();
-        let applied = apply(&proj, &sid);
-        assert_eq!(
-            json_err(&applied)["code"].as_str(),
-            Some("writeback_conflict")
-        );
-        assert_eq!(
-            fs::read_to_string(proj.join("src/auth/login.rs")).unwrap(),
-            "// owner\n"
-        );
-    }
-
-    /// Each session must leave the gateway state ready for the next one (`Spec 0029 §2.3`).
-    #[test]
-    fn sec23_enforced_runs_repeat_without_an_apply_in_between() {
-        if !enforced_ready() {
-            return;
-        }
-        let _serial = lock_registry();
-        let tmp = TempDirGuard::new("enforced-repeat");
-        let (proj, _cleanup) = link_enforced_project(tmp.path());
-        for _ in 0..3 {
-            let (_, out) = run_ok(&proj, "cat src/auth/login.rs");
-            assert_eq!(out.stdout, b"pub fn login() {}\n");
-        }
-    }
-
-    /// Start a long session and return it with its short id and piped stdout.
-    fn spawn_run(proj: &Path, script: &str) -> (Child, String, impl BufRead + use<>) {
-        let mut run = Command::new(bin())
-            .args(["run", "--allow", "src/auth", "--", "/bin/sh", "-c", script])
-            .current_dir(proj)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn run");
-        let mut stderr = BufReader::new(run.stderr.take().unwrap());
-        let banner = next_line(&mut stderr);
-        let sid = banner.split("session=").nth(1).expect("banner")[..8].to_owned();
-        // Keep draining stderr so the session never sees a closed pipe.
-        std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
-        let out = BufReader::new(run.stdout.take().unwrap());
-        (run, sid, out)
-    }
-
-    fn next_line(out: &mut impl BufRead) -> String {
-        let mut line = String::new();
-        out.read_line(&mut line).expect("session output");
-        line
-    }
-
-    /// The banner promises that another terminal can stop a running session (`§3.5`).
-    #[test]
-    fn sec35_revoke_ends_reads_in_a_running_enforced_session() {
-        if !enforced_ready() {
-            return;
-        }
-        let _serial = lock_registry();
-        let tmp = TempDirGuard::new("enforced-revoke");
-        let (proj, _cleanup) = link_enforced_project(tmp.path());
-        let (mut run, sid, mut out) = spawn_run(
-            &proj,
-            "cat src/auth/login.rs; i=0; \
-             while cat src/auth/login.rs >/dev/null 2>&1 && [ $i -lt 60 ]; do \
-             i=$((i+1)); sleep 0.1; done; echo stopped=$i",
-        );
-        assert_eq!(next_line(&mut out), "pub fn login() {}\n");
-        let revoked = run_capgate(Some(&proj), &["revoke", &sid, "--json"], &[]);
-        let last = next_line(&mut out);
-        let _ = run.wait();
-        assert!(revoked.status.success(), "{}", stderr_of(&revoked));
-        assert_ne!(last, "stopped=60\n", "reads continued after revoke");
-        // The state is free again, and a new session has its own grant.
-        let (_, next) = run_ok(&proj, "cat src/auth/login.rs");
-        assert_eq!(next.stdout, b"pub fn login() {}\n");
-    }
-
-    #[test]
-    fn sec23_enforced_run_starts_after_the_previous_one_was_killed() {
-        if !enforced_ready() {
-            return;
-        }
-        let _serial = lock_registry();
-        let tmp = TempDirGuard::new("enforced-killed");
-        let (proj, _cleanup) = link_enforced_project(tmp.path());
-        let (mut run, sid, mut out) = spawn_run(&proj, "cat src/auth/login.rs; exec sleep 30");
-        assert_eq!(next_line(&mut out), "pub fn login() {}\n");
-        run.kill().expect("kill supervisor");
-        run.wait().expect("reap supervisor");
-        // The dead session's published gateway is stale, so this must reach the state directly.
-        let revoked = run_capgate(Some(&proj), &["revoke", &sid, "--json"], &[]);
-        assert!(revoked.status.success(), "{}", stderr_of(&revoked));
-        let (_, next) = run_ok(&proj, "cat src/auth/login.rs");
-        assert_eq!(next.stdout, b"pub fn login() {}\n");
-    }
 }

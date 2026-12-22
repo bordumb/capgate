@@ -2,7 +2,7 @@
 
 **Status** In progress. Core cryptographic cross-branch revocation dependencies (`Hop.version = 3`), authenticated `capgate access` request/inspect/approve/deny/cancel/install workflows (single-key and `ThresholdV1` quorum), and domain-blind multi-chain `CapabilityKeyring` routing are complete ([Spec 0021](0021_cross_branch_revocation_dependencies_and_elevation.md)). Mounted held-descriptor revocation on FUSE views and timed two-person unfamiliar-user trials remain open.
 
-**Evidence** [Cross-branch `Hop.version = 3` and `capgate access` acceptance tests](../../crates/capgate-cli/tests/cross_branch_and_access.rs) verify v3 delegation chains tethered via `TombstoneDependency`, asymmetric fate sharing across `Tx1`, `Tx2` and offline `verify-receipt` replay, single-key and `ThresholdV1` approvals, and multi-chain routing across `FsPath` and `ResourcePath`. [Local walkthrough and mutation results](../../integrations/broker/README.md#local-acceptance),
+**Evidence** [Cross-branch `Hop.version = 3` and `capgate access` acceptance tests](../../crates/capgate-cli/tests/library/linked_grants/access_requests.rs) verify v3 delegation chains tethered via `TombstoneDependency`, asymmetric fate sharing across `Tx1`, `Tx2` and offline `verify-receipt` replay, single-key and `ThresholdV1` approvals, and multi-chain routing across `FsPath` and `ResourcePath`. [Local walkthrough and mutation results](../../integrations/broker/README.md#local-acceptance),
 [issuer-signed revocation tests](../../integrations/broker/tests/revocation.rs),
 [approval and revocation tests](../../integrations/broker/tests/approval.rs)
 and [separate terminal tests](../../integrations/broker/tests/cli.rs)

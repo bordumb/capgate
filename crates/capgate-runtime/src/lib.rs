@@ -2,7 +2,7 @@
 //! transactions, crash recovery, bound filesystem execution, and checkpoint export (Spec 0001 §4.D).
 
 #[cfg(test)]
-#[path = "../tests/common/mod.rs"]
+#[path = "../tests/integration/common.rs"]
 mod common;
 #[cfg(test)]
 mod recovery_tests;

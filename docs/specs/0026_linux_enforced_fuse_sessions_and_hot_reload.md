@@ -10,7 +10,7 @@ unit tests in
 `private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_revocation`,
 and `degraded_fuse_detach_marks_workspace_and_refuses_reuse_until_clean`), CLI
 and Linux kernel `/dev/fuse` + `seccomp_unotify` acceptance tests in
-[enforced_fuse_sessions.rs](../../crates/capgate-cli/tests/enforced_fuse_sessions.rs)
+[e2e/file_access.rs](../../crates/capgate-cli/tests/e2e/file_access.rs)
 (`mode_preflight_auto_selection_and_non_enforced_install_fail_closed`,
 `linux_enforced_fuse_native_tools_mmap_eperm_and_open_fd_revocation`,
 `linux_enforced_live_hop_v3_hot_reload_and_asymmetric_revocation`, and

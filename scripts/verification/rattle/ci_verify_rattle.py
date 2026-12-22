@@ -89,7 +89,7 @@ def run_strict_verdict_controls():
             "-p",
             "capgate-crypto",
             "--test",
-            "stage2_and_manifest",
+            "integration",
             "strict_verdict",
         ],
     )
@@ -102,7 +102,7 @@ def run_strict_verdict_controls():
             "-p",
             "capgate-cli",
             "--test",
-            "scaffold",
+            "integration",
             "strict_verdict",
         ],
     )
@@ -125,7 +125,7 @@ def main():
     parser.add_argument(
         "--skip-stage2-cargo-test",
         action="store_true",
-        help="skip cargo stage2_differential test when already executed by workspace test job",
+        help="skip the cargo decision comparison when already executed by workspace test job",
     )
     args = parser.parse_args()
 

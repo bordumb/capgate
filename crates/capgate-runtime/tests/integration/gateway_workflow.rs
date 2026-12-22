@@ -1,45 +1,6 @@
-#[path = "runtime_tests/checkpoints.rs"]
-mod checkpoints;
-#[path = "runtime_tests/epochs.rs"]
-mod epochs;
-#[path = "runtime_tests/exports.rs"]
-mod exports;
-#[path = "runtime_tests/fixtures.rs"]
-mod fixtures;
-#[path = "runtime_tests/ipc.rs"]
-mod ipc;
-#[path = "runtime_tests/mcp.rs"]
-mod mcp;
-#[path = "runtime_tests/pins.rs"]
-mod pins;
-#[path = "runtime_tests/replay.rs"]
-mod replay;
-#[path = "runtime_tests/roles.rs"]
-mod roles;
-#[path = "runtime_tests/storage.rs"]
-mod storage;
-#[path = "runtime_tests/unicode.rs"]
-mod unicode;
+//! One gateway from first grant to offline replay.
 
-use fixtures::*;
-
-use capgate_crypto::{
-    KeyPair, ValidatedEpoch, VerifyOptions, digest_slot, key_id, policy_digest, trust_digest,
-    verify_log_from_genesis,
-};
-use capgate_protocol::{
-    CallOperation, CanonicalName, DecisionKind, DelegationChain, Deployment, DomainId,
-    EnforcementMode, HopBody, MatchMode, ObjectId, PolicyRecord, ProfileId, ReasonCode,
-    ResourceScope, SCHEMA_VERSION, SuiteId, ToolCallRecord, TrustBundle, TrustEntry, TrustRole,
-};
-use capgate_runtime::{
-    AnchoredClock, EvaluatorBackend, Gateway, McpMessage, StateStore, WorkspaceExecutor,
-    classify_mcp_message, reconstruct_tools_call_json,
-};
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-mod common;
-use common::{build_action_submission, build_revoke_submission, build_signed_hop};
+use super::*;
 
 #[test]
 fn end_to_end_gateway_scenario_and_offline_replay() {

@@ -3,10 +3,10 @@
 **Status** In progress.
 
 **Evidence** Steps 1 to 4 of [§6](#6-build-it-in-this-order) are built.
-[Session tests](../../crates/capgate-cli/tests/spec0031_outbound_channels.rs) run
+[Session tests](../../crates/capgate-cli/tests/e2e/outbound_connections.rs) run
 real enforced Linux sessions against a local TLS server. They passed on
 22 December 2026 on `aarch64` Linux.
-[Approval tests](../../crates/capgate-cli/tests/spec0031_access_names_connections.rs),
+[Approval tests](../../crates/capgate-cli/tests/integration/connection_approval.rs),
 [pipe tests](../../crates/capgate-cli/src/enforced_session/channel/tests.rs) and
 [gateway tests](../../crates/capgate-cli/src/enforced_session/channel/gateway_tests.rs)
 passed on Linux and macOS. The code that reads untrusted connection bytes is

@@ -22,14 +22,14 @@ def change(path, before, after):
 def exercise(tree, failures):
     result = subprocess.run(
         ["cargo", "test", "--offline", "--locked", "-p", "capgate-cli",
-         "--test", "library_workflow", "offline::", "--", "--test-threads=1"],
+         "--test", "library", "sdk::offline_review::", "--", "--test-threads=1"],
         cwd=tree, env={**os.environ, "CARGO_TARGET_DIR": str(tree / "target")},
         text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     )
     expected = 101 if failures else 0
     output = result.stdout
-    failed = {line.split("::")[1].split()[0] for line in output.splitlines()
-              if line.startswith("test offline::") and line.endswith(" ... FAILED")}
+    failed = {line.split("::")[-1].split()[0] for line in output.splitlines()
+              if line.startswith("test sdk::offline_review::") and line.endswith(" ... FAILED")}
     if (result.returncode != expected or not failures.issubset(failed)
             or "test result:" not in output or " ... ok" not in output):
         raise RuntimeError(output[-5000:])

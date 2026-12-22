@@ -1,4 +1,5 @@
 use super::*;
+use crate::process::{open_state, run};
 use capgate_protocol::{
     AuthRecordBody, ExecRecordBody, ParsedRecord, RecordDomain, parse_lower_hex,
 };
@@ -33,7 +34,7 @@ impl Fixture {
             format!("consumer {}\n", "41".repeat(16)),
         )
         .unwrap();
-        self.config().open(load_secret_key).unwrap()
+        open_state(|| self.config().open(load_secret_key)).unwrap()
     }
     fn capture(&self, g: &mut Gateway, anchor: bool) {
         if anchor {
@@ -51,7 +52,7 @@ impl Fixture {
         } else {
             cmd.args(["policy", mode, "--evidence", "incident"]);
         }
-        launch_cli(cmd.args(["--trust", "custody"]).args(options))
+        run(cmd.args(["--trust", "custody"]).args(options)).unwrap()
     }
     fn report(&self, mode: &str, options: &[&str]) -> Value {
         let output = self.invoke(mode, options);
@@ -120,11 +121,10 @@ fn human_checkpoint_status_distinguishes_absence_from_a_signed_index() {
     g.submit_action(&f.action(1, "src/data")).unwrap();
     for (anchor, status) in [(false, "absent"), (true, "#4")] {
         f.capture(&mut g, anchor);
-        let output = launch_cli(
-            Command::new(env!("CARGO_BIN_EXE_capgate"))
-                .current_dir(&f.dir)
-                .args(["audit", "explain", "incident", "--trust", "custody"]),
-        );
+        let output = run(Command::new(env!("CARGO_BIN_EXE_capgate"))
+            .current_dir(&f.dir)
+            .args(["audit", "explain", "incident", "--trust", "custody"]))
+        .unwrap();
         assert!(output.status.success());
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains(&format!("latest local checkpoint {status}")));

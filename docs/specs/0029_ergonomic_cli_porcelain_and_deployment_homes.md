@@ -2,7 +2,7 @@
 
 **Status** In progress.
 
-**Evidence** Core implementation and automated acceptance/negative-control coverage verified on macOS (`arm64`) in [spec0029_porcelain_and_homes.rs](../../crates/capgate-cli/tests/spec0029_porcelain_and_homes.rs), [verify.rs](../../crates/capgate-crypto/src/verify.rs), [store.rs](../../crates/capgate-runtime/src/local_session/store.rs), [catalog.rs](../../crates/capgate-cli/src/catalog.rs), [home.rs](../../crates/capgate-cli/src/home.rs), [project_link.rs](../../crates/capgate-cli/src/project_link.rs), [writeback.rs](../../crates/capgate-cli/src/writeback.rs), and [everyday.rs](../../crates/capgate-cli/src/everyday.rs). The enforced Linux tests in that first file, run on `aarch64`, cover the fixes in §2.2 to §2.4. Remaining open gates before marking Complete: the rest of the enforced Linux host trials (the §2.1 time-limit matrix, clean enforced 4-command walkthrough), multi-vendor agent help-only usability trials, and 5-person human usability study (§8).
+**Evidence** Core implementation and automated acceptance/negative-control coverage verified on macOS (`arm64`) in [integration/everyday_commands.rs](../../crates/capgate-cli/tests/integration/everyday_commands.rs), [verify.rs](../../crates/capgate-crypto/src/verify.rs), [store.rs](../../crates/capgate-runtime/src/local_session/store.rs), [catalog.rs](../../crates/capgate-cli/src/catalog.rs), [home.rs](../../crates/capgate-cli/src/home.rs), [project_link.rs](../../crates/capgate-cli/src/project_link.rs), [writeback.rs](../../crates/capgate-cli/src/writeback.rs), and [everyday.rs](../../crates/capgate-cli/src/everyday.rs). The enforced Linux tests in that first file, run on `aarch64`, cover the fixes in §2.2 to §2.4. Remaining open gates before marking Complete: the rest of the enforced Linux host trials (the §2.1 time-limit matrix, clean enforced 4-command walkthrough), multi-vendor agent help-only usability trials, and 5-person human usability study (§8).
 
 > **Must fix during implementation:** `capgate run` accepts an expired grant.
 > See [§2.1](#21-required-fix-expired-grants-are-accepted). This spec cannot be
@@ -164,7 +164,7 @@ Do this first, as its own change. It does not depend on the rest of this spec.
 ### 2.2 Required fix: `run --allow` fails in enforced mode
 
 **Status.** Found and fixed on 22 December 2026, with the enforced Linux tests in
-[spec0029_porcelain_and_homes.rs](../../crates/capgate-cli/tests/spec0029_porcelain_and_homes.rs).
+[integration/everyday_commands.rs](../../crates/capgate-cli/tests/integration/everyday_commands.rs).
 
 **What happened.** In an enforced Linux session, `capgate run --allow src` stopped
 before the command started if the project had a file outside `src`:

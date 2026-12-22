@@ -89,7 +89,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo fetch --locked
       - run: cargo test --release -p capgate-protocol --locked
-      - run: "cargo test --release --locked -p capgate-cli --test library_workflow offline:: -- --include-ignored"
+      - run: "cargo test --release --locked -p capgate-cli --test library sdk::offline_review:: -- --include-ignored"
       - run: python3 scripts/verification/offline_mutations.py
 
   connection-parsers:
@@ -139,9 +139,32 @@ jobs:
             cargo build --manifest-path integrations/capgate-wasm/Cargo.toml \
               --target wasm32-unknown-unknown --release --locked --offline
           node --check packages/verifier-wasm/index.mjs
-          CAPGATE_REQUIRE_WASM=1 cargo test --locked -p capgate-cli --test wasm_parity_spec0030
+          CAPGATE_REQUIRE_WASM=1 cargo test --locked -p capgate-cli --test differential
       - run: python3 scripts/compliance/check_pilot_dependencies.py --offline --require-approved
       - run: python3 integrations/broker/check_mutations.py
+
+  protected-session-mutations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo fetch --locked
+      - name: Enable unprivileged Linux FUSE and user namespaces
+        run: |
+          if [ -e /dev/fuse ]; then
+            sudo chmod 0666 /dev/fuse
+          fi
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if [ -f /proc/sys/kernel/unprivileged_userns_clone ]; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+      - name: Break each session protection and require a test to notice
+        run: python3 scripts/verification/protected_session_mutations.py
 
   rattle-verification:
     runs-on: ubuntu-latest

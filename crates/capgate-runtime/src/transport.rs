@@ -897,11 +897,14 @@ fn try_claim_request_slot(max_requests: Option<u64>, claimed: &AtomicU64) -> boo
     let Some(limit) = max_requests else {
         return true;
     };
-    claimed
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            (cur < limit).then_some(cur + 1)
-        })
-        .is_ok()
+    let mut cur = claimed.load(Ordering::Acquire);
+    while cur < limit {
+        match claimed.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
 }
 
 struct HandshakeResult {

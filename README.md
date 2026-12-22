@@ -166,9 +166,12 @@ and research requirements.
 - [Spec 0022 — Schema-v2 policy discovery, counterfactual quota simulation and FIPS 205 `SlhDsaShake256f`](docs/specs/0022_schema_v2_policy_simulation_and_slh_dsa_profile.md)
 - [Spec 0023 — Unified single-host session CLI, staged CoW workspace lifecycle and disconnected edge enclave merge](docs/specs/0023_unified_session_cli_cow_workspaces_and_edge_merge.md)
 - [Spec 0024 — Thirty-second local developer quickstart and README front door](docs/specs/0024_thirty_second_developer_quickstart.md)
+- [Spec 0025 — Computer-use agent integration and adversarial UI mediation stress test](docs/specs/0025_computer_use_agent_integration_stress_test.md)
 - [Spec 0026 — Single-user Linux Enforced FUSE session supervision, held-handle revocation and live keyring hot-reload](docs/specs/0026_linux_enforced_fuse_sessions_and_hot_reload.md)
 - [Spec 0027 — Cryptographic omission manifests for redacted audit bundles, cross-schema epoch rotation replay and checkpoint-snapshotted startup](docs/specs/0027_redacted_evidence_epoch_upgrade_and_checkpoint_snapshots.md)
 - [Spec 0028 — Pure-Rattle Stage 2 raw-chain evaluator, verified SHA-512/384 obligations and automated Linux CI qualification](docs/specs/0028_rattle_linux_ci_qualification_and_stage2_evaluator.md)
+- [Spec 0029 — Ergonomic CLI porcelain, project links and deployment homes](docs/specs/0029_ergonomic_cli_porcelain_and_deployment_homes.md)
+- [Spec 0030 — Zero-import WebAssembly offline verifier and portable evidence inspector](docs/specs/0030_wasm_offline_verifier_and_portable_evidence_inspector.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)
 

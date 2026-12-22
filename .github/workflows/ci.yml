@@ -99,9 +99,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Check the standalone session, broker, and zero-import WASM workspaces
+      - name: Check the standalone session, broker, zero-import WASM, and CUA workspaces
         run: |
-          for project in sessions broker capgate-wasm; do
+          for project in sessions broker capgate-wasm cua; do
             manifest="integrations/$project/Cargo.toml"
             cargo fetch --locked --manifest-path "$manifest"
             cargo fmt --manifest-path "$manifest" --all -- --check
@@ -141,12 +141,14 @@ jobs:
             benchmarks: benchmark_epochs.py benchmark_history.py
           - name: checkpoint-reopen
             benchmarks: benchmark_checkpoint_reopen.py
+          - name: cua-streaming
+            benchmarks: benchmark_cua_streaming.py
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Check that work stays bounded as history grows
+      - name: Check that work and latency stay bounded
         run: |
           for benchmark in ${{ matrix.benchmarks }}; do
             python3 "scripts/verification/$benchmark" HEAD --require-bounded

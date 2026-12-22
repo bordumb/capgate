@@ -123,7 +123,7 @@ Local store:  capgate submit-revoke --audience NAME --workspace ID --state PATH 
         ),
         "verify-receipt" => Some(
             "Usage: capgate verify-receipt --audience NAME --workspace ID --jsonl PATH --sidecar PATH \
---trusted-history PATH --effective-intervals PATH [--anchor PATH] \
+--trusted-history PATH --effective-intervals PATH [--anchor PATH] [--witness-proof PATH --witness-key PATH] \
 [--require-anchor] [--require-final-anchor] \
 [--strict-verdict --release-manifest PATH --publisher-key PATH] [--unit-catalog PATH] [--check-host-claim] [--json]",
         ),

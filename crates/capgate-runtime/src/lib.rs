@@ -9,6 +9,7 @@ mod recovery_tests;
 
 mod authorization;
 mod checkpoint;
+pub mod cursor_line;
 mod dispatch;
 mod error;
 mod publication;

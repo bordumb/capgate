@@ -21,7 +21,7 @@ CACHE = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry/c
 ROOT_APACHE_SHA256 = "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
 
 LOCAL_OSS = {"capgate-" + n for n in ("crypto", "files", "protocol", "runtime", "sdk")}
-LOCAL_EE = {"capgate-ee-" + n for n in ("broker", "cli", "postgres", "sessions")}
+LOCAL_EE = {"capgate-ee-" + n for n in ("broker", "cli", "postgres", "sessions", "siem", "witness")}
 
 # Permissive non-copyleft expressions approved for proprietary Enterprise Edition linking.
 APPROVED_CHOICES = {

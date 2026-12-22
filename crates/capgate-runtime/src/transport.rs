@@ -29,12 +29,9 @@ use capgate_crypto::ipc_wire::{
     ipc_client_exchange, ipc_header as header, read_ipc_frame, write_ipc_frame,
 };
 use capgate_crypto::{KeyPair, key_id, raw_sha512, verify_chain, verify_channel_auth};
-use capgate_protocol::{
-    ActionSubmission, AuthRecordBody, CheckpointRecordBody, DecisionFrameV1, DelegationChain,
-    DispatchRecordBody, EncodedKey, ExecRecordBody, ParsedRecord, PolicyRecord, Reader,
-    ReconcileRecordBody, RecordDomain, RequestKind, RevokeSubmission, Writer, decode_envelope,
-    to_hex,
-};
+#[cfg(test)]
+use capgate_protocol::{DecisionFrameV1, to_hex};
+use capgate_protocol::{DelegationChain, EncodedKey, PolicyRecord, Reader, Writer};
 use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -756,140 +753,7 @@ fn recover_verified_events_cursor<S: StateBackend>(
     Ok(verified_cursor)
 }
 
-fn format_committed_log_event(
-    expected_idx: u64,
-    raw: &[u8],
-    record_hash: &[u8; 64],
-) -> Option<String> {
-    use crate::classifier::json_str;
-    let (domain, body, _) = ParsedRecord::peek_header(raw).ok()?;
-    let hash_hex = to_hex(record_hash);
-    match domain {
-        RecordDomain::Auth => {
-            let auth = AuthRecordBody::decode_exact(&body).ok()?;
-            let c = &auth.common;
-            if c.log_index != expected_idx {
-                return None;
-            }
-            let prev_hex = to_hex(&c.previous_record_hash);
-            let receipt_hex = to_hex(auth.receipt_id.as_bytes());
-            let (_, dec_payload) = decode_envelope(&auth.decision).ok()?;
-            let dec = DecisionFrameV1::decode_exact(dec_payload).ok()?;
-            match auth.request_kind {
-                RequestKind::Action => {
-                    let sub = ActionSubmission::decode_exact(&auth.evidence).ok()?;
-                    let act = sub.action();
-                    let term_hop = to_hex(&capgate_crypto::terminal_hop_digest(sub.chain()));
-                    Some(format!(
-                        "{{\"kind\":\"action\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"receipt_id\":\"{receipt_hex}\",\"decision\":\"{:?}\",\"reason\":\"{:?}\",\"operation\":{},\"path\":{},\"chain_id\":\"{}\",\"terminal_hop_digest\":\"{term_hop}\",\"leaf_kid\":\"{}\",\"seq\":{}}}\n",
-                        c.log_index,
-                        c.recorded_at,
-                        dec.decision,
-                        dec.reason,
-                        json_str(&act.call().operation_label()),
-                        json_str(act.call().resource().path_str()),
-                        to_hex(act.chain_id().as_bytes()),
-                        to_hex(act.leaf_kid()),
-                        act.seq(),
-                    ))
-                }
-                RequestKind::Revoke => {
-                    let rev = RevokeSubmission::decode_exact(&auth.evidence).ok()?;
-                    let ord = rev.order();
-                    Some(format!(
-                        "{{\"kind\":\"revoke\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"receipt_id\":\"{receipt_hex}\",\"decision\":\"{:?}\",\"reason\":\"{:?}\",\"chain_id\":\"{}\",\"hop_index\":{},\"issuer_kid\":\"{}\"}}\n",
-                        c.log_index,
-                        c.recorded_at,
-                        dec.decision,
-                        dec.reason,
-                        to_hex(ord.chain_id.as_bytes()),
-                        ord.index,
-                        to_hex(&ord.issuer_kid),
-                    ))
-                }
-            }
-        }
-        RecordDomain::Dispatch => {
-            let disp = DispatchRecordBody::decode_exact(&body).ok()?;
-            let c = &disp.common;
-            if c.log_index != expected_idx {
-                return None;
-            }
-            let prev_hex = to_hex(&c.previous_record_hash);
-            Some(format!(
-                "{{\"kind\":\"dispatch\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"auth_receipt_id\":\"{}\",\"attempt_id\":\"{}\",\"executor_id\":{}}}\n",
-                c.log_index,
-                c.recorded_at,
-                to_hex(disp.auth_receipt_id.as_bytes()),
-                to_hex(disp.attempt_id.as_bytes()),
-                json_str(disp.executor_id.as_str()),
-            ))
-        }
-        RecordDomain::Exec => {
-            let exec = ExecRecordBody::decode_exact(&body).ok()?;
-            let c = &exec.common;
-            if c.log_index != expected_idx {
-                return None;
-            }
-            let prev_hex = to_hex(&c.previous_record_hash);
-            let eff_suffix = exec
-                .effect_digest
-                .map(|eff| format!(",\"effect_digest\":\"{}\"", to_hex(&eff)))
-                .unwrap_or_default();
-            Some(format!(
-                "{{\"kind\":\"exec\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"auth_receipt_id\":\"{}\",\"attempt_id\":\"{}\",\"executor_id\":{},\"started_at\":{},\"outcome\":\"{:?}\",\"output_digest\":\"{}\"{eff_suffix}}}\n",
-                c.log_index,
-                c.recorded_at,
-                to_hex(exec.auth_receipt_id.as_bytes()),
-                to_hex(exec.attempt_id.as_bytes()),
-                json_str(exec.executor_id.as_str()),
-                exec.started_at,
-                exec.outcome,
-                to_hex(&exec.output_digest),
-            ))
-        }
-        RecordDomain::Reconcile => {
-            let rec = ReconcileRecordBody::decode_exact(&body).ok()?;
-            let c = rec.common();
-            if c.log_index != expected_idx {
-                return None;
-            }
-            let prev_hex = to_hex(&c.previous_record_hash);
-            let eff_suffix = rec
-                .effect_digest()
-                .map(|eff| format!(",\"effect_digest\":\"{}\"", to_hex(eff)))
-                .unwrap_or_default();
-            Some(format!(
-                "{{\"kind\":\"reconcile\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"auth_receipt_id\":\"{}\",\"attempt_id\":\"{}\",\"executor_id\":{},\"resolved_outcome\":\"{:?}\",\"output_digest\":\"{}\"{eff_suffix}}}\n",
-                c.log_index,
-                c.recorded_at,
-                to_hex(rec.auth_receipt_id().as_bytes()),
-                to_hex(rec.attempt_id().as_bytes()),
-                json_str(rec.executor_id().as_str()),
-                rec.resolved_outcome(),
-                to_hex(rec.output_digest()),
-            ))
-        }
-        RecordDomain::Checkpoint => {
-            let cp = CheckpointRecordBody::decode_exact(&body).ok()?;
-            let c = &cp.common;
-            if c.log_index != expected_idx {
-                return None;
-            }
-            let prev_hex = to_hex(&c.previous_record_hash);
-            let head_hex = to_hex(&cp.head_record_hash);
-            let anchor_line = format!("{} {hash_hex}", c.log_index);
-            Some(format!(
-                "{{\"kind\":\"checkpoint\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"record_count\":{},\"head_record_hash\":\"{head_hex}\",\"anchor_line\":{},\"signed_record_hex\":\"{}\"}}\n",
-                c.log_index,
-                c.recorded_at,
-                cp.record_count,
-                json_str(&anchor_line),
-                to_hex(raw),
-            ))
-        }
-    }
-}
+use crate::cursor_line::format_committed_log_event;
 
 // Fixed-size, versioned context shared by the three domain-separated signatures.
 // Both peers contribute freshness. The response covers the exact authenticated

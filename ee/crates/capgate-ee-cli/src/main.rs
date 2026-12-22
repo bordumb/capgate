@@ -2,6 +2,7 @@
 
 mod approval_cli;
 mod kms_cli;
+mod witness_siem_cli;
 
 use capgate_crypto::ValidatedEpoch;
 use capgate_ee_broker::{
@@ -85,6 +86,13 @@ fn dispatch(args: &[String]) -> EeCliResult<()> {
         "approval-inspect" => approval_cli::cmd_approval_inspect(rest),
         "approval-approve" => approval_cli::cmd_approval_approve(rest),
         "approval-reject" => approval_cli::cmd_approval_reject(rest),
+        "witness-serve" => witness_siem_cli::cmd_witness_serve(rest),
+        "witness-register" => witness_siem_cli::cmd_witness_register(rest),
+        "witness-submit" => witness_siem_cli::cmd_witness_submit(rest),
+        "witness-seal-epoch" => witness_siem_cli::cmd_witness_seal_epoch(rest),
+        "witness-alerts" => witness_siem_cli::cmd_witness_alerts(rest),
+        "siem-ship" => witness_siem_cli::cmd_siem_ship(rest),
+        "fleet-report" => witness_siem_cli::cmd_fleet_report(rest),
         #[cfg(unix)]
         "kms-serve-fixture" => kms_cli::cmd_kms_serve_fixture(rest),
         #[cfg(unix)]
@@ -94,7 +102,7 @@ fn dispatch(args: &[String]) -> EeCliResult<()> {
 }
 
 fn usage() -> &'static str {
-    "usage: capgate-ee <provision-postgres|serve-replica|recover-replica|checkpoint|reconcile|export-bundle|session-check|session-inspect|session-teardown|session-gc|approval-serve|approval-submit|approval-inspect|approval-approve|approval-reject|kms-serve-fixture> [flags]"
+    "usage: capgate-ee <provision-postgres|serve-replica|recover-replica|checkpoint|reconcile|export-bundle|session-check|session-inspect|session-teardown|session-gc|approval-serve|approval-submit|approval-inspect|approval-approve|approval-reject|witness-serve|witness-register|witness-submit|witness-seal-epoch|witness-alerts|siem-ship|fleet-report|kms-serve-fixture> [flags]"
 }
 
 pub(crate) struct Flags<'a> {

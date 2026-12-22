@@ -15,6 +15,8 @@ capgate-crypto.workspace = true
 capgate-ee-broker = { path = "../capgate-ee-broker" }
 capgate-ee-postgres = { path = "../capgate-ee-postgres" }
 capgate-ee-sessions = { path = "../capgate-ee-sessions" }
+capgate-ee-siem = { path = "../capgate-ee-siem" }
+capgate-ee-witness = { path = "../capgate-ee-witness" }
 capgate-files.workspace = true
 capgate-protocol.workspace = true
 capgate-runtime.workspace = true

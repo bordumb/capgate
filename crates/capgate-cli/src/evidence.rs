@@ -16,6 +16,8 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
             "--audience",
             "--workspace",
             "--anchor",
+            "--witness-proof",
+            "--witness-key",
             "--release-manifest",
             "--publisher-key",
             "--unit-catalog",
@@ -52,6 +54,12 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
         }
     };
 
+    let witness_proof_opt = match (p.opt_path("--witness-proof"), p.opt_path("--witness-key")) {
+        (Some(wp), Some(wk)) => Some((wp, wk)),
+        (None, None) => None,
+        _ => return Err("--witness-proof and --witness-key must be supplied together".into()),
+    };
+
     let units = load_unit_catalog(&p)?;
     let report = ReceiptBundle {
         jsonl: p.path("--jsonl")?,
@@ -60,13 +68,14 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
         effective_intervals: p.path("--effective-intervals")?,
         anchor: p.opt_path("--anchor"),
     }
-    .verify_with_release_manifest(
+    .verify_with_witness_and_release_manifest(
         &p.deployment()?,
         VerificationRequirements {
             strict_verdict: p.has("--strict-verdict"),
             require_anchor: p.has("--require-anchor"),
             require_final_anchor: p.has("--require-final-anchor"),
         },
+        witness_proof_opt,
         release_manifest_opt,
         std::collections::BTreeMap::new(),
     )?;

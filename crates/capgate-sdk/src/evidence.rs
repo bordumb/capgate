@@ -409,20 +409,23 @@ impl ReceiptBundle<'_> {
         supplied_effects: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
         adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
     ) -> Result<AuditVerificationReport, SdkError> {
-        Ok(self
+        let verified = self
             .verify_inputs_full(
                 deployment,
                 requirements,
-                None,
-                BTreeMap::new(),
-                supplied_effects,
-                adapter_cost_verifiers,
+                ExtraVerifyInputs {
+                    witness_proof: None,
+                    release_manifest: None,
+                    supplied_outputs: BTreeMap::new(),
+                    supplied_effects,
+                    adapter_cost_verifiers,
+                },
             )
             .map_err(|error| match error {
                 SdkError::Replay { cause, .. } => SdkError::Crypto(cause),
                 other => other,
-            })?
-            .report)
+            })?;
+        Ok(verified.report)
     }
 
     /// Replay and verify the log with an optional `(release_manifest_path, publisher_key_path)` pair
@@ -434,14 +437,36 @@ impl ReceiptBundle<'_> {
         release_manifest: Option<(&Path, &Path)>,
         adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
     ) -> Result<AuditVerificationReport, SdkError> {
+        self.verify_with_witness_and_release_manifest(
+            deployment,
+            requirements,
+            None,
+            release_manifest,
+            adapter_cost_verifiers,
+        )
+    }
+
+    /// Replay and verify the log with an optional RFC 9162 `(witness_proof_path, witness_key_path)`
+    /// external checkpoint anchor and optional `(release_manifest_path, publisher_key_path)`.
+    pub fn verify_with_witness_and_release_manifest(
+        &self,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        witness_proof: Option<(&Path, &Path)>,
+        release_manifest: Option<(&Path, &Path)>,
+        adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
+    ) -> Result<AuditVerificationReport, SdkError> {
         Ok(self
             .verify_inputs_full(
                 deployment,
                 requirements,
-                release_manifest,
-                BTreeMap::new(),
-                BTreeMap::new(),
-                adapter_cost_verifiers,
+                ExtraVerifyInputs {
+                    witness_proof,
+                    release_manifest,
+                    supplied_outputs: BTreeMap::new(),
+                    supplied_effects: BTreeMap::new(),
+                    adapter_cost_verifiers,
+                },
             )
             .map_err(|error| match error {
                 SdkError::Replay { cause, .. } => SdkError::Crypto(cause),
@@ -461,10 +486,13 @@ impl ReceiptBundle<'_> {
         self.verify_inputs_full(
             deployment,
             requirements,
-            release_manifest,
-            supplied_outputs,
-            supplied_effects,
-            BTreeMap::new(),
+            ExtraVerifyInputs {
+                witness_proof: None,
+                release_manifest,
+                supplied_outputs,
+                supplied_effects,
+                adapter_cost_verifiers: BTreeMap::new(),
+            },
         )
     }
 
@@ -472,15 +500,13 @@ impl ReceiptBundle<'_> {
         &self,
         deployment: &Deployment,
         requirements: VerificationRequirements,
-        release_manifest: Option<(&Path, &Path)>,
-        supplied_outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
-        supplied_effects: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
-        adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
+        extra: ExtraVerifyInputs<'_>,
     ) -> Result<VerifiedInputs, SdkError> {
         let core = self.read_core_sources()?;
-        let outputs = hash_supplied_map(&supplied_outputs);
-        let effects = hash_supplied_map(&supplied_effects);
-        let (strict_manifest, manifest_hashes) = load_strict_release_manifest(release_manifest)?;
+        let outputs = hash_supplied_map(&extra.supplied_outputs);
+        let effects = hash_supplied_map(&extra.supplied_effects);
+        let (strict_manifest, manifest_hashes) =
+            load_strict_release_manifest(extra.release_manifest)?;
         let executable_verified = requirements.strict_verdict && strict_manifest.is_some();
         let mut opts = VerifyOptions {
             strict_verdict: requirements.strict_verdict,
@@ -488,12 +514,18 @@ impl ReceiptBundle<'_> {
             require_anchor: requirements.require_anchor,
             require_final_anchor: requirements.require_final_anchor,
             effective_intervals: Some(core.intervals),
-            supplied_outputs,
-            supplied_effects,
-            adapter_cost_verifiers,
+            supplied_outputs: extra.supplied_outputs,
+            supplied_effects: extra.supplied_effects,
+            adapter_cost_verifiers: extra.adapter_cost_verifiers,
             ..Default::default()
         };
-        let anchor = load_independent_anchor(self.anchor, &mut opts)?;
+        let mut anchor = load_independent_anchor(self.anchor, &mut opts)?;
+        if let Some(witness_digest) =
+            load_witness_anchor(extra.witness_proof, deployment, &mut opts)?
+            && anchor.is_none()
+        {
+            anchor = Some(witness_digest);
+        }
         let report = replay_with_location(&core.records, deployment, &core.trusted_hist, &opts)
             .map_err(|failure| match failure.record {
                 Some(record) => SdkError::Replay {
@@ -543,6 +575,14 @@ impl ReceiptBundle<'_> {
             history,
         })
     }
+}
+
+struct ExtraVerifyInputs<'a> {
+    witness_proof: Option<(&'a Path, &'a Path)>,
+    release_manifest: Option<(&'a Path, &'a Path)>,
+    supplied_outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+    supplied_effects: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+    adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
 }
 
 struct CoreSources {
@@ -647,6 +687,59 @@ fn load_independent_anchor(
     opts.expected_checkpoint_index = Some(idx);
     opts.expected_checkpoint_hash = Some(hash);
     Ok(Some(digest))
+}
+
+fn load_witness_anchor(
+    witness_proof: Option<(&Path, &Path)>,
+    deployment: &Deployment,
+    opts: &mut VerifyOptions,
+) -> Result<Option<[u8; 64]>, SdkError> {
+    let Some((proof_path, key_path)) = witness_proof else {
+        return Ok(None);
+    };
+    let proof_bytes = read_input(proof_path).map_err(|cause| SdkError::EvidenceSource {
+        label: "witness_proof",
+        cause: Box::new(cause),
+    })?;
+    let key_bytes = read_input(key_path).map_err(|cause| SdkError::EvidenceSource {
+        label: "witness_key",
+        cause: Box::new(cause),
+    })?;
+    let witness_key = decode_exact_public_key_labeled(&key_bytes, "witness_key")?;
+    let verified = capgate_crypto::witness::verify_witness_inclusion_proof(
+        &proof_bytes,
+        &witness_key,
+        deployment,
+    )?;
+    if let (Some(exp_idx), Some(exp_hash)) = (
+        opts.expected_checkpoint_index,
+        opts.expected_checkpoint_hash,
+    ) && (exp_idx != verified.log_index() || &exp_hash != verified.head_record_hash())
+    {
+        return Err(SdkError::Evidence(
+            "supplied --anchor disagrees with verified --witness-proof checkpoint".into(),
+        ));
+    }
+    opts.expected_checkpoint_index = Some(verified.log_index());
+    opts.expected_checkpoint_hash = Some(*verified.head_record_hash());
+    Ok(Some(Sha512::digest(&proof_bytes).into()))
+}
+
+fn decode_exact_public_key_labeled(
+    bytes: &[u8],
+    label: &'static str,
+) -> Result<capgate_protocol::EncodedKey, SdkError> {
+    let mut r = capgate_protocol::Reader::new(bytes);
+    let key =
+        capgate_protocol::EncodedKey::decode(&mut r).map_err(|e| SdkError::EvidenceSource {
+            label,
+            cause: Box::new(SdkError::Protocol(e)),
+        })?;
+    r.finish().map_err(|e| SdkError::EvidenceSource {
+        label,
+        cause: Box::new(SdkError::Protocol(e)),
+    })?;
+    Ok(key)
 }
 
 // Hash exactly the bytes consumed by the parser, including framing, on the

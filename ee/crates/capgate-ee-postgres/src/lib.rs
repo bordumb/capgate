@@ -13,6 +13,7 @@ mod tls;
 mod tx;
 
 pub use ephemeral::EphemeralPostgresCluster;
+pub use export::VerifiedDeploymentForensics;
 pub use tls::{
     PostgresTlsMode, connect_postgres_checked, parse_pem_or_der_certificates,
     parse_pem_or_der_pkcs8_private_key,
@@ -31,7 +32,10 @@ use capgate_runtime::{
     LogRecordVisitor, QuotaPoolCounts, RuntimeError, StateBackend, StateWriteTx, TxCommitKind,
     random_object_id,
 };
-use export::{export_verified_bundle, load_and_verify_from_genesis, load_epochs_and_intervals};
+use export::{
+    export_verified_bundle, inspect_deployment_forensics_snapshot, list_deployments_sorted,
+    load_and_verify_from_genesis, load_epochs_and_intervals,
+};
 use postgres::Client;
 use queries::{
     any_tombstone_set, load_component_owners, load_epoch_and_window, load_pool_counts,
@@ -342,6 +346,26 @@ impl PostgresStateBackend {
             .map_err(pg_err)?
             .ok_or_else(|| RuntimeError::State("unprovisioned deployment in postgres".into()))?;
         decode_u64_le(row.get(0), "deployment_heads.clock_hwm")
+    }
+
+    /// List all provisioned deployments in deterministic `(audience, workspace)` order.
+    pub fn list_provisioned_deployments_with_tls(
+        conn_str: &str,
+        tls_mode: &PostgresTlsMode,
+    ) -> Result<Vec<Deployment>, RuntimeError> {
+        let mut client = connect_postgres_checked(conn_str, tls_mode)?;
+        list_deployments_sorted(&mut client)
+    }
+
+    /// Replay-verify a deployment from genesis and summarize epoch, quota, and unresolved attempt
+    /// metrics for `capgate-ee fleet-report` (`EE Spec 0005 §3.3.2`).
+    pub fn inspect_deployment_forensics_with_tls(
+        conn_str: &str,
+        tls_mode: &PostgresTlsMode,
+        deployment: &Deployment,
+    ) -> Result<VerifiedDeploymentForensics, RuntimeError> {
+        let mut client = connect_postgres_checked(conn_str, tls_mode)?;
+        inspect_deployment_forensics_snapshot(&mut client, deployment)
     }
 }
 

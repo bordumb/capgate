@@ -1,0 +1,18 @@
+[package]
+name = "capgate-ee-witness"
+version.workspace = true
+edition.workspace = true
+publish = false
+license-file = "../../LICENSE"
+
+[dependencies]
+capgate-crypto.workspace = true
+capgate-ee-broker = { path = "../capgate-ee-broker" }
+capgate-ee-postgres = { path = "../capgate-ee-postgres" }
+capgate-protocol.workspace = true
+capgate-runtime.workspace = true
+postgres.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+zeroize.workspace = true

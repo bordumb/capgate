@@ -7,6 +7,7 @@ pub mod codec;
 pub mod policy;
 pub mod stage2;
 pub mod wire;
+pub mod witness;
 
 pub use codec::*;
 pub use policy::*;

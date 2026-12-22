@@ -173,12 +173,17 @@ impl LiveGatewayFixture {
     }
 
     fn revoke_chain_hop(&self, chain: &DelegationChain, hop_index: u8) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .max(self.now);
         let rev = sign_revoke_submission(
             chain.raw(),
             hop_index,
             &self.root_kp,
             self.epoch.policy(),
-            self.now,
+            now,
         )
         .unwrap();
         let mut client =
@@ -555,6 +560,11 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
 
     // Positive: `AccessStore` `request -> approve` produces a `Hop.version = 3` chain tethered to `primary_raw`;
     // hot-installing over `ctl_sock` immediately unlocks `src/payments/stripe.rs`!
+    let approve_now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .max(fx.now);
     let access_store = AccessStore::open_or_init(&tmp.path().join("access")).unwrap();
     let (req_view, _) = access_store
         .submit_request(
@@ -567,7 +577,7 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
                 target_scope: stripe_scope,
                 requested_duration_s: 300,
                 reason: "inspect stripe charge helper",
-                now: fx.now,
+                now: approve_now,
             },
         )
         .unwrap();
@@ -582,7 +592,7 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
             ApprovalTerms {
                 approved_duration_s: Some(15),
                 quotas: Vec::new(),
-                now: fx.now,
+                now: approve_now,
             },
         )
         .unwrap();
@@ -643,10 +653,10 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
         (login.ino, fh_a, stripe.ino, fh_s, ledger.ino, fh_l)
     };
 
-    // Automatic expiry eviction: advance clock past `stripe`'s 15s lease (`fx.now + 20`, within `skew = 30`):
+    // Automatic expiry eviction: advance clock past `stripe`'s 15s lease (`approve_now + 20`, within `skew = 30`):
     {
         let mut g = engine.lock().unwrap();
-        g.set_clock_override(Some(fx.now + 20));
+        g.set_clock_override(Some(approve_now + 20));
         assert_eq!(g.read(stripe_ino, fh_stripe, 0, 16), Err(VfsFault::Denied));
         let src = g.lookup(INO_ROOT, "src").unwrap();
         assert_eq!(g.lookup(src.ino, "payments"), Err(VfsFault::Denied));

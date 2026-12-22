@@ -1015,7 +1015,7 @@ print("CASCADE_REVOKED_OK", flush=True)
                 "--scope",
                 "src/payments/stripe.rs",
                 "--ops",
-                "read",
+                "read_file",
                 "--duration",
                 "5m",
                 "--json",

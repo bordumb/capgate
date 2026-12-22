@@ -383,7 +383,12 @@ fn create_home_from_parsed_args(p: &ParsedArgs) -> CliResult<(DeploymentHome, [u
         gateway_pub: p.opt_path("--gateway-pub"),
         unit_catalog: p.opt_path("--unit-catalog"),
         init_managed_workspace: true,
-        read_log: p.opt("--read-log").map(parse_read_log_mode).transpose()?,
+        read_log: Some(
+            p.opt("--read-log")
+                .map(parse_read_log_mode)
+                .transpose()?
+                .unwrap_or(ObservationRelease::Fast),
+        ),
     })
 }
 
@@ -854,6 +859,7 @@ fn print_home_init_result(
     policy_digest: &[u8; 64],
     as_json: bool,
 ) -> CliResult<()> {
+    let read_log_label = home.read_log_label();
     let mut out = std::io::stdout().lock();
     if as_json {
         let val = json!({
@@ -863,6 +869,7 @@ fn print_home_init_result(
             "workspace_id": to_hex(home.workspace_id().as_bytes()),
             "profile": profile_str(home.profile()),
             "mode": mode_str(home.mode()),
+            "read_log": read_log_label,
             "default_ttl_s": home.default_ttl_s(),
             "has_root_key": home.has_root_key(),
             "has_gateway_key": home.has_gateway_key(),
@@ -872,7 +879,7 @@ fn print_home_init_result(
     } else {
         writeln!(
             out,
-            "Initialized Capgate deployment home: {}\n  audience={} workspace={} mode={} profile={}\n  policy_digest={}",
+            "Initialized Capgate deployment home: {}\n  audience={} workspace={} mode={} profile={} read_log={read_log_label}\n  policy_digest={}",
             home.root().display(),
             home.audience().as_str(),
             to_hex(home.workspace_id().as_bytes()),

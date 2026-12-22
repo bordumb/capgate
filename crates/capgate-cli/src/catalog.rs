@@ -140,6 +140,7 @@ const fn ex(label: &'static str, argv: &'static [&'static str]) -> ExampleSpec {
 
 pub(super) const TOP_LEVEL_NAMES: &[&str] = &[
     "init",
+    "read-log",
     "run",
     "review",
     "revoke",
@@ -174,7 +175,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         path: &["init"],
         tier: CommandTier::Everyday,
         summary: "Link a project directory or create an explicit expert deployment home.",
-        usage: "capgate init [<DIR>] [--mode cooperative] [--relink] [--json]\n  capgate init --home DIR --workspace-dir DIR [--audience NAME] [--profile default|cnsa2|ed25519|stateless-hash] [--mode enforced|cooperative] [--ttl DUR] [--ttl-limit DUR|SEC] [--root-pub PATH] [--gateway-pub PATH] [--unit-catalog PATH] [--json]",
+        usage: "capgate init [<DIR>] [--mode cooperative] [--read-log fast|strict] [--relink] [--json]\n  capgate init --home DIR --workspace-dir DIR [--audience NAME] [--profile default|cnsa2|ed25519|stateless-hash] [--mode enforced|cooperative] [--read-log fast|strict] [--ttl DUR] [--ttl-limit DUR|SEC] [--root-pub PATH] [--gateway-pub PATH] [--unit-catalog PATH] [--json]",
         flags: &[
             fval(
                 "--home",
@@ -205,6 +206,12 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
                 "MODE",
                 Some("auto"),
                 "Enforcement mode (enforced or cooperative)",
+            ),
+            fval(
+                "--read-log",
+                "MODE",
+                Some("fast"),
+                "Read log policy mode (fast or strict)",
             ),
             fval(
                 "--ttl",
@@ -275,6 +282,10 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
                 &["capgate", "init", "--mode", "cooperative"],
             ),
             ex(
+                "Initialize with strict per-open read logging",
+                &["capgate", "init", "--read-log", "strict"],
+            ),
+            ex(
                 "Create an explicit expert deployment home",
                 &[
                     "capgate",
@@ -286,6 +297,52 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
                     "--mode",
                     "cooperative",
                 ],
+            ),
+        ],
+    },
+    CommandSpec {
+        path: &["read-log"],
+        tier: CommandTier::Everyday,
+        summary: "Rotate a project's signed policy epoch to fast or strict read logging.",
+        usage: "capgate read-log <fast|strict> [--home DIR] [--json]",
+        flags: &[
+            fval(
+                "--home",
+                "DIR",
+                None,
+                "Explicit expert deployment home instead of the linked project",
+            ),
+            fsw("--json", "Emit structured JSON output"),
+        ],
+        when_to_use: "When switching an existing project between fast batched read logs and strict per-open read logs, or upgrading a legacy schema 2 project.",
+        when_not_to: "Do not run inside an active Capgate session or from an untrusted agent process.",
+        before_you_run: "Link the project with 'capgate init' (or supply '--home DIR').",
+        changes: "Activates the next signed schema 3 policy epoch in the private deployment home and refreshes custody history.",
+        needs_a_person: "No.",
+        safe_to_repeat: "Yes (each invocation activates a new signed epoch recording the selected read log mode).",
+        output: "Updated read log mode, epoch number, and policy digest (or JSON).",
+        errors: &[
+            err(
+                "missing_read_log_mode",
+                2,
+                "No read log mode was supplied.",
+                "capgate read-log fast",
+            ),
+            err(
+                "inside_active_session",
+                2,
+                "Refused to rotate policy from inside an active Capgate session.",
+                "Run from a normal terminal outside capgate run",
+            ),
+        ],
+        examples: &[
+            ex(
+                "Switch a project to fast read logs",
+                &["capgate", "read-log", "fast"],
+            ),
+            ex(
+                "Switch a project to strict read logs",
+                &["capgate", "read-log", "strict"],
             ),
         ],
     },
@@ -1021,7 +1078,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         path: &["provision"],
         tier: CommandTier::Expert,
         summary: "Provision a deployment epoch, SQLite state database, policy, and trust bundle.",
-        usage: "capgate provision --audience NAME --workspace ID --profile <default|cnsa2|ed25519|stateless-hash> --mode <enforced|cooperative> --epoch N --root-pub PATH --gateway-pub PATH --valid-from SEC --valid-until SEC --state PATH --workspace-dir DIR [--ttl-limit DUR|SEC] [--skew SEC] [--schema 1|2] [--out-policy PATH] [--out-trust PATH]",
+        usage: "capgate provision --audience NAME --workspace ID --profile <default|cnsa2|ed25519|stateless-hash> --mode <enforced|cooperative> --epoch N --root-pub PATH --gateway-pub PATH --valid-from SEC --valid-until SEC --state PATH --workspace-dir DIR [--ttl-limit DUR|SEC] [--skew SEC] [--schema 1|2|3] [--read-log fast|strict] [--out-policy PATH] [--out-trust PATH]",
         flags: &[
             fval("--audience", "NAME", None, "Canonical deployment audience"),
             fval("--workspace", "ID", None, "32-hex workspace ID"),
@@ -1040,7 +1097,8 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
                 "Max grant TTL (e.g. 24h or 86400)",
             ),
             fval("--skew", "SEC", Some("30"), "Clock freshness skew (0..=30)"),
-            fval("--schema", "1|2", Some("1"), "Policy schema version"),
+            fval("--schema", "1|2|3", Some("1"), "Policy schema version"),
+            fval("--read-log", "MODE", None, "Schema 3 read log mode (fast or strict)"),
             fval("--root-pub", "PATH", None, "Root public key"),
             fval("--gateway-pub", "PATH", None, "Gateway receipt public key"),
             fval(
@@ -3373,7 +3431,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         path: &["verify-receipt"],
         tier: CommandTier::Expert,
         summary: "Independently verify a complete or redacted audit log offline from genesis.",
-        usage: "capgate verify-receipt --audience NAME --workspace ID --jsonl PATH --sidecar PATH --trusted-history PATH --effective-intervals PATH [--anchor PATH] [--witness-proof PATH --witness-key PATH] [--require-anchor] [--require-final-anchor] [--redacted [--omission-manifest PATH]] [--strict-verdict --release-manifest PATH --publisher-key PATH] [--unit-catalog PATH] [--check-host-claim] [--json]",
+        usage: "capgate verify-receipt --audience NAME --workspace ID --jsonl PATH --sidecar PATH --trusted-history PATH --effective-intervals PATH [--anchor PATH] [--witness-proof PATH --witness-key PATH] [--require-anchor] [--require-final-anchor] [--require-strict-read-log] [--redacted [--omission-manifest PATH]] [--strict-verdict --release-manifest PATH --publisher-key PATH] [--unit-catalog PATH] [--check-host-claim] [--json]",
         flags: &[
             fval("--audience", "NAME", None, "Deployment audience"),
             fval("--workspace", "ID", None, "Deployment workspace ID"),
@@ -3430,6 +3488,10 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             fsw(
                 "--require-final-anchor",
                 "Require final record to be anchored",
+            ),
+            fsw(
+                "--require-strict-read-log",
+                "Fail if any policy epoch allows fast read logs or any observation is unconfirmed",
             ),
             fsw("--redacted", "Verify a compliance-redacted bundle"),
             fsw(

@@ -782,3 +782,209 @@ fn fast_mode_composes_second_local_readonly_adapter_unchanged() {
         (1, 0)
     );
 }
+
+#[test]
+fn decision_parity_across_individual_strict_and_fast_paths() {
+    let corpus = [
+        ("src/f0000.rs", CallOperation::ReadFile, true, true),
+        ("src/missing.rs", CallOperation::ReadFile, true, false),
+        ("secrets/key.txt", CallOperation::ReadFile, false, false),
+        ("src/f0001.rs", CallOperation::WriteFile, false, false),
+    ];
+    for release in [ObservationRelease::Strict, ObservationRelease::Fast] {
+        let obs = ObservationPolicy::default_filesystem(release);
+        let fx = FastHarness::new(SuiteId::Ed25519Compat, ProfileId::Ed25519Compat, obs, 2, Vec::new());
+        let chain = fx.mint_fs_chain("src", 0x03);
+        let port = InProcessPort::open(fx.shared(), None, &fx.leaf, &chain, None).unwrap();
+        let mut seq = 1u64;
+        for (path, op, expect_allow, expect_ok) in corpus {
+            let call = TypedToolCall::new_with_schema(
+                SCHEMA_VERSION_V2,
+                op,
+                ResourceScope::parse_fs(MatchMode::Exact, path).unwrap(),
+                (op == CallOperation::WriteFile).then(|| "x".into()),
+            )
+            .unwrap();
+            let obs_res = match release {
+                ObservationRelease::Strict => port.submit_strict_observation(&fx.leaf, &chain, call.clone()).unwrap(),
+                ObservationRelease::Fast => port.submit_fast_observation(&chain, call.clone()).unwrap(),
+            };
+            match obs_res {
+                ObservationOutcome::Recorded { outcome, seq: used, .. } => {
+                    assert!(expect_allow, "{release:?} allowed denied call {path}");
+                    assert_eq!(outcome == ExecOutcome::Succeeded, expect_ok);
+                    seq = used + 1;
+                }
+                ObservationOutcome::FallbackIndividual => {
+                    let sub = fx.sign_action(&chain, seq, call);
+                    let rep = port.submit_action_report(&sub).unwrap();
+                    assert_eq!(rep.receipt.decision.decision == DecisionKind::Allow, expect_allow);
+                    if expect_allow {
+                        seq += 1;
+                    }
+                }
+            }
+        }
+        port.close_observations().unwrap();
+        let records = fx.shared().lock().unwrap().store().load_log_records().unwrap();
+        let rep = fx.verify_records(&records);
+        assert_eq!((rep.allowed_count, rep.denied_count), (2, 2));
+    }
+}
+
+#[test]
+#[ignore = "full release benchmark & 100k scaling check (Spec 0038 §7)"]
+fn release_benchmark_fast_strict_scaling_and_stress_suite() {
+    run_thousand_file_and_100k_scaling_bench();
+    run_strict_latency_bench();
+    run_thousand_revocation_races_per_mode();
+    run_thousand_crash_and_200_power_loss_trials();
+}
+
+fn run_thousand_file_and_100k_scaling_bench() {
+    let obs = ObservationPolicy::default_filesystem(ObservationRelease::Fast);
+    let fx = FastHarness::new(
+        SuiteId::HybridEd25519MlDsa65,
+        ProfileId::Default,
+        obs,
+        1000,
+        Vec::new(),
+    );
+    // Baseline: raw filesystem read of 1,000 8KB files without Capgate.
+    let t_base = Instant::now();
+    for i in 0..1000 {
+        let bytes = std::fs::read(fx.ws.join(format!("src/f{i:04}.rs"))).unwrap();
+        assert_eq!(bytes.len(), 8192);
+    }
+    let base_ms = t_base.elapsed().as_secs_f64() * 1000.0;
+
+    let chain = fx.mint_fs_chain("src", 0x03);
+    let port = InProcessPort::open(fx.shared(), Some(fx.export_cfg()), &fx.leaf, &chain, None).unwrap();
+    let (med1, tot1) = measure_thousand_fast_opens(&port, &chain);
+    for round in 0..99 {
+        for i in 0..1000 {
+            let _ = port
+                .submit_fast_observation(&chain, read_call(&format!("src/f{i:04}.rs")))
+                .unwrap();
+        }
+        if round % 25 == 24 {
+            eprintln!("scaling warmup: {} opens done", (round + 2) * 1000);
+        }
+    }
+    let (med2, tot2) = measure_thousand_fast_opens(&port, &chain);
+    port.close_observations().unwrap();
+    let records = fx.shared().lock().unwrap().store().load_log_records().unwrap();
+    let bytes_per_file = records.iter().map(Vec::len).sum::<usize>() / 101_000;
+    let delta_pct = ((tot2 - tot1) / tot1.max(1.0)) * 100.0;
+    eprintln!(
+        "BENCH_FAST: baseline_1k={base_ms:.1}ms fast_1k_initial={tot1:.1}ms(med={med1:.3}ms) fast_1k_after_100k={tot2:.1}ms(med={med2:.3}ms, delta={delta_pct:+.1}%) bytes/file={bytes_per_file} records={}",
+        records.len()
+    );
+    assert!(med1 <= 1.0, "fast median {med1:.3}ms > 1.0ms");
+    assert!(tot1 <= 1500.0, "fast 1k search {tot1:.1}ms > 1500ms");
+    assert!(delta_pct <= 20.0, "100k scaling delta {delta_pct:.1}% > 20%");
+    assert!(bytes_per_file <= 2048, "log size {bytes_per_file} B/file > 2048");
+}
+
+fn measure_thousand_fast_opens(port: &InProcessPort, chain: &DelegationChain) -> (f64, f64) {
+    let mut lats = Vec::with_capacity(1000);
+    let t_all = Instant::now();
+    for i in 0..1000 {
+        let t0 = Instant::now();
+        let res = port
+            .submit_fast_observation(chain, read_call(&format!("src/f{i:04}.rs")))
+            .unwrap();
+        lats.push(t0.elapsed().as_micros());
+        assert!(matches!(res, ObservationOutcome::Recorded { .. }));
+    }
+    let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+    lats.sort_unstable();
+    (lats[500] as f64 / 1000.0, total_ms)
+}
+
+fn run_strict_latency_bench() {
+    let obs = ObservationPolicy::default_filesystem(ObservationRelease::Strict);
+    let fx = FastHarness::new(
+        SuiteId::HybridEd25519MlDsa65,
+        ProfileId::Default,
+        obs,
+        50,
+        Vec::new(),
+    );
+    let chain = fx.mint_fs_chain("src", 0x03);
+    let port = InProcessPort::open(fx.shared(), Some(fx.export_cfg()), &fx.leaf, &chain, None).unwrap();
+    let mut lats = Vec::with_capacity(50);
+    for i in 0..50 {
+        let t0 = Instant::now();
+        let res = port
+            .submit_strict_observation(&fx.leaf, &chain, read_call(&format!("src/f{i:04}.rs")))
+            .unwrap();
+        lats.push(t0.elapsed().as_micros());
+        assert!(matches!(res, ObservationOutcome::Recorded { .. }));
+    }
+    lats.sort_unstable();
+    let med_ms = lats[25] as f64 / 1000.0;
+    eprintln!("BENCH_STRICT: median={med_ms:.3}ms (50x 8KB Hybrid PQ + export)");
+    assert!(med_ms <= 14.0, "strict median {med_ms:.3}ms > 14.0ms");
+}
+
+fn run_thousand_revocation_races_per_mode() {
+    for _ in 0..1000 {
+        run_revocation_race_trial(false).unwrap();
+    }
+    assert!(run_revocation_race_trial(true).is_err());
+    let obs_s = ObservationPolicy::default_filesystem(ObservationRelease::Strict);
+    for _ in 0..1000 {
+        let fx = FastHarness::new(SuiteId::Ed25519Compat, ProfileId::Ed25519Compat, obs_s.clone(), 2, Vec::new());
+        let chain = fx.mint_fs_chain("src", 0x03);
+        let port = InProcessPort::open(fx.shared(), None, &fx.leaf, &chain, None).unwrap();
+        let _ = port.submit_strict_observation(&fx.leaf, &chain, read_call("src/f0000.rs")).unwrap();
+        let rev = fx.sign_revoke(&chain);
+        let _ = fx.shared().lock().unwrap().submit_revoke(&rev).unwrap();
+        let post = port.submit_strict_observation(&fx.leaf, &chain, read_call("src/f0001.rs")).unwrap();
+        assert!(matches!(post, ObservationOutcome::FallbackIndividual));
+    }
+    eprintln!("STRESS_REVOKE: 1000x fast + 1000x strict revocation races PASSED (+ negative control)");
+}
+
+fn run_thousand_crash_and_200_power_loss_trials() {
+    for _ in 0..1000 {
+        run_crash_recovery_trial(false).unwrap();
+    }
+    assert!(run_crash_recovery_trial(true).is_err());
+    for _ in 0..200 {
+        let mut fx_f = FastHarness::new(
+            SuiteId::Ed25519Compat,
+            ProfileId::Ed25519Compat,
+            ObservationPolicy::default_filesystem(ObservationRelease::Fast),
+            2,
+            Vec::new(),
+        );
+        let ch = fx_f.mint_fs_chain("src", 0x03);
+        let port = InProcessPort::open(fx_f.shared(), None, &fx_f.leaf, &ch, None).unwrap();
+        let _ = port.submit_fast_observation(&ch, read_call("src/f0000.rs")).unwrap();
+        drop(port);
+        let _ = std::fs::remove_dir_all(pending_observations_dir(&fx_f.db));
+        let mut gw = fx_f.crash_and_reopen();
+        let _ = gw.recover_pending_observations().unwrap();
+        let rep = fx_f.verify_records(&gw.store().load_log_records().unwrap());
+        assert_eq!(rep.unclosed_observation_sessions, 1);
+    }
+    for _ in 0..200 {
+        let fx_s = FastHarness::new(
+            SuiteId::Ed25519Compat,
+            ProfileId::Ed25519Compat,
+            ObservationPolicy::default_filesystem(ObservationRelease::Strict),
+            2,
+            Vec::new(),
+        );
+        let ch = fx_s.mint_fs_chain("src", 0x03);
+        let port = InProcessPort::open(fx_s.shared(), None, &fx_s.leaf, &ch, None).unwrap();
+        let _ = port.submit_strict_observation(&fx_s.leaf, &ch, read_call("src/f0000.rs")).unwrap();
+        drop(port);
+        let _ = std::fs::remove_dir_all(pending_observations_dir(&fx_s.db));
+        let rep = fx_s.verify_records(&fx_s.shared().lock().unwrap().store().load_log_records().unwrap());
+        assert_eq!(rep.strict_observations, 1);
+    }
+    eprintln!("STRESS_CRASH_POWER: 1000x crash-kill + 200x fast power-loss + 200x strict power-loss PASSED");
+}

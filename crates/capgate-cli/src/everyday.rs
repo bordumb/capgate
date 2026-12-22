@@ -146,7 +146,8 @@ pub(super) fn init_dispatch(rest: &[String]) -> CliResult<()> {
         confirm_relink_if_needed(&project_dir, &p)?;
     }
     let mode = resolve_everyday_init_mode(&p)?;
-    let outcome = link_or_inspect_project(&project_dir, mode, p.has("--relink"), read_log)?;
+    let effective_read_log = Some(read_log.unwrap_or(capgate_protocol::ObservationRelease::Fast));
+    let outcome = link_or_inspect_project(&project_dir, mode, p.has("--relink"), effective_read_log)?;
     print_everyday_init_outcome(&project_dir, outcome, p.has("--json"))
 }
 
@@ -308,6 +309,7 @@ fn print_everyday_init_outcome(
             previous_home_dir,
         } => (home, "relinked", Some(previous_home_dir)),
     };
+    let read_log_label = home.read_log_label();
     let mut out = std::io::stdout().lock();
     if as_json {
         let mut val = json!({
@@ -316,6 +318,7 @@ fn print_everyday_init_outcome(
             "project_dir": project_dir.canonicalize().unwrap_or_else(|_| project_dir.to_path_buf()).display().to_string(),
             "home_dir": home.root().display().to_string(),
             "mode": mode_str(home.mode()),
+            "read_log": read_log_label,
             "audience": home.audience().as_str(),
             "workspace_id": to_hex(home.workspace_id().as_bytes()),
         });
@@ -326,7 +329,7 @@ fn print_everyday_init_outcome(
     } else {
         writeln!(
             out,
-            "Linked project {} ({status_label}) · mode={}\n  home={}",
+            "Linked project {} ({status_label}) · mode={} · read log={read_log_label}\n  home={}",
             home.audience().as_str(),
             mode_str(home.mode()),
             home.root().display(),

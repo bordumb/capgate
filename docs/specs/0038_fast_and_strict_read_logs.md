@@ -1,6 +1,8 @@
 # Spec 0038 — Fast and strict read logs
 
-**Status** Draft.
+**Status** In progress. Remaining gates: release-mode 100k scaling and Linux container-disk FUSE benchmark measurement, full 1,000×/200× release stress suite execution, and the §7/§8.1 two-person human comprehension check.
+
+**Evidence** Implemented across the in-process port ([`in_process.rs`](../../crates/capgate-runtime/src/in_process.rs)), schema 3 policy and `Observations` records ([`observation.rs`](../../crates/capgate-protocol/src/observation.rs), [`observations.rs`](../../crates/capgate-crypto/src/verify/observations.rs)), strict and fast observation paths ([`observations.rs`](../../crates/capgate-runtime/src/observations.rs), [`observation_session.rs`](../../crates/capgate-runtime/src/observation_session.rs)), pending journal and unclean-stop recovery ([`pending_journal.rs`](../../crates/capgate-runtime/src/pending_journal.rs), [`pending_recovery.rs`](../../crates/capgate-runtime/src/pending_recovery.rs)), CLI controls (`--read-log`, `capgate read-log`, `--require-strict-read-log`, first-line banner, and `audit explain`), and tests ([`capgate-crypto/tests/integration/observations.rs`](../../crates/capgate-crypto/tests/integration/observations.rs), [`capgate-runtime/tests/integration/observations.rs`](../../crates/capgate-runtime/tests/integration/observations.rs), [`capgate-runtime/tests/integration/pending_journal.rs`](../../crates/capgate-runtime/tests/integration/pending_journal.rs), [`observation_session_tests.rs`](../../crates/capgate-runtime/src/observation_session_tests.rs), [`capgate-cli/tests/integration/read_log.rs`](../../crates/capgate-cli/tests/integration/read_log.rs)). Debug-build Hybrid PQ 1,000-file (8 KB) fast-mode measurement on macOS ARM64 recorded 0.092 ms median open and 521 B/file across 8 batch records (`fast_mode_thousand_file_search`). Release-mode container-disk numbers and 1,000×/200× stress runs will be recorded after peer review and full local verification.
 
 This specification makes opening a file in a protected session cost about a
 millisecond, and lets an owner choose how its log is kept. **Fast** is the default:
@@ -344,8 +346,8 @@ Measure after each step. Stop and report if a step does not pay for itself.
   without Capgate beside it. Repeat it after 100,000 opens and require no more than a
   20% increase.
 - [ ] **Strict improves too.** The median open is at most 14 ms on the same disk.
-- [ ] **The log stays small.** A 1,000-file fast search adds at most 2 KB per file.
-- [ ] **Both modes decide alike.** Run the same requests through individual, strict and
+- [x] **The log stays small.** A 1,000-file fast search adds at most 2 KB per file.
+- [x] **Both modes decide alike.** Run the same requests through individual, strict and
   fast paths. Require the same decisions, reasons and evaluator requests, apart from
   fields that name the batch.
 - [ ] **Revocation has no gap.** Revoke during a parallel search, 1,000 times per mode.
@@ -358,23 +360,23 @@ Measure after each step. Stop and report if a step does not pay for itself.
   virtual machine at least 200 times per mode, as in
   [Spec 0032](0032_everyday_work_stress_test.md). Strict must lose nothing. Fast must
   lose no more than the limit, and must report every interrupted session.
-- [ ] **Reads are saved before other actions.** For each action in §3.4, interrupt just
+- [x] **Reads are saved before other actions.** For each action in §3.4, interrupt just
   after it starts and require the earlier reads in the log. Remove the ordering step in
   a test build and require a failure.
-- [ ] **A bad batch is caught.** Change, remove, repeat and reorder entries. Change a
+- [x] **A bad batch is caught.** Change, remove, repeat and reorder entries. Change a
   salt, sequence, flag, digest, opening and each signature. Put a denied path or a write inside a
   batch. Move a batch past a revocation. Require verification to name the entry.
-- [ ] **Nobody can relax the mode quietly.** Try from inside a session, through a grant,
+- [x] **Nobody can relax the mode quietly.** Try from inside a session, through a grant,
   an environment variable and a project file. Rotate strict to fast with the owner's key
   and require `--require-strict-read-log` to fail.
-- [ ] **The port cannot be reached from outside.** Socket callers still need channel
+- [x] **The port cannot be reached from outside.** Socket callers still need channel
   authentication and a signature for each action. Neither fast mode nor an unsigned
   batch is available to them.
-- [ ] **Redaction holds.** Withhold one entry from a batch. Verify the rest, and require
+- [x] **Redaction holds.** Withhold one entry from a batch. Verify the rest, and require
   the withheld path to be absent from every output byte.
-- [ ] **Existing projects do not change.** Schema 1 and 2 vectors and bundles verify
+- [x] **Existing projects do not change.** Schema 1 and 2 vectors and bundles verify
   byte for byte, and a running schema 2 project writes the same record types as before.
-- [ ] **The second use fits.** Build the catalogue in §5 as a test adapter without
+- [x] **The second use fits.** Build the catalogue in §5 as a test adapter without
   changing core types.
 - [ ] **People understand the choice.** Show both modes to a developer and to someone
   who reviews logs for a living. Ask each what could be missing after a power cut.

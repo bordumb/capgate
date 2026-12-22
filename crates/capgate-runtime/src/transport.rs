@@ -371,8 +371,9 @@ impl GatewayServer {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn serve_until_stopped(
+    /// Serve incoming authenticated client connections until `handled >= max_requests` or
+    /// `stop` becomes `true`.
+    pub fn serve_until_stopped(
         &self,
         gateway: &mut Gateway,
         max_requests: u64,

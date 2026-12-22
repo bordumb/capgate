@@ -437,6 +437,48 @@ impl AccessStore {
         Ok(view)
     }
 
+    /// Non-mutating validation of an approved grant ready for installation by `requester_leaf_key`.
+    pub fn load_approved_chain_for_install(
+        &self,
+        request_id: ObjectId,
+        requester_leaf_key: &KeyPair,
+        now: u64,
+    ) -> Result<(AccessRequestView, Vec<u8>), SdkError> {
+        let records = self.read_raw_records()?;
+        let rec = records
+            .iter()
+            .find(|r| r.request_id == request_id)
+            .ok_or(SdkError::InvalidInput("unknown access request_id"))?;
+        rec.verify_pop()?;
+        if rec.requester_leaf_pub != requester_leaf_key.public_key() {
+            return Err(SdkError::InvalidInput(
+                "only the originating session leaf key can install its approved grant",
+            ));
+        }
+        if rec.stage != AccessRequestStage::ApprovedIssued
+            && rec.stage != AccessRequestStage::Installed
+        {
+            return Err(SdkError::InvalidInput(
+                "access request must be ApprovedIssued before installation",
+            ));
+        }
+        if rec.decided_at.is_some_and(|decided| now < decided) {
+            return Err(SdkError::InvalidInput(
+                "installation timestamp precedes approval timestamp",
+            ));
+        }
+        if rec.approved_exp.is_some_and(|exp| now >= exp) {
+            return Err(SdkError::InvalidInput(
+                "approved grant expired before installation",
+            ));
+        }
+        let chain_bytes = rec
+            .issued_chain_bytes
+            .clone()
+            .ok_or(SdkError::InvalidInput("missing issued chain bytes"))?;
+        Ok((rec.to_view(), chain_bytes))
+    }
+
     /// Mark an `ApprovedIssued` grant as `Installed` once loaded into the session keyring,
     /// authenticated by the originating session `requester_leaf_key` (`Spec 0021 §3.2.2`).
     pub fn record_installed(

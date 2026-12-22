@@ -309,6 +309,24 @@ pub(super) fn parse_profile(s: &str) -> Result<ProfileId, String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequestedRunMode {
+    Enforced,
+    Cooperative,
+    Auto,
+}
+
+pub(super) fn parse_requested_run_mode(s: &str) -> Result<RequestedRunMode, String> {
+    match s {
+        "enforced" => Ok(RequestedRunMode::Enforced),
+        "cooperative" => Ok(RequestedRunMode::Cooperative),
+        "auto" => Ok(RequestedRunMode::Auto),
+        other => Err(format!(
+            "unknown mode: {other} (expected enforced, cooperative, or auto)"
+        )),
+    }
+}
+
 pub(super) fn parse_mode(s: &str) -> Result<EnforcementMode, String> {
     match s {
         "enforced" => Ok(EnforcementMode::Enforced),

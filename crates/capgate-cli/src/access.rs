@@ -2,11 +2,12 @@
 
 use super::CliResult;
 use super::args::{ParsedArgs, parse_duration_s, parse_id, parse_quota_spec, parse_scope_for_ns};
+use super::enforced_session::install_chain_into_live_session;
 use super::help::{command_usage, is_help, print_help};
 use capgate_protocol::{
     CallOperation, MatchMode, NAMESPACE_FILESYSTEM, PolicyRecord, TrustBundle, to_hex,
 };
-use capgate_runtime::{Artifact, write_artifact};
+use capgate_runtime::{Artifact, local_session::LocalSessionStore, write_artifact};
 use capgate_sdk::{
     ValidatedEpoch,
     access::{
@@ -292,13 +293,33 @@ fn run_cancel(tail: &[String]) -> CliResult<()> {
 fn run_install(tail: &[String]) -> CliResult<()> {
     let p = ParsedArgs::parse(
         tail,
-        &["--store", "--request", "--leaf-key", "--out", "--issued-at"],
+        &[
+            "--store",
+            "--request",
+            "--leaf-key",
+            "--session",
+            "--session-store",
+            "--out",
+            "--issued-at",
+        ],
         &["--json"],
     )?;
+    let live_target = match (p.opt("--session"), p.opt_path("--session-store")) {
+        (Some(sid_raw), Some(sdir)) => Some((parse_id(sid_raw)?, sdir)),
+        (None, None) => None,
+        _ => return Err("supply --session ID and --session-store DIR together".into()),
+    };
     let store = AccessStore::open_or_init(p.path("--store")?)?;
     let leaf_key = load_secret_key(p.path("--leaf-key")?)?;
-    let (view, chain_bytes) =
-        store.record_installed(parse_id(p.req("--request")?)?, &leaf_key, p.issued_at()?)?;
+    let now = p.issued_at()?;
+    let request_id = parse_id(p.req("--request")?)?;
+    if let Some((session_id, sstore_dir)) = live_target {
+        let (_, preview_chain) =
+            store.load_approved_chain_for_install(request_id, &leaf_key, now)?;
+        let session_store = LocalSessionStore::open_or_init(sstore_dir)?;
+        install_chain_into_live_session(&session_store, session_id, &preview_chain, now)?;
+    }
+    let (view, chain_bytes) = store.record_installed(request_id, &leaf_key, now)?;
     if let Some(out_path) = p.opt_path("--out") {
         write_artifact(out_path, Artifact::Grant(&chain_bytes), &[])?;
     }

@@ -1,0 +1,1003 @@
+//! Portable deterministic unit & integration tests for [`EnforcedVfsEngine`],
+//! [`KeyringGatewaySource`] (over live `GatewayServer` Unix sockets), [`PrivateReviewOverlay`],
+//! and [`RunningControlServer`] (`Spec 0026 §3.2–3.3`).
+//!
+//! Runs on both macOS and Linux under `cargo test --workspace`.
+
+use super::control::{
+    ControlEndpointGuard, RunningControlServer, send_control_freeze, send_control_install_chain,
+};
+use super::ipc_source::{KeyringGatewaySource, SourceConnectParams};
+use super::types::{INO_ROOT, OverlayBudgets, VfsFault, VfsNodeKind};
+use super::vfs::{EnforcedVfsEngine, VfsInitParams};
+use capgate_protocol::{
+    CallOperation, CanonicalName, DelegationChain, Deployment, EnforcementMode, MatchMode,
+    NAMESPACE_FILESYSTEM, ProfileId, ResourceScope, SCHEMA_VERSION, SCHEMA_VERSION_V2, SuiteId,
+    to_hex,
+};
+use capgate_runtime::{
+    AnchoredClock, EvaluatorBackend, Gateway, GatewayClient, GatewayServer, StateStore,
+    WorkspaceExecutor,
+    local_session::{
+        LocalSessionLifecycle, LocalSessionStore, PrepareEnforcedParams, SessionChangesMode,
+        WorkspaceTreeSnapshot,
+    },
+    random_object_id,
+};
+use capgate_sdk::{
+    GrantParams, GrantV2Params, KeyPair, Provisioning, ValidatedEpoch,
+    access::{AccessRequestSubmission, AccessStore, ApprovalAuthority, ApprovalTerms},
+    extract_chain_dependencies, mint_root_grant, mint_root_grant_v2, mint_root_grant_v3,
+    sign_revoke_submission,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct TempHarnessDir(PathBuf);
+
+impl TempHarnessDir {
+    fn new(tag: &str) -> Self {
+        let nonce = random_object_id().unwrap();
+        let short = &to_hex(nonce.as_bytes())[..12];
+        let dir = std::env::temp_dir().join(format!("cg-vfs-{tag}-{short}"));
+        let _ = fs::remove_dir_all(&dir);
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempHarnessDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct LiveGatewayFixture {
+    _tmp: TempHarnessDir,
+    deployment: Deployment,
+    root_kp: KeyPair,
+    gw_pub: capgate_protocol::EncodedKey,
+    epoch: ValidatedEpoch,
+    sock_path: PathBuf,
+    base_snapshot: WorkspaceTreeSnapshot,
+    ws_dir: PathBuf,
+    now: u64,
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LiveGatewayFixture {
+    fn start(tag: &str, schema: u16) -> Self {
+        let tmp = TempHarnessDir::new(tag);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let ws_dir = tmp.path().join("ws");
+        fs::create_dir_all(ws_dir.join("src/auth")).unwrap();
+        fs::create_dir_all(ws_dir.join("src/payments")).unwrap();
+        fs::create_dir_all(ws_dir.join("src/billing")).unwrap();
+        fs::write(
+            ws_dir.join("src/auth/login.rs"),
+            b"pub fn login() -> bool { true }\n",
+        )
+        .unwrap();
+        fs::write(ws_dir.join("src/auth/.env"), b"AUTH_SECRET=top-secret\n").unwrap();
+        fs::write(
+            ws_dir.join("src/private.rs"),
+            b"const MASTER: &str = \"hidden\";\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_dir.join("src/payments/stripe.rs"),
+            b"pub fn charge_cents() -> u64 { 500 }\n",
+        )
+        .unwrap();
+        fs::write(ws_dir.join("src/payments/other.rs"), b"pub fn other() {}\n").unwrap();
+        fs::write(
+            ws_dir.join("src/billing/ledger.rs"),
+            b"pub struct Ledger;\n",
+        )
+        .unwrap();
+
+        let base_snapshot = WorkspaceTreeSnapshot::scan_dir(&ws_dir, false).unwrap();
+        let root_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+        let gw_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+        let gw_pub = gw_kp.public_key();
+        let deployment = Deployment {
+            audience: CanonicalName::parse("vfs-ipc-test").unwrap(),
+            workspace: random_object_id().unwrap(),
+        };
+        let mode = if cfg!(target_os = "linux") {
+            EnforcementMode::Enforced
+        } else {
+            EnforcementMode::Cooperative
+        };
+        let prov = Provisioning {
+            deployment: deployment.clone(),
+            profile: ProfileId::Default,
+            mode,
+            epoch: 1,
+            ttl_limit: 7_200,
+            skew: 30,
+            root: root_kp.public_key(),
+            gateway: gw_pub.clone(),
+            valid_from: now - 300,
+            valid_until: now + 14_400,
+        };
+        let epoch = if schema == SCHEMA_VERSION_V2 {
+            prov.build_with_schema(SCHEMA_VERSION_V2).unwrap()
+        } else {
+            prov.build().unwrap()
+        };
+
+        let db_path = tmp.path().join("gw.db");
+        let store =
+            StateStore::provision_with_window(&db_path, &epoch, &ws_dir, now - 300, now + 14_400)
+                .unwrap();
+        let exec = WorkspaceExecutor::open(&ws_dir, mode, "test-vfs-exec").unwrap();
+        let clock = AnchoredClock::from_system_checked(0).unwrap();
+        let mut gw =
+            Gateway::new(store, EvaluatorBackend::ReferenceRust, gw_kp, exec, clock).unwrap();
+        let sock_path = tmp.path().join("gw.sock");
+        let server = GatewayServer::bind(&gw, &sock_path, 0o600, None).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let join = std::thread::spawn(move || {
+            let _ = server.serve_until_stopped(&mut gw, u64::MAX, &stop_flag);
+        });
+
+        Self {
+            _tmp: tmp,
+            deployment,
+            root_kp,
+            gw_pub,
+            epoch,
+            sock_path,
+            base_snapshot,
+            ws_dir,
+            now,
+            stop,
+            join: Some(join),
+        }
+    }
+
+    fn revoke_chain_hop(&self, chain: &DelegationChain, hop_index: u8) {
+        let rev = sign_revoke_submission(
+            chain.raw(),
+            hop_index,
+            &self.root_kp,
+            self.epoch.policy(),
+            self.now,
+        )
+        .unwrap();
+        let mut client =
+            GatewayClient::connect(&self.sock_path, &self.gw_pub, &self.root_kp).unwrap();
+        let rep = client.submit_revoke_report(&rev).unwrap();
+        assert_eq!(
+            rep.receipt.decision.decision,
+            capgate_protocol::DecisionKind::RevokedAck
+        );
+    }
+}
+
+impl Drop for LiveGatewayFixture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::os::unix::net::UnixStream::connect(&self.sock_path);
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn held_handle_revocation_carve_out_denial_and_v1_v2_read_slice_parity() {
+    let fx = LiveGatewayFixture::start("rev-v2", SCHEMA_VERSION_V2);
+    let worker_a = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let worker_b = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+
+    let scope_auth = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap();
+    let ex_env = ResourceScope::parse_fs(MatchMode::Exact, "src/auth/.env").unwrap();
+    let mask_rl =
+        CallOperation::ReadFile.required_mask() | CallOperation::ListDirectory.required_mask();
+
+    let chain_a_raw = mint_root_grant_v2(
+        &fx.root_kp,
+        &worker_a.public_key(),
+        fx.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: scope_auth,
+            excludes: vec![ex_env],
+            quotas: Vec::new(),
+            mask: mask_rl,
+            can_delegate: false,
+            not_before: fx.now - 60,
+            exp: fx.now + 3600,
+        },
+    )
+    .unwrap();
+    let chain_b_raw = mint_root_grant_v2(
+        &fx.root_kp,
+        &worker_b.public_key(),
+        fx.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: scope_auth,
+            excludes: vec![ex_env],
+            quotas: Vec::new(),
+            mask: mask_rl,
+            can_delegate: false,
+            not_before: fx.now - 60,
+            exp: fx.now + 3600,
+        },
+    )
+    .unwrap();
+    let chain_a = DelegationChain::decode_exact(&chain_a_raw).unwrap();
+    let chain_b = DelegationChain::decode_exact(&chain_b_raw).unwrap();
+
+    let mut vfs_a = EnforcedVfsEngine::new(VfsInitParams {
+        source: KeyringGatewaySource::connect_primary(SourceConnectParams {
+            leaf_key: worker_a,
+            primary_chain: chain_a.clone(),
+            epoch: fx.epoch.clone(),
+            gateway_pub: fx.gw_pub.clone(),
+            gateway_socket: fx.sock_path.clone(),
+            now: fx.now,
+        })
+        .unwrap(),
+        base_snapshot: fx.base_snapshot.clone(),
+        primary_include: scope_auth,
+        primary_excludes: vec![ex_env],
+        review_overlay: false,
+        budgets: OverlayBudgets::default(),
+    })
+    .unwrap();
+
+    let mut vfs_b = EnforcedVfsEngine::new(VfsInitParams {
+        source: KeyringGatewaySource::connect_primary(SourceConnectParams {
+            leaf_key: worker_b,
+            primary_chain: chain_b,
+            epoch: fx.epoch.clone(),
+            gateway_pub: fx.gw_pub.clone(),
+            gateway_socket: fx.sock_path.clone(),
+            now: fx.now,
+        })
+        .unwrap(),
+        base_snapshot: fx.base_snapshot.clone(),
+        primary_include: scope_auth,
+        primary_excludes: vec![ex_env],
+        review_overlay: false,
+        budgets: OverlayBudgets::default(),
+    })
+    .unwrap();
+
+    // Synthetic ancestor `src` allows traversal to `auth`, but denies `readdir` (`ls src`) and `private.rs`:
+    let src_attr = vfs_a.lookup(INO_ROOT, "src").unwrap();
+    assert_eq!(src_attr.kind, VfsNodeKind::Directory);
+    let src_dh = vfs_a.opendir(src_attr.ino).unwrap();
+    assert_eq!(
+        vfs_a.readdir(src_attr.ino, src_dh, 0),
+        Err(VfsFault::Denied)
+    );
+    vfs_a.release(src_attr.ino, src_dh).unwrap();
+    assert_eq!(
+        vfs_a.lookup(src_attr.ino, "private.rs"),
+        Err(VfsFault::Denied)
+    );
+
+    // Granted directory `src/auth`: carved-out `.env` returns `Denied` (`EACCES`), missing file returns `Missing` (`ENOENT`):
+    let auth_attr = vfs_a.lookup(src_attr.ino, "auth").unwrap();
+    assert_eq!(vfs_a.lookup(auth_attr.ino, ".env"), Err(VfsFault::Denied));
+    assert_eq!(
+        vfs_a.lookup(auth_attr.ino, "absent.rs"),
+        Err(VfsFault::Missing)
+    );
+    let auth_dh = vfs_a.opendir(auth_attr.ino).unwrap();
+    let entries = vfs_a.readdir(auth_attr.ino, auth_dh, 0).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "login.rs");
+    vfs_a.release(auth_attr.ino, auth_dh).unwrap();
+
+    // Open `src/auth/login.rs` on BOTH sibling engines, read a slice (`ReadSlice` offset=7, size=5):
+    let login_a = vfs_a.lookup(auth_attr.ino, "login.rs").unwrap();
+    let fh_a = vfs_a.open(login_a.ino, false, false).unwrap();
+    assert_eq!(vfs_a.read(login_a.ino, fh_a, 7, 5).unwrap(), b"login");
+
+    let src_b = vfs_b.lookup(INO_ROOT, "src").unwrap();
+    let auth_b = vfs_b.lookup(src_b.ino, "auth").unwrap();
+    let login_b = vfs_b.lookup(auth_b.ino, "login.rs").unwrap();
+    let fh_b = vfs_b.open(login_b.ino, false, false).unwrap();
+    assert_eq!(vfs_b.read(login_b.ino, fh_b, 0, 6).unwrap(), b"pub fn");
+
+    // Revoke `chain_a` live while `fh_a` is HELD OPEN!
+    fx.revoke_chain_hop(&chain_a, 0);
+
+    // Very next `read` on ALREADY-OPEN `fh_a` MUST fail with `VfsFault::Denied` (`EACCES`),
+    // `release` MUST still succeed without leaking handles, and sibling `vfs_b` stays readable!
+    assert_eq!(vfs_a.read(login_a.ino, fh_a, 0, 16), Err(VfsFault::Denied));
+    assert_eq!(vfs_a.open_handle_count(), 1);
+    vfs_a.release(login_a.ino, fh_a).unwrap();
+    assert_eq!(vfs_a.open_handle_count(), 0);
+    assert_eq!(
+        vfs_b.read(login_b.ino, fh_b, 0, 32).unwrap(),
+        b"pub fn login() -> bool { true }\n"
+    );
+    vfs_b.release(login_b.ino, fh_b).unwrap();
+
+    // Verify `Policy.schema = 1` whole-file `ReadFile` compatibility:
+    let fx_v1 = LiveGatewayFixture::start("rev-v1", SCHEMA_VERSION);
+    let w_v1 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let c_v1_raw = mint_root_grant(
+        &fx_v1.root_kp,
+        &w_v1.public_key(),
+        fx_v1.deployment.clone(),
+        GrantParams {
+            scope: scope_auth,
+            mask: mask_rl,
+            can_delegate: false,
+            not_before: fx_v1.now - 60,
+            exp: fx_v1.now + 3600,
+        },
+    )
+    .unwrap();
+    let c_v1 = DelegationChain::decode_exact(&c_v1_raw).unwrap();
+    let mut vfs_v1 = EnforcedVfsEngine::new(VfsInitParams {
+        source: KeyringGatewaySource::connect_primary(SourceConnectParams {
+            leaf_key: w_v1,
+            primary_chain: c_v1,
+            epoch: fx_v1.epoch.clone(),
+            gateway_pub: fx_v1.gw_pub.clone(),
+            gateway_socket: fx_v1.sock_path.clone(),
+            now: fx_v1.now,
+        })
+        .unwrap(),
+        base_snapshot: fx_v1.base_snapshot.clone(),
+        primary_include: scope_auth,
+        primary_excludes: Vec::new(),
+        review_overlay: false,
+        budgets: OverlayBudgets::default(),
+    })
+    .unwrap();
+    let s1 = vfs_v1.lookup(INO_ROOT, "src").unwrap();
+    let a1 = vfs_v1.lookup(s1.ino, "auth").unwrap();
+    let l1 = vfs_v1.lookup(a1.ino, "login.rs").unwrap();
+    let h1 = vfs_v1.open(l1.ino, false, false).unwrap();
+    assert_eq!(vfs_v1.read(l1.ino, h1, 7, 5).unwrap(), b"login");
+    vfs_v1.release(l1.ino, h1).unwrap();
+}
+
+#[test]
+fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocation() {
+    let fx = LiveGatewayFixture::start("hot-reload", SCHEMA_VERSION_V2);
+    let tmp = TempHarnessDir::new("hot-stores");
+    let worker = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let scope_auth = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap();
+    let mask_rl =
+        CallOperation::ReadFile.required_mask() | CallOperation::ListDirectory.required_mask();
+
+    let primary_raw = mint_root_grant_v2(
+        &fx.root_kp,
+        &worker.public_key(),
+        fx.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: scope_auth,
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: mask_rl,
+            can_delegate: false,
+            not_before: fx.now - 60,
+            exp: fx.now + 3600,
+        },
+    )
+    .unwrap();
+    let primary_chain = DelegationChain::decode_exact(&primary_raw).unwrap();
+
+    let session_store = LocalSessionStore::open_or_init(&tmp.path().join("sessions")).unwrap();
+    let session_id = random_object_id().unwrap();
+    let (ctl_guard, ctl_listener) = ControlEndpointGuard::bind_private().unwrap();
+    let ctl_sock = ctl_guard.socket_path().to_path_buf();
+
+    let worker_copy = KeyPair::from_secret_bytes(&worker.to_secret_bytes()).unwrap();
+    let engine = Arc::new(Mutex::new(
+        EnforcedVfsEngine::new(VfsInitParams {
+            source: KeyringGatewaySource::connect_primary(SourceConnectParams {
+                leaf_key: worker_copy,
+                primary_chain: primary_chain.clone(),
+                epoch: fx.epoch.clone(),
+                gateway_pub: fx.gw_pub.clone(),
+                gateway_socket: fx.sock_path.clone(),
+                now: fx.now,
+            })
+            .unwrap(),
+            base_snapshot: fx.base_snapshot.clone(),
+            primary_include: scope_auth,
+            primary_excludes: Vec::new(),
+            review_overlay: false,
+            budgets: OverlayBudgets::default(),
+        })
+        .unwrap(),
+    ));
+    let mut ctl_srv = RunningControlServer::spawn(
+        ctl_guard,
+        ctl_listener,
+        Arc::clone(&engine),
+        session_store,
+        session_id,
+    );
+
+    // Before hot-reload: `src/payments` is completely invisible (`Denied`):
+    {
+        let mut g = engine.lock().unwrap();
+        let s = g.lookup(INO_ROOT, "src").unwrap();
+        assert_eq!(g.lookup(s.ino, "payments"), Err(VfsFault::Denied));
+    }
+
+    // Negative control 1: untethered `Hop.version = 2` grant for `src/payments/stripe.rs` MUST be rejected!
+    let stripe_scope = ResourceScope::parse_fs(MatchMode::Exact, "src/payments/stripe.rs").unwrap();
+    let untethered_v2 = mint_root_grant_v2(
+        &fx.root_kp,
+        &worker.public_key(),
+        fx.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: stripe_scope,
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: CallOperation::ReadFile.required_mask(),
+            can_delegate: false,
+            not_before: fx.now - 10,
+            exp: fx.now + 300,
+        },
+    )
+    .unwrap();
+    assert!(send_control_install_chain(&ctl_sock, &untethered_v2, fx.now).is_err());
+
+    // Negative control 2: `Hop.version = 3` tethered to a DIFFERENT unrelated chain MUST be rejected!
+    let decoy_raw = mint_root_grant_v2(
+        &fx.root_kp,
+        &worker.public_key(),
+        fx.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: scope_auth,
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: mask_rl,
+            can_delegate: false,
+            not_before: fx.now - 10,
+            exp: fx.now + 600,
+        },
+    )
+    .unwrap();
+    let (decoy_deps, _) =
+        extract_chain_dependencies(&[(&decoy_raw, None)], &fx.deployment).unwrap();
+    let wrong_tether_v3 = mint_root_grant_v3(
+        &fx.root_kp,
+        &worker.public_key(),
+        fx.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: stripe_scope,
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: CallOperation::ReadFile.required_mask(),
+            can_delegate: false,
+            not_before: fx.now - 10,
+            exp: fx.now + 300,
+        },
+        decoy_deps,
+    )
+    .unwrap();
+    assert!(send_control_install_chain(&ctl_sock, &wrong_tether_v3, fx.now).is_err());
+
+    // Positive: `AccessStore` `request -> approve` produces a `Hop.version = 3` chain tethered to `primary_raw`;
+    // hot-installing over `ctl_sock` immediately unlocks `src/payments/stripe.rs`!
+    let access_store = AccessStore::open_or_init(&tmp.path().join("access")).unwrap();
+    let (req_view, _) = access_store
+        .submit_request(
+            &fx.epoch,
+            AccessRequestSubmission {
+                session_chain_bytes: &primary_raw,
+                leaf_key: &worker,
+                namespace_id: NAMESPACE_FILESYSTEM,
+                op_mask: CallOperation::ReadFile.required_mask(),
+                target_scope: stripe_scope,
+                requested_duration_s: 300,
+                reason: "inspect stripe charge helper",
+                now: fx.now,
+            },
+        )
+        .unwrap();
+    let (_, approved_stripe_raw) = access_store
+        .approve_request(
+            &fx.epoch,
+            req_view.request_id(),
+            ApprovalAuthority::SingleKey {
+                issuer_key: &fx.root_kp,
+                issuer_chain_bytes: None,
+            },
+            ApprovalTerms {
+                approved_duration_s: Some(15),
+                quotas: Vec::new(),
+                now: fx.now,
+            },
+        )
+        .unwrap();
+    send_control_install_chain(&ctl_sock, &approved_stripe_raw, fx.now).unwrap();
+
+    // Also install a second tethered `Hop v3` grant for `src/billing/ledger.rs` (`exp = fx.now + 600`):
+    let ledger_scope = ResourceScope::parse_fs(MatchMode::Exact, "src/billing/ledger.rs").unwrap();
+    let (primary_deps, _) =
+        extract_chain_dependencies(&[(&primary_raw, None)], &fx.deployment).unwrap();
+    let approved_ledger_raw = mint_root_grant_v3(
+        &fx.root_kp,
+        &worker.public_key(),
+        fx.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ledger_scope,
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: CallOperation::ReadFile.required_mask(),
+            can_delegate: false,
+            not_before: fx.now - 10,
+            exp: fx.now + 600,
+        },
+        primary_deps,
+    )
+    .unwrap();
+    let ledger_chain = DelegationChain::decode_exact(&approved_ledger_raw).unwrap();
+    send_control_install_chain(&ctl_sock, &approved_ledger_raw, fx.now).unwrap();
+
+    let (login_ino, fh_login, stripe_ino, fh_stripe, ledger_ino, fh_ledger) = {
+        let mut g = engine.lock().unwrap();
+        let src = g.lookup(INO_ROOT, "src").unwrap();
+        let pay = g.lookup(src.ino, "payments").unwrap();
+        // `ls src/payments` and `cat src/payments/other.rs` remain `Denied` (`EACCES`):
+        let pay_dh = g.opendir(pay.ino).unwrap();
+        assert_eq!(g.readdir(pay.ino, pay_dh, 0), Err(VfsFault::Denied));
+        g.release(pay.ino, pay_dh).unwrap();
+        assert_eq!(g.lookup(pay.ino, "other.rs"), Err(VfsFault::Denied));
+
+        let stripe = g.lookup(pay.ino, "stripe.rs").unwrap();
+        let fh_s = g.open(stripe.ino, false, false).unwrap();
+        assert_eq!(
+            g.read(stripe.ino, fh_s, 0, 64).unwrap(),
+            b"pub fn charge_cents() -> u64 { 500 }\n"
+        );
+
+        let bill = g.lookup(src.ino, "billing").unwrap();
+        let ledger = g.lookup(bill.ino, "ledger.rs").unwrap();
+        let fh_l = g.open(ledger.ino, false, false).unwrap();
+        assert_eq!(
+            g.read(ledger.ino, fh_l, 0, 64).unwrap(),
+            b"pub struct Ledger;\n"
+        );
+
+        let auth = g.lookup(src.ino, "auth").unwrap();
+        let login = g.lookup(auth.ino, "login.rs").unwrap();
+        let fh_a = g.open(login.ino, false, false).unwrap();
+        (login.ino, fh_a, stripe.ino, fh_s, ledger.ino, fh_l)
+    };
+
+    // Automatic expiry eviction: advance clock past `stripe`'s 15s lease (`fx.now + 20`, within `skew = 30`):
+    {
+        let mut g = engine.lock().unwrap();
+        g.set_clock_override(Some(fx.now + 20));
+        assert_eq!(g.read(stripe_ino, fh_stripe, 0, 16), Err(VfsFault::Denied));
+        let src = g.lookup(INO_ROOT, "src").unwrap();
+        assert_eq!(g.lookup(src.ino, "payments"), Err(VfsFault::Denied));
+        // Primary `login.rs` and longer-lived `ledger.rs` still read cleanly:
+        assert_eq!(g.read(login_ino, fh_login, 0, 6).unwrap(), b"pub fn");
+        assert_eq!(
+            g.read(ledger_ino, fh_ledger, 0, 64).unwrap(),
+            b"pub struct Ledger;\n"
+        );
+        g.set_clock_override(None);
+    }
+
+    // Asymmetric revocation 1: revoke ONLY supplemental `ledger_chain` -> `ledger` open fd fails,
+    // while primary `login.rs` open fd continues working!
+    let ledger_re_raw = mint_root_grant_v3(
+        &fx.root_kp,
+        &worker.public_key(),
+        fx.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: stripe_scope,
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: CallOperation::ReadFile.required_mask(),
+            can_delegate: false,
+            not_before: fx.now - 10,
+            exp: fx.now + 600,
+        },
+        extract_chain_dependencies(&[(&primary_raw, None)], &fx.deployment)
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    send_control_install_chain(&ctl_sock, &ledger_re_raw, fx.now + 5).unwrap();
+    let (stripe2_ino, fh_stripe2) = {
+        let mut g = engine.lock().unwrap();
+        let src = g.lookup(INO_ROOT, "src").unwrap();
+        let pay = g.lookup(src.ino, "payments").unwrap();
+        let st = g.lookup(pay.ino, "stripe.rs").unwrap();
+        let fh = g.open(st.ino, false, false).unwrap();
+        (st.ino, fh)
+    };
+    fx.revoke_chain_hop(&ledger_chain, 0);
+    {
+        let mut g = engine.lock().unwrap();
+        assert_eq!(g.read(ledger_ino, fh_ledger, 0, 16), Err(VfsFault::Denied));
+        assert_eq!(g.read(login_ino, fh_login, 0, 6).unwrap(), b"pub fn");
+        assert_eq!(g.read(stripe2_ino, fh_stripe2, 0, 6).unwrap(), b"pub fn");
+    }
+
+    // Asymmetric revocation 2: revoke PRIMARY `primary_chain` (`index = 0`) -> cuts off open fds
+    // on BOTH primary `login.rs` AND tethered supplemental `stripe.rs` immediately!
+    fx.revoke_chain_hop(&primary_chain, 0);
+    {
+        let mut g = engine.lock().unwrap();
+        assert_eq!(g.read(login_ino, fh_login, 0, 16), Err(VfsFault::Denied));
+        assert_eq!(
+            g.read(stripe2_ino, fh_stripe2, 0, 16),
+            Err(VfsFault::Denied)
+        );
+        g.release(login_ino, fh_login).unwrap();
+        g.release(stripe_ino, fh_stripe).unwrap();
+        g.release(ledger_ino, fh_ledger).unwrap();
+        g.release(stripe2_ino, fh_stripe2).unwrap();
+        assert_eq!(g.open_handle_count(), 0);
+    }
+    ctl_srv.shutdown();
+}
+
+#[test]
+fn private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_revocation() {
+    let fx = LiveGatewayFixture::start("review-ov", SCHEMA_VERSION_V2);
+    let tmp = TempHarnessDir::new("review-store");
+    let worker = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let scope_auth = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap();
+    let ex_env = ResourceScope::parse_fs(MatchMode::Exact, "src/auth/.env").unwrap();
+    let mask_rlw = CallOperation::ReadFile.required_mask()
+        | CallOperation::ListDirectory.required_mask()
+        | CallOperation::WriteFile.required_mask();
+
+    let worker_raw = mint_root_grant_v2(
+        &fx.root_kp,
+        &worker.public_key(),
+        fx.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: scope_auth,
+            excludes: vec![ex_env],
+            quotas: Vec::new(),
+            mask: mask_rlw,
+            can_delegate: false,
+            not_before: fx.now - 60,
+            exp: fx.now + 3600,
+        },
+    )
+    .unwrap();
+    let worker_chain = DelegationChain::decode_exact(&worker_raw).unwrap();
+
+    let session_store = LocalSessionStore::open_or_init(&tmp.path().join("sessions")).unwrap();
+    let ws_name = CanonicalName::parse("proj").unwrap();
+    let _ = session_store
+        .init_workspace(&ws_name, &fx.ws_dir, ProfileId::Default)
+        .unwrap();
+
+    // Tight deterministic budgets to test `ENOSPC` rollback without allocating 32 MiB:
+    let tight_budgets = OverlayBudgets {
+        max_events: 20,
+        max_entries: 6, // projected entries: `src`, `src/auth`, `src/auth/login.rs` (3) -> room for 3 more
+        max_file_bytes: 128,
+        max_total_bytes: 256,
+    };
+
+    let (ctl_guard, ctl_listener) = ControlEndpointGuard::bind_private().unwrap();
+    let ctl_sock = ctl_guard.socket_path().to_path_buf();
+
+    // Create a session directory in `session_store` so `send_control_freeze` + `freeze_or_diff_session` compose end-to-end:
+    let session_id = if cfg!(target_os = "linux") {
+        session_store
+            .prepare_enforced_session(PrepareEnforcedParams {
+                workspace_name: &ws_name,
+                changes: SessionChangesMode::Review,
+                session_id: None,
+                worker_chain_bytes: &worker_raw,
+                epoch: &fx.epoch,
+                live_state: None,
+                bound_state_deployment: None,
+                control_socket_path: &ctl_sock,
+                now: fx.now,
+            })
+            .unwrap()
+            .session_id
+    } else {
+        session_store
+            .create_staged_review_session(&ws_name, &worker_raw, &fx.epoch, None, fx.now)
+            .unwrap()
+            .0
+            .session_id()
+    };
+
+    let engine = Arc::new(Mutex::new(
+        EnforcedVfsEngine::new(VfsInitParams {
+            source: KeyringGatewaySource::connect_primary(SourceConnectParams {
+                leaf_key: worker,
+                primary_chain: worker_chain.clone(),
+                epoch: fx.epoch.clone(),
+                gateway_pub: fx.gw_pub.clone(),
+                gateway_socket: fx.sock_path.clone(),
+                now: fx.now,
+            })
+            .unwrap(),
+            base_snapshot: fx.base_snapshot.clone(),
+            primary_include: scope_auth,
+            primary_excludes: vec![ex_env],
+            review_overlay: true,
+            budgets: tight_budgets,
+        })
+        .unwrap(),
+    ));
+    let mut ctl_srv = RunningControlServer::spawn(
+        ctl_guard,
+        ctl_listener,
+        Arc::clone(&engine),
+        session_store.clone(),
+        session_id,
+    );
+
+    let open_writer_handle = {
+        let mut g = engine.lock().unwrap();
+        let src = g.lookup(INO_ROOT, "src").unwrap();
+        // Writing outside granted `src/auth` or to carved-out `src/auth/.env` MUST fail with `Denied`:
+        assert_eq!(g.create(src.ino, "escape.rs", 0o644), Err(VfsFault::Denied));
+        let auth = g.lookup(src.ino, "auth").unwrap();
+        assert_eq!(g.create(auth.ino, ".env", 0o644), Err(VfsFault::Denied));
+
+        // 1. Atomic editor save: `create("login.rs.tmp")` -> `write` -> `truncate` -> `chmod(0o755)` -> `fsync` -> `release` -> `rename("login.rs.tmp", "login.rs")`
+        let sub_dir = g.mkdir(auth.ino, "subdir").unwrap();
+        assert_eq!(
+            g.getattr(sub_dir.ino, None).unwrap().kind,
+            VfsNodeKind::Directory
+        );
+        g.rmdir(auth.ino, "subdir").unwrap();
+
+        let (tmp_attr, tmp_fh) = g.create(auth.ino, "login.rs.tmp", 0o644).unwrap();
+        let new_code = b"pub fn login() -> bool { false }\nTRAILING";
+        assert_eq!(
+            g.write(tmp_attr.ino, tmp_fh, 0, new_code).unwrap(),
+            new_code.len() as u32
+        );
+        let trunc_attr = g.truncate(tmp_attr.ino, Some(tmp_fh), 33).unwrap();
+        assert_eq!(trunc_attr.size, 33);
+        let _ = g.chmod(tmp_attr.ino, 0o755).unwrap();
+        g.fsync(tmp_attr.ino, tmp_fh).unwrap();
+        g.release(tmp_attr.ino, tmp_fh).unwrap();
+        g.rename(auth.ino, "login.rs.tmp", auth.ino, "login.rs", false)
+            .unwrap();
+        assert!(g.export_review_overlay().unwrap().is_some());
+
+        // Backing workspace file MUST remain completely untouched!
+        assert_eq!(
+            fs::read(fx.ws_dir.join("src/auth/login.rs")).unwrap(),
+            b"pub fn login() -> bool { true }\n"
+        );
+
+        // 2. Delete-and-recreate (`create("scratch.rs")` -> `unlink` -> `Missing` -> `create("scratch.rs")` -> `write`):
+        let (sc_attr, sc_fh) = g.create(auth.ino, "scratch.rs", 0o644).unwrap();
+        g.release(sc_attr.ino, sc_fh).unwrap();
+        g.unlink(auth.ino, "scratch.rs").unwrap();
+        assert_eq!(g.lookup(auth.ino, "scratch.rs"), Err(VfsFault::Missing));
+        let (sc2_attr, sc2_fh) = g.create(auth.ino, "scratch.rs", 0o644).unwrap();
+        g.write(sc2_attr.ino, sc2_fh, 0, b"// recreated\n").unwrap();
+
+        // 3. `ENOSPC` (`VfsFault::NoSpace`) budget exhaustion MUST preserve prior staged state untouched!
+        let big_payload = vec![b'x'; 200]; // > max_file_bytes (128)
+        assert_eq!(
+            g.write(sc2_attr.ino, sc2_fh, 0, &big_payload),
+            Err(VfsFault::NoSpace)
+        );
+        let read_fh = g.open(sc2_attr.ino, false, false).unwrap();
+        assert_eq!(
+            g.read(sc2_attr.ino, read_fh, 0, 64).unwrap(),
+            b"// recreated\n"
+        );
+        g.release(sc2_attr.ino, read_fh).unwrap();
+
+        (auth.ino, sc2_attr.ino, sc2_fh)
+    };
+
+    // 4. Live `send_control_freeze` (`capgate session freeze`) flips generation and immediately
+    //    blocks ALREADY-OPEN writable `sc2_fh` (`VfsFault::Frozen` -> `EACCES`) and new `create` (`ReadOnlyFs` -> `EROFS`)!
+    send_control_freeze(&ctl_sock).unwrap();
+    {
+        let mut g = engine.lock().unwrap();
+        assert!(!g.is_writable_mount());
+        assert_eq!(g.generation(), 2);
+        assert_eq!(
+            g.write(
+                open_writer_handle.1,
+                open_writer_handle.2,
+                0,
+                b"after-freeze"
+            ),
+            Err(VfsFault::Frozen)
+        );
+        assert_eq!(
+            g.create(open_writer_handle.0, "late.rs", 0o644),
+            Err(VfsFault::ReadOnlyFs)
+        );
+        g.release(open_writer_handle.1, open_writer_handle.2)
+            .unwrap();
+    }
+
+    // Seal frozen candidate in `LocalSessionStore` and verify 1-for-1 manifest changes!
+    let (frozen_view, manifest, rendered_diff) = session_store
+        .freeze_or_diff_session(session_id, Some(&fx.epoch), None, Some(fx.now))
+        .unwrap();
+    assert_eq!(frozen_view.status(), LocalSessionLifecycle::Frozen);
+    assert_eq!(manifest.changes().len(), 2); // modified `src/auth/login.rs` + added `src/auth/scratch.rs`
+    assert!(rendered_diff.contains("src/auth/login.rs"));
+    assert!(rendered_diff.contains("src/auth/scratch.rs"));
+    ctl_srv.shutdown();
+
+    // 5. Held writable overlay handle revocation: revoking primary grant immediately denies open-fd overlay write!
+    let w2 = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let w2_raw = mint_root_grant_v2(
+        &fx.root_kp,
+        &w2.public_key(),
+        fx.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: scope_auth,
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: mask_rlw,
+            can_delegate: false,
+            not_before: fx.now - 60,
+            exp: fx.now + 3600,
+        },
+    )
+    .unwrap();
+    let w2_chain = DelegationChain::decode_exact(&w2_raw).unwrap();
+    let mut vfs2 = EnforcedVfsEngine::new(VfsInitParams {
+        source: KeyringGatewaySource::connect_primary(SourceConnectParams {
+            leaf_key: w2,
+            primary_chain: w2_chain.clone(),
+            epoch: fx.epoch.clone(),
+            gateway_pub: fx.gw_pub.clone(),
+            gateway_socket: fx.sock_path.clone(),
+            now: fx.now,
+        })
+        .unwrap(),
+        base_snapshot: fx.base_snapshot.clone(),
+        primary_include: scope_auth,
+        primary_excludes: Vec::new(),
+        review_overlay: true,
+        budgets: OverlayBudgets::default(),
+    })
+    .unwrap();
+    let s2 = vfs2.lookup(INO_ROOT, "src").unwrap();
+    let a2 = vfs2.lookup(s2.ino, "auth").unwrap();
+    let (f_attr, f_wfh) = vfs2.create(a2.ino, "live.rs", 0o644).unwrap();
+    vfs2.write(f_attr.ino, f_wfh, 0, b"ok").unwrap();
+    fx.revoke_chain_hop(&w2_chain, 0);
+    assert_eq!(
+        vfs2.write(f_attr.ino, f_wfh, 2, b"denied"),
+        Err(VfsFault::Denied)
+    );
+    assert_eq!(
+        vfs2.rename(a2.ino, "live.rs", a2.ino, "moved.rs", false),
+        Err(VfsFault::Denied)
+    );
+    vfs2.release(f_attr.ino, f_wfh).unwrap();
+}
+
+#[test]
+fn degraded_fuse_detach_marks_workspace_and_refuses_reuse_until_clean() {
+    let tmp = TempHarnessDir::new("degraded");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let ws_dir = tmp.path().join("ws");
+    fs::create_dir_all(ws_dir.join("src")).unwrap();
+    fs::write(ws_dir.join("src/lib.rs"), b"pub fn ok() {}\n").unwrap();
+
+    let root_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let gw_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let worker_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let dep = Deployment {
+        audience: CanonicalName::parse("degraded-test").unwrap(),
+        workspace: random_object_id().unwrap(),
+    };
+    let epoch = Provisioning {
+        deployment: dep.clone(),
+        profile: ProfileId::Default,
+        mode: EnforcementMode::Enforced,
+        epoch: 1,
+        ttl_limit: 7_200,
+        skew: 30,
+        root: root_kp.public_key(),
+        gateway: gw_kp.public_key(),
+        valid_from: now - 300,
+        valid_until: now + 14_400,
+    }
+    .build_with_schema(SCHEMA_VERSION_V2)
+    .unwrap();
+    let chain_raw = mint_root_grant_v2(
+        &root_kp,
+        &worker_kp.public_key(),
+        dep,
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src").unwrap(),
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: CallOperation::ReadFile.required_mask(),
+            can_delegate: false,
+            not_before: now - 60,
+            exp: now + 3600,
+        },
+    )
+    .unwrap();
+
+    let session_store = LocalSessionStore::open_or_init(&tmp.path().join("sessions")).unwrap();
+    let ws_name = CanonicalName::parse("repo").unwrap();
+    session_store
+        .init_workspace(&ws_name, &ws_dir, ProfileId::Default)
+        .unwrap();
+    let (ctl_guard, _ctl_listener) = ControlEndpointGuard::bind_private().unwrap();
+    let prep = session_store
+        .prepare_enforced_session(PrepareEnforcedParams {
+            workspace_name: &ws_name,
+            changes: SessionChangesMode::ReadOnly,
+            session_id: None,
+            worker_chain_bytes: &chain_raw,
+            epoch: &epoch,
+            live_state: None,
+            bound_state_deployment: None,
+            control_socket_path: ctl_guard.socket_path(),
+            now,
+        })
+        .unwrap();
+    let _ = session_store
+        .finish_enforced_session(prep.session_id, None, 137, true)
+        .unwrap();
+
+    let reuse_err = session_store
+        .prepare_enforced_session(PrepareEnforcedParams {
+            workspace_name: &ws_name,
+            changes: SessionChangesMode::ReadOnly,
+            session_id: None,
+            worker_chain_bytes: &chain_raw,
+            epoch: &epoch,
+            live_state: None,
+            bound_state_deployment: None,
+            control_socket_path: ctl_guard.socket_path(),
+            now,
+        })
+        .err()
+        .expect("must refuse workspace reuse after degraded MNT_DETACH");
+    assert!(
+        reuse_err.to_string().contains("MNT_DETACH"),
+        "unexpected error: {reuse_err}"
+    );
+}

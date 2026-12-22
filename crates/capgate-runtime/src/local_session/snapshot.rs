@@ -40,6 +40,38 @@ pub struct SnapshotObject {
 }
 
 impl SnapshotObject {
+    pub fn new_dir(rel_path: impl Into<String>) -> Result<Self, RuntimeError> {
+        let rel = rel_path.into();
+        let _ = parse_fs_exact_err(&rel)?;
+        Ok(Self {
+            kind: SnapshotEntryKind::Dir,
+            rel_path: rel,
+            mode: 0o755,
+            content: Vec::new(),
+        })
+    }
+
+    pub fn new_file(
+        rel_path: impl Into<String>,
+        mode: u32,
+        content: Vec<u8>,
+    ) -> Result<Self, RuntimeError> {
+        let rel = rel_path.into();
+        let _ = parse_fs_exact_err(&rel)?;
+        if content.len() as u64 > MAX_SNAPSHOT_FILE_BYTES {
+            return Err(RuntimeError::Filesystem(
+                "snapshot file exceeds MAX_SNAPSHOT_FILE_BYTES".into(),
+            ));
+        }
+        let clean_mode = if (mode & 0o111) != 0 { 0o755 } else { 0o644 };
+        Ok(Self {
+            kind: SnapshotEntryKind::File,
+            rel_path: rel,
+            mode: clean_mode,
+            content,
+        })
+    }
+
     pub const fn kind(&self) -> SnapshotEntryKind {
         self.kind
     }
@@ -65,6 +97,48 @@ pub struct WorkspaceTreeSnapshot {
 impl WorkspaceTreeSnapshot {
     pub fn entries(&self) -> &BTreeMap<String, SnapshotObject> {
         &self.entries
+    }
+
+    pub fn from_entries_checked(
+        mut entries: BTreeMap<String, SnapshotObject>,
+    ) -> Result<Self, RuntimeError> {
+        let keys: Vec<String> = entries.keys().cloned().collect();
+        for key in keys {
+            let _ = parse_fs_exact_err(&key)?;
+            insert_ancestor_dirs(&key, &mut entries);
+        }
+        enforce_merged_limits(&entries)?;
+        Ok(Self { entries })
+    }
+
+    pub fn replace_materialized_dir(
+        &self,
+        dest: &Path,
+        read_only_perms: bool,
+    ) -> Result<(), RuntimeError> {
+        let nonce = crate::random_object_id()?;
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let base_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("view");
+        let staging = parent.join(format!(
+            ".{base_name}.tmp-{}",
+            capgate_protocol::to_hex(nonce.as_bytes())
+        ));
+        self.materialize_to(&staging, read_only_perms)?;
+        if dest.exists() || std::fs::symlink_metadata(dest).is_ok() {
+            unlock_tree_for_cleanup(dest);
+            std::fs::remove_dir_all(dest).map_err(io_err)?;
+        }
+        if let Err(e) = std::fs::rename(&staging, dest) {
+            unlock_tree_for_cleanup(&staging);
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(io_err(e));
+        }
+        capgate_files::sync_parent_dir(dest)
+            .map_err(|e| RuntimeError::Filesystem(format!("{}: {e}", dest.display())))?;
+        Ok(())
     }
 
     pub fn scan_dir(root: &Path, require_single_link_files: bool) -> Result<Self, RuntimeError> {

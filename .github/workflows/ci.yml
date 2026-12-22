@@ -28,19 +28,31 @@ jobs:
         run: |
           cargo build --locked -p capgate-sdk
           deps=$(cargo tree --locked -p capgate-sdk --edges normal,build --prefix none)
-          if grep -Eq '^(capgate-runtime|capgate-cli|rusqlite|libsqlite3-sys) ' <<< "$deps"; then
-            echo "The SDK must stay independent of the gateway and SQLite."
+          if grep -Eq '^(capgate-runtime|capgate-cli|rusqlite|libsqlite3-sys|fuser) ' <<< "$deps"; then
+            echo "The SDK must stay independent of the gateway, FUSE, and SQLite."
             exit 1
           fi
           deps=$(cargo tree --locked -p capgate-runtime --edges normal,build --prefix none)
-          if grep -Eq '^(capgate-sdk|capgate-cli) ' <<< "$deps"; then
-            echo "The gateway must stay independent of the SDK and CLI."
+          if grep -Eq '^(capgate-sdk|capgate-cli|fuser) ' <<< "$deps"; then
+            echo "The gateway must stay independent of the SDK, CLI, and FUSE."
             exit 1
           fi
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Enable unprivileged Linux FUSE and user namespaces for enforced session tests
+        run: |
+          if [ -e /dev/fuse ]; then
+            sudo chmod 0666 /dev/fuse
+          fi
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if [ -f /proc/sys/kernel/unprivileged_userns_clone ]; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
       - run: cargo test --workspace --locked
         env:
           CAPGATE_TEST_NODE_PROXY: "1"
+          CAPGATE_REQUIRE_LINUX_ENFORCED: "1"
       - run: cargo test --release -p capgate-protocol --locked
       - run: "cargo test --release --locked -p capgate-cli --test library_workflow offline:: -- --include-ignored"
       - run: python3 scripts/verification/offline_mutations.py
@@ -109,11 +121,24 @@ jobs:
         with:
           python-version: '3.12'
       - run: cargo fetch --locked
+      - name: Enable unprivileged Linux FUSE and user namespaces
+        if: runner.os == 'Linux'
+        run: |
+          if [ -e /dev/fuse ]; then
+            sudo chmod 0666 /dev/fuse
+          fi
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if [ -f /proc/sys/kernel/unprivileged_userns_clone ]; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
       - run: python3 scripts/release/package_preview.py
       - name: Run the release suite on Linux ARM64
         if: matrix.os == 'ubuntu-24.04-arm'
         env:
           CAPGATE_TEST_NODE_PROXY: "1"
+          CAPGATE_REQUIRE_LINUX_ENFORCED: "1"
         run: cargo test --workspace --release --locked
       - name: Check session policy, BOM dossier, and scoped access with the packaged CLI
         run: |
@@ -127,7 +152,11 @@ jobs:
             --out-sbom target/sbom.cdx.json
           mkdir -p target/unpacked
           tar -xzf "$preview_dir"/capgate-*.tar.gz -C target/unpacked
-          CAPGATE_BIN=$(realpath target/unpacked/capgate-*/capgate) python3 scripts/cli/test_client_session.py
+          CAPGATE_BIN=$(realpath target/unpacked/capgate-*/capgate)
+          if [ "$(uname -s)" = "Linux" ]; then
+            "$CAPGATE_BIN" session check --require-enforced
+          fi
+          CAPGATE_BIN="$CAPGATE_BIN" python3 scripts/cli/test_client_session.py
       - name: Exercise Linux gateway with distinct caller and gateway accounts
         if: runner.os == 'Linux'
         run: |

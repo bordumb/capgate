@@ -75,24 +75,27 @@ def sqlite_notice(crate, stem, folder):
     )
 
 
-def inventory(bundle, target):
+def inventory(bundle, target, manifest_path=None, package_name="capgate-cli"):
     # Include build dependencies as a conservative inventory. Native code and
     # toolchain output require a separate review of the finished binary.
-    tree = output(
+    cmd = [
         "cargo",
         "tree",
         *LOCKED,
         "--target",
         target,
         "-p",
-        "capgate-cli",
+        package_name,
         "--prefix",
         "none",
         "--edges",
         "normal,build",
         "--format",
         "{p}",
-    )
+    ]
+    if manifest_path is not None:
+        cmd.extend(["--manifest-path", str(manifest_path)])
+    tree = output(*cmd)
     packages = {
         tuple(line.split()[:2])
         for line in tree.splitlines()
@@ -217,7 +220,76 @@ def pack_npm_platform(work, out, bundle, target):
     return archive
 
 
-def smoke(work, release, packed, adapter, platform_pkg):
+def pack_wasm_verifier(work, out, channel):
+    wasm_manifest = ROOT / "integrations/capgate-wasm/Cargo.toml"
+    wasm_pkg_dir = ROOT / "packages/verifier-wasm"
+    if not wasm_manifest.is_file() or not (wasm_pkg_dir / "package.json").is_file():
+        if channel == "release":
+            raise ValueError(
+                "release channel requires integrations/capgate-wasm and packages/verifier-wasm"
+            )
+        return None, None
+    pkg_meta = json.loads((wasm_pkg_dir / "package.json").read_text())
+    if pkg_meta.get("version") != VERSION:
+        raise ValueError(
+            f"@capgate/verifier-wasm version {pkg_meta.get('version')!r} differs from workspace {VERSION!r}"
+        )
+    env = dict(
+        os.environ,
+        CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS='--cfg getrandom_backend="unsupported"',
+    )
+    subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--manifest-path",
+            str(wasm_manifest),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+            *LOCKED,
+        ],
+        cwd=ROOT,
+        env=env,
+        check=True,
+    )
+    wasm_built = (
+        ROOT
+        / "integrations/capgate-wasm/target/wasm32-unknown-unknown/release/capgate_wasm.wasm"
+    )
+    standalone_wasm = out / f"capgate-verifier-{VERSION}.wasm"
+    shutil.copy(wasm_built, standalone_wasm)
+
+    stage = work / "npm-verifier-wasm"
+    stage.mkdir(parents=True)
+    for rel in ("package.json", "index.mjs", "index.d.ts", "README.md"):
+        shutil.copy(wasm_pkg_dir / rel, stage / rel)
+    shutil.copy(standalone_wasm, stage / "capgate_wasm.wasm")
+    shutil.copy(ROOT / "LICENSE", stage / "LICENSE")
+    if (ROOT / "NOTICE").is_file():
+        shutil.copy(ROOT / "NOTICE", stage / "NOTICE")
+    inventory(
+        stage,
+        "wasm32-unknown-unknown",
+        manifest_path=wasm_manifest,
+        package_name="capgate-wasm",
+    )
+    filename = output(
+        "npm",
+        "pack",
+        "--ignore-scripts",
+        "--offline",
+        "--silent",
+        "--pack-destination",
+        str(out),
+        cwd=stage,
+    )
+    wasm_tgz = out / filename
+    check_license(wasm_tgz, "package", require_notice=True)
+    return standalone_wasm, wasm_tgz
+
+
+def smoke(work, release, packed, adapter, platform_pkg, wasm_pkg=None):
     # No checkout-relative paths or inherited adapter overrides.
     clean = work / "smoke"
     clean.mkdir()
@@ -225,6 +297,8 @@ def smoke(work, release, packed, adapter, platform_pkg):
     tarballs = [str(adapter)]
     if platform_pkg is not None:
         tarballs.insert(0, str(platform_pkg))
+    if wasm_pkg is not None:
+        tarballs.append(str(wasm_pkg))
     subprocess.run(
         [
             "npm",
@@ -288,6 +362,59 @@ def smoke(work, release, packed, adapter, platform_pkg):
         subprocess.run(
             [sys.executable, "demo.py"], cwd=clean, env=env, check=True, timeout=90
         )
+    if wasm_pkg is not None:
+        smoke_wasm(clean, release)
+
+
+def smoke_wasm(clean, binary):
+    demo_dir = clean / "wasm-demo"
+    demo_out = subprocess.run(
+        [str(binary), "demo", "--keep", str(demo_dir), "--json"],
+        cwd=clean,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    demo_meta = json.loads(demo_out.stdout)
+    expected_head = demo_meta["offline_verification"]["head"]
+    probe_js = clean / "smoke_wasm.mjs"
+    probe_js.write_text(
+        """import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { loadVerifier, parseWasmImportCount } from "@capgate/verifier-wasm";
+
+const [demoDir, expectedHead] = process.argv.slice(2);
+const wasmPath = path.resolve("node_modules/@capgate/verifier-wasm/capgate_wasm.wasm");
+const wasmBytes = fs.readFileSync(wasmPath);
+assert.equal(parseWasmImportCount(wasmBytes), 0, "packaged WASM must have 0 imports");
+const verifier = await loadVerifier(wasmBytes);
+const depParts = fs.readFileSync(path.join(demoDir, "trust/deployment"), "utf8").trim().split(/\\s+/);
+const res = verifier.verifyBundle({
+  audience: depParts[0],
+  workspaceHex: depParts[1],
+  jsonl: fs.readFileSync(path.join(demoDir, "audit/records.jsonl")),
+  sidecar: fs.readFileSync(path.join(demoDir, "audit/sidecar.bin")),
+  trustedHistory: fs.readFileSync(path.join(demoDir, "trust/history.bin")),
+  effectiveIntervals: fs.readFileSync(path.join(demoDir, "trust/intervals.txt")),
+  anchor: fs.readFileSync(path.join(demoDir, "trust/anchor")),
+  requireAnchor: true,
+  requireFinalAnchor: true,
+});
+assert.equal(res.ok, true, `WASM smoke verify failed: ${res.error}`);
+assert.equal(res.report.verified, true);
+assert.equal(res.report.anchored, true);
+assert.equal(res.report.quota_completeness_certified, true);
+assert.equal(res.report.head, expectedHead);
+"""
+    )
+    subprocess.run(
+        ["node", str(probe_js), str(demo_dir), expected_head],
+        cwd=clean,
+        check=True,
+        timeout=30,
+    )
 
 
 def package(work, target, native, channel, out_dir):
@@ -376,8 +503,10 @@ def package(work, target, native, channel, out_dir):
     extracted = work / "unpacked" / bundle.name / "capgate"
     if digest(extracted) != info["binary_sha256"]:
         raise ValueError("binary changed during packaging")
+    wasm_pkg = None
     if native:
-        smoke(work, extracted, cargo_dir / "debug/capgate", adapter, platform_pkg)
+        _, wasm_pkg = pack_wasm_verifier(work, out, channel)
+        smoke(work, extracted, cargo_dir / "debug/capgate", adapter, platform_pkg, wasm_pkg)
     hashes = "".join(f"{digest(f)}  {f.name}\n" for f in sorted(out.iterdir()))
     (out / "SHA256SUMS").write_text(hashes)
     if out_dir is not None:

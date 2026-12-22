@@ -1,0 +1,32 @@
+# Zero-import WASM verifier architectural policy (Spec 0030).
+
+[review]
+unsafe_allowed_modules = [
+    "capgate_wasm::alloc",
+]
+ambient_allowed_modules = [
+    "capgate_wasm::alloc",
+]
+
+[[crate_policies]]
+name = "capgate-wasm zero-import allowlist"
+packages = ["capgate-wasm"]
+allowed = [
+    "capgate-crypto",
+    "capgate-protocol",
+    "zeroize",
+]
+
+[[transitive_crate_policies]]
+name = "Forbid JS glue, SQLite, FUSE, and runtime in zero-import WASM verifier"
+packages = ["capgate-wasm"]
+forbidden = [
+    "wasm-bindgen",
+    "js-sys",
+    "web-sys",
+    "fuser",
+    "rusqlite",
+    "capgate-runtime",
+    "capgate-cli",
+    "capgate-sdk",
+]

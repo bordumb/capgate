@@ -17,7 +17,14 @@ WORKSPACE_LOCKFILES = (
     Path("Cargo.lock"),
     Path("integrations/sessions/Cargo.lock"),
     Path("integrations/broker/Cargo.lock"),
+    Path("integrations/capgate-wasm/Cargo.lock"),
+    Path("ee/Cargo.lock"),
 )
+
+OPTIONAL_LOCKFILES = {
+    Path("integrations/capgate-wasm/Cargo.lock"),
+    Path("ee/Cargo.lock"),
+}
 
 
 def current_version() -> str:
@@ -57,7 +64,16 @@ def check_sync(expected: str | None = None) -> str:
             raise ValueError(
                 f"{manifest_path.relative_to(ROOT)}: package version {pkg_ver!r} != {version!r}"
             )
+    ee_manifest = ROOT / "ee/Cargo.toml"
+    if ee_manifest.is_file():
+        ee_ver = tomllib.loads(ee_manifest.read_text()).get("workspace", {}).get("package", {}).get("version")
+        if ee_ver != version:
+            raise ValueError(
+                f"ee/Cargo.toml workspace.package.version {ee_ver!r} != {version!r}"
+            )
     for lock_rel in WORKSPACE_LOCKFILES:
+        if lock_rel in OPTIONAL_LOCKFILES and not (ROOT / lock_rel).is_file():
+            continue
         check_lockfile_versions(lock_rel, version)
     mcp_path = ROOT / "packages/mcp-proxy/package.json"
     mcp = json.loads(mcp_path.read_text())
@@ -70,22 +86,32 @@ def check_sync(expected: str | None = None) -> str:
             raise ValueError(
                 f"packages/mcp-proxy/package.json optionalDependency {pkg} {pkg_ver!r} != {version!r}"
             )
-    sdk_path = ROOT / "packages/sdk/package.json"
-    sdk = json.loads(sdk_path.read_text())
-    if sdk.get("version") != version:
-        raise ValueError(
-            f"packages/sdk/package.json version {sdk.get('version')!r} != {version!r}"
-        )
+    for extra_pkg in (
+        "packages/sdk/package.json",
+        "packages/verifier-wasm/package.json",
+    ):
+        pkg_path = ROOT / extra_pkg
+        if extra_pkg == "packages/verifier-wasm/package.json" and not pkg_path.is_file():
+            continue
+        pkg_data = json.loads(pkg_path.read_text())
+        if pkg_data.get("version") != version:
+            raise ValueError(
+                f"{extra_pkg} version {pkg_data.get('version')!r} != {version!r}"
+            )
     return version
 
 
 def set_version(new_version: str) -> None:
     if not SEMVER_RE.fullmatch(new_version):
         raise ValueError(f"invalid semver version: {new_version!r}")
-    for manifest_path in [
+    manifests = [
         ROOT / "Cargo.toml",
         *sorted((ROOT / "integrations").glob("*/Cargo.toml")),
-    ]:
+    ]
+    ee_manifest = ROOT / "ee/Cargo.toml"
+    if ee_manifest.is_file():
+        manifests.append(ee_manifest)
+    for manifest_path in manifests:
         manifest_path.write_text(
             re.sub(
                 r'(^version\s*=\s*)"[^"]+"',
@@ -103,8 +129,14 @@ def set_version(new_version: str) -> None:
                 manifest_path.read_text(),
             )
         )
-    for pkg_json_rel in ("packages/mcp-proxy/package.json", "packages/sdk/package.json"):
+    for pkg_json_rel in (
+        "packages/mcp-proxy/package.json",
+        "packages/sdk/package.json",
+        "packages/verifier-wasm/package.json",
+    ):
         pkg_path = ROOT / pkg_json_rel
+        if pkg_json_rel == "packages/verifier-wasm/package.json" and not pkg_path.is_file():
+            continue
         pkg_data = json.loads(pkg_path.read_text())
         pkg_data["version"] = new_version
         if "optionalDependencies" in pkg_data:
@@ -113,6 +145,8 @@ def set_version(new_version: str) -> None:
             }
         pkg_path.write_text(json.dumps(pkg_data, indent=2) + "\n")
     for lock_rel in WORKSPACE_LOCKFILES:
+        if lock_rel in OPTIONAL_LOCKFILES and not (ROOT / lock_rel).is_file():
+            continue
         subprocess.run(
             ["cargo", "update", "-w", "--offline"],
             cwd=(ROOT / lock_rel).parent,

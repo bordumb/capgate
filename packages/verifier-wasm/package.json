@@ -1,0 +1,35 @@
+{
+  "name": "@capgate/verifier-wasm",
+  "version": "0.1.1",
+  "description": "Zero-import WebAssembly offline evidence and delegation chain verifier for Capgate.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    },
+    "./capgate_wasm.wasm": "./capgate_wasm.wasm"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bordumb/capgate.git",
+    "directory": "packages/verifier-wasm"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "capgate_wasm.wasm",
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "dependencies.csv",
+    "notices"
+  ]
+}

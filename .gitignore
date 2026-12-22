@@ -1,4 +1,6 @@
 /target
+/integrations/capgate-wasm/target
+!integrations/capgate-wasm/.cargo/config.toml
 /bazel-*
 /node_modules
 packages/*/node_modules

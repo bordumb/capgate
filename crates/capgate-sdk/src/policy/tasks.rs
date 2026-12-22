@@ -128,6 +128,11 @@ impl<'a> Dataset<'a> {
         held_out: bool,
         allow_unanchored_suffix: bool,
     ) -> Result<Self, SdkError> {
+        if audit.redacted().is_some() {
+            return Err(SdkError::InvalidInput(
+                "policy suggest and policy simulate require an unredacted audit bundle",
+            ));
+        }
         let (anchored_head, uncovered_index_range) =
             anchored_head_and_uncovered(audit, allow_unanchored_suffix)?;
         let tasks = parse(mapping, audit, &subject)?;

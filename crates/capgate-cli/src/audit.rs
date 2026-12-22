@@ -690,14 +690,18 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
             "--strict-verdict",
         ],
     )?;
+    let (resource, resource_alt) = match p.opt("--path") {
+        Some(v) => {
+            let mut scopes = parse_path_filter_scopes(v, MatchMode::Exact)?;
+            let first = scopes.remove(0);
+            let second = scopes.into_iter().next();
+            (Some(first), second)
+        }
+        None => (None, None),
+    };
     let query = Query {
-        resource: p
-            .opt("--path")
-            .map(|v| {
-                ResourceScope::parse_fs(MatchMode::Exact, v)
-                    .or_else(|_| ResourceScope::parse_resource(MatchMode::Exact, v))
-            })
-            .transpose()?,
+        resource,
+        resource_alt,
         operation: p
             .opt("--operation")
             .map(|v| CallOperation::from_tool_name(v).ok_or("unsupported operation"))
@@ -775,7 +779,11 @@ fn run_redact(rest: &[String]) -> CliResult<()> {
         rest,
         &["--evidence", "--trust", "--out"],
         &["--keep-path", "--keep-receipt"],
-        &["--withhold-all-payloads", "--json"],
+        &[
+            "--withhold-all-payloads",
+            "--require-final-anchor",
+            "--json",
+        ],
     )?;
     let evidence_root = p.path("--evidence")?.canonicalize()?;
     let custody_root = p.path("--trust")?.canonicalize()?;
@@ -798,6 +806,7 @@ fn run_redact(rest: &[String]) -> CliResult<()> {
             trusted_history: &history,
             effective_intervals: &intervals,
             anchor: anchor.as_deref(),
+            require_final_anchor: p.has("--require-final-anchor"),
         },
         &deployment,
         out_dir,
@@ -807,12 +816,32 @@ fn run_redact(rest: &[String]) -> CliResult<()> {
     Ok(())
 }
 
+fn parse_path_filter_scopes(raw: &str, mode: MatchMode) -> CliResult<Vec<ResourceScope>> {
+    if let Some(rest) = raw.strip_prefix("fs:") {
+        return Ok(vec![ResourceScope::parse_fs(mode, rest)?]);
+    }
+    if let Some(rest) = raw.strip_prefix("resource:") {
+        return Ok(vec![ResourceScope::parse_resource(mode, rest)?]);
+    }
+    let mut out = Vec::new();
+    let fs_res = ResourceScope::parse_fs(mode, raw);
+    let res_res = ResourceScope::parse_resource(mode, raw);
+    if let Ok(s) = fs_res {
+        out.push(s);
+    }
+    if let Ok(s) = res_res {
+        out.push(s);
+    }
+    if out.is_empty() {
+        return Err(format!("invalid path filter '{raw}'").into());
+    }
+    Ok(out)
+}
+
 fn parse_redaction_filter(p: &ParsedArgs) -> CliResult<capgate_sdk::RedactionFilter> {
     let mut keep_paths = Vec::new();
     for raw in p.multi("--keep-path") {
-        let scope = ResourceScope::parse_fs(MatchMode::PrefixSubtree, raw)
-            .or_else(|_| ResourceScope::parse_resource(MatchMode::PrefixSubtree, raw))?;
-        keep_paths.push(scope);
+        keep_paths.extend(parse_path_filter_scopes(raw, MatchMode::PrefixSubtree)?);
     }
     let mut keep_receipts = std::collections::BTreeSet::new();
     for raw in p.multi("--keep-receipt") {

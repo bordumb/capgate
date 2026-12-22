@@ -7,9 +7,10 @@
 
 use crate::{AuditVerificationReport, CryptoError, raw_sha512};
 use capgate_protocol::{
-    BackendId, CanonicalName, DecisionKind, Deployment, MAX_QUOTA_SLOTS, MAX_RECORD_BYTES,
-    ObjectId, ReasonCode, parse_lower_hex, to_hex,
+    BackendId, CanonicalName, DecisionKind, Deployment, HOST_FLAGS_ENFORCED_ALL, MAX_HOPS,
+    MAX_QUOTA_SLOTS, MAX_RECORD_BYTES, ObjectId, ReasonCode, parse_lower_hex, to_hex,
 };
+use std::collections::BTreeSet;
 
 /// Structured report returned by [`crate::verify_redacted_log_from_genesis`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,19 +157,7 @@ impl OmissionEntry {
                 "omission reason must be non-empty printable UTF-8".into(),
             ));
         }
-        if fields.kind == OmissionKind::ActionSubmission && fields.decision == DecisionKind::Allow {
-            let valid_stream = fields
-                .stream_key_bytes
-                .as_ref()
-                .is_some_and(|k| !k.is_empty() && k.len() <= 512)
-                && fields.stream_seq_after.is_some_and(|s| s >= 1);
-            if !valid_stream {
-                return Err(CryptoError::LogVerificationFailed(
-                    "withheld Allow action requires stream_key_bytes and stream_seq_after >= 1"
-                        .into(),
-                ));
-            }
-        }
+        validate_omission_backend_and_state(&fields)?;
         Ok(Self {
             log_index: fields.log_index,
             record_hash: fields.record_hash,
@@ -233,6 +222,58 @@ impl OmissionEntry {
     pub fn reserved_quotas(&self) -> &[OmissionQuotaReservation] {
         &self.reserved_quotas
     }
+}
+
+fn validate_omission_backend_and_state(fields: &OmissionEntryFields) -> Result<(), CryptoError> {
+    match fields.backend {
+        BackendId::VerifiedRattleElf if fields.host_flags != HOST_FLAGS_ENFORCED_ALL => {
+            return Err(CryptoError::LogVerificationFailed(
+                "withheld VerifiedRattleElf entry missing host_flags 0x07".into(),
+            ));
+        }
+        BackendId::ReferenceRust if fields.host_flags != 0 => {
+            return Err(CryptoError::LogVerificationFailed(
+                "withheld ReferenceRust entry must have host_flags == 0".into(),
+            ));
+        }
+        _ => {}
+    }
+    if fields.kind == OmissionKind::ActionSubmission && fields.decision == DecisionKind::Allow {
+        let valid_stream = fields
+            .stream_key_bytes
+            .as_ref()
+            .is_some_and(|k| !k.is_empty() && k.len() <= 512)
+            && fields.stream_seq_after.is_some_and(|s| s >= 1);
+        if !valid_stream {
+            return Err(CryptoError::LogVerificationFailed(
+                "withheld Allow action requires stream_key_bytes and stream_seq_after >= 1".into(),
+            ));
+        }
+        if fields.reserved_quotas.len() > MAX_HOPS {
+            return Err(CryptoError::LogVerificationFailed(
+                "withheld Allow reserved_quotas exceeds MAX_HOPS".into(),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for rq in &fields.reserved_quotas {
+            if !seen.insert(rq.tombstone_key_bytes.as_slice()) {
+                return Err(CryptoError::LogVerificationFailed(
+                    "duplicate tombstone_key_hex in omission reserved_quotas".into(),
+                ));
+            }
+        }
+        return Ok(());
+    }
+    if fields.stream_key_bytes.is_some()
+        || fields.stream_seq_after.is_some()
+        || !fields.reserved_quotas.is_empty()
+    {
+        return Err(CryptoError::LogVerificationFailed(
+            "stream/quota fields are only permitted on withheld ActionSubmission Allow entries"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Canonical digest-pinned omission manifest (`omission-manifest.json`, `version = 1`).

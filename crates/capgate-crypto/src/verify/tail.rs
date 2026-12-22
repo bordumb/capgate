@@ -32,7 +32,7 @@ pub(super) fn verify_log_tail_inner(
         last_recorded_at: snapshot.checkpoint_recorded_at(),
         last_epoch: Some(snapshot.epoch_num()),
     };
-    let mut replay = seed_replay_from_snapshot(deployment, snapshot, &trust)?;
+    let mut replay = seed_replay_from_snapshot(deployment, snapshot, &mut trust)?;
 
     for (offset, raw) in tail_records.iter().enumerate() {
         let index = snapshot
@@ -123,7 +123,7 @@ fn verify_checkpoint_anchor_record(
 fn seed_replay_from_snapshot(
     deployment: &Deployment,
     snapshot: &CheckpointStateSnapshot,
-    trust: &ReplayHistory<'_>,
+    trust: &mut ReplayHistory<'_>,
 ) -> Result<Replay, CryptoError> {
     let dep_bytes = deployment.to_bytes();
     let mut replay = Replay::default();
@@ -152,7 +152,7 @@ fn seed_replay_from_snapshot(
 fn seed_active_attempts(
     replay: &mut Replay,
     snapshot: &CheckpointStateSnapshot,
-    trust: &ReplayHistory<'_>,
+    trust: &mut ReplayHistory<'_>,
 ) -> Result<(), CryptoError> {
     for attempt in snapshot.active_attempts() {
         seed_single_attempt(replay, attempt, trust)?;
@@ -163,7 +163,7 @@ fn seed_active_attempts(
 fn seed_single_attempt(
     replay: &mut Replay,
     attempt: &SnapshotAttempt,
-    trust: &ReplayHistory<'_>,
+    trust: &mut ReplayHistory<'_>,
 ) -> Result<(), CryptoError> {
     let sub = ActionSubmission::decode_exact(attempt.submission_bytes())?;
     let epoch = trust
@@ -173,7 +173,8 @@ fn seed_single_attempt(
                 "snapshot active attempt references unknown policy epoch".into(),
             )
         })?;
-    let verified = verify_action_submission(&sub, epoch, sub.action().issued_at())?;
+    let verified = verify_action_submission(&sub, epoch, attempt.authorized_at())?;
+    trust.check_action(&verified, epoch)?;
     insert_seeded_attempt(replay, attempt, verified);
     Ok(())
 }

@@ -598,7 +598,7 @@ impl Replay {
         Ok(())
     }
 
-    fn verify_effect_slot(
+    pub(super) fn verify_effect_slot(
         &mut self,
         auth_receipt_id: ObjectId,
         output_digest: [u8; 64],
@@ -1037,6 +1037,7 @@ impl Replay {
                     ceiling,
                 }
             });
+            let settled = self.quota_settled.get(&tk).copied().unwrap_or([0; 2]);
             let entry = self
                 .quota_reserved
                 .entry(tk)
@@ -1048,6 +1049,17 @@ impl Replay {
                         "record {record_index}: quota reservation overflow"
                     ))
                 })?;
+                let total = settled[s].checked_add(entry[s]).ok_or_else(|| {
+                    CryptoError::LogVerificationFailed(format!(
+                        "record {record_index}: quota total overflow"
+                    ))
+                })?;
+                if total > q.max_total() {
+                    return Err(CryptoError::LogVerificationFailed(format!(
+                        "record {record_index}: cumulative quota {total} exceeds hop ceiling {}",
+                        q.max_total()
+                    )));
+                }
             }
         }
         Ok(())

@@ -136,7 +136,7 @@ capgate audit explain INCIDENT --trust CUSTODY [--path PATH] [--operation TOOL] 
 [--unit-catalog PATH] [--show-paths] [--require-final-anchor] \
 [--strict-verdict --release-manifest PATH --publisher-key PATH] [--json]\n  \
 capgate audit redact --evidence SRC_DIR --trust CUSTODY --out DST_DIR [--keep-path PREFIX ...] \
-[--keep-receipt ID ...] [--withhold-all-payloads] [--json]\n  \
+[--keep-receipt ID ...] [--withhold-all-payloads] [--require-final-anchor] [--json]\n  \
 capgate audit merge-enclaves --mission-trust PATH (--mission-grant PATH | [--namespace ID] --mission-quota SLOT:TOTAL ...) \
 --enclave DIR ... --trust DIR ... [--label NAME ...] [--unit-catalog PATH] [--allow-host-asserted-costs] [--require-final-anchor] [--json]",
         ),

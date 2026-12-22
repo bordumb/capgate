@@ -4,7 +4,7 @@
 use super::*;
 use capgate_crypto::snapshot::{
     CheckpointStateSnapshot, RawCheckpointSnapshot, SignedCheckpointSnapshot, SnapshotAttempt,
-    SnapshotAttemptPhase, SnapshotFields,
+    SnapshotAttemptFields, SnapshotAttemptPhase, SnapshotFields,
 };
 use capgate_crypto::{DomainSigner, verify_log_tail_from_snapshot};
 use capgate_protocol::{CanonicalName, ExecOutcome, ParsedRecord, ReconcileRecordBody};
@@ -407,6 +407,7 @@ fn seed_temp_tables_from_snapshot(
 ) -> Result<(), RuntimeError> {
     attempts::set_snapshot_anchor(conn, snapshot.checkpoint_log_index())?;
     for attempt in snapshot.active_attempts() {
+        attempts::record_authorized_at(conn, attempt.auth_receipt_id(), attempt.authorized_at())?;
         if let SnapshotAttemptPhase::Unresolved { outcome, .. } = attempt.phase() {
             attempts::record_outcome(conn, attempt.auth_receipt_id(), *outcome)?;
         }
@@ -414,6 +415,10 @@ fn seed_temp_tables_from_snapshot(
     for raw in tail_records {
         let (domain, body, _) = ParsedRecord::peek_header(raw)?;
         match domain {
+            RecordDomain::Auth => {
+                let auth = AuthRecordBody::decode_exact(&body)?;
+                attempts::record_action_allow_authorized_at(conn, &auth)?;
+            }
             RecordDomain::Exec => {
                 let exec = ExecRecordBody::decode_exact(&body)?;
                 attempts::record_outcome(conn, exec.auth_receipt_id, exec.outcome)?;
@@ -422,7 +427,7 @@ fn seed_temp_tables_from_snapshot(
                 let rec = ReconcileRecordBody::decode_exact(&body)?;
                 attempts::record_reconciled(conn, rec.auth_receipt_id(), rec.resolved_outcome())?;
             }
-            RecordDomain::Auth | RecordDomain::Dispatch | RecordDomain::Checkpoint => {}
+            RecordDomain::Dispatch | RecordDomain::Checkpoint => {}
         }
     }
     ownership::init_from_snapshot(conn, snapshot.component_owners(), tail_records)?;
@@ -931,15 +936,17 @@ fn collect_active_attempts(
             },
             _ => return Err(RuntimeError::Attempt(crate::AttemptError::InvalidShape)),
         };
+        let authorized_at = attempts::lookup_authorized_at(tx, rid)?;
         let reserved_cost = quotas::reserved_for_receipt(tx, rid)?;
-        out.push(SnapshotAttempt::new(
-            rid,
-            aid,
+        out.push(SnapshotAttempt::new(SnapshotAttemptFields {
+            auth_receipt_id: rid,
+            attempt_id: aid,
+            authorized_at,
             phase,
             reserved_cost,
-            sub,
-            call,
-        )?);
+            submission_bytes: sub,
+            call_bytes: call,
+        })?);
     }
     collect_unresolved_attempts(tx, &mut out)?;
     Ok(out)
@@ -983,15 +990,17 @@ fn collect_unresolved_attempts(
                 .map_err(|_| RuntimeError::Attempt(crate::AttemptError::NegativeStart))?,
             outcome,
         };
+        let authorized_at = attempts::lookup_authorized_at(tx, rid)?;
         let reserved_cost = quotas::reserved_for_receipt(tx, rid)?;
-        out.push(SnapshotAttempt::new(
-            rid,
-            ObjectId::from_bytes(aid_raw)?,
+        out.push(SnapshotAttempt::new(SnapshotAttemptFields {
+            auth_receipt_id: rid,
+            attempt_id: ObjectId::from_bytes(aid_raw)?,
+            authorized_at,
             phase,
             reserved_cost,
-            sub,
-            call,
-        )?);
+            submission_bytes: sub,
+            call_bytes: call,
+        })?);
     }
     Ok(())
 }

@@ -205,6 +205,9 @@ fn process_redacted_stub(
     deployment: &Deployment,
     ctx: &mut RedactedRunCtx<'_, '_, '_>,
 ) -> Result<(), CryptoError> {
+    if ctx.options.strict_verdict {
+        return Err(CryptoError::StrictVerdictUnavailable);
+    }
     let om = ctx
         .rstate
         .action_omissions
@@ -360,11 +363,13 @@ fn reserve_withheld_quotas(
     let mut quotas = Vec::with_capacity(om.reserved_quotas().len());
     for rq in om.reserved_quotas() {
         let tk = decode_tombstone_db_key(rq.tombstone_key_bytes(), dep_bytes)?;
+        let settled = replay.quota_settled.get(&tk).copied().unwrap_or([0; 2]);
+        let ceiling = replay.quota_meta.get(&tk).map(|m| m.ceiling);
         let entry = replay
             .quota_reserved
             .entry(tk.clone())
             .or_insert([0; MAX_QUOTA_SLOTS]);
-        add_masked_quota(entry, rq.slot_mask(), rq.cost(), index)?;
+        add_masked_quota(entry, settled, ceiling, rq.slot_mask(), rq.cost(), index)?;
         quotas.push((tk, rq.slot_mask(), rq.cost()));
     }
     Ok(quotas)
@@ -372,6 +377,8 @@ fn reserve_withheld_quotas(
 
 fn add_masked_quota(
     entry: &mut [u64; MAX_QUOTA_SLOTS],
+    settled: [u64; MAX_QUOTA_SLOTS],
+    ceiling: Option<[Option<u64>; MAX_QUOTA_SLOTS]>,
     slot_mask: u8,
     cost: [u64; MAX_QUOTA_SLOTS],
     index: u64,
@@ -385,6 +392,18 @@ fn add_masked_quota(
                 "record {index}: redacted quota reserve overflow"
             ))
         })?;
+        if let Some(max_total) = ceiling.and_then(|cl| cl[s]) {
+            let total = settled[s].checked_add(entry[s]).ok_or_else(|| {
+                CryptoError::LogVerificationFailed(format!(
+                    "record {index}: redacted quota total overflow"
+                ))
+            })?;
+            if total > max_total {
+                return Err(CryptoError::LogVerificationFailed(format!(
+                    "record {index}: redacted quota {total} exceeds hop ceiling {max_total}"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -426,7 +445,24 @@ fn process_verbatim_exec(
     let Some(rp) = rstate.pending.remove(&e.auth_receipt_id) else {
         return replay.execute(record, options);
     };
-    verify_withheld_exec_output(record, &e, index, replay, options)?;
+    replay.verify_effect_slot(
+        e.auth_receipt_id,
+        e.output_digest,
+        e.effect_digest,
+        matches!(e.outcome, ExecOutcome::Unknown | ExecOutcome::TimedOut),
+        record,
+        options,
+    )?;
+    if e.outcome == ExecOutcome::Succeeded {
+        verify_withheld_supplied_output(
+            record.signer_suite,
+            e.auth_receipt_id,
+            &e.output_digest,
+            index,
+            replay,
+            options,
+        )?;
+    }
     match (rp.dispatched, e.outcome) {
         (None, ExecOutcome::NotExecuted) => {
             if !replay.used_attempt_ids.insert(e.attempt_id) {
@@ -447,24 +483,22 @@ fn process_verbatim_exec(
     }
 }
 
-fn verify_withheld_exec_output(
-    record: &AuthenticatedRecord<'_>,
-    e: &ExecRecordBody,
+fn verify_withheld_supplied_output(
+    signer_suite: SuiteId,
+    auth_receipt_id: ObjectId,
+    output_digest: &[u8; 64],
     index: u64,
     replay: &mut Replay,
     options: &VerifyOptions,
 ) -> Result<(), CryptoError> {
-    if CanonicalDigest64::from_slot(record.signer_suite.hash_alg(), e.output_digest).is_none() {
-        return Err(CryptoError::Protocol(ProtocolError::InvalidPadding));
-    }
-    if let Some(supplied) = options.supplied_outputs.get(&e.auth_receipt_id) {
-        let expected = compute_output_digest(record.signer_suite, supplied);
-        if e.output_digest != *expected.as_bytes() {
+    if let Some(supplied) = options.supplied_outputs.get(&auth_receipt_id) {
+        let expected = compute_output_digest(signer_suite, supplied);
+        if output_digest != expected.as_bytes() {
             return Err(CryptoError::LogVerificationFailed(format!(
                 "record {index}: supplied output digest mismatch"
             )));
         }
-        replay.verified_output_ids.insert(e.auth_receipt_id);
+        replay.verified_output_ids.insert(auth_receipt_id);
     }
     Ok(())
 }
@@ -538,11 +572,30 @@ fn process_verbatim_reconcile(
             "record {index}: Reconcile record requires policy schema >= 2"
         )));
     }
+    replay.verify_effect_slot(
+        rec.auth_receipt_id(),
+        *rec.output_digest(),
+        rec.effect_digest().copied(),
+        false,
+        record,
+        options,
+    )?;
     if rec.attempt_id() != unres.attempt || rec.executor_id() != &unres.executor {
         return Err(CryptoError::LogVerificationFailed(format!(
             "record {index}: Reconcile attempt/executor mismatch"
         )));
     }
+    apply_withheld_reconcile_outcome(&rec, unres, index, record.signer_suite, replay, options)
+}
+
+fn apply_withheld_reconcile_outcome(
+    rec: &ReconcileRecordBody,
+    unres: RedactedUnresolved,
+    index: u64,
+    signer_suite: SuiteId,
+    replay: &mut Replay,
+    options: &VerifyOptions,
+) -> Result<(), CryptoError> {
     if unres.prior_outcome == ExecOutcome::Unknown {
         replay.unknown_count = replay.unknown_count.saturating_sub(1);
     } else {
@@ -550,6 +603,14 @@ fn process_verbatim_reconcile(
     }
     match rec.resolved_outcome() {
         ExecOutcome::Succeeded => {
+            verify_withheld_supplied_output(
+                signer_suite,
+                rec.auth_receipt_id(),
+                rec.output_digest(),
+                index,
+                replay,
+                options,
+            )?;
             adjust_redacted_quotas(&unres.quotas, true, index, replay)?;
             replay.succeeded_count += 1;
         }

@@ -352,6 +352,8 @@ pub struct Query {
     pub grant: Option<GrantId>,
     pub operation: Option<CallOperation>,
     pub resource: Option<ResourceScope>,
+    /// Optional secondary namespace match when a bare path filter matches either `FsPath` or `ResourcePath`.
+    pub resource_alt: Option<ResourceScope>,
     /// Half-open range of recorded times. Matching actions retain their
     /// complete lifecycle and relevant revocations outside the range.
     pub since: Option<u64>,
@@ -855,10 +857,13 @@ fn action_matches_query(action: &Action, id: ObjectId, query: &Query) -> bool {
             .operation_id
             .is_none_or(|oid| oid == action.operation_id)
         && query.grant.is_none_or(|g| action.grants.contains(&g))
-        && query
-            .resource
-            .as_ref()
-            .is_none_or(|scope| scope.contains(action.resource()))
+        && query.resource.as_ref().is_none_or(|scope| {
+            scope.contains(action.resource())
+                || query
+                    .resource_alt
+                    .as_ref()
+                    .is_some_and(|alt| alt.contains(action.resource()))
+        })
         && query.operation.is_none_or(|op| {
             action.namespace_id == NAMESPACE_FILESYSTEM && action.operation == Some(op)
         })

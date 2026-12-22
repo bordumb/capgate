@@ -185,7 +185,9 @@ impl StoredLog {
             }
             match domain {
                 RecordDomain::Auth => {
-                    expected.authorize(deployment, raw, AuthRecordBody::decode_exact(&body)?)?
+                    let auth = AuthRecordBody::decode_exact(&body)?;
+                    attempts::record_action_allow_authorized_at(conn, &auth)?;
+                    expected.authorize(deployment, raw, auth)?
                 }
                 RecordDomain::Dispatch => {
                     expected.dispatch(DispatchRecordBody::decode_exact(&body)?)?

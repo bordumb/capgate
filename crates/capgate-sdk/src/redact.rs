@@ -103,6 +103,7 @@ pub struct RedactSourcePaths<'a> {
     pub trusted_history: &'a Path,
     pub effective_intervals: &'a Path,
     pub anchor: Option<&'a Path>,
+    pub require_final_anchor: bool,
 }
 
 /// Verify a source bundle from genesis, apply `filter`, emit `<out_dir>/{records.jsonl, sidecar.bin,
@@ -125,14 +126,7 @@ pub fn redact_bundle_with_policy(
     out_dir: &Path,
     mut policy: impl FnMut(&ActionRedactionContext<'_>) -> RedactionDecision,
 ) -> Result<RedactionSummary, SdkError> {
-    let bundle = ReceiptBundle {
-        jsonl: src.jsonl,
-        sidecar: src.sidecar,
-        trusted_history: src.trusted_history,
-        effective_intervals: src.effective_intervals,
-        anchor: src.anchor,
-    };
-    let full_report = bundle.verify(deployment, VerificationRequirements::default())?;
+    let full_report = verify_redact_source_bundle(src, deployment)?;
     let raw_jsonl = read_input(src.jsonl)?;
     let sidecar_bytes = read_input(src.sidecar)?;
     let trusted_hist = parse_sidecar(capgate_files::open_regular(src.trusted_history)?)?;
@@ -152,12 +146,15 @@ pub fn redact_bundle_with_policy(
         omissions,
     )?;
     let manifest_json = manifest.to_canonical_json();
+    let anchor = load_redact_anchor(src.anchor)?;
     let verifier_report = self_verify_redacted_bundle(
         redacted_jsonl.as_bytes(),
         manifest_json.as_bytes(),
         deployment,
         &trusted_hist,
         intervals,
+        anchor,
+        src.require_final_anchor,
     )?;
     write_redacted_dir(
         out_dir,
@@ -175,16 +172,51 @@ pub fn redact_bundle_with_policy(
     })
 }
 
+fn verify_redact_source_bundle(
+    src: &RedactSourcePaths<'_>,
+    deployment: &Deployment,
+) -> Result<capgate_crypto::AuditVerificationReport, SdkError> {
+    let bundle = ReceiptBundle {
+        jsonl: src.jsonl,
+        sidecar: src.sidecar,
+        trusted_history: src.trusted_history,
+        effective_intervals: src.effective_intervals,
+        anchor: src.anchor,
+    };
+    bundle.verify(
+        deployment,
+        VerificationRequirements {
+            require_anchor: src.anchor.is_some(),
+            require_final_anchor: src.require_final_anchor,
+            ..Default::default()
+        },
+    )
+}
+
+fn load_redact_anchor(path: Option<&Path>) -> Result<Option<(u64, [u8; 64])>, SdkError> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let raw = read_input(path)?;
+    Ok(Some(capgate_protocol::parse_checkpoint_anchor(&raw)?))
+}
+
 fn self_verify_redacted_bundle(
     redacted_jsonl: &[u8],
     manifest_json: &[u8],
     deployment: &Deployment,
     trusted_hist: &BTreeMap<u64, ValidatedEpoch>,
     intervals: Vec<EpochInterval>,
+    anchor: Option<(u64, [u8; 64])>,
+    require_final_anchor: bool,
 ) -> Result<RedactedVerificationReport, SdkError> {
     let parsed_redacted = parse_journal_entries(redacted_jsonl, true)?;
     let parsed_manifest = OmissionManifest::from_json_bytes(manifest_json)?;
     let self_opts = VerifyOptions {
+        expected_checkpoint_index: anchor.map(|(idx, _)| idx),
+        expected_checkpoint_hash: anchor.map(|(_, h)| h),
+        require_anchor: anchor.is_some(),
+        require_final_anchor,
         effective_intervals: Some(intervals),
         ..Default::default()
     };

@@ -32,11 +32,23 @@ pub enum SnapshotAttemptPhase {
     },
 }
 
+/// Construction fields for a validated [`SnapshotAttempt`].
+pub struct SnapshotAttemptFields {
+    pub auth_receipt_id: ObjectId,
+    pub attempt_id: ObjectId,
+    pub authorized_at: u64,
+    pub phase: SnapshotAttemptPhase,
+    pub reserved_cost: [u64; MAX_QUOTA_SLOTS],
+    pub submission_bytes: Vec<u8>,
+    pub call_bytes: Vec<u8>,
+}
+
 /// Active or unresolved attempt captured at `checkpoint_log_index`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotAttempt {
     auth_receipt_id: ObjectId,
     attempt_id: ObjectId,
+    authorized_at: u64,
     phase: SnapshotAttemptPhase,
     reserved_cost: [u64; MAX_QUOTA_SLOTS],
     submission_bytes: Vec<u8>,
@@ -44,15 +56,8 @@ pub struct SnapshotAttempt {
 }
 
 impl SnapshotAttempt {
-    pub fn new(
-        auth_receipt_id: ObjectId,
-        attempt_id: ObjectId,
-        phase: SnapshotAttemptPhase,
-        reserved_cost: [u64; MAX_QUOTA_SLOTS],
-        submission_bytes: Vec<u8>,
-        call_bytes: Vec<u8>,
-    ) -> Result<Self, CryptoError> {
-        if let SnapshotAttemptPhase::Unresolved { outcome, .. } = &phase
+    pub fn new(fields: SnapshotAttemptFields) -> Result<Self, CryptoError> {
+        if let SnapshotAttemptPhase::Unresolved { outcome, .. } = &fields.phase
             && !matches!(outcome, ExecOutcome::Unknown | ExecOutcome::TimedOut)
         {
             return Err(CryptoError::LogVerificationFailed(
@@ -60,12 +65,13 @@ impl SnapshotAttempt {
             ));
         }
         Ok(Self {
-            auth_receipt_id,
-            attempt_id,
-            phase,
-            reserved_cost,
-            submission_bytes,
-            call_bytes,
+            auth_receipt_id: fields.auth_receipt_id,
+            attempt_id: fields.attempt_id,
+            authorized_at: fields.authorized_at,
+            phase: fields.phase,
+            reserved_cost: fields.reserved_cost,
+            submission_bytes: fields.submission_bytes,
+            call_bytes: fields.call_bytes,
         })
     }
 
@@ -74,6 +80,9 @@ impl SnapshotAttempt {
     }
     pub const fn attempt_id(&self) -> ObjectId {
         self.attempt_id
+    }
+    pub const fn authorized_at(&self) -> u64 {
+        self.authorized_at
     }
     pub const fn phase(&self) -> &SnapshotAttemptPhase {
         &self.phase
@@ -233,6 +242,11 @@ impl CheckpointStateSnapshot {
         ensure_unique_sorted(&fields.active_attempts, |a| {
             a.auth_receipt_id.as_bytes().as_slice()
         })?;
+        validate_snapshot_attempts_and_quotas(
+            fields.checkpoint_recorded_at,
+            &fields.active_attempts,
+            &fields.quota_receipts,
+        )?;
         Ok(Self {
             checkpoint_log_index: fields.checkpoint_log_index,
             checkpoint_recorded_at: fields.checkpoint_recorded_at,
@@ -825,6 +839,7 @@ fn encode_active_attempts(w: &mut Writer, attempts: &[SnapshotAttempt]) {
     for a in attempts {
         a.auth_receipt_id.encode(w);
         a.attempt_id.encode(w);
+        w.write_u64(a.authorized_at);
         match &a.phase {
             SnapshotAttemptPhase::Pending => w.write_u8(1),
             SnapshotAttemptPhase::Claimed {
@@ -859,36 +874,8 @@ fn decode_active_attempts(r: &mut Reader<'_>) -> Result<Vec<SnapshotAttempt>, Cr
     for _ in 0..count {
         let auth_receipt_id = ObjectId::decode(r)?;
         let attempt_id = ObjectId::decode(r)?;
-        let phase_tag = r.read_u8()?;
-        let phase = match phase_tag {
-            1 => SnapshotAttemptPhase::Pending,
-            2 => SnapshotAttemptPhase::Claimed {
-                executor: CanonicalName::decode(r)?,
-                started_at: r.read_u64()?,
-            },
-            3 => {
-                let executor = CanonicalName::decode(r)?;
-                let started_at = r.read_u64()?;
-                let raw_out = r.read_u8()?;
-                let outcome = ExecOutcome::from_u8(raw_out).ok_or(CryptoError::Protocol(
-                    ProtocolError::InvalidEnum {
-                        field: "snapshot.attempt.outcome",
-                        value: raw_out,
-                    },
-                ))?;
-                SnapshotAttemptPhase::Unresolved {
-                    executor,
-                    started_at,
-                    outcome,
-                }
-            }
-            _ => {
-                return Err(CryptoError::Protocol(ProtocolError::InvalidEnum {
-                    field: "snapshot.attempt.phase",
-                    value: phase_tag,
-                }));
-            }
-        };
+        let authorized_at = r.read_u64()?;
+        let phase = decode_attempt_phase(r)?;
         let reserved_cost = [r.read_u64()?, r.read_u64()?];
         let submission_bytes = r
             .read_blob(capgate_protocol::MAX_RECORD_BYTES, "snapshot.attempt.sub")?
@@ -896,14 +883,85 @@ fn decode_active_attempts(r: &mut Reader<'_>) -> Result<Vec<SnapshotAttempt>, Cr
         let call_bytes = r
             .read_blob(capgate_protocol::MAX_CALL_BYTES, "snapshot.attempt.call")?
             .to_vec();
-        out.push(SnapshotAttempt::new(
+        out.push(SnapshotAttempt::new(SnapshotAttemptFields {
             auth_receipt_id,
             attempt_id,
+            authorized_at,
             phase,
             reserved_cost,
             submission_bytes,
             call_bytes,
-        )?);
+        })?);
     }
     Ok(out)
+}
+
+fn decode_attempt_phase(r: &mut Reader<'_>) -> Result<SnapshotAttemptPhase, CryptoError> {
+    let phase_tag = r.read_u8()?;
+    match phase_tag {
+        1 => Ok(SnapshotAttemptPhase::Pending),
+        2 => Ok(SnapshotAttemptPhase::Claimed {
+            executor: CanonicalName::decode(r)?,
+            started_at: r.read_u64()?,
+        }),
+        3 => {
+            let executor = CanonicalName::decode(r)?;
+            let started_at = r.read_u64()?;
+            let raw_out = r.read_u8()?;
+            let outcome = ExecOutcome::from_u8(raw_out).ok_or(CryptoError::Protocol(
+                ProtocolError::InvalidEnum {
+                    field: "snapshot.attempt.outcome",
+                    value: raw_out,
+                },
+            ))?;
+            Ok(SnapshotAttemptPhase::Unresolved {
+                executor,
+                started_at,
+                outcome,
+            })
+        }
+        _ => Err(CryptoError::Protocol(ProtocolError::InvalidEnum {
+            field: "snapshot.attempt.phase",
+            value: phase_tag,
+        })),
+    }
+}
+
+fn validate_snapshot_attempts_and_quotas(
+    checkpoint_recorded_at: u64,
+    attempts: &[SnapshotAttempt],
+    quota_receipts: &[SnapshotQuotaReceipt],
+) -> Result<(), CryptoError> {
+    let mut attempt_by_id = BTreeMap::new();
+    for a in attempts {
+        if a.authorized_at > checkpoint_recorded_at {
+            return Err(CryptoError::LogVerificationFailed(
+                "snapshot attempt authorized_at exceeds checkpoint_recorded_at".into(),
+            ));
+        }
+        attempt_by_id.insert(a.auth_receipt_id, a);
+    }
+    let mut seen_quota_ids = BTreeSet::new();
+    for qr in quota_receipts {
+        let Some(att) = attempt_by_id.get(&qr.auth_receipt_id) else {
+            return Err(CryptoError::LogVerificationFailed(
+                "snapshot quota_receipt references unknown active attempt".into(),
+            ));
+        };
+        let expect_locked = matches!(att.phase, SnapshotAttemptPhase::Unresolved { .. });
+        if qr.cost != att.reserved_cost || qr.locked != expect_locked {
+            return Err(CryptoError::LogVerificationFailed(
+                "snapshot quota_receipt disagrees with active attempt cost or phase".into(),
+            ));
+        }
+        seen_quota_ids.insert(qr.auth_receipt_id);
+    }
+    for a in attempts {
+        if a.reserved_cost != [0; MAX_QUOTA_SLOTS] && !seen_quota_ids.contains(&a.auth_receipt_id) {
+            return Err(CryptoError::LogVerificationFailed(
+                "snapshot active attempt with nonzero reserved_cost missing quota_receipt".into(),
+            ));
+        }
+    }
+    Ok(())
 }

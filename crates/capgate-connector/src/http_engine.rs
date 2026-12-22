@@ -69,9 +69,12 @@ pub fn execute_http_call(
         match run_check_step(&ctx, check, call) {
             Ok(Some(vars)) => vars,
             Ok(None) => {
-                return AdapterExecOutcome::PreconditionFailed {
-                    observed_effect_digest: None,
-                };
+                return AdapterExecOutcome::ConfirmedNoEffect(
+                    ConnectorError::HttpProtocol(
+                        "pre-send check requirement not met; nothing sent".into(),
+                    )
+                    .into(),
+                );
             }
             Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e.into()),
         }

@@ -96,7 +96,8 @@ impl CredentialStore {
                 ))
             })?
         } else {
-            let path = Path::new(source);
+            let path_str = source.strip_prefix("file:").unwrap_or(source);
+            let path = Path::new(path_str);
             let meta = std::fs::symlink_metadata(path)?;
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                 return Err(ConnectorError::CredentialMissing(format!(

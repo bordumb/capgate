@@ -194,15 +194,17 @@ def _classify_failure(stderr: str, stdout: str, rc: int) -> str:
 
 def _first_line(res_stderr: str, res_stdout: str) -> str:
     for blob in (res_stderr, res_stdout):
-        for line in blob.splitlines():
-            s = line.strip()
-            if s and not s.startswith("[capgate] "):
-                return s[:160]
+        kept = [
+            line.strip()
+            for line in blob.splitlines()
+            if line.strip() and not line.strip().startswith("[capgate] ")
+        ]
+        if kept:
+            return " | ".join(kept[:5])[:320]
     for blob in (res_stderr, res_stdout):
-        for line in blob.splitlines():
-            s = line.strip()
-            if s:
-                return s[:160]
+        kept = [line.strip() for line in blob.splitlines() if line.strip()]
+        if kept:
+            return " | ".join(kept[:5])[:320]
     return ""
 
 

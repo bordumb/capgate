@@ -1,0 +1,27 @@
+version = 1
+name = "stripe-refunds"
+
+[http]
+origin = "https://api.stripe.com"
+credential = { name = "stripe", send = "bearer" }
+
+[operation.refund]
+id = 0
+resource = "{charge}"
+fields = { charge = "id", amount = "whole number", reason = ["duplicate", "fraudulent", "requested_by_customer"] }
+count = { field = "amount", unit = "usd_cents" }
+
+[operation.refund.check]
+get = "/v1/charges/{charge}"
+require = { currency = "usd" }
+
+[operation.refund.send]
+post = "/v1/refunds"
+header = { Idempotency-Key = "{key}" }
+form = { charge = "{charge}", amount = "{amount}", reason = "{reason}", "metadata[capgate]" = "{key}" }
+no_effect_status = [400, 402, 404, 422]
+
+[operation.refund.find]
+get = "/v1/refunds?charge={charge}&limit=100"
+in = "data"
+match = { amount = "{amount}", "metadata.capgate" = "{key}" }

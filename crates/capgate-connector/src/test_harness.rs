@@ -100,6 +100,7 @@ pub struct RecordedRequest {
 #[derive(Debug)]
 struct FakeServerState {
     fault: FakeFault,
+    expecting_find: bool,
     applied_keys: BTreeMap<String, Value>,
     requests: Vec<RecordedRequest>,
     check_reply: Value,
@@ -139,6 +140,7 @@ impl FakeTlsService {
         let addr = listener.local_addr()?;
         let state = Arc::new(Mutex::new(FakeServerState {
             fault: FakeFault::Normal,
+            expecting_find: false,
             applied_keys: BTreeMap::new(),
             requests: Vec::new(),
             check_reply,
@@ -166,6 +168,13 @@ impl FakeTlsService {
     pub fn set_fault(&self, fault: FakeFault) {
         if let Ok(mut g) = self.state.lock() {
             g.fault = fault;
+            g.expecting_find = false;
+        }
+    }
+
+    pub fn set_expecting_find(&self, expecting: bool) {
+        if let Ok(mut g) = self.state.lock() {
+            g.expecting_find = expecting;
         }
     }
 
@@ -370,9 +379,7 @@ fn handle_fake_get(
     g: &FakeServerState,
     fault: &FakeFault,
 ) -> (u16, Option<String>, Option<Vec<u8>>) {
-    let last_target = g.requests.last().map(|r| r.target.as_str()).unwrap_or("");
-    let looks_like_find = last_target.contains('?') || !g.applied_keys.is_empty();
-    if !looks_like_find {
+    if !g.expecting_find {
         return (
             200,
             None,
@@ -597,6 +604,7 @@ fn run_op_fault_matrix(
         &op_steps.send.no_effect_status,
         checks,
     )?;
+    run_replay_and_key_checks(&mut env, &fake, op, sample, checks)?;
     run_reconcile_checks(&mut env, &fake, op, sample, checks)?;
     run_transport_and_scrub_checks(&mut env, &fake, op, sample, checks)?;
     run_revocation_check(&mut env, &fake, op, sample, checks)?;
@@ -668,6 +676,54 @@ fn run_budget_checks(
     Ok(())
 }
 
+fn run_replay_and_key_checks(
+    env: &mut TestGatewayEnv,
+    fake: &FakeTlsService,
+    op: &OperationSpec,
+    sample: &BTreeMap<String, FieldValue>,
+    checks: &mut Vec<ConnectorCheckRow>,
+) -> Result<(), ConnectorError> {
+    // Repeated submission with same sequence/action is rejected before contacting service.
+    fake.set_fault(FakeFault::Normal);
+    let call = build_connector_call(&env.spec, env.leaf.suite(), &op.name, sample)?;
+    let dup = sign_typed_action(
+        &env.chain,
+        &env.leaf,
+        env.epoch.policy(),
+        env.seq.saturating_sub(1),
+        env.now,
+        call,
+    )
+    .map_err(|e| ConnectorError::Runtime(e.to_string()))?;
+    fake.clear_requests();
+    let replay_res = env.gw.submit_action(&dup)?;
+    let replay_ok = (replay_res.replayed || replay_res.decision.reason == ReasonCode::Replay)
+        && fake.requests().is_empty();
+    push_row(
+        checks,
+        &op.name,
+        "repeated request never re-sent",
+        replay_ok,
+        "at-most-once enforced",
+    );
+    // Two distinct requests never reuse the same idempotency key.
+    fake.clear_requests();
+    let _ = env.submit_op(&op.name, sample)?;
+    let k1 = fake.requests().iter().find_map(extract_key_from_request);
+    fake.clear_requests();
+    let _ = env.submit_op(&op.name, sample)?;
+    let k2 = fake.requests().iter().find_map(extract_key_from_request);
+    let keys_distinct = matches!((k1, k2), (Some(a), Some(b)) if a != b);
+    push_row(
+        checks,
+        &op.name,
+        "distinct requests get distinct keys",
+        keys_distinct,
+        "unique attempt keys",
+    );
+    Ok(())
+}
+
 fn run_reconcile_checks(
     env: &mut TestGatewayEnv,
     fake: &FakeTlsService,
@@ -677,6 +733,7 @@ fn run_reconcile_checks(
 ) -> Result<(), ConnectorError> {
     fake.set_fault(FakeFault::DropBeforeApply);
     let r4 = env.submit_op(&op.name, sample)?;
+    fake.set_expecting_find(true);
     let rec4 = env.gw.reconcile_attempt(r4.auth_receipt_id)?;
     push_row(
         checks,
@@ -687,6 +744,7 @@ fn run_reconcile_checks(
     );
     fake.set_fault(FakeFault::DropAfterApply);
     let r5 = env.submit_op(&op.name, sample)?;
+    fake.set_expecting_find(true);
     let rec5 = env.gw.reconcile_attempt(r5.auth_receipt_id)?;
     push_row(
         checks,
@@ -698,6 +756,7 @@ fn run_reconcile_checks(
     );
     fake.set_fault(FakeFault::FindWrongAmount);
     let r6 = env.submit_op(&op.name, sample)?;
+    fake.set_expecting_find(true);
     let rec6 = env.gw.reconcile_attempt(r6.auth_receipt_id)?;
     push_row(
         checks,
@@ -708,6 +767,7 @@ fn run_reconcile_checks(
     );
     fake.set_fault(FakeFault::FindDuplicateResults);
     let r7 = env.submit_op(&op.name, sample)?;
+    fake.set_expecting_find(true);
     let rec7 = env.gw.reconcile_attempt(r7.auth_receipt_id)?;
     push_row(
         checks,
@@ -789,6 +849,7 @@ fn run_revocation_check(
     let denied = env.submit_op(&op.name, sample)?;
     let no_send_on_revoke =
         denied.decision.reason == ReasonCode::Revoked && fake.requests().is_empty();
+    fake.set_expecting_find(true);
     let rec_after_rev = env.gw.reconcile_attempt(lost.auth_receipt_id)?;
     let only_gets = fake.requests().iter().all(|r| r.method == "GET");
     push_row(

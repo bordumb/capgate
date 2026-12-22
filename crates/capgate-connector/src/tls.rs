@@ -156,18 +156,37 @@ pub struct EphemeralLocalTls {
     pub server_config: Arc<ServerConfig>,
 }
 
-/// Generate a fresh Ed25519 self-signed X.509 v3 certificate valid for `127.0.0.1` and `localhost`.
+/// Generate an ephemeral Ed25519 CA + leaf X.509 v3 pair valid for `127.0.0.1` and `localhost`.
 pub fn generate_local_test_tls() -> Result<EphemeralLocalTls, ConnectorError> {
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).map_err(|e| ConnectorError::Tls(format!("CSPRNG failed: {e}")))?;
-    let sk = SigningKey::from_bytes(&seed);
-    let pk_bytes = sk.verifying_key().to_bytes();
-    let tbs = build_x509_tbs(&pk_bytes);
-    let sig = sk.sign(&tbs).to_bytes();
+    let mut ca_seed = [0u8; 32];
+    let mut leaf_seed = [0u8; 32];
+    getrandom::fill(&mut ca_seed)
+        .map_err(|e| ConnectorError::Tls(format!("CSPRNG failed: {e}")))?;
+    getrandom::fill(&mut leaf_seed)
+        .map_err(|e| ConnectorError::Tls(format!("CSPRNG failed: {e}")))?;
 
-    let cert_der = der_seq(&[tbs, der_seq(&[der_oid_ed25519()]), der_bit_string(&sig)]);
-    let pkcs8_der = build_ed25519_pkcs8(&seed);
-    let ca_pem = encode_cert_pem(&cert_der);
+    let ca_sk = SigningKey::from_bytes(&ca_seed);
+    let ca_pk = ca_sk.verifying_key().to_bytes();
+    let ca_tbs = build_x509_tbs(&ca_pk, &[0x01], "capgate-test-ca", "capgate-test-ca", true);
+    let ca_sig = ca_sk.sign(&ca_tbs).to_bytes();
+    let ca_der = der_seq(&[
+        ca_tbs,
+        der_seq(&[der_oid_ed25519()]),
+        der_bit_string(&ca_sig),
+    ]);
+
+    let leaf_sk = SigningKey::from_bytes(&leaf_seed);
+    let leaf_pk = leaf_sk.verifying_key().to_bytes();
+    let leaf_tbs = build_x509_tbs(&leaf_pk, &[0x02], "capgate-test-ca", "localhost", false);
+    let leaf_sig = ca_sk.sign(&leaf_tbs).to_bytes();
+    let leaf_der = der_seq(&[
+        leaf_tbs,
+        der_seq(&[der_oid_ed25519()]),
+        der_bit_string(&leaf_sig),
+    ]);
+
+    let pkcs8_der = build_ed25519_pkcs8(&leaf_seed);
+    let ca_pem = encode_cert_pem(&ca_der);
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server_config = ServerConfig::builder_with_provider(provider)
@@ -175,7 +194,7 @@ pub fn generate_local_test_tls() -> Result<EphemeralLocalTls, ConnectorError> {
         .map_err(|e| ConnectorError::Tls(format!("TLS server init: {e}")))?
         .with_no_client_auth()
         .with_single_cert(
-            vec![CertificateDer::from(cert_der)],
+            vec![CertificateDer::from(leaf_der), CertificateDer::from(ca_der)],
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der)),
         )
         .map_err(|e| ConnectorError::Tls(format!("TLS server cert bind: {e}")))?;
@@ -198,38 +217,71 @@ fn encode_cert_pem(der: &[u8]) -> Vec<u8> {
     pem.into_bytes()
 }
 
-fn build_x509_tbs(pubkey: &[u8; 32]) -> Vec<u8> {
+fn build_x509_tbs(
+    pubkey: &[u8; 32],
+    serial_bytes: &[u8],
+    issuer_cn: &str,
+    subject_cn: &str,
+    is_ca: bool,
+) -> Vec<u8> {
     let version = der_explicit(0, &der_int(&[0x02])); // v3
-    let serial = der_int(&[0x01]);
+    let serial = der_int(serial_bytes);
     let sig_alg = der_seq(&[der_oid_ed25519()]);
-    let cn_name = der_cn("localhost");
     let validity = der_seq(&[
         der_tlv(0x17, b"250101000000Z"), // 2025-01-01
         der_tlv(0x17, b"350101000000Z"), // 2035-01-01
     ]);
     let spki = der_seq(&[der_seq(&[der_oid_ed25519()]), der_bit_string(pubkey)]);
-    let extensions = der_explicit(
-        3,
-        &der_seq(&[ext_basic_constraints_ca(), ext_san_loopback()]),
-    );
+    let exts = if is_ca {
+        vec![ext_basic_constraints(true), ext_key_usage_ca()]
+    } else {
+        vec![
+            ext_basic_constraints(false),
+            ext_eku_server_auth(),
+            ext_san_loopback(),
+        ]
+    };
+    let extensions = der_explicit(3, &der_seq(&exts));
     der_seq(&[
         version,
         serial,
         sig_alg,
-        cn_name.clone(),
+        der_cn(issuer_cn),
         validity,
-        cn_name,
+        der_cn(subject_cn),
         spki,
         extensions,
     ])
 }
 
-fn ext_basic_constraints_ca() -> Vec<u8> {
-    // OID 2.5.29.19 (basicConstraints), critical = true, cA = true
+fn ext_basic_constraints(is_ca: bool) -> Vec<u8> {
+    // OID 2.5.29.19 (basicConstraints), critical = true
     let oid = der_tlv(0x06, &[0x55, 0x1d, 0x13]);
     let critical = der_tlv(0x01, &[0xff]);
-    let val = der_tlv(0x04, &der_seq(&[der_tlv(0x01, &[0xff])]));
+    let seq = if is_ca {
+        der_seq(&[der_tlv(0x01, &[0xff])])
+    } else {
+        der_seq(&[])
+    };
+    let val = der_tlv(0x04, &seq);
     der_seq(&[oid, critical, val])
+}
+
+fn ext_key_usage_ca() -> Vec<u8> {
+    // OID 2.5.29.15 (keyUsage), critical = true, keyCertSign (bit 5 = 0x04 with 2 unused bits)
+    let oid = der_tlv(0x06, &[0x55, 0x1d, 0x0f]);
+    let critical = der_tlv(0x01, &[0xff]);
+    let bits = der_tlv(0x03, &[0x02, 0x04]);
+    let val = der_tlv(0x04, &bits);
+    der_seq(&[oid, critical, val])
+}
+
+fn ext_eku_server_auth() -> Vec<u8> {
+    // OID 2.5.29.37 (extKeyUsage): id-kp-serverAuth (1.3.6.1.5.5.7.3.1)
+    let oid = der_tlv(0x06, &[0x55, 0x1d, 0x25]);
+    let server_auth = der_tlv(0x06, &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]);
+    let val = der_tlv(0x04, &der_seq(&[server_auth]));
+    der_seq(&[oid, val])
 }
 
 fn ext_san_loopback() -> Vec<u8> {

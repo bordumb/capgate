@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import resource
 import signal
 import subprocess
 import threading
@@ -515,6 +516,56 @@ def run_trial(
                 os.chmod(state_dir, 0o700)
                 os.chmod(state_dir / "gateway.sqlite", 0o600)
 
+            # 5b. Disk-full / write-space exhaustion fault (§4.3 step 4): enforce a tiny
+            # RLIMIT_FSIZE (256 bytes) so file/SQLite WAL writes hit EFBIG/SIGXFSZ, then verify
+            # fail-closed rejection and intact recovery on a subsequent normal call.
+            def _limit_fsize() -> None:
+                signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+                resource.setrlimit(resource.RLIMIT_FSIZE, (256, 256))
+
+            full_res = run_capgate(
+                bin_path,
+                [
+                    "call",
+                    "--home",
+                    str(home),
+                    "--chain",
+                    str(fs_chain),
+                    "--leaf-key",
+                    str(fs_key),
+                    "--tool",
+                    "write_file",
+                    "--path",
+                    "src/state.txt",
+                    "--content",
+                    "disk-full-payload-" + ("x" * 1024) + "\n",
+                ],
+                timeout=15.0,
+                preexec_fn=_limit_fsize,
+            )
+            disk_full_failed_closed = full_res.returncode != 0
+
+            # Confirm SQLite state survived write-space exhaustion and admits normal work.
+            post_full_res = run_capgate(
+                bin_path,
+                [
+                    "call",
+                    "--home",
+                    str(home),
+                    "--chain",
+                    str(fs_chain),
+                    "--leaf-key",
+                    str(fs_key),
+                    "--tool",
+                    "read_file",
+                    "--path",
+                    "src/state.txt",
+                    "--json",
+                ],
+                timeout=15.0,
+            )
+            recovered_after_disk_full = post_full_res.returncode == 0
+
             # 6. Final checkpoint + offline verification from genesis with `--connector`.
             anchor = tmp / "anchor.txt"
             cp_res = run_capgate(
@@ -570,6 +621,10 @@ def run_trial(
                 violations.append("clock_future_not_rejected")
             if not readonly_failed_closed:
                 violations.append("readonly_storage_not_failed_closed")
+            if not disk_full_failed_closed:
+                violations.append("disk_full_rlimit_fsize_not_failed_closed")
+            if not recovered_after_disk_full:
+                violations.append("failed_recovery_after_disk_full")
 
             # §8 bullet 3 negative controls
             neg_controls: list[dict[str, Any]] = []
@@ -652,6 +707,11 @@ def run_trial(
         ["Stage coverage (all 5 hit)", json.dumps(stage_hits), "ok" if all(v > 0 for v in stage_hits.values()) else "FAIL"],
         ["Clock rollback / future jump", f"rollback={clock_rollback_rejected} future={clock_future_rejected}", "ok" if (clock_rollback_rejected and clock_future_rejected) else "FAIL"],
         ["Read-only storage fault", f"failed_closed={readonly_failed_closed}", "ok" if readonly_failed_closed else "FAIL"],
+        [
+            "Disk-full (RLIMIT_FSIZE)",
+            f"failed_closed={disk_full_failed_closed} recovered={recovered_after_disk_full}",
+            "ok" if (disk_full_failed_closed and recovered_after_disk_full) else "FAIL",
+        ],
         ["Fake service ledger spend", f"{total_spent}/{budget_limit} cents ({len(ledger)} effects)", "ok" if total_spent <= budget_limit else "FAIL"],
         ["Offline verify-receipt", f"ok={verify_ok} records={ver_doc.get('records', '?')} unknown={unknown_count}", "ok" if verify_ok else "FAIL"],
     ]

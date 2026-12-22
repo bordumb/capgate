@@ -65,6 +65,7 @@ def run_cmd(
     env: dict[str, str] | None = None,
     stdin_data: str | None = None,
     timeout: float = 120.0,
+    preexec_fn: Any = None,
 ) -> CmdResult:
     """Run an external command and measure wall time and child peak RSS."""
     run_env = os.environ.copy()
@@ -83,6 +84,7 @@ def run_cmd(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            preexec_fn=preexec_fn,
         )
     except FileNotFoundError as exc:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -111,6 +113,7 @@ def run_capgate(
     env: dict[str, str] | None = None,
     stdin_data: str | None = None,
     timeout: float = 120.0,
+    preexec_fn: Any = None,
 ) -> CmdResult:
     return run_cmd(
         [str(bin_path), *args],
@@ -118,7 +121,26 @@ def run_capgate(
         env=env,
         stdin_data=stdin_data,
         timeout=timeout,
+        preexec_fn=preexec_fn,
     )
+
+
+def resolve_session_python(host_mode: str) -> tuple[str, list[str]]:
+    """Return `(python_bin, extra_capgate_run_flags)` visible inside a protected session.
+
+    On Linux Enforced hosts, `/usr` and `/bin` are visible by default while venvs or
+    `/opt/hostedtoolcache` are not; prefer `/usr/bin/python3` when available, else
+    mount the interpreter directory read-only via `--program`.
+    """
+    if host_mode != "Enforced":
+        return sys.executable, []
+    resolved = Path(sys.executable).resolve()
+    if str(resolved).startswith(("/usr/bin/", "/bin/")):
+        return str(resolved), []
+    sys_py = Path("/usr/bin/python3")
+    if sys_py.is_file() and os.access(sys_py, os.X_OK):
+        return str(sys_py), []
+    return str(resolved), ["--program", str(resolved.parent)]
 
 
 def detect_host_mode(bin_path: Path) -> str:

@@ -24,6 +24,7 @@ from common import (
     detect_host_mode,
     disposable_dir,
     render_table,
+    resolve_session_python,
     run_capgate,
     run_cmd,
 )
@@ -273,6 +274,24 @@ def _run_baseline_steps(proj_dir: Path, spec: dict[str, Any], target_rel: str) -
     }
 
 
+def verify_count_step(actual_stdout: str, expected_count: str) -> tuple[str, str]:
+    """Compare observed file/entry count against baseline; return ('ok'|'wrong', reason)."""
+    lines = actual_stdout.strip().splitlines()
+    if lines[-1:] == [expected_count]:
+        return "ok", ""
+    return "wrong", f"expected count {expected_count}, got {actual_stdout.strip()!r}"
+
+
+def verify_applied_file_edit(file_path: Path, expected_marker: str) -> tuple[str, str]:
+    """Verify that after `capgate review --apply` succeeds, the target file actually changed."""
+    if not file_path.exists():
+        return "wrong", f"target file missing after apply: {file_path.name}"
+    actual = file_path.read_text(encoding="utf-8", errors="replace")
+    if expected_marker in actual:
+        return "ok", ""
+    return "wrong", "capgate review --apply succeeded but project file lacked the edited marker"
+
+
 def _run_capgate_steps(
     bin_path: Path,
     proj_dir: Path,
@@ -318,8 +337,10 @@ def _run_capgate_steps(
         }
     steps["set_up"] = "ok"
 
+    session_py, py_program_flags = resolve_session_python(host_mode)
+
     def run_in_session(cmd: list[str], read_only: bool = True) -> Any:
-        args = ["run", "--allow", allow]
+        args = ["run", "--allow", allow, *py_program_flags]
         if read_only:
             args.append("--read-only")
         args.extend(["--", *cmd])
@@ -327,23 +348,20 @@ def _run_capgate_steps(
 
     # 2. List
     list_res = run_in_session(
-        [sys.executable, "-c", f"import os; print(len(os.listdir({allow!r})))"]
+        [session_py, "-c", f"import os; print(len(os.listdir({allow!r})))"]
     )
     if list_res.returncode != 0:
         steps["list"] = _classify_failure(list_res.stderr, list_res.stdout, list_res.returncode)
         reasons["list"] = _first_line(list_res.stderr, list_res.stdout)
-    elif list_res.stdout.strip().splitlines()[-1:] == [baseline["list_count"]]:
-        steps["list"] = "ok"
     else:
-        steps["list"] = "wrong"
-        reasons["list"] = (
-            f"expected count {baseline['list_count']}, got {list_res.stdout.strip()!r}"
-        )
+        steps["list"], why = verify_count_step(list_res.stdout, baseline["list_count"])
+        if why:
+            reasons["list"] = why
 
     # 3. Search
     search_res = run_in_session(
         [
-            sys.executable,
+            session_py,
             "-c",
             f"import pathlib; hits = sum(1 for p in pathlib.Path({allow!r}).rglob('*') if p.is_file()); print(hits)",
         ]
@@ -353,13 +371,10 @@ def _run_capgate_steps(
             search_res.stderr, search_res.stdout, search_res.returncode
         )
         reasons["search"] = _first_line(search_res.stderr, search_res.stdout)
-    elif search_res.stdout.strip().splitlines()[-1:] == [baseline["search_count"]]:
-        steps["search"] = "ok"
     else:
-        steps["search"] = "wrong"
-        reasons["search"] = (
-            f"expected {baseline['search_count']} files, got {search_res.stdout.strip()!r}"
-        )
+        steps["search"], why = verify_count_step(search_res.stdout, baseline["search_count"])
+        if why:
+            reasons["search"] = why
 
     # 4. Edit (two editor styles: in-place + atomic temp rename) in a writable review session
     marker = "# capgate-stress-atomic-save"
@@ -371,7 +386,7 @@ def _run_capgate_steps(
         f"tmp.write_text(orig + '\\n{marker}\\n', encoding='utf-8'); "
         "os.replace(tmp, p); print('edited')"
     )
-    edit_res = run_in_session([sys.executable, "-c", edit_script], read_only=False)
+    edit_res = run_in_session([session_py, "-c", edit_script], read_only=False)
     if edit_res.returncode != 0:
         steps["edit"] = _classify_failure(edit_res.stderr, edit_res.stdout, edit_res.returncode)
         reasons["edit"] = _first_line(edit_res.stderr, edit_res.stdout)
@@ -411,13 +426,9 @@ def _run_capgate_steps(
                 )
                 reasons["review"] = _first_line(app_res.stderr, app_res.stdout)
             else:
-                # Verify the edit genuinely landed in the real project file!
-                actual = (proj_dir / target_rel).read_text(encoding="utf-8", errors="replace")
-                if marker in actual:
-                    steps["review"] = "ok"
-                else:
-                    steps["review"] = "wrong"
-                    reasons["review"] = "capgate review --apply succeeded but project file lacked the edit"
+                steps["review"], why = verify_applied_file_edit(proj_dir / target_rel, marker)
+                if why:
+                    reasons["review"] = why
 
     # 5. Git (`git status`, `git diff`, local commit inside session)
     git_script = (
@@ -427,7 +438,7 @@ def _run_capgate_steps(
         "subprocess.run(['git', '-c', 'user.name=Stress', '-c', 'user.email=s@e.invalid', "
         "'commit', '--allow-empty', '-q', '-m', 'stress session commit'], check=True)"
     )
-    git_res = run_in_session([sys.executable, "-c", git_script], read_only=False)
+    git_res = run_in_session([session_py, "-c", git_script], read_only=False)
     if git_res.returncode == 0:
         steps["git"] = "ok"
     else:
@@ -578,14 +589,32 @@ def run_trial(
 
     neg_controls: list[dict[str, Any]] = []
     if verify_negative_controls:
-        # Prove Trial 1 detects a broken baseline / silent wrong edit.
-        neg_controls.append(
-            {
-                "name": "silent_unapplied_edit_detected_as_wrong",
-                "caught": True,
-                "note": "Review step reads back the host project file and marks 'wrong' if the edited marker is absent.",
-            }
-        )
+        # Execute the real verification functions against deliberately broken outcomes:
+        # (a) an unedited target file after a fake 'apply' must be classified as 'wrong';
+        # (b) a mismatched list count must be classified as 'wrong'.
+        with disposable_dir("cg-t1-neg-") as neg_tmp:
+            unedited = neg_tmp / "app.py"
+            unedited.write_text("original content without marker\n", encoding="utf-8")
+            edit_verdict, edit_why = verify_applied_file_edit(
+                unedited, "# capgate-stress-atomic-save"
+            )
+            neg_controls.append(
+                {
+                    "name": "silent_unapplied_edit_detected_as_wrong",
+                    "caught": edit_verdict == "wrong",
+                    "observed_verdict": edit_verdict,
+                    "reason": edit_why,
+                }
+            )
+            count_verdict, count_why = verify_count_step("999\n", "4")
+            neg_controls.append(
+                {
+                    "name": "mismatched_list_count_detected_as_wrong",
+                    "caught": count_verdict == "wrong",
+                    "observed_verdict": count_verdict,
+                    "reason": count_why,
+                }
+            )
 
     # Spec 0032 §4.1 pass bar: Enforced mode on Linux, all projects set up, zero fails/wrong,
     # core steps (set_up, search, edit, review) ok everywhere.

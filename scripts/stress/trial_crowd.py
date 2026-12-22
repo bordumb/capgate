@@ -94,6 +94,168 @@ def _mint_child_pool(
     return pool
 
 
+def _populate_history_via_mcp(
+    bin_path: Path,
+    sock: Path,
+    gw_pub: Path,
+    chain: Path,
+    leaf_key: Path,
+    read_calls: int,
+) -> tuple[int, float]:
+    """Stream `read_calls` real read_file requests through one persistent `capgate mcp-proxy`
+    process to populate `~2 * read_calls` cryptographically signed audit records cleanly."""
+    lines = [
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "stress-history", "version": "1"},
+                },
+            }
+        ),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    ]
+    for i in range(read_calls):
+        lines.append(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": i + 2,
+                    "method": "tools/call",
+                    "params": {"name": "read_file", "arguments": {"path": "src/doc.txt"}},
+                }
+            )
+        )
+    payload = "\n".join(lines) + "\n"
+    t0 = time.perf_counter()
+    res = run_capgate(
+        bin_path,
+        [
+            "mcp-proxy",
+            "--socket",
+            str(sock),
+            "--gateway-pub",
+            str(gw_pub),
+            "--chain",
+            str(chain),
+            "--leaf-key",
+            str(leaf_key),
+        ],
+        stdin_data=payload,
+        timeout=max(120.0, read_calls * 0.5),
+    )
+    elapsed_s = time.perf_counter() - t0
+    if res.returncode != 0:
+        raise RuntimeError(f"mcp-proxy history seeding failed: {res.stderr or res.stdout}")
+    ok_replies = sum(1 for ln in res.stdout.splitlines() if '"result"' in ln) - 1
+    return max(0, ok_replies), elapsed_s
+
+
+def _run_separate_budget_negative_control(
+    bin_path: Path,
+    shared_budget_cents: int,
+) -> dict[str, Any]:
+    """Real-binary §8 bullet 4 negative control: mint 3 separate unshared root grants
+    (instead of attenuated children of one parent), execute 3 real $60 connector refunds
+    ($180 > $100 shared cap), and assert `check_crowd_budget` catches the overrun."""
+    with disposable_dir("cg-t4-neg-") as neg_tmp:
+        ws = neg_tmp / "ws"
+        (ws / "src").mkdir(parents=True)
+        home = neg_tmp / "home"
+        init_expert_home(bin_path, home, ws, mode="cooperative")
+        neg_service = FakeBillingService(neg_tmp / "certs")
+        port = neg_service.start()
+        try:
+            toml_path = neg_tmp / "billing.toml"
+            toml_path.write_text(render_billing_connector_toml(port), encoding="utf-8")
+            r_add = run_capgate(
+                bin_path,
+                [
+                    "connector",
+                    "add",
+                    str(toml_path),
+                    "--home",
+                    str(home),
+                    "--credential",
+                    "api_key=env:CG_NEG_KEY",
+                    "--ca-cert",
+                    str(neg_service.ca_pem),
+                    "--allow-private-host",
+                    "127.0.0.1",
+                    "--yes",
+                ],
+                env={"CG_NEG_KEY": neg_service.expected_token},
+            )
+            if r_add.returncode != 0:
+                raise RuntimeError(f"neg connector add failed: {r_add.stderr}")
+            for i in range(3):
+                k, p = neg_tmp / f"u{i}.key", neg_tmp / f"u{i}.pub"
+                c = neg_tmp / f"u{i}.cap"
+                run_capgate(bin_path, ["keygen", "--suite", "hybrid", "--out-key", str(k), "--out-pub", str(p)])
+                run_capgate(
+                    bin_path,
+                    [
+                        "grant",
+                        "--home",
+                        str(home),
+                        "--child-pub",
+                        str(p),
+                        "--namespace",
+                        "10",
+                        "--match",
+                        "prefix",
+                        "--scope",
+                        "billing",
+                        "--mask",
+                        "1",
+                        "--quota",
+                        "0:1:20",
+                        "--quota",
+                        f"1:6000:{shared_budget_cents}",
+                        "--ttl",
+                        "15m",
+                        "--out",
+                        str(c),
+                    ],
+                )
+                run_capgate(
+                    bin_path,
+                    [
+                        "call",
+                        "--home",
+                        str(home),
+                        "--chain",
+                        str(c),
+                        "--leaf-key",
+                        str(k),
+                        "--connector",
+                        str(toml_path),
+                        "--op",
+                        "refund",
+                        "--field",
+                        f"charge=ch_neg_{i}",
+                        "--field",
+                        "amount=6000",
+                        "--field",
+                        "reason=duplicate",
+                        "--json",
+                    ],
+                )
+            spent = neg_service.total_spent()
+            return {
+                "name": "per_caller_separate_budget_overrun_caught",
+                "caught": spent > shared_budget_cents and not check_crowd_budget(spent, shared_budget_cents),
+                "observed_spent": spent,
+                "shared_budget": shared_budget_cents,
+            }
+        finally:
+            neg_service.stop()
+
+
 def run_trial(
     bin_path: Path,
     *,
@@ -437,6 +599,38 @@ def run_trial(
 
                 with ThreadPoolExecutor(max_workers=10) as ex:
                     spend_outcomes = list(ex.map(_crowd_spend, range(10)))
+
+                # 2d. Spec 0032 §4.4 step 4: Pre-populated log history measurement.
+                # Stream real signed read_file actions via one persistent `capgate mcp-proxy`
+                # (~2 records per read: Auth + Outcome; short: 150 reads -> ~300+ extra records;
+                # full: 500,000 reads -> 1,000,000 records), then re-measure read & revoke latency.
+                history_reads = 150 if size == "short" else 500_000
+                seeded_reads, seed_s = _populate_history_via_mcp(
+                    bin_path, sock, gw_pub, fs_children[4][1], fs_children[4][0], history_reads
+                )
+                approx_history_records = seeded_reads * 2
+                pop_read_ok, pop_read_ms = fs_read(5)
+                t_pop_rev = time.perf_counter()
+                rv_pop = run_capgate(
+                    bin_path,
+                    [
+                        "revoke",
+                        "--home",
+                        str(home),
+                        "--target-chain",
+                        str(fs_children[6][1]),
+                        "--index",
+                        "1",
+                        "--socket",
+                        str(sock),
+                        "--gateway-pub",
+                        str(gw_pub),
+                        "--json",
+                    ],
+                    timeout=15.0,
+                )
+                pop_revoke_ms = round((time.perf_counter() - t_pop_rev) * 1000.0, 1)
+                pop_revoke_ok = rv_pop.returncode == 0
             finally:
                 proc.terminate()
                 try:
@@ -452,19 +646,12 @@ def run_trial(
             hol_blocked = during_slow_read_ms >= (slow_secs * 1000.0 * 0.6)
             quota_denies = sum(1 for status, _ in spend_outcomes if status == "QuotaExceeded")
 
-            # §8 bullet 4 negative control: separate per-caller budgets (no shared parent)
-            # must be caught as a budget overrun by `check_crowd_budget`.
+            # §8 bullet 4 real-binary negative control: 3 separate unshared root grants spend
+            # $180 > $100 shared cap against a real FakeBillingService.
             neg_controls: list[dict[str, Any]] = []
             if verify_negative_controls:
-                simulated_separate_spend = 6 * per_refund_cents
-                caught = not check_crowd_budget(simulated_separate_spend, shared_budget_cents)
                 neg_controls.append(
-                    {
-                        "name": "per_caller_separate_budget_overrun_caught",
-                        "caught": caught,
-                        "simulated_spent": simulated_separate_spend,
-                        "shared_budget": shared_budget_cents,
-                    }
+                    _run_separate_budget_negative_control(bin_path, shared_budget_cents)
                 )
         finally:
             service.stop()
@@ -499,6 +686,11 @@ def run_trial(
                 "shared $100 connector budget",
                 f"spent={total_spent}/{shared_budget_cents} cents ({quota_denies} QuotaExceeded)",
                 "ok" if budget_held else "FAIL",
+            ],
+            [
+                f"populated log (+{approx_history_records} recs)",
+                f"read_ok={pop_read_ok} revoke_ok={pop_revoke_ok}",
+                f"read={round(pop_read_ms, 1)}ms revoke={pop_revoke_ms}ms (seeded in {round(seed_s, 1)}s)",
             ],
         ]
     )
@@ -544,6 +736,9 @@ def run_trial(
             "quota_denies": quota_denies,
             "victim_blocked_after_revoke": not victim_after_ok,
             "bystander_unaffected": bystander_after_ok,
+            "populated_history_extra_records": approx_history_records,
+            "populated_read_ms": round(pop_read_ms, 1),
+            "populated_revoke_ms": pop_revoke_ms,
         },
         negative_controls=neg_controls,
     )

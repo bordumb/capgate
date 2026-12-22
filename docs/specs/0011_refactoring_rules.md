@@ -76,8 +76,8 @@ before accepting traffic.
 
 ### P1 — Improve the code around each change
 
-Split the relevant [runtime](../../crates/capgate-runtime/tests/integration/main.rs)
-and [CLI](../../crates/capgate-cli/tests/integration/main.rs) scenarios first.
+Split the relevant [runtime](../../crates/capgate-runtime/tests/integration/gateway_workflow.rs)
+and [CLI](../../crates/capgate-cli/tests/integration/gateway_commands.rs) scenarios first.
 Preserve the original assertions and any history a scenario depends on.
 Then extract the affected state transitions, storage or publication logic.
 Remove redundant encode/decode cycles only where a validated type already

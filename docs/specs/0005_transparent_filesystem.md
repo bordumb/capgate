@@ -9,7 +9,7 @@ link the [shell and replay fixture](../../scripts/sessions/test_linux_view.sh)
 and [bounded view tests](../../integrations/sessions/tests/view.rs).
 [Mount-scoped `mmap` supervision](../../integrations/sessions/tests/linux_mmap.rs)
 verifies dynamic-loader compatibility alongside `EPERM` denial on protected
-devices, and [schema-v2 range-read tests](../../crates/capgate-cli/tests/library/sdk/mod.rs)
+devices, and [schema-v2 range-read tests](../../crates/capgate-cli/tests/library/sdk/limits_and_resources.rs)
 verify signed `ReadSlice` execution and offline replay without altering `schema = 1`.
 [Directory pagination](../../integrations/sessions/tests/directory_pages.rs)
 checks authorization through EOF at the 10,000-entry limit.

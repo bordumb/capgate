@@ -171,6 +171,6 @@ accepts only v1 records. Other journals require their own verifiers.
 The Linux musl run also exposed a transient inherited lock between parallel
 tests that started a subprocess and reopened a gateway. The harness now
 keeps fork and exec outside other tests' provisioning and reopen steps.
-The [workflow tests](../crates/capgate-cli/tests/library/sdk/mod.rs) passed
+The [workflow tests](../crates/capgate-cli/tests/library/sdk/workflow.rs) passed
 eight consecutive Linux runs with twelve test threads and an additional
 run including the thousand-denial check. Production locking is unchanged.

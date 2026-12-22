@@ -62,23 +62,51 @@ size h =
         (cond (eqb (byte h 6) 2 && eqb n 160) 160
           (cond (eqb (byte h 6) 6 && eqb n 6224) 6224 0))) 0
 
+-- Printable ASCII 0x20..=0x7E excluding '.', '/', and '\'.
 abbrev pub ordinary : ℕ → Bool
 ordinary c =
-    (leb 65 c && leb c 90)
-    || (leb 97 c && leb c 122)
-    || (leb 48 c && leb c 57)
-    || eqb c 45
-    || eqb c 95
+    leb 32 c && leb c 126 && not (eqb c 46) && not (eqb c 47) && not (eqb c 92)
+
+-- RFC 3629 UTF-8 lead byte class (0 = not a valid lead, 1..7 = continuation mode).
+abbrev pub utf8_lead : ℕ → ℕ
+utf8_lead c =
+    cond (leb 194 c && leb c 223) 1
+      (cond (eqb c 224) 2
+        (cond ((leb 225 c && leb c 236) || (leb 238 c && leb c 239)) 3
+          (cond (eqb c 237) 4
+            (cond (eqb c 240) 5
+              (cond (leb 241 c && leb c 243) 6
+                (cond (eqb c 244) 7 0))))))
+
+-- RFC 3629 UTF-8 continuation transition for active mode u ∈ 1..7 (0 = done, 8 = invalid).
+abbrev pub utf8_cont : ℕ → ℕ → ℕ
+utf8_cont u c =
+    cond (eqb u 1) (cond (leb 128 c && leb c 191) 0 8)
+      (cond (eqb u 2) (cond (leb 160 c && leb c 191) 1 8)
+        (cond (eqb u 3) (cond (leb 128 c && leb c 191) 1 8)
+          (cond (eqb u 4) (cond (leb 128 c && leb c 159) 1 8)
+            (cond (eqb u 5) (cond (leb 144 c && leb c 191) 3 8)
+              (cond (eqb u 6) (cond (leb 128 c && leb c 191) 3 8)
+                (cond (eqb u 7) (cond (leb 128 c && leb c 143) 3 8) 8))))))
 
 -- Count dots only if the entire component consists of them. A longer run is legal.
 abbrev pub component : ℕ → ℕ → Bool
 component size dots = ltb 0 size && (ltb dots size || ltb 2 dots)
 
+abbrev pub path_u : ℕ → ℕ → ℕ → Bytes → Bool
+path_u n dots u [] = eqb u 0 && component n dots
+path_u n dots u (c ∷ tail) =
+    cond (eqb u 0)
+      (cond (eqb c 47) (component n dots && path_u 0 0 0 tail)
+        (cond (eqb c 46) (path_u (suc n) (suc dots) 0 tail)
+          (cond (ordinary c) (path_u (suc n) dots 0 tail)
+            (let next_u = utf8_lead c in
+             ltb 0 next_u && path_u (suc n) dots next_u tail))))
+      (let next_u = utf8_cont u c in
+       ltb next_u 8 && path_u (suc n) dots next_u tail)
+
 abbrev pub path : ℕ → ℕ → Bytes → Bool
-path n dots [] = component n dots
-path n dots (c ∷ tail) =
-    cond (eqb c 47) (component n dots && path 0 0 tail)
-      ((ordinary c || eqb c 46) && path (suc n) (cond (eqb c 46) (suc dots) dots) tail)
+path n dots xs = path_u n dots 0 xs
 
 abbrev pub width : Bytes → ℕ → ℕ
 width xs i = le (slice xs (i + 2) 2)

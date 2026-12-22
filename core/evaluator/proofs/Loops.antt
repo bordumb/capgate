@@ -213,7 +213,7 @@ pub lex_lt_diff_step : (ca cb : ℕ) (xs ys : Bytes)
     → M.lex_lt (ca ∷ xs) (cb ∷ ys) ≡ ltb ca cb
 lex_lt_diff_step ca cb xs ys diff = rw diff refl
 
--- 5. Four-state canonical FsPath/ResourcePath component automaton (`resource-valid_kind`).
+-- 5. Eleven-state canonical UTF-8 FsPath/ResourcePath automaton (`resource-valid_kind`).
 -- Once `component n dots` is true (either a non-dot was seen or at least three
 -- characters were seen), every continuation behaves identically to `(3, 2)`.
 pub component_extend : (n dots c : ℕ)
@@ -221,42 +221,101 @@ pub component_extend : (n dots c : ℕ)
     → M.component (suc n) (cond (eqb c 46) (suc dots) dots) ≡ true
 component_extend n dots c ok = grind_qf
 
-pub path_usable : (n dots : ℕ) (tail : Bytes)
+component_extend_nondot : (n dots : ℕ)
     → M.component n dots ≡ true
-    → M.path n dots tail ≡ M.path 3 2 tail
-path_usable n dots [] ok = ok
-path_usable n dots (c ∷ rest) ok =
-    let next_ok = component_extend n dots c ok in
-    let ih = path_usable (suc n) (cond (eqb c 46) (suc dots) dots) rest next_ok in
-    let ih3 = path_usable 4 (cond (eqb c 46) 3 2) rest (component_extend 3 2 c refl) in
-    grind_qf (ok, ih, ih3)
+    → M.component (suc n) dots ≡ true
+component_extend_nondot n dots ok = grind_qf
+
+pub path_usable : (n dots u : ℕ) (tail : Bytes)
+    → M.component n dots ≡ true
+    → M.path_u n dots u tail ≡ M.path_u 3 2 u tail
+path_usable n dots u [] ok = grind_qf ok
+path_usable n dots u (c ∷ rest) ok =
+    let ih_dot = path_usable (suc n) (suc dots) 0 rest (component_extend n dots 46 ok) in
+    let ih_dot3 = path_usable 4 3 0 rest refl in
+    let ih_ord = path_usable (suc n) dots 0 rest (component_extend_nondot n dots ok) in
+    let ih_ord3 = path_usable 4 2 0 rest refl in
+    let ih_lead = path_usable (suc n) dots (M.utf8_lead c) rest (component_extend_nondot n dots ok) in
+    let ih_lead3 = path_usable 4 2 (M.utf8_lead c) rest refl in
+    let ih_cont = path_usable (suc n) dots (M.utf8_cont u c) rest (component_extend_nondot n dots ok) in
+    let ih_cont3 = path_usable 4 2 (M.utf8_cont u c) rest refl in
+    grind_qf (ok, ih_dot, ih_dot3, ih_ord, ih_ord3, ih_lead, ih_lead3, ih_cont, ih_cont3)
 
 abbrev pub step_state : ℕ → ℕ → Option ℕ
 step_state state c =
-    cond (eqb c 47) (cond (eqb state 3) (some 0) none)
-      (cond (eqb c 46) (some (min 3 (suc state)))
-        (cond (M.ordinary c) (some 3) none))
+    cond (eqb (state - 3) 0)
+      (cond (eqb c 47) (cond (eqb state 3) (some 0) none)
+        (cond (eqb c 46) (some (min 3 (suc state)))
+          (cond (M.ordinary c) (some 3)
+            (let u = M.utf8_lead c in
+             cond (ltb 0 u) (some (3 + u)) none))))
+      (let next_u = M.utf8_cont (state - 3) c in
+       cond (ltb next_u 8) (some (3 + next_u)) none)
 
-ordinary_not_dot_or_slash : (c : ℕ) → M.ordinary c ≡ true → (eqb c 47 ≡ false) × (eqb c 46 ≡ false)
-ordinary_not_dot_or_slash c ok = grind_qf
+utf8_lead_bound : (c : ℕ) → M.utf8_lead c ≤ 7
+utf8_lead_bound c = grind_qf
 
 state_cases : (state : ℕ) → state ≤ 3 → (state ≡ 0) ⊎ (state ≡ 1) ⊎ (state ≡ 2) ⊎ (state ≡ 3)
 state_cases state bounded = omega
 
-pub automaton_accept : (state : ℕ) → state ≤ 3 → M.path state (min 2 state) [] ≡ eqb state 3
-automaton_accept state bounded = elim (state_cases state bounded) [
-  | inl s0 ↦ rw s0 refl
-  | inr (inl s1) ↦ rw s1 refl
-  | inr (inr (inl s2)) ↦ rw s2 refl
-  | inr (inr (inr s3)) ↦ rw s3 refl
-]
+pub automaton_accept : (state : ℕ) → state ≤ 10
+    → M.path_u (min 3 state) (min 2 state) (state - 3) [] ≡ eqb state 3
+automaton_accept state bounded =
+    let split : (state ≤ 3) ⊎ (4 ≤ state) = omega in
+    elim split [
+      | inl lo ↦ elim (state_cases state lo) [
+          | inl s0 ↦ rw s0 refl
+          | inr (inl s1) ↦ rw s1 refl
+          | inr (inr (inl s2)) ↦ rw s2 refl
+          | inr (inr (inr s3)) ↦ rw s3 refl
+        ]
+      | inr hi ↦ grind_qf hi
+    ]
 
 abbrev pub StepOutcome : ℕ → ℕ → Bytes → Type 0
 StepOutcome state c tail =
     elim (step_state state c) as (λ _. Type 0) [
-      | some next ↦ (next ≤ 3) × (M.path state (min 2 state) (c ∷ tail) ≡ M.path next (min 2 next) tail)
-      | none ↦ M.path state (min 2 state) (c ∷ tail) ≡ false
+      | some next ↦ (next ≤ 10)
+          × (M.path_u (min 3 state) (min 2 state) (state - 3) (c ∷ tail)
+              ≡ M.path_u (min 3 next) (min 2 next) (next - 3) tail)
+      | none ↦ M.path_u (min 3 state) (min 2 state) (state - 3) (c ∷ tail) ≡ false
     ]
+
+state_step_ground_lead : (state c : ℕ) (tail : Bytes)
+    → (state ≡ 0) ⊎ (state ≡ 1) ⊎ (state ≡ 2) ⊎ (state ≡ 3)
+    → eqb c 47 ≡ false
+    → eqb c 46 ≡ false
+    → M.ordinary c ≡ false
+    → StepOutcome state c tail
+state_step_ground_lead state c tail cases not_slash not_dot not_ord =
+    let u_le = utf8_lead_bound c in
+    elim (ltb 0 (M.utf8_lead c)) as (λ b. ltb 0 (M.utf8_lead c) ≡ b → StepOutcome state c tail) [
+      | true ↦ λ has_u.
+          let u = M.utf8_lead c in
+          let m3 : min 3 (3 + u) ≡ 3 = omega in
+          let m2 : min 2 (3 + u) ≡ 2 = omega in
+          let sub3 : (3 + u) - 3 ≡ u = omega in
+          elim cases [
+            | inl s0 ↦
+                let collapse = path_usable 1 0 u tail refl in
+                rw (s0, not_slash, not_dot, not_ord, has_u) (omega u_le, grind_qf (m3, m2, sub3, collapse))
+            | inr (inl s1) ↦
+                let collapse = path_usable 2 1 u tail refl in
+                rw (s1, not_slash, not_dot, not_ord, has_u) (omega u_le, grind_qf (m3, m2, sub3, collapse))
+            | inr (inr (inl s2)) ↦
+                let collapse = path_usable 3 2 u tail refl in
+                rw (s2, not_slash, not_dot, not_ord, has_u) (omega u_le, grind_qf (m3, m2, sub3, collapse))
+            | inr (inr (inr s3)) ↦
+                let collapse = path_usable 4 2 u tail refl in
+                rw (s3, not_slash, not_dot, not_ord, has_u) (omega u_le, grind_qf (m3, m2, sub3, collapse))
+          ]
+      | false ↦ λ no_u. elim cases [
+          | inl s0 ↦ rw (s0, not_slash, not_dot, not_ord, no_u) refl
+          | inr (inl s1) ↦ rw (s1, not_slash, not_dot, not_ord, no_u) refl
+          | inr (inr (inl s2)) ↦ rw (s2, not_slash, not_dot, not_ord, no_u) refl
+          | inr (inr (inr s3)) ↦ rw (s3, not_slash, not_dot, not_ord, no_u) refl
+        ]
+    ] refl
 
 state_step_concrete : (state c : ℕ) (tail : Bytes)
     → (state ≡ 0) ⊎ (state ≡ 1) ⊎ (state ≡ 2) ⊎ (state ≡ 3)
@@ -274,41 +333,59 @@ state_step_concrete state c tail cases =
               | inl s0 ↦ rw (s0, not_slash, dot) (omega, grind_qf)
               | inr (inl s1) ↦ rw (s1, not_slash, dot) (omega, grind_qf)
               | inr (inr (inl s2)) ↦
-                  let collapse = path_usable 3 3 tail refl in
+                  let collapse = path_usable 3 3 0 tail refl in
                   rw (s2, not_slash, dot) (omega, grind_qf collapse)
               | inr (inr (inr s3)) ↦
-                  let collapse = path_usable 4 3 tail refl in
+                  let collapse = path_usable 4 3 0 tail refl in
                   rw (s3, not_slash, dot) (omega, grind_qf collapse)
             ]
           | false ↦ λ not_dot. elim (M.ordinary c) as (λ b. M.ordinary c ≡ b → StepOutcome state c tail) [
               | true ↦ λ ord. elim cases [
                   | inl s0 ↦
-                      let collapse = path_usable 1 0 tail refl in
+                      let collapse = path_usable 1 0 0 tail refl in
                       rw (s0, not_slash, not_dot, ord) (omega, collapse)
                   | inr (inl s1) ↦
-                      let collapse = path_usable 2 1 tail refl in
+                      let collapse = path_usable 2 1 0 tail refl in
                       rw (s1, not_slash, not_dot, ord) (omega, collapse)
                   | inr (inr (inl s2)) ↦
-                      let collapse = path_usable 3 2 tail refl in
+                      let collapse = path_usable 3 2 0 tail refl in
                       rw (s2, not_slash, not_dot, ord) (omega, collapse)
                   | inr (inr (inr s3)) ↦
-                      let collapse = path_usable 4 2 tail refl in
+                      let collapse = path_usable 4 2 0 tail refl in
                       rw (s3, not_slash, not_dot, ord) (omega, collapse)
                 ]
-              | false ↦ λ not_ord. elim cases [
-                  | inl s0 ↦ rw (s0, not_slash, not_dot, not_ord) refl
-                  | inr (inl s1) ↦ rw (s1, not_slash, not_dot, not_ord) refl
-                  | inr (inr (inl s2)) ↦ rw (s2, not_slash, not_dot, not_ord) refl
-                  | inr (inr (inr s3)) ↦ rw (s3, not_slash, not_dot, not_ord) refl
-                ]
+              | false ↦ λ not_ord. state_step_ground_lead state c tail cases not_slash not_dot not_ord
             ] refl
         ] refl
     ] refl
 
-pub automaton_step : (state c : ℕ) (tail : Bytes)
-    → state ≤ 3
+state_step_cont : (state c : ℕ) (tail : Bytes)
+    → 4 ≤ state
     → StepOutcome state c tail
-automaton_step state c tail bounded = state_step_concrete state c tail (state_cases state bounded)
+state_step_cont state c tail hi =
+    let nz : eqb (state - 3) 0 ≡ false = grind_qf hi in
+    let sm3 : min 3 state ≡ 3 = omega in
+    let sm2 : min 2 state ≡ 2 = omega in
+    let next_u = M.utf8_cont (state - 3) c in
+    elim (ltb next_u 8) as (λ b. ltb next_u 8 ≡ b → StepOutcome state c tail) [
+      | true ↦ λ ok.
+          let nm3 : min 3 (3 + next_u) ≡ 3 = omega in
+          let nm2 : min 2 (3 + next_u) ≡ 2 = omega in
+          let nsub : (3 + next_u) - 3 ≡ next_u = omega in
+          let collapse = path_usable 4 2 next_u tail refl in
+          rw (nz, ok) (grind_qf ok, grind_qf (nz, ok, sm3, sm2, nm3, nm2, nsub, collapse))
+      | false ↦ λ bad. rw (nz, bad) (grind_qf (nz, bad, sm3, sm2))
+    ] refl
+
+pub automaton_step : (state c : ℕ) (tail : Bytes)
+    → state ≤ 10
+    → StepOutcome state c tail
+automaton_step state c tail bounded =
+    let split : (state ≤ 3) ⊎ (4 ≤ state) = omega in
+    elim split [
+      | inl lo ↦ state_step_concrete state c tail (state_cases state lo)
+      | inr hi ↦ state_step_cont state c tail hi
+    ]
 
 -- 6. Blocking I/O monitor transitions (`main` `intake` and `loop-sent`).
 same_refl : (xs : Bytes) → eqb (length xs) (length xs) ≡ true

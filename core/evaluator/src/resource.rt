@@ -5,8 +5,53 @@
 fn ordinary(c: u8) -> bool
     ensures { result ≡ specs.Model.ordinary c }
 {
-    (b'a' <= c && c <= b'z') || (b'A' <= c && c <= b'Z')
-        || (b'0' <= c && c <= b'9') || c == b'_' || c == b'-'
+    32 <= c && c <= 126 && c != 46 && c != 47 && c != 92
+}
+
+#[total]
+fn utf8_lead(c: u8) -> u8
+    ensures { result ≡ specs.Model.utf8_lead c }
+{
+    if 194 <= c && c <= 223 {
+        1
+    } else if c == 224 {
+        2
+    } else if (225 <= c && c <= 236) || (238 <= c && c <= 239) {
+        3
+    } else if c == 237 {
+        4
+    } else if c == 240 {
+        5
+    } else if 241 <= c && c <= 243 {
+        6
+    } else if c == 244 {
+        7
+    } else {
+        0
+    }
+}
+
+#[total]
+fn utf8_cont(u: u8, c: u8) -> u8
+    ensures { result ≡ specs.Model.utf8_cont u c }
+{
+    if u == 1 {
+        if 128 <= c && c <= 191 { 0 } else { 8 }
+    } else if u == 2 {
+        if 160 <= c && c <= 191 { 1 } else { 8 }
+    } else if u == 3 {
+        if 128 <= c && c <= 191 { 1 } else { 8 }
+    } else if u == 4 {
+        if 128 <= c && c <= 159 { 1 } else { 8 }
+    } else if u == 5 {
+        if 144 <= c && c <= 191 { 3 } else { 8 }
+    } else if u == 6 {
+        if 128 <= c && c <= 191 { 3 } else { 8 }
+    } else if u == 7 {
+        if 128 <= c && c <= 143 { 3 } else { 8 }
+    } else {
+        8
+    }
 }
 
 #[total]
@@ -28,7 +73,7 @@ pub fn valid_kind(bytes: &[u8], at: usize, kind: u8, exact: bool) -> bool
     {
         return false;
     }
-    // 0, 1 and 2 are empty, "." and "..". 3 means a usable component.
+    // 0, 1 and 2 are empty, "." and "..". 3 is usable ground. 4..=10 are UTF-8 continuations.
     let mut component: u8 = 0;
     let mut i = 0;
     while i < 128 {
@@ -37,17 +82,29 @@ pub fn valid_kind(bytes: &[u8], at: usize, kind: u8, exact: bool) -> bool
             if c != 0 {
                 return false;
             }
+        } else if component >= 4 {
+            let next_u = utf8_cont(component - 3, c);
+            if next_u >= 8 {
+                return false;
+            }
+            component = 3 + next_u;
         } else if c == b'/' {
             if component != 3 {
                 return false;
             }
             component = 0;
-        } else if c == b'.' && component < 3 {
-            component += 1;
-        } else if c == b'.' || ordinary(c) {
+        } else if c == b'.' {
+            if component < 3 {
+                component += 1;
+            }
+        } else if ordinary(c) {
             component = 3;
         } else {
-            return false;
+            let u = utf8_lead(c);
+            if u == 0 {
+                return false;
+            }
+            component = 3 + u;
         }
         i += 1;
     }

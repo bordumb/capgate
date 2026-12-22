@@ -69,16 +69,17 @@ wire-copy = record {
   loop-i-measure = λ now. now.size - now.i;
 }
 
--- A component state is its behavior on every continuation. In particular a run
--- of three dots can no longer become either of the two forbidden components.
+-- A component/UTF-8 state is its behavior on every continuation:
+-- 0..=2 are empty, ".", ".."; 3 is usable ground; 4..=10 are active UTF-8 continuation modes.
 abbrev Progress : M.Bytes → ℕ → ℕ → ℕ → ℕ → Type 0
 Progress xs at n i state =
     let start = at + 4 in
     let consumed = min n i in
-    (i ≤ 128) × (state ≤ 3)
+    (i ≤ 128) × (state ≤ 10)
     × (M.blank xs (start + consumed) (start + i) ≡ true)
     × (M.path 0 0 (M.slice xs start n)
-        ≡ M.path state (min 2 state) (M.slice xs (start + consumed) (n - consumed)))
+        ≡ M.path_u (min 3 state) (min 2 state) (state - 3)
+            (M.slice xs (start + consumed) (n - consumed)))
 
 abbrev pub resource-valid_kind {𝓁} : given.resource-valid_kind-given {𝓁, _}
 resource-valid_kind = record {

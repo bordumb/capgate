@@ -440,8 +440,11 @@ impl ResourceScope {
     }
 }
 
-/// Validate root-relative slash-separated ASCII components `[A-Za-z0-9._-]+`,
-/// rejecting empty components, `.`, `..`, leading/trailing slashes, backslashes, NUL, and non-ASCII.
+/// Validate root-relative slash-separated canonical UTF-8 paths (`Spec 0036 §3.1`):
+/// allows printable ASCII `0x20..=0x7E` (excluding `/` and `\`) and strictly well-formed
+/// RFC 3629 UTF-8 multi-byte sequences; rejects empty paths, `> 128` UTF-8 bytes, empty
+/// components, `.`, `..`, leading/trailing slashes, backslashes, NUL/control bytes, and
+/// ill-formed UTF-8.
 pub fn validate_fs_path(bytes: &[u8]) -> Result<(), ProtocolError> {
     if bytes.is_empty() || bytes.len() > MAX_SCOPE_LEN {
         return Err(ProtocolError::InvalidScope("path length must be 1..=128"));
@@ -451,19 +454,25 @@ pub fn validate_fs_path(bytes: &[u8]) -> Result<(), ProtocolError> {
             "leading or trailing slash forbidden",
         ));
     }
-    for comp in bytes.split(|&b| b == b'/') {
+    let path = core::str::from_utf8(bytes)
+        .map_err(|_| ProtocolError::InvalidScope("invalid UTF-8 in path"))?;
+    for comp in path.split('/') {
         if comp.is_empty() {
             return Err(ProtocolError::InvalidScope(
                 "empty path component forbidden",
             ));
         }
-        if comp == b"." || comp == b".." {
+        if comp == "." || comp == ".." {
             return Err(ProtocolError::InvalidScope("dot segments forbidden"));
         }
-        if !comp
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        {
+        if !comp.chars().all(|ch| {
+            if ch.is_ascii() {
+                let b = ch as u8;
+                (0x20..=0x7E).contains(&b) && b != b'/' && b != b'\\'
+            } else {
+                true
+            }
+        }) {
             return Err(ProtocolError::InvalidScope("disallowed character in path"));
         }
     }

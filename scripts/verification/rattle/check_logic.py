@@ -55,6 +55,13 @@ MUTATIONS = (
         "(cond (eqb (byte h 6) 6 && eqb n 1584) 1584 0)",
         "v2_intake_room",
     ),
+    (
+        "Model",
+        "utf8 surrogate upper bound 0x9F",
+        "(cond (eqb u 4) (cond (leb 128 c && leb c 159) 1 8)",
+        "(cond (eqb u 4) (cond (leb 128 c && leb c 191) 1 8)",
+        "utf8_reject_surrogate",
+    ),
     ("Trace", "trace", "eqb fd 1", "eqb fd 0", "pending_write"),
     (
         "Codec",
@@ -289,7 +296,7 @@ def literal(data):
 
 def witnesses():
     yield """use Rattle.capgate_core.crate.proofs.Codec as C
-from Rattle.capgate_core.specs.Model use Bytes, reply
+from Rattle.capgate_core.specs.Model use Bytes, path, reply
 from Rattle.capgate_core.specs.Stage2Trace use
     Phase2, advance2, exits2, failed2, pending2, reading2
 from Rattle.capgate_core.specs.Trace use
@@ -345,6 +352,28 @@ no_wide_decode = refl
 
 no_wide_origin : C.decode (C.decision_for out_of_range) response1 ≡ none
 no_wide_origin = refl
+
+-- Wide printable-ASCII & RFC 3629 UTF-8 path grammar witnesses (Spec 0036).
+utf8_accept_space_punct : path 0 0 [ 83, 111, 117, 114, 99, 101, 115, 47, 76, 97, 117, 110, 99, 104, 32, 91, 105, 100, 93, 64, 43 ] ≡ true
+utf8_accept_space_punct = refl
+
+utf8_accept_multibyte : path 0 0 [ 100, 111, 99, 115, 47, 99, 97, 102, 195, 169, 45, 230, 151, 165, 240, 159, 154, 128 ] ≡ true
+utf8_accept_multibyte = refl
+
+utf8_reject_overlong : path 0 0 [ 115, 114, 99, 47, 192, 175 ] ≡ false
+utf8_reject_overlong = refl
+
+utf8_reject_surrogate : path 0 0 [ 115, 114, 99, 47, 237, 160, 128 ] ≡ false
+utf8_reject_surrogate = refl
+
+utf8_reject_above_max : path 0 0 [ 115, 114, 99, 47, 244, 144, 128, 128 ] ≡ false
+utf8_reject_above_max = refl
+
+utf8_reject_truncated_slash : path 0 0 [ 115, 114, 99, 47, 195, 47, 97 ] ≡ false
+utf8_reject_truncated_slash = refl
+
+utf8_reject_control : path 0 0 [ 115, 114, 99, 47, 31 ] ≡ false
+utf8_reject_control = refl
 """
     yield TRACE_CHECKS
 

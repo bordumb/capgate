@@ -746,16 +746,51 @@ def cases():
         b"/src",
         b"src/auth/",
         b"src\\auth",
-        b"src/%2e",
         b"src/\0",
-        b"src/\xc3\xa9",
+        b"src/\x1f",
+        b"src/\x7f",
+        b"src/\x80",
+        b"src/\xc0\xaf",
+        b"src/\xc1\xbf",
+        b"src/\xe0\x80\xaf",
+        b"src/\xed\xa0\x80",
+        b"src/\xed\xbf\xbf",
+        b"src/\xf0\x80\x80\x80",
+        b"src/\xf4\x90\x80\x80",
+        b"src/\xf5\x80\x80\x80",
+        b"src/\xc3",
+        b"src/\xc3/a",
+        b"src/\xe2\x82",
+        b"src/\xe2\x82/a",
+        b"src/\xf0\x9f\x9a",
+        b"src/\xf0\x9f\x9a/a",
     )
     for i, path in enumerate(paths):
         yield Case(f"path-{i}", edit(ACTION, (48, scope(path))), 1)
-    for i, path in enumerate(
-        (b"src/auth", b"src/auth/...", b"src/auth/A._-09", b"src/auth/" + b"x" * 119)
-    ):
+        yield Case(f"v2-path-{i}", edit(ACTION_V2, (64, scope(path))), 1)
+    valid_paths = (
+        b"src/auth",
+        b"src/auth/...",
+        b"src/auth/A._-09",
+        b"src/auth/" + b"x" * 119,
+        b"src/auth/Launch Screen.txt",
+        b"src/auth/[id].tsx",
+        b"src/auth/@types/c++/bridge.txt",
+        "src/auth/café-日本語.md".encode("utf-8"),
+        "src/auth/🚀.txt".encode("utf-8"),
+    )
+    for i, path in enumerate(valid_paths):
         yield Case(f"valid-{i}", edit(ACTION, (48, scope(path))), 0)
+    for i, path in enumerate(
+        (
+            b"packages/parser/Launch Screen.txt",
+            b"packages/parser/[id].tsx",
+            b"packages/parser/@types/c++",
+            "packages/parser/café-日本語.md".encode("utf-8"),
+            "packages/parser/🚀.txt".encode("utf-8"),
+        )
+    ):
+        yield Case(f"v2-valid-{i}", edit(ACTION_V2, (64, scope(path))), 0)
     yield Case("prefix-neighbor", edit(ACTION, (48, scope(b"src/auth2"))), 7)
     yield Case("exact-parent", edit(ACTION, (372, scope(b"src"))), 8)
     yield Case("exact-vs-tree", edit(ACTION, (372, scope(b"src/auth"))), 8)

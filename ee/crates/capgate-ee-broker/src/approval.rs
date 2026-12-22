@@ -23,7 +23,7 @@ use capgate_sdk::{
 use postgres::Client;
 use std::collections::BTreeSet;
 
-const APPROVAL_SCHEMA_SQL: &str = r#"
+pub(crate) const APPROVAL_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS ee_approval_requests (
     request_id BYTEA PRIMARY KEY,
     deployment_bytes BYTEA NOT NULL,
@@ -314,12 +314,12 @@ fn prepare_validated_escalation(
     })
 }
 
-struct ForbiddenPrincipals {
-    kids: BTreeSet<[u8; 32]>,
-    components: BTreeSet<Vec<u8>>,
+pub(crate) struct ForbiddenPrincipals {
+    pub(crate) kids: BTreeSet<[u8; 32]>,
+    pub(crate) components: BTreeSet<Vec<u8>>,
 }
 
-fn collect_forbidden_principals(
+pub(crate) fn collect_forbidden_principals(
     parent_chain: &DelegationChain,
     child_pub: &EncodedKey,
     extra_forbidden_keys: &[EncodedKey],
@@ -346,7 +346,7 @@ fn collect_forbidden_principals(
     ForbiddenPrincipals { kids, components }
 }
 
-fn principal_overlaps(forbidden: &ForbiddenPrincipals, candidate: &EncodedKey) -> bool {
+pub(crate) fn principal_overlaps(forbidden: &ForbiddenPrincipals, candidate: &EncodedKey) -> bool {
     if expand_key_kids(candidate)
         .iter()
         .any(|k| forbidden.kids.contains(k))
@@ -358,7 +358,7 @@ fn principal_overlaps(forbidden: &ForbiddenPrincipals, candidate: &EncodedKey) -
         .any(|(comp, owner)| forbidden.components.contains(comp) || forbidden.kids.contains(owner))
 }
 
-fn encode_forbidden_principals(f: &ForbiddenPrincipals) -> Vec<u8> {
+pub(crate) fn encode_forbidden_principals(f: &ForbiddenPrincipals) -> Vec<u8> {
     let mut w = Writer::new();
     w.write_u32(f.kids.len() as u32);
     for k in &f.kids {
@@ -387,7 +387,7 @@ fn decode_forbidden_principals(raw: &[u8]) -> Result<ForbiddenPrincipals, Runtim
     Ok(ForbiddenPrincipals { kids, components })
 }
 
-fn ensure_not_self_approver(
+pub(crate) fn ensure_not_self_approver(
     forbidden: &ForbiddenPrincipals,
     member_pub: &EncodedKey,
 ) -> Result<(), RuntimeError> {
@@ -397,19 +397,19 @@ fn ensure_not_self_approver(
     Ok(())
 }
 
-struct LockedApprovalReq {
-    threshold_pub: EncodedKey,
-    intent_bytes: Vec<u8>,
-    forbidden_principals: ForbiddenPrincipals,
-    k: u8,
-    n: u8,
-    hwm: u64,
-    exp: u64,
-    status: String,
-    chain_opt: Option<Vec<u8>>,
+pub(crate) struct LockedApprovalReq {
+    pub(crate) threshold_pub: EncodedKey,
+    pub(crate) intent_bytes: Vec<u8>,
+    pub(crate) forbidden_principals: ForbiddenPrincipals,
+    pub(crate) k: u8,
+    pub(crate) n: u8,
+    pub(crate) hwm: u64,
+    pub(crate) exp: u64,
+    pub(crate) status: String,
+    pub(crate) chain_opt: Option<Vec<u8>>,
 }
 
-fn load_locked_request(
+pub(crate) fn load_locked_request(
     tx: &mut postgres::Transaction<'_>,
     request_id: ObjectId,
     now: u64,
@@ -483,7 +483,7 @@ fn verify_approval_clock_and_epoch_bounds(
     Ok(hwm)
 }
 
-fn resolve_terminal_state(
+pub(crate) fn resolve_terminal_state(
     tx: &mut postgres::Transaction<'_>,
     request_id: ObjectId,
     req: &LockedApprovalReq,
@@ -511,7 +511,7 @@ fn resolve_terminal_state(
     }
 }
 
-fn ensure_member_in_quorum(
+pub(crate) fn ensure_member_in_quorum(
     threshold_pub: &EncodedKey,
     member_kid: &[u8; 32],
 ) -> Result<(), RuntimeError> {
@@ -522,7 +522,7 @@ fn ensure_member_in_quorum(
     Ok(())
 }
 
-fn insert_member_vote(
+pub(crate) fn insert_member_vote(
     tx: &mut postgres::Transaction<'_>,
     request_id: ObjectId,
     member_kid: &[u8; 32],
@@ -571,7 +571,7 @@ fn count_rejections(
     Ok(row.get::<_, i64>(0) as usize)
 }
 
-fn evaluate_quorum_progress(
+pub(crate) fn evaluate_quorum_progress(
     tx: &mut postgres::Transaction<'_>,
     request_id: ObjectId,
     req: &LockedApprovalReq,

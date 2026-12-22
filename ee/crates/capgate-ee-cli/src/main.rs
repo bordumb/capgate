@@ -1,11 +1,17 @@
 //! Enterprise Edition fleet gateway daemon & PostgreSQL management CLI (`capgate-ee`).
 
+mod approval_cli;
 mod kms_cli;
 
 use capgate_crypto::ValidatedEpoch;
-use capgate_ee_broker::{RowMeteredSqlAdapter, SecretlessHttpBrokerAdapter, SecretlessVault};
+use capgate_ee_broker::{
+    ClusterRolloutAdapter, RowMeteredSqlAdapter, SecretlessHttpBrokerAdapter, SecretlessVault,
+    TreasuryCreditAdapter,
+};
 use capgate_ee_postgres::{PostgresBackendOptions, PostgresStateBackend, PostgresTlsMode};
-use capgate_ee_sessions::{FleetSessionSupervisor, ReviewedWorkspaceAdapter, StagedWorkspaceStore};
+use capgate_ee_sessions::{
+    FleetSessionSupervisor, GitForgeDraftAdapter, ReviewedWorkspaceAdapter, StagedWorkspaceStore,
+};
 use capgate_files::{
     check_single_link, is_char_device_no_follow, is_unprivileged_euid, open_regular, read_bounded,
 };
@@ -74,6 +80,11 @@ fn dispatch(args: &[String]) -> EeCliResult<()> {
         "session-inspect" => cmd_session_inspect(rest),
         "session-teardown" => cmd_session_teardown(rest),
         "session-gc" => kms_cli::cmd_session_gc(rest),
+        "approval-serve" => approval_cli::cmd_approval_serve(rest),
+        "approval-submit" => approval_cli::cmd_approval_submit(rest),
+        "approval-inspect" => approval_cli::cmd_approval_inspect(rest),
+        "approval-approve" => approval_cli::cmd_approval_approve(rest),
+        "approval-reject" => approval_cli::cmd_approval_reject(rest),
         #[cfg(unix)]
         "kms-serve-fixture" => kms_cli::cmd_kms_serve_fixture(rest),
         #[cfg(unix)]
@@ -83,7 +94,7 @@ fn dispatch(args: &[String]) -> EeCliResult<()> {
 }
 
 fn usage() -> &'static str {
-    "usage: capgate-ee <provision-postgres|serve-replica|recover-replica|checkpoint|reconcile|export-bundle|session-check|session-inspect|session-teardown|session-gc|kms-serve-fixture> [flags]"
+    "usage: capgate-ee <provision-postgres|serve-replica|recover-replica|checkpoint|reconcile|export-bundle|session-check|session-inspect|session-teardown|session-gc|approval-serve|approval-submit|approval-inspect|approval-approve|approval-reject|kms-serve-fixture> [flags]"
 }
 
 pub(crate) struct Flags<'a> {
@@ -212,9 +223,13 @@ fn open_replica_gateway(f: &Flags<'_>) -> EeCliResult<Gateway<PostgresStateBacke
         executor,
         clock,
     )?;
-    let vault = kms_cli::resolve_replica_vault(f, &deployment, kms_client.as_ref())?;
+    let vault = Arc::new(kms_cli::resolve_replica_vault(
+        f,
+        &deployment,
+        kms_client.as_ref(),
+    )?);
     gw.register_adapter(Arc::new(SecretlessHttpBrokerAdapter::new(
-        Arc::new(vault),
+        Arc::clone(&vault),
         Duration::from_secs(5),
     )))?;
     gw.register_adapter(Arc::new(RowMeteredSqlAdapter::initialize_with_tls(
@@ -224,7 +239,24 @@ fn open_replica_gateway(f: &Flags<'_>) -> EeCliResult<Gateway<PostgresStateBacke
     let _ = FleetSessionSupervisor::initialize_with_tls(pg_url, tls_mode.clone())?;
     let _ = StagedWorkspaceStore::initialize_with_tls(pg_url, tls_mode.clone())?;
     gw.register_adapter(Arc::new(ReviewedWorkspaceAdapter::new_with_tls(
-        pg_url, tls_mode, deployment,
+        pg_url,
+        tls_mode.clone(),
+        deployment.clone(),
+    )))?;
+    gw.register_adapter(Arc::new(GitForgeDraftAdapter::initialize_with_tls(
+        pg_url,
+        tls_mode,
+        deployment,
+        Arc::clone(&vault),
+        Duration::from_secs(5),
+    )?))?;
+    gw.register_adapter(Arc::new(ClusterRolloutAdapter::new(
+        Arc::clone(&vault),
+        Duration::from_secs(5),
+    )))?;
+    gw.register_adapter(Arc::new(TreasuryCreditAdapter::new(
+        vault,
+        Duration::from_secs(5),
     )))?;
     Ok(gw)
 }
@@ -242,7 +274,7 @@ fn cmd_checkpoint(rest: &[String]) -> EeCliResult<()> {
     let (idx, hash) = gw.append_checkpoint()?;
     let line = format!("{idx} {}\n", to_hex(&hash));
     if let Some(out_path) = f.opt("--out-anchor") {
-        write_exclusive_anchor(Path::new(out_path), line.as_bytes())?;
+        write_exclusive_binary(Path::new(out_path), line.as_bytes())?;
     }
     print!("{line}");
     Ok(())
@@ -325,7 +357,7 @@ fn cmd_serve_replica(rest: &[String]) -> EeCliResult<()> {
     Ok(())
 }
 
-fn write_exclusive_anchor(path: &Path, bytes: &[u8]) -> EeCliResult<()> {
+pub(crate) fn write_exclusive_binary(path: &Path, bytes: &[u8]) -> EeCliResult<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]

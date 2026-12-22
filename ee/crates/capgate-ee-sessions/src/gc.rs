@@ -48,6 +48,9 @@ struct OptionalGcTables {
     review_escalations: bool,
     approval_votes: bool,
     approval_requests: bool,
+    routed_approvals: bool,
+    approval_outbox: bool,
+    approval_rate_events: bool,
 }
 
 impl FleetSessionSupervisor {
@@ -152,6 +155,9 @@ fn detect_optional_gc_tables(tx: &mut Transaction<'_>) -> Result<OptionalGcTable
         review_escalations: table_exists_in_tx(tx, "ee_review_escalations")?,
         approval_votes: table_exists_in_tx(tx, "ee_approval_votes")?,
         approval_requests: table_exists_in_tx(tx, "ee_approval_requests")?,
+        routed_approvals: table_exists_in_tx(tx, "ee_routed_approvals")?,
+        approval_outbox: table_exists_in_tx(tx, "ee_approval_outbox")?,
+        approval_rate_events: table_exists_in_tx(tx, "ee_approval_rate_events")?,
     })
 }
 
@@ -172,7 +178,7 @@ fn sweep_terminal_sessions_in_tx(
     let tables = detect_optional_gc_tables(tx)?;
     let rows = tx
         .query(
-            "SELECT session_id, status, lease_expires_at, terminal_at \
+            "SELECT session_id, status, lease_expires_at, terminal_at, leaf_kid \
              FROM ee_fleet_sessions WHERE deployment_bytes = $1 ORDER BY session_id ASC FOR UPDATE",
             &[&dep_bytes],
         )
@@ -187,6 +193,7 @@ fn sweep_terminal_sessions_in_tx(
     for r in rows {
         classify_or_purge_row(
             tx,
+            dep_bytes,
             &r,
             &tables,
             locked_by_attempt,
@@ -199,6 +206,7 @@ fn sweep_terminal_sessions_in_tx(
 
 fn classify_or_purge_row(
     tx: &mut Transaction<'_>,
+    dep_bytes: &[u8],
     r: &postgres::Row,
     tables: &OptionalGcTables,
     locked_by_attempt: &BTreeSet<ObjectId>,
@@ -211,6 +219,10 @@ fn classify_or_purge_row(
         .map_err(|_| RuntimeError::State("corrupt session_id in GC".into()))?;
     let sid = ObjectId::from_bytes(sid_arr)?;
     let status = SessionStatus::parse_db(r.get(1))?;
+    let leaf_kid: [u8; 32] = r
+        .get::<_, &[u8]>(4)
+        .try_into()
+        .map_err(|_| RuntimeError::State("corrupt leaf_kid in GC".into()))?;
     if locked_by_attempt.contains(&sid) {
         rep.retained_due_to_unresolved_attempt.push(sid);
         return Ok(());
@@ -228,6 +240,7 @@ fn classify_or_purge_row(
                 rep.retained_within_grace.push(sid);
             } else {
                 rep.purged_staged_entries += purge_single_session_rows(tx, sid, tables)?;
+                purge_unreferenced_leaf_routed_approvals(tx, dep_bytes, &leaf_kid, now, tables)?;
                 rep.purged_sessions.push(sid);
             }
         }
@@ -293,6 +306,22 @@ fn purge_escalation_and_approval_rows(
         )
         .map_err(|e| RuntimeError::State(format!("purge ee_approval_votes: {e}")))?;
     }
+    if tables.routed_approvals {
+        tx.execute(
+            "DELETE FROM ee_routed_approvals \
+             WHERE request_id IN (SELECT request_id FROM ee_review_escalations WHERE session_id = $1)",
+            &[&sid],
+        )
+        .map_err(|e| RuntimeError::State(format!("purge ee_routed_approvals: {e}")))?;
+    }
+    if tables.approval_outbox {
+        tx.execute(
+            "DELETE FROM ee_approval_outbox \
+             WHERE request_id IN (SELECT request_id FROM ee_review_escalations WHERE session_id = $1)",
+            &[&sid],
+        )
+        .map_err(|e| RuntimeError::State(format!("purge ee_approval_outbox: {e}")))?;
+    }
     if tables.approval_requests {
         tx.execute(
             "DELETE FROM ee_approval_requests \
@@ -306,5 +335,105 @@ fn purge_escalation_and_approval_rows(
         &[&sid],
     )
     .map_err(|e| RuntimeError::State(format!("purge ee_review_escalations: {e}")))?;
+    Ok(())
+}
+
+fn purge_unreferenced_leaf_routed_approvals(
+    tx: &mut Transaction<'_>,
+    dep_bytes: &[u8],
+    leaf_kid: &[u8; 32],
+    now: u64,
+    tables: &OptionalGcTables,
+) -> Result<(), RuntimeError> {
+    let still_referenced: bool = tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM ee_fleet_sessions WHERE deployment_bytes = $1 AND leaf_kid = $2)",
+            &[&dep_bytes, &leaf_kid.as_slice()],
+        )
+        .map_err(|e| RuntimeError::State(format!("check remaining leaf_kid sessions: {e}")))?
+        .get(0);
+    if still_referenced {
+        return Ok(());
+    }
+    if tables.approval_rate_events {
+        tx.execute(
+            "DELETE FROM ee_approval_rate_events WHERE deployment_bytes = $1 AND requester_leaf_kid = $2",
+            &[&dep_bytes, &leaf_kid.as_slice()],
+        )
+        .map_err(|e| RuntimeError::State(format!("purge ee_approval_rate_events: {e}")))?;
+    }
+    if !tables.routed_approvals || !tables.approval_requests {
+        return Ok(());
+    }
+    let eligible_ids = collect_purgeable_routed_request_ids(tx, dep_bytes, leaf_kid, now, tables)?;
+    for rid in &eligible_ids {
+        delete_single_routed_request_cascade(tx, rid.as_slice(), tables)?;
+    }
+    Ok(())
+}
+
+fn collect_purgeable_routed_request_ids(
+    tx: &mut Transaction<'_>,
+    dep_bytes: &[u8],
+    leaf_kid: &[u8; 32],
+    now: u64,
+    tables: &OptionalGcTables,
+) -> Result<Vec<[u8; 16]>, RuntimeError> {
+    let now_i64 = i64::try_from(now).map_err(|_| RuntimeError::Conflict("timestamp overflow"))?;
+    let sql = if tables.approval_outbox {
+        "SELECT r.request_id FROM ee_routed_approvals r \
+         JOIN ee_approval_requests a ON a.request_id = r.request_id \
+         WHERE r.deployment_bytes = $1 AND r.requester_leaf_kid = $2 \
+           AND (a.status IN ('APPROVED', 'DENIED', 'EXPIRED') OR r.expires_at <= $3) \
+           AND NOT EXISTS (SELECT 1 FROM ee_approval_outbox o WHERE o.request_id = r.request_id AND o.acked_at IS NULL)"
+    } else {
+        "SELECT r.request_id FROM ee_routed_approvals r \
+         JOIN ee_approval_requests a ON a.request_id = r.request_id \
+         WHERE r.deployment_bytes = $1 AND r.requester_leaf_kid = $2 \
+           AND (a.status IN ('APPROVED', 'DENIED', 'EXPIRED') OR r.expires_at <= $3)"
+    };
+    let rows = tx
+        .query(sql, &[&dep_bytes, &leaf_kid.as_slice(), &now_i64])
+        .map_err(|e| RuntimeError::State(format!("query purgeable routed approvals: {e}")))?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let rid: [u8; 16] = row
+            .get::<_, &[u8]>(0)
+            .try_into()
+            .map_err(|_| RuntimeError::State("corrupt routed request_id in GC".into()))?;
+        out.push(rid);
+    }
+    Ok(out)
+}
+
+fn delete_single_routed_request_cascade(
+    tx: &mut Transaction<'_>,
+    rid: &[u8],
+    tables: &OptionalGcTables,
+) -> Result<(), RuntimeError> {
+    if tables.approval_votes {
+        tx.execute(
+            "DELETE FROM ee_approval_votes WHERE request_id = $1",
+            &[&rid],
+        )
+        .map_err(|e| RuntimeError::State(format!("purge routed ee_approval_votes: {e}")))?;
+    }
+    if tables.approval_outbox {
+        tx.execute(
+            "DELETE FROM ee_approval_outbox WHERE request_id = $1",
+            &[&rid],
+        )
+        .map_err(|e| RuntimeError::State(format!("purge routed ee_approval_outbox: {e}")))?;
+    }
+    tx.execute(
+        "DELETE FROM ee_approval_requests WHERE request_id = $1",
+        &[&rid],
+    )
+    .map_err(|e| RuntimeError::State(format!("purge routed ee_approval_requests: {e}")))?;
+    tx.execute(
+        "DELETE FROM ee_routed_approvals WHERE request_id = $1",
+        &[&rid],
+    )
+    .map_err(|e| RuntimeError::State(format!("purge routed ee_routed_approvals: {e}")))?;
     Ok(())
 }

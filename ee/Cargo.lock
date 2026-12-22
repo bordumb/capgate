@@ -148,6 +148,7 @@ dependencies = [
  "capgate-sdk",
  "chacha20poly1305",
  "postgres",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "serde_json",
@@ -160,6 +161,7 @@ dependencies = [
 name = "capgate-ee-cli"
 version = "0.1.1"
 dependencies = [
+ "base64 0.23.1",
  "capgate-crypto",
  "capgate-ee-broker",
  "capgate-ee-postgres",
@@ -170,9 +172,11 @@ dependencies = [
  "capgate-sdk",
  "postgres",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "serde_json",
+ "sha2",
  "zeroize",
 ]
 

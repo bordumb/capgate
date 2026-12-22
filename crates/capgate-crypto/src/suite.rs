@@ -170,6 +170,33 @@ pub fn sign_threshold_member_share<S: DomainSigner + ?Sized>(
     Ok((slot, sig))
 }
 
+/// Cryptographically verify a single detached quorum share `(slot, signature)` against `threshold_key`
+/// over `(domain, payload)` and return the verified member [`EncodedKey`] (`Spec 0018 §2`).
+pub fn verify_threshold_member_share(
+    threshold_key: &EncodedKey,
+    domain: DomainId,
+    payload: &[u8],
+    slot: u8,
+    signature: &[u8],
+) -> Result<EncodedKey, CryptoError> {
+    if domain == DomainId::ThresholdShare {
+        return Err(CryptoError::InvalidSignatureEncoding(
+            "ThresholdShare domain cannot wrap a nested threshold domain",
+        ));
+    }
+    let tp = decode_canonical_threshold_key(threshold_key)?;
+    let member = tp
+        .members()
+        .get(slot as usize)
+        .ok_or(CryptoError::InvalidSignatureEncoding(
+            "threshold share slot index out of bounds",
+        ))?;
+    let tkid = key_id(threshold_key);
+    let qpayload = quorum_member_payload(domain, &tkid, slot, payload);
+    verify_domain(member, DomainId::ThresholdShare, &qpayload, signature)?;
+    Ok(member.clone())
+}
+
 /// Assemble and cryptographically verify an exact `k`-of-`n` `ThresholdV1` signature from detached
 /// `(slot_index, member_signature)` shares.
 pub fn assemble_threshold_signature(

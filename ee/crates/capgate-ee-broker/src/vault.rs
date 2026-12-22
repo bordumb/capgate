@@ -1,7 +1,11 @@
 //! Secretless credential custody, destination route pinning, and outbound response redaction
 //! (`Spec 0009`, `EE Spec 0001 §4.1`). Callers never see or hold upstream credentials.
 
-use capgate_protocol::{CanonicalName, MatchMode, ResourceScope, ScopeKind};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
+};
+use capgate_protocol::{CanonicalName, MatchMode, ResourceScope, ScopeKind, to_hex};
 use capgate_runtime::RuntimeError;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -9,6 +13,8 @@ use std::net::SocketAddr;
 use zeroize::Zeroizing;
 
 const REDACTED_MARKER: &[u8] = b"[REDACTED-BY-CAPGATE-VAULT]";
+const MIN_VAULT_SECRET_BYTES: usize = 8;
+const MAX_VAULT_SECRET_BYTES: usize = 4096;
 
 /// Zeroize-on-drop credential bytes whose `Debug` impl never prints secret contents.
 pub struct SecretValue {
@@ -17,9 +23,9 @@ pub struct SecretValue {
 
 impl SecretValue {
     pub fn new(raw: Vec<u8>) -> Result<Self, RuntimeError> {
-        if raw.is_empty() || raw.len() > 4096 {
+        if raw.len() < MIN_VAULT_SECRET_BYTES || raw.len() > MAX_VAULT_SECRET_BYTES {
             return Err(RuntimeError::Conflict(
-                "vault secret must be 1..=4096 bytes",
+                "vault secret must be 8..=4096 bytes",
             ));
         }
         if raw.iter().any(|&b| b < 0x20 || b == 0x7f) {
@@ -248,12 +254,54 @@ impl SecretlessVault {
         let mut current = raw.to_vec();
         for sec in self.secrets.values() {
             let needle = sec.as_bytes();
-            if needle.len() >= 4 {
+            if !needle.is_empty() {
                 current = replace_subslice(&current, needle, REDACTED_MARKER);
             }
         }
         current
     }
+
+    /// Detect whether `candidate` contains any registered vault secret in raw UTF-8, lowercase hex,
+    /// uppercase/mixed-case hex, standard Base64 (padded/unpadded), or Base64url (padded/unpadded)
+    /// encoding (`EE Spec 0004 §3.2.1`).
+    pub fn contains_any_secret_encoding(&self, candidate: &str) -> bool {
+        if candidate.is_empty() {
+            return false;
+        }
+        let cand_lower = candidate.to_ascii_lowercase();
+        for sec in self.secrets.values() {
+            if secret_matches_any_encoding(sec.as_bytes(), candidate, &cand_lower) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn secret_matches_any_encoding(secret_bytes: &[u8], candidate: &str, cand_lower: &str) -> bool {
+    if secret_bytes.is_empty() {
+        return false;
+    }
+    if let Ok(raw_str) = core::str::from_utf8(secret_bytes)
+        && candidate.contains(raw_str)
+    {
+        return true;
+    }
+    let hex_low = Zeroizing::new(to_hex(secret_bytes));
+    if cand_lower.contains(hex_low.as_str()) {
+        return true;
+    }
+    for enc in [
+        Zeroizing::new(STANDARD.encode(secret_bytes)),
+        Zeroizing::new(STANDARD_NO_PAD.encode(secret_bytes)),
+        Zeroizing::new(URL_SAFE.encode(secret_bytes)),
+        Zeroizing::new(URL_SAFE_NO_PAD.encode(secret_bytes)),
+    ] {
+        if candidate.contains(enc.as_str()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn replace_subslice(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {

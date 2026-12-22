@@ -5,17 +5,34 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use capgate_crypto::{KeyPair, verify_broker_record};
 use capgate_protocol::{
-    CanonicalName, DelegationChain, Deployment, EncodedKey, MAX_QUOTA_SLOTS, ParsedSignedHop,
-    ResourceScope, SuiteId, carve_out_rule_contains, to_hex,
+    CanonicalName, DelegationChain, Deployment, EncodedKey, MAX_QUOTA_SLOTS, MatchMode,
+    ParsedSignedHop, QuotaLimit, Reader, ResourceScope, SuiteId, carve_out_rule_contains,
+    parse_lower_hex, to_hex,
 };
 use capgate_runtime::RuntimeError;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const OIDC_ASSERTION_ROLE: &[u8] = b"capgate/ee/oidc-assertion/v1";
 const MAX_ASSERTION_BYTES: usize = 128 * 1024;
 const MAX_TOKEN_LIFETIME_CEILING_S: u64 = 86_400;
 const FORBIDDEN_JWS_HEADERS: &[&str] = &["jku", "jwk", "x5u", "x5c", "crit"];
+const POLICY_ROOT_KEYS: &[&str] = &[
+    "issuer",
+    "required_audience",
+    "max_token_lifetime_s",
+    "issuer_keys",
+    "role_ceilings",
+];
+const ROLE_CEILING_KEYS: &[&str] = &[
+    "allowed_namespaces",
+    "allowed_scopes",
+    "allowed_ops_mask",
+    "max_ttl_s",
+    "quota_ceilings",
+];
+const SCOPE_OBJ_KEYS: &[&str] = &["kind", "match_mode", "path"];
+const QUOTA_OBJ_KEYS: &[&str] = &["slot", "max_per_call", "max_total"];
 
 /// Server-pinned authority ceiling for an enterprise OIDC group or role (`EE Spec 0003 §3.3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +83,10 @@ impl RoleCeiling {
         effective_now: u64,
         lease_expires_at: u64,
     ) -> bool {
+        if verify_chain_monotonic_and_lease_bounds(chain, effective_now, lease_expires_at).is_err()
+        {
+            return false;
+        }
         let Some(last) = chain.hops().last() else {
             return false;
         };
@@ -83,8 +104,8 @@ impl RoleCeiling {
         if !scope_ok {
             return false;
         }
-        if leaf.exp.saturating_sub(leaf.not_before) > self.max_ttl_s
-            || lease_expires_at.saturating_sub(effective_now) > self.max_ttl_s
+        if (leaf.exp - leaf.not_before) > self.max_ttl_s
+            || (lease_expires_at - effective_now) > self.max_ttl_s
         {
             return false;
         }
@@ -105,6 +126,73 @@ impl RoleCeiling {
         }
         true
     }
+}
+
+fn verify_chain_monotonic_and_lease_bounds(
+    chain: &DelegationChain,
+    effective_now: u64,
+    lease_expires_at: u64,
+) -> Result<(), RuntimeError> {
+    let hops = chain.hops();
+    let Some(first) = hops.first() else {
+        return Err(RuntimeError::Conflict("empty delegation chain"));
+    };
+    let root_ns = first.namespace_id();
+    let fb = first.body();
+    if fb.mask == 0 || fb.not_before >= fb.exp {
+        return Err(RuntimeError::Conflict(
+            "invalid root hop mask or temporal window",
+        ));
+    }
+    let mut eff_caps = fb.mask;
+    let (mut max_nb, mut min_exp) = (fb.not_before, fb.exp);
+    let (mut parent_inc, mut parent_ex, mut parent_q) =
+        (fb.scope, first.excludes(), first.quotas());
+    let mut parent_can_del = fb.can_delegate;
+    for hop in &hops[1..] {
+        let b = hop.body();
+        if !parent_can_del
+            || hop.namespace_id() != root_ns
+            || b.mask == 0
+            || (b.mask & !eff_caps) != 0
+            || b.not_before >= b.exp
+            || b.not_before < max_nb
+            || b.exp > min_exp
+            || !carve_out_rule_contains(&parent_inc, parent_ex, &b.scope, hop.excludes())
+            || !quotas_narrow_parent(parent_q, hop.quotas())
+        {
+            return Err(RuntimeError::Conflict(
+                "delegation chain violates monotonic hop-by-hop attenuation",
+            ));
+        }
+        eff_caps &= b.mask;
+        max_nb = b.not_before;
+        min_exp = b.exp;
+        parent_inc = b.scope;
+        parent_ex = hop.excludes();
+        parent_q = hop.quotas();
+        parent_can_del = b.can_delegate;
+    }
+    if effective_now < max_nb
+        || effective_now >= min_exp
+        || lease_expires_at <= effective_now
+        || lease_expires_at > min_exp
+    {
+        return Err(RuntimeError::Conflict(
+            "chain or session lease_expires_at invalid at effective_now",
+        ));
+    }
+    Ok(())
+}
+
+fn quotas_narrow_parent(parent_quotas: &[QuotaLimit], child_quotas: &[QuotaLimit]) -> bool {
+    parent_quotas.iter().all(|pq| {
+        child_quotas.iter().any(|cq| {
+            cq.slot_id() == pq.slot_id()
+                && cq.max_per_call() <= pq.max_per_call()
+                && cq.max_total() <= pq.max_total()
+        })
+    })
 }
 
 fn effective_chain_quotas(hops: &[ParsedSignedHop]) -> [Option<(u64, u64)>; MAX_QUOTA_SLOTS] {
@@ -178,22 +266,37 @@ impl OidcIssuerPolicy {
         &self.required_audience
     }
 
-    /// Load a pinned [`OidcIssuerPolicy`] from JSON configuration bytes (zero network fetches).
+    /// Load a pinned [`OidcIssuerPolicy`] from JSON configuration bytes (zero network fetches),
+    /// rejecting unknown JSON fields at every object level fail-closed.
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self, RuntimeError> {
         let doc: Value = serde_json::from_slice(raw)
             .map_err(|_| RuntimeError::Conflict("invalid JSON in OIDC issuer policy"))?;
+        let root_obj = require_allowed_object(&doc, POLICY_ROOT_KEYS)?;
+        let _ = root_obj;
         let iss = req_json_str(&doc, "issuer")?;
         let aud = CanonicalName::parse(req_json_str(&doc, "required_audience")?)?;
-        let max_ttl = doc
-            .get("max_token_lifetime_s")
-            .and_then(Value::as_u64)
-            .ok_or(RuntimeError::Conflict(
-                "OIDC policy missing max_token_lifetime_s",
-            ))?;
+        let max_ttl = req_json_u64(&doc, "max_token_lifetime_s")?;
         let keys = parse_policy_issuer_keys(&doc)?;
         let roles = parse_policy_role_ceilings(&doc)?;
         Self::new(iss, aud, max_ttl, keys, roles)
     }
+}
+
+fn require_allowed_object<'a>(
+    val: &'a Value,
+    allowed: &[&str],
+) -> Result<&'a Map<String, Value>, RuntimeError> {
+    let obj = val.as_object().ok_or(RuntimeError::Conflict(
+        "expected JSON object in OIDC policy",
+    ))?;
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(RuntimeError::Conflict(
+                "unknown or unrecognized JSON field in OIDC policy",
+            ));
+        }
+    }
+    Ok(obj)
 }
 
 fn parse_policy_issuer_keys(
@@ -211,8 +314,8 @@ fn parse_policy_issuer_keys(
         let pk_hex = hex_val
             .as_str()
             .ok_or(RuntimeError::Conflict("OIDC issuer key must be hex string"))?;
-        let pk_bytes = capgate_protocol::parse_lower_hex(pk_hex)?;
-        let mut r = capgate_protocol::Reader::new(&pk_bytes);
+        let pk_bytes = parse_lower_hex(pk_hex)?;
+        let mut r = Reader::new(&pk_bytes);
         let pk = EncodedKey::decode(&mut r)?;
         r.finish()?;
         out.insert(kid, pk);
@@ -238,6 +341,25 @@ fn parse_policy_role_ceilings(
 }
 
 fn parse_single_role_ceiling(val: &Value) -> Result<RoleCeiling, RuntimeError> {
+    let _ = require_allowed_object(val, ROLE_CEILING_KEYS)?;
+    let ns_set = parse_json_namespaces(val)?;
+    let sc_arr =
+        val.get("allowed_scopes")
+            .and_then(Value::as_array)
+            .ok_or(RuntimeError::Conflict(
+                "role ceiling missing allowed_scopes",
+            ))?;
+    let mut scopes = Vec::with_capacity(sc_arr.len());
+    for s in sc_arr {
+        scopes.push(parse_json_role_scope(s)?);
+    }
+    let ops = req_json_u64(val, "allowed_ops_mask")?;
+    let max_ttl = req_json_u64(val, "max_ttl_s")?;
+    let quotas = parse_json_quota_ceilings(val.get("quota_ceilings"))?;
+    RoleCeiling::new(ns_set, scopes, ops, max_ttl, quotas)
+}
+
+fn parse_json_namespaces(val: &Value) -> Result<BTreeSet<u16>, RuntimeError> {
     let ns_arr = val
         .get("allowed_namespaces")
         .and_then(Value::as_array)
@@ -254,34 +376,111 @@ fn parse_single_role_ceiling(val: &Value) -> Result<RoleCeiling, RuntimeError> {
             ))?;
         ns_set.insert(v);
     }
-    let sc_arr =
-        val.get("allowed_scopes")
-            .and_then(Value::as_array)
-            .ok_or(RuntimeError::Conflict(
-                "role ceiling missing allowed_scopes",
-            ))?;
-    let mut scopes = Vec::with_capacity(sc_arr.len());
-    for s in sc_arr {
-        let path = s
-            .as_str()
-            .ok_or(RuntimeError::Conflict("role ceiling scope must be string"))?;
-        let scope = ResourceScope::parse_fs(capgate_protocol::MatchMode::PrefixSubtree, path)
-            .or_else(|_| {
-                ResourceScope::parse_resource(capgate_protocol::MatchMode::PrefixSubtree, path)
-            })?;
-        scopes.push(scope);
+    Ok(ns_set)
+}
+
+fn parse_json_role_scope(val: &Value) -> Result<ResourceScope, RuntimeError> {
+    match val {
+        Value::String(spec) => parse_prefixed_scope_str(spec),
+        Value::Object(_) => {
+            let _ = require_allowed_object(val, SCOPE_OBJ_KEYS)?;
+            let kind = req_json_str(val, "kind")?;
+            let mode = match val.get("match_mode") {
+                None => MatchMode::PrefixSubtree,
+                Some(m) => parse_match_mode_str(
+                    m.as_str()
+                        .ok_or(RuntimeError::Conflict("match_mode must be string"))?,
+                )?,
+            };
+            build_typed_scope(kind, mode, req_json_str(val, "path")?)
+        }
+        _ => Err(RuntimeError::Conflict(
+            "role ceiling scope must be prefixed string or structured object",
+        )),
     }
-    let ops = val
-        .get("allowed_ops_mask")
-        .and_then(Value::as_u64)
-        .ok_or(RuntimeError::Conflict(
-            "role ceiling missing allowed_ops_mask",
-        ))?;
-    let max_ttl = val
-        .get("max_ttl_s")
-        .and_then(Value::as_u64)
-        .ok_or(RuntimeError::Conflict("role ceiling missing max_ttl_s"))?;
-    RoleCeiling::new(ns_set, scopes, ops, max_ttl, [None, None])
+}
+
+fn parse_prefixed_scope_str(spec: &str) -> Result<ResourceScope, RuntimeError> {
+    if let Some(rest) = spec.strip_prefix("fs:exact:") {
+        return Ok(ResourceScope::parse_fs(MatchMode::Exact, rest)?);
+    }
+    if let Some(rest) = spec.strip_prefix("fs:prefix:") {
+        return Ok(ResourceScope::parse_fs(MatchMode::PrefixSubtree, rest)?);
+    }
+    if let Some(rest) = spec.strip_prefix("fs:") {
+        return Ok(ResourceScope::parse_fs(MatchMode::PrefixSubtree, rest)?);
+    }
+    if let Some(rest) = spec.strip_prefix("resource:exact:") {
+        return Ok(ResourceScope::parse_resource(MatchMode::Exact, rest)?);
+    }
+    if let Some(rest) = spec.strip_prefix("resource:prefix:") {
+        return Ok(ResourceScope::parse_resource(
+            MatchMode::PrefixSubtree,
+            rest,
+        )?);
+    }
+    if let Some(rest) = spec.strip_prefix("resource:") {
+        return Ok(ResourceScope::parse_resource(
+            MatchMode::PrefixSubtree,
+            rest,
+        )?);
+    }
+    Err(RuntimeError::Conflict(
+        "scope string must specify explicit kind prefix (fs:<path> or resource:<path>)",
+    ))
+}
+
+fn parse_match_mode_str(raw: &str) -> Result<MatchMode, RuntimeError> {
+    match raw {
+        "prefix" => Ok(MatchMode::PrefixSubtree),
+        "exact" => Ok(MatchMode::Exact),
+        _ => Err(RuntimeError::Conflict(
+            "invalid scope match_mode (expected prefix|exact)",
+        )),
+    }
+}
+
+fn build_typed_scope(
+    kind: &str,
+    mode: MatchMode,
+    path: &str,
+) -> Result<ResourceScope, RuntimeError> {
+    match kind {
+        "fs" => Ok(ResourceScope::parse_fs(mode, path)?),
+        "resource" => Ok(ResourceScope::parse_resource(mode, path)?),
+        _ => Err(RuntimeError::Conflict(
+            "invalid scope kind (expected fs|resource)",
+        )),
+    }
+}
+
+fn parse_json_quota_ceilings(
+    opt_val: Option<&Value>,
+) -> Result<[Option<(u64, u64)>; MAX_QUOTA_SLOTS], RuntimeError> {
+    let mut out: [Option<(u64, u64)>; MAX_QUOTA_SLOTS] = [None; MAX_QUOTA_SLOTS];
+    let Some(val) = opt_val else {
+        return Ok(out);
+    };
+    let arr = val.as_array().ok_or(RuntimeError::Conflict(
+        "quota_ceilings must be a JSON array",
+    ))?;
+    for entry in arr {
+        let _ = require_allowed_object(entry, QUOTA_OBJ_KEYS)?;
+        let slot_u64 = req_json_u64(entry, "slot")?;
+        let slot = usize::try_from(slot_u64)
+            .ok()
+            .filter(|&idx| idx < MAX_QUOTA_SLOTS)
+            .ok_or(RuntimeError::Conflict("quota_ceilings slot out of range"))?;
+        if out[slot].is_some() {
+            return Err(RuntimeError::Conflict(
+                "duplicate slot in role ceiling quota_ceilings",
+            ));
+        }
+        let max_pc = req_json_u64(entry, "max_per_call")?;
+        let max_tot = req_json_u64(entry, "max_total")?;
+        out[slot] = Some((max_pc, max_tot));
+    }
+    Ok(out)
 }
 
 /// Verified principal identity and role bindings extracted from a valid OIDC PoP assertion.
@@ -322,7 +521,7 @@ pub struct OidcPrincipalVerifier;
 impl OidcPrincipalVerifier {
     /// Verify a compact signed OIDC assertion (`<header_b64url>.<claims_b64url>.<sig_b64url>`)
     /// against `policy`, `deployment`, monotonic `(now, clock_hwm)`, `expected_leaf_kid` (`cnf.kid`),
-    /// and the presented `chain`'s scope/ops/TTL/quota bounds.
+    /// and the presented `chain`'s hop-by-hop attenuation, scope/ops/TTL, and quota bounds.
     pub fn verify_session_admission(
         policy: &OidcIssuerPolicy,
         token: &str,
@@ -342,9 +541,10 @@ impl OidcPrincipalVerifier {
                 "OIDC policy required_audience disagrees with deployment.audience",
             ));
         }
+        let effective_now = now.max(clock_hwm);
+        verify_chain_monotonic_and_lease_bounds(chain, effective_now, lease_expires_at)?;
         let (signing_input, header, claims, sig) = parse_compact_jws(token)?;
         verify_header_and_signature(policy, &header, signing_input, &sig)?;
-        let effective_now = now.max(clock_hwm);
         let (sub, nbf, exp) = verify_core_claims(
             policy,
             &claims,
@@ -596,6 +796,6 @@ fn req_json_u64(doc: &Value, key: &'static str) -> Result<u64, RuntimeError> {
     doc.get(key)
         .and_then(Value::as_u64)
         .ok_or(RuntimeError::Conflict(
-            "missing or non-u64 OIDC timestamp claim",
+            "missing or non-u64 OIDC numeric field",
         ))
 }

@@ -483,7 +483,7 @@ impl FleetSessionSupervisor {
     }
 
     /// Register a new isolated fleet session bound to a cryptographically verified, non-delegating
-    /// leaf `DelegationChain`.
+    /// leaf `DelegationChain` inside a single atomic `REPEATABLE READ` PostgreSQL transaction.
     pub fn register_session(
         &self,
         params: SessionRegisterParams<'_>,
@@ -500,22 +500,27 @@ impl FleetSessionSupervisor {
                 "session lease_expires_at must fall within (now, leaf_grant.exp]",
             ));
         }
-        PostgresStateBackend::verify_active_delegation_chain_with_tls(
-            &self.conn_str,
-            &self.tls_mode,
+        let leaf_pub = last.body().child.clone();
+        let leaf_kid = key_id(&leaf_pub);
+        let session_id = random_object_id()?;
+        let mut client = self.connect()?;
+        let mut tx = client
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::RepeatableRead)
+            .start()
+            .map_err(|e| RuntimeError::State(format!("register_session tx: {e}")))?;
+        lock_deployment_head_for_share(&mut tx, params.deployment)?;
+        let hwm = PostgresStateBackend::verify_active_delegation_chain_in_tx(
+            &mut tx,
             params.deployment,
             &chain,
             now,
         )?;
-        let leaf_pub = last.body().child.clone();
-        let leaf_kid = key_id(&leaf_pub);
-        let oidc_meta = self.verify_optional_oidc_admission(&params, &chain, &leaf_kid, now)?;
-        self.verify_pinned_base_revision(&params)?;
-        let session_id = random_object_id()?;
-        let verified_roles = oidc_meta
-            .as_ref()
-            .map_or_else(Vec::new, |m| m.roles.clone());
-        self.insert_session_row(
+        let oidc_meta =
+            self.verify_optional_oidc_admission(&params, &chain, &leaf_kid, (now, hwm))?;
+        verify_pinned_base_revision_in_tx(&mut tx, &params)?;
+        insert_session_row_in_tx(
+            &mut tx,
             session_id,
             &params,
             &chain,
@@ -523,6 +528,11 @@ impl FleetSessionSupervisor {
             &leaf_kid,
             oidc_meta.as_ref(),
         )?;
+        tx.commit()
+            .map_err(|e| RuntimeError::State(format!("commit register_session: {e}")))?;
+        let verified_roles = oidc_meta
+            .as_ref()
+            .map_or_else(Vec::new, |m| m.roles.clone());
         Ok(RegisteredSession {
             session_id,
             principal_id: params.principal_id,
@@ -540,7 +550,7 @@ impl FleetSessionSupervisor {
         params: &SessionRegisterParams<'_>,
         chain: &DelegationChain,
         leaf_kid: &[u8; 32],
-        now: u64,
+        (now, hwm): (u64, u64),
     ) -> Result<Option<VerifiedOidcSessionRow>, RuntimeError> {
         let Some(policy) = &self.oidc_policy else {
             return Ok(None);
@@ -548,11 +558,6 @@ impl FleetSessionSupervisor {
         let token = params.oidc_assertion.ok_or(RuntimeError::Conflict(
             "OIDC identity policy is active; signed OIDC PoP assertion required (unverified --principal forbidden)",
         ))?;
-        let hwm = PostgresStateBackend::read_deployment_clock_hwm_with_tls(
-            &self.conn_str,
-            &self.tls_mode,
-            params.deployment,
-        )?;
         let verified = OidcPrincipalVerifier::verify_session_admission(
             policy,
             token,
@@ -578,96 +583,6 @@ impl FleetSessionSupervisor {
             roles: verified.verified_roles().to_vec(),
             roles_json,
         }))
-    }
-
-    fn verify_pinned_base_revision(
-        &self,
-        params: &SessionRegisterParams<'_>,
-    ) -> Result<(), RuntimeError> {
-        let mut client = self.connect()?;
-        let mut tx = client
-            .transaction()
-            .map_err(|e| RuntimeError::State(format!("verify base revision tx: {e}")))?;
-        let dep = params.deployment.to_bytes();
-        let row = tx
-            .query_opt(
-                "SELECT head_revision FROM ee_managed_workspaces \
-                 WHERE deployment_bytes = $1 AND workspace_name = $2",
-                &[&dep.as_slice(), &params.workspace_name.as_str()],
-            )
-            .map_err(|e| RuntimeError::State(format!("query managed workspace: {e}")))?
-            .ok_or(RuntimeError::Conflict("unknown managed workspace"))?;
-        let head_rev = row.get::<_, i64>(0) as u64;
-        if params.base_revision == 0 || params.base_revision > head_rev {
-            return Err(RuntimeError::Conflict("session base_revision out of range"));
-        }
-        let tree = load_published_tree(
-            &mut tx,
-            &dep,
-            params.workspace_name.as_str(),
-            params.base_revision,
-        )?;
-        if snapshot_sha512(&tree) != params.base_manifest_digest {
-            return Err(RuntimeError::Conflict(
-                "session base_manifest_digest disagrees with published workspace revision",
-            ));
-        }
-        tx.commit()
-            .map_err(|e| RuntimeError::State(format!("commit base revision check: {e}")))
-    }
-
-    fn insert_session_row(
-        &self,
-        session_id: ObjectId,
-        params: &SessionRegisterParams<'_>,
-        chain: &DelegationChain,
-        leaf_pub: &EncodedKey,
-        leaf_kid: &[u8; 32],
-        oidc_meta: Option<&VerifiedOidcSessionRow>,
-    ) -> Result<(), RuntimeError> {
-        let mut client = self.connect()?;
-        let dep = params.deployment.to_bytes();
-        let pub_bytes = leaf_pub.to_bytes();
-        let term_hop = terminal_hop_digest(chain);
-        let scope_txt = params.edit_scope.map(|s| s.path_str().to_owned());
-        let rights_i64 = i64::from(params.edit_rights.map_or(0, StagedEditRights::bits));
-        let base_i64 = i64::try_from(params.base_revision)
-            .map_err(|_| RuntimeError::Conflict("base_revision overflow"))?;
-        let exp_i64 = i64::try_from(params.lease_expires_at)
-            .map_err(|_| RuntimeError::Conflict("lease_expires_at overflow"))?;
-        let oidc_iss = oidc_meta.map(|m| m.issuer.as_str());
-        let oidc_sub = oidc_meta.map(|m| m.subject.as_str());
-        let oidc_roles = oidc_meta.map(|m| m.roles_json.as_str());
-        client
-            .execute(
-                "INSERT INTO ee_fleet_sessions \
-                 (session_id, deployment_bytes, workspace_name, principal_id, leaf_kid, \
-                  leaf_pub_bytes, chain_bytes, terminal_hop_digest, edit_scope, edit_rights_v1, \
-                  base_revision, base_manifest_digest, session_mode, lease_expires_at, edit_count, \
-                  status, oidc_iss, oidc_sub, oidc_roles_json) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, 'ACTIVE', $15, $16, $17)",
-                &[
-                    &session_id.as_bytes().as_slice(),
-                    &dep.as_slice(),
-                    &params.workspace_name.as_str(),
-                    &params.principal_id.as_str(),
-                    &leaf_kid.as_slice(),
-                    &pub_bytes.as_slice(),
-                    &params.chain_bytes,
-                    &term_hop.as_slice(),
-                    &scope_txt,
-                    &rights_i64,
-                    &base_i64,
-                    &params.base_manifest_digest.as_slice(),
-                    &params.mode.as_str(),
-                    &exp_i64,
-                    &oidc_iss,
-                    &oidc_sub,
-                    &oidc_roles,
-                ],
-            )
-            .map_err(|e| RuntimeError::State(format!("insert fleet session: {e}")))?;
-        Ok(())
     }
 
     /// Inspect a session under authenticated root or delegating-issuer authority (`Spec 0005 §1`:
@@ -1110,4 +1025,105 @@ fn build_session_pop_payload(deployment: &Deployment, session_id: ObjectId, now:
     w.write_bytes(session_id.as_bytes());
     w.write_u64(now);
     w.into_bytes()
+}
+
+fn lock_deployment_head_for_share(
+    tx: &mut Transaction<'_>,
+    deployment: &Deployment,
+) -> Result<(), RuntimeError> {
+    let dep = deployment.to_bytes();
+    let _ = tx
+        .query_opt(
+            "SELECT clock_hwm FROM deployment_heads WHERE deployment_bytes = $1 FOR SHARE",
+            &[&dep.as_slice()],
+        )
+        .map_err(|e| {
+            RuntimeError::State(format!("lock deployment_heads for session admission: {e}"))
+        })?
+        .ok_or_else(|| RuntimeError::State("unprovisioned deployment in postgres".into()))?;
+    Ok(())
+}
+
+fn verify_pinned_base_revision_in_tx(
+    tx: &mut Transaction<'_>,
+    params: &SessionRegisterParams<'_>,
+) -> Result<(), RuntimeError> {
+    let dep = params.deployment.to_bytes();
+    let row = tx
+        .query_opt(
+            "SELECT head_revision FROM ee_managed_workspaces \
+             WHERE deployment_bytes = $1 AND workspace_name = $2 FOR SHARE",
+            &[&dep.as_slice(), &params.workspace_name.as_str()],
+        )
+        .map_err(|e| RuntimeError::State(format!("query managed workspace: {e}")))?
+        .ok_or(RuntimeError::Conflict("unknown managed workspace"))?;
+    let head_rev = u64::try_from(row.get::<_, i64>(0))
+        .map_err(|_| RuntimeError::State("negative head_revision in postgres".into()))?;
+    if params.base_revision == 0 || params.base_revision > head_rev {
+        return Err(RuntimeError::Conflict("session base_revision out of range"));
+    }
+    let tree = load_published_tree(
+        tx,
+        &dep,
+        params.workspace_name.as_str(),
+        params.base_revision,
+    )?;
+    if snapshot_sha512(&tree) != params.base_manifest_digest {
+        return Err(RuntimeError::Conflict(
+            "session base_manifest_digest disagrees with published workspace revision",
+        ));
+    }
+    Ok(())
+}
+
+fn insert_session_row_in_tx(
+    tx: &mut Transaction<'_>,
+    session_id: ObjectId,
+    params: &SessionRegisterParams<'_>,
+    chain: &DelegationChain,
+    leaf_pub: &EncodedKey,
+    leaf_kid: &[u8; 32],
+    oidc_meta: Option<&VerifiedOidcSessionRow>,
+) -> Result<(), RuntimeError> {
+    let dep = params.deployment.to_bytes();
+    let pub_bytes = leaf_pub.to_bytes();
+    let term_hop = terminal_hop_digest(chain);
+    let scope_txt = params.edit_scope.map(|s| s.path_str().to_owned());
+    let rights_i64 = i64::from(params.edit_rights.map_or(0, StagedEditRights::bits));
+    let base_i64 = i64::try_from(params.base_revision)
+        .map_err(|_| RuntimeError::Conflict("base_revision overflow"))?;
+    let exp_i64 = i64::try_from(params.lease_expires_at)
+        .map_err(|_| RuntimeError::Conflict("lease_expires_at overflow"))?;
+    let oidc_iss = oidc_meta.map(|m| m.issuer.as_str());
+    let oidc_sub = oidc_meta.map(|m| m.subject.as_str());
+    let oidc_roles = oidc_meta.map(|m| m.roles_json.as_str());
+    tx.execute(
+        "INSERT INTO ee_fleet_sessions \
+         (session_id, deployment_bytes, workspace_name, principal_id, leaf_kid, \
+          leaf_pub_bytes, chain_bytes, terminal_hop_digest, edit_scope, edit_rights_v1, \
+          base_revision, base_manifest_digest, session_mode, lease_expires_at, edit_count, \
+          status, oidc_iss, oidc_sub, oidc_roles_json) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, 'ACTIVE', $15, $16, $17)",
+        &[
+            &session_id.as_bytes().as_slice(),
+            &dep.as_slice(),
+            &params.workspace_name.as_str(),
+            &params.principal_id.as_str(),
+            &leaf_kid.as_slice(),
+            &pub_bytes.as_slice(),
+            &params.chain_bytes,
+            &term_hop.as_slice(),
+            &scope_txt,
+            &rights_i64,
+            &base_i64,
+            &params.base_manifest_digest.as_slice(),
+            &params.mode.as_str(),
+            &exp_i64,
+            &oidc_iss,
+            &oidc_sub,
+            &oidc_roles,
+        ],
+    )
+    .map_err(|e| RuntimeError::State(format!("insert fleet session: {e}")))?;
+    Ok(())
 }

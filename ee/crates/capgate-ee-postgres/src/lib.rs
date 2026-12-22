@@ -13,7 +13,10 @@ mod tls;
 mod tx;
 
 pub use ephemeral::EphemeralPostgresCluster;
-pub use tls::{PostgresTlsMode, connect_postgres_checked, parse_pem_or_der_certificates};
+pub use tls::{
+    PostgresTlsMode, connect_postgres_checked, parse_pem_or_der_certificates,
+    parse_pem_or_der_pkcs8_private_key,
+};
 
 use capgate_crypto::{
     CryptoError, EpochInterval, StreamKey, TombstoneKey, ValidatedEpoch, expand_key_kids, key_id,
@@ -299,6 +302,17 @@ impl PostgresStateBackend {
     ) -> Result<(), RuntimeError> {
         let mut client = connect_postgres_checked(conn_str, tls_mode)?;
         verify_escalation_parent_in_snapshot(&mut client, deployment, chain, None, now)
+    }
+
+    /// Verify an active leaf `DelegationChain` inside an already-open caller PostgreSQL transaction
+    /// (preventing TOCTOU races across admission checks and row insertion), returning `clock_hwm`.
+    pub fn verify_active_delegation_chain_in_tx(
+        tx: &mut postgres::Transaction<'_>,
+        deployment: &Deployment,
+        chain: &DelegationChain,
+        now: u64,
+    ) -> Result<u64, RuntimeError> {
+        verify_chain_in_open_tx(tx, deployment, chain, None, now)
     }
 
     /// Read the deployment's current monotonic `clock_hwm` from PostgreSQL.
@@ -694,14 +708,25 @@ fn verify_escalation_parent_in_snapshot(
     requested_window: Option<(u64, u64)>,
     now: u64,
 ) -> Result<(), RuntimeError> {
-    let dep_bytes = deployment.to_bytes();
-    let dep_slice = dep_bytes.as_slice();
     let mut tx = client
         .build_transaction()
         .isolation_level(postgres::IsolationLevel::RepeatableRead)
         .read_only(true)
         .start()
         .map_err(pg_err)?;
+    let _ = verify_chain_in_open_tx(&mut tx, deployment, parent_chain, requested_window, now)?;
+    tx.commit().map_err(pg_err)
+}
+
+fn verify_chain_in_open_tx(
+    tx: &mut postgres::Transaction<'_>,
+    deployment: &Deployment,
+    parent_chain: &DelegationChain,
+    requested_window: Option<(u64, u64)>,
+    now: u64,
+) -> Result<u64, RuntimeError> {
+    let dep_bytes = deployment.to_bytes();
+    let dep_slice = dep_bytes.as_slice();
     let head = tx
         .query_opt(
             "SELECT current_epoch, clock_hwm FROM deployment_heads WHERE deployment_bytes = $1",
@@ -716,7 +741,7 @@ fn verify_escalation_parent_in_snapshot(
             "clock rollback below deployment clock_hwm",
         ));
     }
-    let (epoch, window) = load_epoch_and_window(&mut tx, dep_slice, ep_num)?;
+    let (epoch, window) = load_epoch_and_window(tx, dep_slice, ep_num)?;
     if now < window.0 || now >= window.1 {
         return Err(RuntimeError::Epoch(EpochError::InactiveCurrent));
     }
@@ -734,8 +759,8 @@ fn verify_escalation_parent_in_snapshot(
         }
     }
     let verified = verify_chain(parent_chain, &epoch, now)?;
-    verify_parent_trust_and_tombstones(&mut tx, dep_slice, &epoch, parent_chain, &verified, now)?;
-    tx.commit().map_err(pg_err)
+    verify_parent_trust_and_tombstones(tx, dep_slice, &epoch, parent_chain, &verified, now)?;
+    Ok(hwm)
 }
 
 fn verify_chain_narrowing_and_active_windows(

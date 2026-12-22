@@ -49,6 +49,16 @@ impl KmsMtlsIdentity {
                 "KmsMtlsIdentity requires non-empty cert_chain_der and private_key_pkcs8_der",
             ));
         }
+        let certs: Vec<CertificateDer<'static>> = cert_chain_der
+            .iter()
+            .cloned()
+            .map(CertificateDer::from)
+            .collect();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(private_key_pkcs8_der.clone()));
+        let _ = ClientConfig::builder()
+            .with_root_certificates(RootCertStore::empty())
+            .with_client_auth_cert(certs, key)
+            .map_err(|_| RuntimeError::Conflict("invalid KMS mTLS client certificate or key"))?;
         Ok(Self {
             cert_chain_der,
             private_key_pkcs8_der: Zeroizing::new(private_key_pkcs8_der),
@@ -108,10 +118,18 @@ fn validate_loopback_addr(addr: SocketAddr) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+#[derive(Clone)]
+struct PreparedLoopbackTls {
+    addr: SocketAddr,
+    server_name: ServerName<'static>,
+    tls_cfg: Arc<ClientConfig>,
+}
+
 /// Validated client connection settings for [`KmsCustodyClient`].
 #[derive(Clone)]
 pub struct KmsClientConfig {
     transport: KmsTransport,
+    prepared_tls: Option<PreparedLoopbackTls>,
     bearer_token: Zeroizing<String>,
     timeout: Duration,
 }
@@ -123,12 +141,8 @@ impl KmsClientConfig {
         timeout: Duration,
     ) -> Result<Self, RuntimeError> {
         transport.validate()?;
-        let tok = Zeroizing::new(bearer_token.into());
-        if tok.is_empty() || tok.len() > 512 || tok.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
-            return Err(RuntimeError::Conflict(
-                "KMS bearer_token must be 1..=512 visible ASCII bytes without whitespace or CRLF",
-            ));
-        }
+        let prepared_tls = prepare_optional_tls(&transport)?;
+        let tok = validate_kms_bearer_token(bearer_token.into())?;
         if timeout.is_zero() || timeout > MAX_KMS_TIMEOUT {
             return Err(RuntimeError::Conflict(
                 "KMS RPC timeout must fall within (0ms, 30s]",
@@ -136,10 +150,66 @@ impl KmsClientConfig {
         }
         Ok(Self {
             transport,
+            prepared_tls,
             bearer_token: tok,
             timeout,
         })
     }
+}
+
+fn validate_kms_bearer_token(raw: String) -> Result<Zeroizing<String>, RuntimeError> {
+    let tok = Zeroizing::new(raw);
+    if tok.is_empty() || tok.len() > 512 || tok.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err(RuntimeError::Conflict(
+            "KMS bearer_token must be 1..=512 visible ASCII bytes without whitespace or CRLF",
+        ));
+    }
+    Ok(tok)
+}
+
+fn prepare_optional_tls(
+    transport: &KmsTransport,
+) -> Result<Option<PreparedLoopbackTls>, RuntimeError> {
+    let KmsTransport::LoopbackTls {
+        addr,
+        server_name,
+        pinned_ca_der,
+        client_identity,
+    } = transport
+    else {
+        return Ok(None);
+    };
+    let mut roots = RootCertStore::empty();
+    for der in pinned_ca_der {
+        roots
+            .add(CertificateDer::from(der.clone()))
+            .map_err(|_| RuntimeError::Conflict("invalid KMS CA DER certificate"))?;
+    }
+    let builder = ClientConfig::builder().with_root_certificates(roots);
+    let tls_cfg = match client_identity {
+        Some(id) => {
+            let certs: Vec<CertificateDer<'static>> = id
+                .cert_chain_der
+                .iter()
+                .cloned()
+                .map(CertificateDer::from)
+                .collect();
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                id.private_key_pkcs8_der.as_slice().to_vec(),
+            ));
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|_| RuntimeError::Conflict("invalid KMS mTLS client identity"))?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let sname = ServerName::try_from(server_name.clone())
+        .map_err(|_| RuntimeError::Conflict("invalid KMS TLS server_name"))?;
+    Ok(Some(PreparedLoopbackTls {
+        addr: *addr,
+        server_name: sname,
+        tls_cfg: Arc::new(tls_cfg),
+    }))
 }
 
 /// Stateless RPC client speaking `/v1/sign`, `/v1/sign-channel`, `/v1/public-key`, and
@@ -245,20 +315,16 @@ impl KmsCustodyClient {
                 stream.set_write_timeout(Some(self.cfg.timeout)).ok();
                 write_and_read_bounded(&mut stream, head, body)
             }
-            KmsTransport::LoopbackTls {
-                addr,
-                server_name,
-                pinned_ca_der,
-                client_identity,
-            } => exchange_loopback_tls(
-                *addr,
-                server_name,
-                pinned_ca_der,
-                client_identity.as_ref(),
-                self.cfg.timeout,
-                head,
-                body,
-            ),
+            KmsTransport::LoopbackTls { .. } => {
+                let prepared = self
+                    .cfg
+                    .prepared_tls
+                    .as_ref()
+                    .ok_or(RuntimeError::Conflict(
+                        "missing pre-validated KMS LoopbackTls config",
+                    ))?;
+                exchange_loopback_tls(prepared, self.cfg.timeout, head, body)
+            }
         }
     }
 }
@@ -356,45 +422,16 @@ impl DomainSigner for KmsCustodySigner {
 }
 
 fn exchange_loopback_tls(
-    addr: SocketAddr,
-    server_name: &str,
-    pinned_ca_der: &[Vec<u8>],
-    client_identity: Option<&KmsMtlsIdentity>,
+    prepared: &PreparedLoopbackTls,
     timeout: Duration,
     head: &[u8],
     body: &[u8],
 ) -> Result<Vec<u8>, RuntimeError> {
-    let mut roots = RootCertStore::empty();
-    for der in pinned_ca_der {
-        roots
-            .add(CertificateDer::from(der.clone()))
-            .map_err(|_| RuntimeError::Conflict("invalid KMS CA DER certificate"))?;
-    }
-    let builder = ClientConfig::builder().with_root_certificates(roots);
-    let tls_cfg = match client_identity {
-        Some(id) => {
-            let certs: Vec<CertificateDer<'static>> = id
-                .cert_chain_der
-                .iter()
-                .cloned()
-                .map(CertificateDer::from)
-                .collect();
-            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-                id.private_key_pkcs8_der.as_slice().to_vec(),
-            ));
-            builder
-                .with_client_auth_cert(certs, key)
-                .map_err(|_| RuntimeError::Conflict("invalid KMS mTLS client identity"))?
-        }
-        None => builder.with_no_client_auth(),
-    };
-    let sname = ServerName::try_from(server_name.to_owned())
-        .map_err(|_| RuntimeError::Conflict("invalid KMS TLS server_name"))?;
-    let tcp = TcpStream::connect_timeout(&addr, timeout)
+    let tcp = TcpStream::connect_timeout(&prepared.addr, timeout)
         .map_err(|e| RuntimeError::Executor(format!("KMS TLS TCP connect: {e}")))?;
     tcp.set_read_timeout(Some(timeout)).ok();
     tcp.set_write_timeout(Some(timeout)).ok();
-    let conn = ClientConnection::new(Arc::new(tls_cfg), sname)
+    let conn = ClientConnection::new(Arc::clone(&prepared.tls_cfg), prepared.server_name.clone())
         .map_err(|_| RuntimeError::Conflict("KMS TLS session init failed"))?;
     let mut tls_stream = StreamOwned::new(conn, tcp);
     write_and_read_bounded(&mut tls_stream, head, body)
@@ -427,16 +464,30 @@ fn parse_kms_http_json_response(raw: &[u8]) -> Result<Value, RuntimeError> {
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or(RuntimeError::Executor("malformed KMS HTTP response".into()))?;
+        .ok_or_else(|| RuntimeError::Executor("malformed KMS HTTP response".into()))?;
     let head_str = core::str::from_utf8(&raw[..sep])
         .map_err(|_| RuntimeError::Executor("non-UTF8 KMS HTTP headers".into()))?;
-    let status_line = head_str.lines().next().unwrap_or("");
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
     let code = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
-        .ok_or(RuntimeError::Executor("invalid KMS HTTP status".into()))?;
+        .ok_or_else(|| RuntimeError::Executor("invalid KMS HTTP status".into()))?;
+    let mut auth_unused = String::new();
+    let mut content_len: Option<usize> = None;
+    for line in lines {
+        apply_kms_header_line(line, &mut auth_unused, &mut content_len)?;
+    }
     let body = &raw[sep + 4..];
+    let expected_len = content_len.ok_or(RuntimeError::Conflict(
+        "KMS HTTP response missing Content-Length",
+    ))?;
+    if body.len() != expected_len {
+        return Err(RuntimeError::Conflict(
+            "KMS HTTP response body length disagrees with Content-Length",
+        ));
+    }
     if code != 200 {
         return Err(RuntimeError::Conflict("KMS endpoint rejected request"));
     }
@@ -485,12 +536,7 @@ pub struct HermeticKmsEngine {
 
 impl HermeticKmsEngine {
     pub fn new(bearer_token: impl Into<String>) -> Result<Self, RuntimeError> {
-        let tok = Zeroizing::new(bearer_token.into());
-        if tok.is_empty() {
-            return Err(RuntimeError::Conflict(
-                "KMS engine requires non-empty bearer token",
-            ));
-        }
+        let tok = validate_kms_bearer_token(bearer_token.into())?;
         Ok(Self {
             bearer_token: tok,
             signing_keys: BTreeMap::new(),

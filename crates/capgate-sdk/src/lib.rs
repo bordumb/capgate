@@ -432,9 +432,9 @@ pub fn load_public_key(path: &Path) -> Result<EncodedKey, SdkError> {
     Ok(key)
 }
 
-/// Mint a new single-hop root grant (`index = 0`).
-pub fn mint_root_grant(
-    root: &KeyPair,
+/// Mint a new single-hop root grant (`index = 0`) using any [`DomainSigner`] with post-sign verification.
+pub fn mint_root_grant<S: DomainSigner + ?Sized>(
+    root: &S,
     child: &EncodedKey,
     deployment: Deployment,
     params: GrantParams,
@@ -462,7 +462,7 @@ pub fn mint_root_grant(
         previous: [0u8; 64],
     };
     let body_bytes = body.to_bytes();
-    let sig = root.sign_domain(DomainId::RootGrant, &body_bytes)?;
+    let sig = sign_domain_verified(root, DomainId::RootGrant, &body_bytes)?;
     let mut w = Writer::new();
     w.write_blob(&body_bytes);
     w.write_bytes(&sig);
@@ -471,9 +471,9 @@ pub fn mint_root_grant(
     Ok(chain_bytes)
 }
 
-/// Attenuate an existing delegation chain by appending one child hop signed by its leaf key.
-pub fn attenuate_grant(
-    parent_key: &KeyPair,
+/// Attenuate an existing delegation chain by appending one v1 child hop signed by any [`DomainSigner`].
+pub fn attenuate_grant<S: DomainSigner + ?Sized>(
+    parent_key: &S,
     parent_chain_bytes: &[u8],
     child: &EncodedKey,
     params: GrantParams,
@@ -483,7 +483,7 @@ pub fn attenuate_grant(
             "ThresholdV1 child hop requires --can-delegate (leaf ActionPoP requires a base suite)",
         ));
     }
-    let parent_chain = DelegationChain::decode_exact(parent_chain_bytes)?;
+    let parent_chain = decode_parent_for_attenuation(parent_key, parent_chain_bytes)?;
     let last = parent_chain
         .hops()
         .last()
@@ -491,11 +491,6 @@ pub fn attenuate_grant(
     let last_body = last.body();
     if !last_body.can_delegate {
         return Err(SdkError::InvalidInput("parent hop lacks can_delegate"));
-    }
-    if parent_key.kid() != capgate_crypto::key_id(&last_body.child) {
-        return Err(SdkError::InvalidInput(
-            "parent key does not match chain leaf",
-        ));
     }
     if !last.dependencies().is_empty() {
         return Err(SdkError::InvalidInput(
@@ -518,18 +513,16 @@ pub fn attenuate_grant(
         .index
         .checked_add(1)
         .ok_or(SdkError::InvalidInput("hop index overflow"))?;
-    // Per Spec 0001 §4.A.3: `previous = D(previous_issuer_suite, 9, previous_signed_hop)`.
     let prev_digest = digest_slot(
         last_body.parent_suite,
         DomainId::HopDigest,
         last.raw_signed(),
     )
     .into_bytes();
-    let revocation_id = random_object_id()?;
     let body = HopBody {
         chain_id: last_body.chain_id,
         index: next_index,
-        revocation_id,
+        revocation_id: random_object_id()?,
         parent_kid: parent_key.kid(),
         parent_suite: parent_key.suite(),
         child: child.clone(),
@@ -541,20 +534,7 @@ pub fn attenuate_grant(
         exp: params.exp,
         previous: prev_digest,
     };
-    let body_bytes = body.to_bytes();
-    let sig = parent_key.sign_domain(DomainId::DelegationHop, &body_bytes)?;
-    let mut w = Writer::new();
-    w.write_blob(&body_bytes);
-    w.write_bytes(&sig);
-    let mut raw_hops: Vec<Vec<u8>> = parent_chain
-        .hops()
-        .iter()
-        .map(|h| h.raw_signed().to_vec())
-        .collect();
-    raw_hops.push(w.into_bytes());
-    let chain_bytes = DelegationChain::encode_from_signed(&raw_hops)?;
-    let _ = DelegationChain::decode_exact(&chain_bytes)?;
-    Ok(chain_bytes)
+    sign_and_append_hop(parent_key, &parent_chain, body.to_bytes())
 }
 
 /// Mint a new single-hop schema-v2 root grant (`Hop.version = 2`, `index = 0`, Spec 0019 §2.B–C)
@@ -791,9 +771,10 @@ fn collect_chain_hop_dependencies(
     Ok(())
 }
 
-/// Mint a single-hop schema-v2 `Hop.version = 3` root grant tethered to `dependencies` (`Spec 0021`).
-pub fn mint_root_grant_v3(
-    root: &KeyPair,
+/// Mint a single-hop schema-v2 `Hop.version = 3` root grant tethered to `dependencies` (`Spec 0021`)
+/// using any [`DomainSigner`] with post-sign verification.
+pub fn mint_root_grant_v3<S: DomainSigner + ?Sized>(
+    root: &S,
     child: &EncodedKey,
     deployment: Deployment,
     params: GrantV2Params,
@@ -825,7 +806,7 @@ pub fn mint_root_grant_v3(
         previous: [0u8; 64],
     };
     let body_bytes = body.to_v3_bytes(&v2_ext, &v3_ext)?;
-    let sig = root.sign_domain(DomainId::RootGrant, &body_bytes)?;
+    let sig = sign_domain_verified(root, DomainId::RootGrant, &body_bytes)?;
     let mut w = Writer::new();
     w.write_blob(&body_bytes);
     w.write_bytes(&sig);
@@ -923,8 +904,8 @@ fn encode_attenuated_v3_hop(
 
 /// Attenuate an existing delegation chain by appending a `Hop.version = 3` child hop inheriting
 /// all parent cross-branch dependencies plus `extra_dependencies` (`Spec 0021 §3.1.3`).
-pub fn attenuate_grant_v3(
-    parent_key: &KeyPair,
+pub fn attenuate_grant_v3<S: DomainSigner + ?Sized>(
+    parent_key: &S,
     parent_chain_bytes: &[u8],
     child: &EncodedKey,
     params: GrantV2Params,

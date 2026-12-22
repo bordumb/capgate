@@ -68,6 +68,38 @@ pub fn parse_pem_or_der_certificates(raw: &[u8]) -> Result<Vec<Vec<u8>>, Runtime
     Ok(vec![der])
 }
 
+/// Parse PEM (`-----BEGIN PRIVATE KEY-----`) or raw PKCS#8 DER private key bytes into DER.
+pub fn parse_pem_or_der_pkcs8_private_key(raw: &[u8]) -> Result<Vec<u8>, RuntimeError> {
+    const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+    const END: &str = "-----END PRIVATE KEY-----";
+    if raw.is_empty() {
+        return Err(RuntimeError::Conflict("empty PKCS#8 private key"));
+    }
+    if let Ok(text) = core::str::from_utf8(raw)
+        && text.contains("-----BEGIN ")
+    {
+        let start = text.find(BEGIN).ok_or(RuntimeError::Conflict(
+            "expected PKCS#8 PEM block (-----BEGIN PRIVATE KEY-----)",
+        ))?;
+        let after = &text[start + BEGIN.len()..];
+        let end = after.find(END).ok_or(RuntimeError::Conflict(
+            "unterminated PKCS#8 PEM private key block",
+        ))?;
+        let b64: String = after[..end]
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let der = BASE64_STD
+            .decode(b64.as_bytes())
+            .map_err(|_| RuntimeError::Conflict("invalid base64 in PKCS#8 PEM private key"))?;
+        if der.is_empty() {
+            return Err(RuntimeError::Conflict("empty PKCS#8 PEM payload"));
+        }
+        return Ok(der);
+    }
+    Ok(raw.to_vec())
+}
+
 fn parse_pem_blocks(text: &str) -> Result<Vec<Vec<u8>>, RuntimeError> {
     const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     const END: &str = "-----END CERTIFICATE-----";

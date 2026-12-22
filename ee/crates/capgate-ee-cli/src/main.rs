@@ -30,16 +30,22 @@ const REPLICA_COMMON_FLAGS: &[&str] = &[
     "--audience",
     "--workspace",
     "--gateway-key",
+    "--gateway-pub",
     "--gateway-kms-uri",
     "--gateway-kms-socket",
     "--gateway-kms-addr",
     "--gateway-kms-token",
+    "--gateway-kms-tls-ca",
+    "--gateway-kms-tls-server-name",
+    "--gateway-kms-mtls-cert",
+    "--gateway-kms-mtls-key",
     "--workspace-dir",
     "--replica-id",
     "--vault-config",
     "--sealed-vault",
     "--vault-id",
     "--vault-kek-hex",
+    "--vault-min-version",
 ];
 
 fn main() {

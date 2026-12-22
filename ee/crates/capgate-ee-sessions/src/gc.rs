@@ -9,7 +9,7 @@
 
 use crate::governance::{NAMESPACE_REVIEWED_WORKSPACE, ReviewedWorkspaceCall};
 use crate::supervisor::{FleetSessionSupervisor, SessionStatus, verify_clock_and_epoch_bounds};
-use capgate_protocol::{Deployment, ObjectId, TypedToolCall};
+use capgate_protocol::{Deployment, ExecOutcome, ObjectId, TypedToolCall};
 use capgate_runtime::RuntimeError;
 use postgres::Transaction;
 use std::collections::BTreeSet;
@@ -40,6 +40,14 @@ impl SessionPurgeReport {
     pub fn retained_active_or_applied(&self) -> u64 {
         self.retained_active_or_applied
     }
+}
+
+struct OptionalGcTables {
+    staged_entries: bool,
+    frozen_reviews: bool,
+    review_escalations: bool,
+    approval_votes: bool,
+    approval_requests: bool,
 }
 
 impl FleetSessionSupervisor {
@@ -104,13 +112,15 @@ fn load_unresolved_publication_sessions(
     tx: &mut Transaction<'_>,
     dep_bytes: &[u8],
 ) -> Result<BTreeSet<ObjectId>, RuntimeError> {
+    let timed_out = i16::from(ExecOutcome::TimedOut as u8);
+    let unknown = i16::from(ExecOutcome::Unknown as u8);
     let rows = tx
         .query(
             "SELECT call_bytes FROM attempts \
              WHERE deployment_bytes = $1 \
                AND (status IN ('PENDING', 'CLAIMED') \
-                    OR (terminal_outcome IN (3, 4) AND NOT reconciled))",
-            &[&dep_bytes],
+                    OR (status = 'TERMINAL' AND terminal_outcome IN ($2, $3) AND NOT reconciled))",
+            &[&dep_bytes, &timed_out, &unknown],
         )
         .map_err(|e| RuntimeError::State(format!("query unresolved gateway attempts: {e}")))?;
     let mut locked = BTreeSet::new();
@@ -128,11 +138,28 @@ fn extract_publication_session_id(call_bytes: &[u8]) -> Result<Option<ObjectId>,
     if call.namespace_id() != NAMESPACE_REVIEWED_WORKSPACE {
         return Ok(None);
     }
-    let ad = call.adapter_v2().ok_or(RuntimeError::State(
-        "corrupt namespace-4 call in attempts".into(),
-    ))?;
+    let ad = call
+        .adapter_v2()
+        .ok_or_else(|| RuntimeError::State("corrupt namespace-4 call in attempts".into()))?;
     let parsed = ReviewedWorkspaceCall::decode_exact(ad.adapter_body())?;
     Ok(Some(parsed.session_id()))
+}
+
+fn detect_optional_gc_tables(tx: &mut Transaction<'_>) -> Result<OptionalGcTables, RuntimeError> {
+    Ok(OptionalGcTables {
+        staged_entries: table_exists_in_tx(tx, "ee_staged_entries")?,
+        frozen_reviews: table_exists_in_tx(tx, "ee_frozen_reviews")?,
+        review_escalations: table_exists_in_tx(tx, "ee_review_escalations")?,
+        approval_votes: table_exists_in_tx(tx, "ee_approval_votes")?,
+        approval_requests: table_exists_in_tx(tx, "ee_approval_requests")?,
+    })
+}
+
+fn table_exists_in_tx(tx: &mut Transaction<'_>, table_name: &str) -> Result<bool, RuntimeError> {
+    let row = tx
+        .query_one("SELECT to_regclass($1)::TEXT IS NOT NULL", &[&table_name])
+        .map_err(|e| RuntimeError::State(format!("probe table {table_name}: {e}")))?;
+    Ok(row.get(0))
 }
 
 fn sweep_terminal_sessions_in_tx(
@@ -142,6 +169,7 @@ fn sweep_terminal_sessions_in_tx(
     now: u64,
     retention_grace_s: u64,
 ) -> Result<SessionPurgeReport, RuntimeError> {
+    let tables = detect_optional_gc_tables(tx)?;
     let rows = tx
         .query(
             "SELECT session_id, status, lease_expires_at, terminal_at \
@@ -157,61 +185,126 @@ fn sweep_terminal_sessions_in_tx(
         retained_active_or_applied: 0,
     };
     for r in rows {
-        let sid_arr: [u8; 16] = r
-            .get::<_, &[u8]>(0)
-            .try_into()
-            .map_err(|_| RuntimeError::State("corrupt session_id in GC".into()))?;
-        let sid = ObjectId::from_bytes(sid_arr)?;
-        let status = SessionStatus::parse_db(r.get(1))?;
-        if locked_by_attempt.contains(&sid) {
-            rep.retained_due_to_unresolved_attempt.push(sid);
-            continue;
+        classify_or_purge_row(
+            tx,
+            &r,
+            &tables,
+            locked_by_attempt,
+            (now, retention_grace_s),
+            &mut rep,
+        )?;
+    }
+    Ok(rep)
+}
+
+fn classify_or_purge_row(
+    tx: &mut Transaction<'_>,
+    r: &postgres::Row,
+    tables: &OptionalGcTables,
+    locked_by_attempt: &BTreeSet<ObjectId>,
+    (now, retention_grace_s): (u64, u64),
+    rep: &mut SessionPurgeReport,
+) -> Result<(), RuntimeError> {
+    let sid_arr: [u8; 16] = r
+        .get::<_, &[u8]>(0)
+        .try_into()
+        .map_err(|_| RuntimeError::State("corrupt session_id in GC".into()))?;
+    let sid = ObjectId::from_bytes(sid_arr)?;
+    let status = SessionStatus::parse_db(r.get(1))?;
+    if locked_by_attempt.contains(&sid) {
+        rep.retained_due_to_unresolved_attempt.push(sid);
+        return Ok(());
+    }
+    match status {
+        SessionStatus::Active | SessionStatus::Frozen | SessionStatus::Applied => {
+            rep.retained_active_or_applied += 1;
         }
-        match status {
-            SessionStatus::Active | SessionStatus::Frozen | SessionStatus::Applied => {
-                rep.retained_active_or_applied += 1;
-            }
-            SessionStatus::Expired | SessionStatus::Revoked | SessionStatus::Discarded => {
-                let lease_exp = r.get::<_, i64>(2) as u64;
-                let term_at = r.get::<_, Option<i64>>(3).map_or(lease_exp, |v| v as u64);
-                let eligible = term_at
-                    .checked_add(retention_grace_s)
-                    .is_some_and(|elig| elig <= now);
-                if !eligible {
-                    rep.retained_within_grace.push(sid);
-                } else {
-                    rep.purged_staged_entries += purge_single_session_rows(tx, sid)?;
-                    rep.purged_sessions.push(sid);
-                }
+        SessionStatus::Expired | SessionStatus::Revoked | SessionStatus::Discarded => {
+            let term_at = decode_row_terminal_timestamp(r)?;
+            let eligible = term_at
+                .checked_add(retention_grace_s)
+                .is_some_and(|elig| elig <= now);
+            if !eligible {
+                rep.retained_within_grace.push(sid);
+            } else {
+                rep.purged_staged_entries += purge_single_session_rows(tx, sid, tables)?;
+                rep.purged_sessions.push(sid);
             }
         }
     }
-    Ok(rep)
+    Ok(())
+}
+
+fn decode_row_terminal_timestamp(r: &postgres::Row) -> Result<u64, RuntimeError> {
+    let lease_exp = u64::try_from(r.get::<_, i64>(2))
+        .map_err(|_| RuntimeError::State("negative lease_expires_at in GC".into()))?;
+    match r.get::<_, Option<i64>>(3) {
+        Some(raw) => {
+            u64::try_from(raw).map_err(|_| RuntimeError::State("negative terminal_at in GC".into()))
+        }
+        None => Ok(lease_exp),
+    }
 }
 
 fn purge_single_session_rows(
     tx: &mut Transaction<'_>,
     session_id: ObjectId,
+    tables: &OptionalGcTables,
 ) -> Result<u64, RuntimeError> {
     let sid = session_id.as_bytes().as_slice();
-    let staged_deleted = tx
-        .execute(
-            "DELETE FROM ee_staged_entries WHERE session_id = $1",
+    let mut staged_deleted = 0u64;
+    if tables.staged_entries {
+        staged_deleted = tx
+            .execute(
+                "DELETE FROM ee_staged_entries WHERE session_id = $1",
+                &[&sid],
+            )
+            .map_err(|e| RuntimeError::State(format!("purge ee_staged_entries: {e}")))?;
+    }
+    if tables.frozen_reviews {
+        tx.execute(
+            "DELETE FROM ee_frozen_reviews WHERE session_id = $1",
             &[&sid],
         )
-        .map_err(|e| RuntimeError::State(format!("purge ee_staged_entries: {e}")))?;
-    let _ = tx.execute(
-        "DELETE FROM ee_frozen_reviews WHERE session_id = $1",
-        &[&sid],
-    );
-    let _ = tx.execute(
-        "DELETE FROM ee_review_escalations WHERE session_id = $1",
-        &[&sid],
-    );
+        .map_err(|e| RuntimeError::State(format!("purge ee_frozen_reviews: {e}")))?;
+    }
+    purge_escalation_and_approval_rows(tx, sid, tables)?;
     tx.execute(
         "DELETE FROM ee_fleet_sessions WHERE session_id = $1",
         &[&sid],
     )
     .map_err(|e| RuntimeError::State(format!("purge ee_fleet_sessions: {e}")))?;
     Ok(staged_deleted)
+}
+
+fn purge_escalation_and_approval_rows(
+    tx: &mut Transaction<'_>,
+    sid: &[u8],
+    tables: &OptionalGcTables,
+) -> Result<(), RuntimeError> {
+    if !tables.review_escalations {
+        return Ok(());
+    }
+    if tables.approval_votes {
+        tx.execute(
+            "DELETE FROM ee_approval_votes \
+             WHERE request_id IN (SELECT request_id FROM ee_review_escalations WHERE session_id = $1)",
+            &[&sid],
+        )
+        .map_err(|e| RuntimeError::State(format!("purge ee_approval_votes: {e}")))?;
+    }
+    if tables.approval_requests {
+        tx.execute(
+            "DELETE FROM ee_approval_requests \
+             WHERE request_id IN (SELECT request_id FROM ee_review_escalations WHERE session_id = $1)",
+            &[&sid],
+        )
+        .map_err(|e| RuntimeError::State(format!("purge ee_approval_requests: {e}")))?;
+    }
+    tx.execute(
+        "DELETE FROM ee_review_escalations WHERE session_id = $1",
+        &[&sid],
+    )
+    .map_err(|e| RuntimeError::State(format!("purge ee_review_escalations: {e}")))?;
+    Ok(())
 }

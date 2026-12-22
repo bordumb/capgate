@@ -20,23 +20,26 @@ use capgate_ee_postgres::{
 };
 use capgate_ee_sessions::{
     FleetSessionSupervisor, NAMESPACE_REVIEWED_WORKSPACE, OidcAssertionClaims, OidcIssuerPolicy,
-    ReviewPublicationOp, ReviewedWorkspaceAdapter, ReviewedWorkspaceCall, RoleCeiling,
-    SessionRegisterParams, SessionStatus, StagedWorkspaceStore, ThresholdChangeGovernor,
-    WorkspaceObject, mint_signed_oidc_assertion, review_publication_resource,
+    OidcPrincipalVerifier, ReviewPublicationOp, ReviewedWorkspaceAdapter, ReviewedWorkspaceCall,
+    RoleCeiling, SessionRegisterParams, SessionStatus, StagedWorkspaceStore,
+    ThresholdChangeGovernor, WorkspaceObject, mint_signed_oidc_assertion,
+    review_publication_resource,
 };
 use capgate_protocol::{
     CallOperation, CanonicalName, DecisionKind, DelegationChain, Deployment, DomainId,
-    EnforcementMode, ExecOutcome, MatchMode, NAMESPACE_FILESYSTEM, ObjectId, ProfileId, QuotaLimit,
-    ResourceScope, SCHEMA_VERSION_V2, SuiteId, TypedToolCall, to_hex,
+    EnforcementMode, ExecOutcome, MatchMode, NAMESPACE_FILESYSTEM, ObjectId, PolicyRecord,
+    ProfileId, QuotaLimit, ResourceScope, SCHEMA_VERSION_V2, SuiteId, TombstoneDependency,
+    TrustBundle, TrustEntry, TrustRole, TypedToolCall, to_hex,
 };
 use capgate_runtime::{
-    AnchoredClock, EvaluatorBackend, Gateway, GatewayServer, RuntimeError, StateBackend,
-    WorkspaceExecutor,
+    AdapterExecOutcome, AdapterReconcileOutcome, AnchoredClock, EvaluatorBackend, Gateway,
+    GatewayServer, ResourceAdapter, RuntimeError, StateBackend, WorkspaceExecutor,
 };
 use capgate_sdk::{
-    ActionStream, CallerClient, CustodyEpochInput, GrantV2Params, Provisioning,
-    assemble_threshold_intent, build_adapter_call_v2, build_threshold_public_key, init_custody_dir,
-    mint_root_grant_v2, prepare_threshold_attenuation_v2, save_secret_key,
+    ActionStream, CallerClient, CustodyEpochInput, GrantParams, GrantV2Params, Provisioning,
+    assemble_threshold_intent, attenuate_grant, attenuate_grant_v3, build_adapter_call_v2,
+    build_threshold_public_key, init_custody_dir, mint_root_grant, mint_root_grant_v2,
+    mint_root_grant_v3, prepare_threshold_attenuation_v2, save_public_key, save_secret_key,
     sign_threshold_intent_share, sign_typed_action,
 };
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair as RcKeyPair};
@@ -1019,7 +1022,7 @@ fn cryptographic_oidc_pop_admission_and_role_ceiling_negative_controls() {
             SessionRegisterParams::read_only(
                 &dep,
                 ws_name,
-                alice_sub,
+                alice_sub.clone(),
                 &over_scoped_chain,
                 base,
                 now + 600,
@@ -1030,6 +1033,161 @@ fn cryptographic_oidc_pop_admission_and_role_ceiling_negative_controls() {
         )
         .is_err()
     );
+
+    verify_oidc_json_policy_resource_scopes_quotas_and_negative_controls(
+        &idp_kp,
+        &idp_kid_name,
+        &root_kp,
+        &alice_leaf,
+        &alice_sub,
+        &dep,
+        now,
+    );
+}
+
+fn verify_oidc_json_policy_resource_scopes_quotas_and_negative_controls(
+    idp_kp: &KeyPair,
+    idp_kid_name: &CanonicalName,
+    root_kp: &KeyPair,
+    alice_leaf: &KeyPair,
+    alice_sub: &CanonicalName,
+    dep: &Deployment,
+    now: u64,
+) {
+    let idp_pub_hex = to_hex(&idp_kp.public_key().to_bytes());
+    let policy_json = serde_json::json!({
+        "issuer": "https://idp.corp.internal",
+        "required_audience": dep.audience.as_str(),
+        "max_token_lifetime_s": 900,
+        "issuer_keys": { idp_kid_name.as_str(): idp_pub_hex },
+        "role_ceilings": {
+            "billing-ops": {
+                "allowed_namespaces": [NAMESPACE_HTTP_BROKER],
+                "allowed_scopes": [
+                    "resource:services/billing",
+                    { "kind": "resource", "match_mode": "exact", "path": "services/ledger/post" }
+                ],
+                "allowed_ops_mask": 3,
+                "max_ttl_s": 1200,
+                "quota_ceilings": [
+                    { "slot": 0, "max_per_call": 5, "max_total": 20 }
+                ]
+            }
+        }
+    });
+    let parsed_pol =
+        OidcIssuerPolicy::from_json_bytes(&serde_json::to_vec(&policy_json).unwrap()).unwrap();
+    let role_billing = CanonicalName::parse("billing-ops").unwrap();
+    let tok = mint_signed_oidc_assertion(
+        idp_kp,
+        &OidcAssertionClaims {
+            issuer_key_id: idp_kid_name,
+            issuer: "https://idp.corp.internal",
+            subject: alice_sub,
+            audience: dep.audience.as_str(),
+            leaf_kid: &alice_leaf.kid(),
+            roles: core::slice::from_ref(&role_billing),
+            issued_at: now - 5,
+            not_before: now - 5,
+            expires_at: now + 600,
+        },
+    )
+    .unwrap();
+
+    // Positive: ResourcePath grant (`namespace_id = 2`) within `quota_ceilings` succeeds!
+    let ok_res_chain = DelegationChain::decode_exact(
+        &mint_root_grant_v2(
+            root_kp,
+            &alice_leaf.public_key(),
+            dep.clone(),
+            GrantV2Params {
+                namespace_id: NAMESPACE_HTTP_BROKER,
+                scope: ResourceScope::parse_resource(MatchMode::Exact, "services/billing/refund")
+                    .unwrap(),
+                excludes: Vec::new(),
+                quotas: vec![QuotaLimit::new(0, 5, 20).unwrap()],
+                mask: 1,
+                can_delegate: false,
+                not_before: now - 20,
+                exp: now + 600,
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        OidcPrincipalVerifier::verify_session_admission(
+            &parsed_pol,
+            &tok,
+            dep,
+            &ok_res_chain,
+            &alice_leaf.kid(),
+            now + 300,
+            (now, now),
+        )
+        .is_ok()
+    );
+
+    // Negative A: `lease_expires_at <= effective_now` MUST fail closed!
+    assert!(
+        OidcPrincipalVerifier::verify_session_admission(
+            &parsed_pol,
+            &tok,
+            dep,
+            &ok_res_chain,
+            &alice_leaf.kid(),
+            now,
+            (now, now),
+        )
+        .is_err()
+    );
+
+    // Negative B: ResourcePath grant exceeding JSON-parsed `quota_ceilings` (`25 > 20`) fails closed!
+    let over_quota_chain = DelegationChain::decode_exact(
+        &mint_root_grant_v2(
+            root_kp,
+            &alice_leaf.public_key(),
+            dep.clone(),
+            GrantV2Params {
+                namespace_id: NAMESPACE_HTTP_BROKER,
+                scope: ResourceScope::parse_resource(MatchMode::Exact, "services/billing/refund")
+                    .unwrap(),
+                excludes: Vec::new(),
+                quotas: vec![QuotaLimit::new(0, 5, 25).unwrap()],
+                mask: 1,
+                can_delegate: false,
+                not_before: now - 20,
+                exp: now + 600,
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        OidcPrincipalVerifier::verify_session_admission(
+            &parsed_pol,
+            &tok,
+            dep,
+            &over_quota_chain,
+            &alice_leaf.kid(),
+            now + 300,
+            (now, now),
+        )
+        .is_err()
+    );
+
+    // Negative C: Unknown JSON keys at root / role_ceilings / unprefixed scope string fail closed!
+    let mut bad_root = policy_json.clone();
+    bad_root
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_key".into(), serde_json::json!(true));
+    assert!(OidcIssuerPolicy::from_json_bytes(&serde_json::to_vec(&bad_root).unwrap()).is_err());
+
+    let mut bad_scope = policy_json;
+    bad_scope["role_ceilings"]["billing-ops"]["allowed_scopes"] =
+        serde_json::json!(["services/billing"]);
+    assert!(OidcIssuerPolicy::from_json_bytes(&serde_json::to_vec(&bad_scope).unwrap()).is_err());
 }
 
 #[test]
@@ -1379,7 +1537,7 @@ fn retention_bounded_session_gc_preserves_active_grace_applied_and_claimed_attem
     let tmp = TempTestDir::new("session-gc");
     let pg = EphemeralPostgresCluster::start().unwrap();
     let pg_url = pg.connection_string();
-    let t0 = now_unix();
+    let t0 = now_unix() - 70;
 
     let root_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
     let gw_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
@@ -1420,8 +1578,12 @@ fn retention_bounded_session_gc_preserves_active_grace_applied_and_claimed_attem
         AnchoredClock::from_system_checked(0).unwrap(),
     )
     .unwrap();
-    gw.register_adapter(Arc::new(ReviewedWorkspaceAdapter::new(pg_url, dep.clone())))
-        .unwrap();
+    let inject_uncertain = Arc::new(AtomicBool::new(false));
+    gw.register_adapter(Arc::new(FaultInjectingWorkspaceAdapter {
+        inner: ReviewedWorkspaceAdapter::new(pg_url, dep.clone()),
+        inject_uncertain: Arc::clone(&inject_uncertain),
+    }))
+    .unwrap();
 
     let sup = FleetSessionSupervisor::initialize(pg_url).unwrap();
     let ws_store = StagedWorkspaceStore::initialize(pg_url).unwrap();
@@ -1488,8 +1650,51 @@ fn retention_bounded_session_gc_preserves_active_grace_applied_and_claimed_attem
 
     // 1. `s_expired_old`: expires at `t0 + 50` -> past `grace = 200` at `gc_now = t0 + 300` -> PURGED!
     let (s_expired_old, _) = mk_staged("exp-old", t0 + 50);
-    // 2. `s_revoked_old`: torn down at `t0 + 60` -> past `grace = 200` at `gc_now = t0 + 300` -> PURGED!
-    let (s_revoked_old, _) = mk_staged("rev-old", t0 + 900);
+    // 2. `s_revoked_old`: frozen + escalated + torn down at `t0 + 60` -> past `grace = 200` at `gc_now = t0 + 300` -> PURGED
+    //    along with its `ee_frozen_reviews`, `ee_review_escalations`, `ee_approval_requests`, and `ee_approval_votes`!
+    let (s_revoked_old, kp_rev_old) = mk_staged("rev-old", t0 + 900);
+    let man_rev_old = ws_store
+        .freeze_candidate(&dep, s_revoked_old, &kp_rev_old, t0 + 10)
+        .unwrap();
+    let quorum_for_rev_old =
+        build_threshold_public_key(2, vec![rev1_kp.public_key(), rev2_kp.public_key()]).unwrap();
+    let rev_old_parent = mint_root_grant_v2(
+        &root_kp,
+        &quorum_for_rev_old,
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_REVIEWED_WORKSPACE,
+            scope: ResourceScope::parse_resource(MatchMode::PrefixSubtree, "workspaces").unwrap(),
+            excludes: Vec::new(),
+            quotas: vec![
+                QuotaLimit::new(0, 1, 10).unwrap(),
+                QuotaLimit::new(1, 50, 100).unwrap(),
+            ],
+            mask: ReviewPublicationOp::Apply.mask() | ReviewPublicationOp::Discard.mask(),
+            can_delegate: true,
+            not_before: t0 - 30,
+            exp: t0 + 3_600,
+        },
+    )
+    .unwrap();
+    let esc_rev_old = gov
+        .submit_review_escalation(
+            &dep,
+            &rev_old_parent,
+            &pub_worker.public_key(),
+            &man_rev_old,
+            ReviewPublicationOp::Discard,
+            (t0 - 10, t0 + 600),
+        )
+        .unwrap();
+    let _ = gov
+        .record_reviewer_approval(
+            esc_rev_old,
+            (man_rev_old.review_digest(), ReviewPublicationOp::Discard),
+            &rev1_kp,
+            t0 + 20,
+        )
+        .unwrap();
     let _ = sup
         .teardown_session(&dep, s_revoked_old, &root_kp, t0 + 60)
         .unwrap();
@@ -1582,10 +1787,11 @@ fn retention_bounded_session_gc_preserves_active_grace_applied_and_claimed_attem
     .unwrap();
     let apply_res = gw.submit_action(&apply_sub).unwrap();
     assert_eq!(apply_res.outcome, Some(ExecOutcome::Succeeded));
-    let t1 = now_unix() + 5;
+    let t1 = gw.store().clock_high_water().unwrap().max(now_unix());
 
-    // 6. `s_claimed_lock`: frozen & torn down at `t1 + 40` (past `grace = 200` at `t1 + 300`!),
-    //    AND has an unresolved `CLAIMED` attempt referencing `s_claimed_lock` in `attempts`!
+    // 6. `s_unknown_lock`: drive a REAL `ExecOutcome::Unknown` (`status = 'TERMINAL'`,
+    //    `terminal_outcome = 5`, `reconciled = FALSE`) `ReviewedWorkspaceAdapter` attempt through
+    //    `Gateway`, then tear down the session past `retention_grace_s = 200`!
     let kp_claimed = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
     let chain_claimed = mint_root_grant_v2(
         &root_kp,
@@ -1631,15 +1837,44 @@ fn retention_bounded_session_gc_preserves_active_grace_applied_and_claimed_attem
         )
         .unwrap();
     let man_claimed = ws_store
-        .freeze_candidate(&dep, s_claimed_lock, &kp_claimed, t1 + 10)
+        .freeze_candidate(&dep, s_claimed_lock, &kp_claimed, t1)
         .unwrap();
-    let _ = sup
-        .teardown_session(&dep, s_claimed_lock, &root_kp, t1 + 20)
+    let pub_worker_unk = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let esc_unk = gov
+        .submit_review_escalation(
+            &dep,
+            &rev_parent,
+            &pub_worker_unk.public_key(),
+            &man_claimed,
+            ReviewPublicationOp::Discard,
+            (t1, t1 + 600),
+        )
         .unwrap();
+    let _ = gov
+        .record_reviewer_approval(
+            esc_unk,
+            (man_claimed.review_digest(), ReviewPublicationOp::Discard),
+            &rev1_kp,
+            t1,
+        )
+        .unwrap();
+    let unk_chain_raw = match gov
+        .record_reviewer_approval(
+            esc_unk,
+            (man_claimed.review_digest(), ReviewPublicationOp::Discard),
+            &rev2_kp,
+            t1,
+        )
+        .unwrap()
+    {
+        capgate_ee_broker::ApprovalState::Approved { chain_bytes } => chain_bytes,
+        other => panic!("expected Approved, got {other:?}"),
+    };
+    let unk_chain = DelegationChain::decode_exact(&unk_chain_raw).unwrap();
     let claimed_call_struct =
         ReviewedWorkspaceCall::from_manifest(&man_claimed, ReviewPublicationOp::Discard).unwrap();
     let claimed_call = build_adapter_call_v2(
-        pub_worker.suite(),
+        pub_worker_unk.suite(),
         NAMESPACE_REVIEWED_WORKSPACE,
         ReviewPublicationOp::Discard.op_bit(),
         review_publication_resource(
@@ -1653,26 +1888,41 @@ fn retention_bounded_session_gc_preserves_active_grace_applied_and_claimed_attem
         claimed_call_struct.encode(),
     )
     .unwrap();
-    let fake_receipt = random_object_id().unwrap();
+    let unk_sub = sign_typed_action(
+        &unk_chain,
+        &pub_worker_unk,
+        epoch.policy(),
+        1,
+        t1,
+        claimed_call,
+    )
+    .unwrap();
+    inject_uncertain.store(true, Ordering::SeqCst);
+    let unk_res = gw.submit_action(&unk_sub).unwrap();
+    assert_eq!(unk_res.decision.decision, DecisionKind::Allow);
+    assert_eq!(unk_res.outcome, Some(ExecOutcome::Unknown));
+
     let mut pg_client = pg.connect_client().unwrap();
-    pg_client
-        .execute(
-            "INSERT INTO attempts \
-             (deployment_bytes, auth_receipt_id, attempt_id, replica_id, status, submission_bytes, call_bytes) \
-             VALUES ($1, $2, $3, $4, 'CLAIMED', $5, $6)",
-            &[
-                &dep.to_bytes().as_slice(),
-                &fake_receipt.as_bytes().as_slice(),
-                &random_object_id().unwrap().as_bytes().as_slice(),
-                &random_object_id().unwrap().as_bytes().as_slice(),
-                &b"synthetic-sub".as_slice(),
-                &claimed_call.to_bytes().as_slice(),
-            ],
+    let att_row = pg_client
+        .query_one(
+            "SELECT status, terminal_outcome, reconciled FROM attempts WHERE auth_receipt_id = $1",
+            &[&unk_res.auth_receipt_id.as_bytes().as_slice()],
         )
         .unwrap();
+    assert_eq!(att_row.get::<_, &str>(0), "TERMINAL");
+    assert_eq!(
+        att_row.get::<_, Option<i16>>(1),
+        Some(i16::from(ExecOutcome::Unknown as u8))
+    );
+    assert!(!att_row.get::<_, bool>(2));
 
-    // Run GC at `gc_now = t0 + 300` with `retention_grace_s = 200`!
-    let rep1 = sup.purge_expired_sessions(&dep, t0 + 300, 200).unwrap();
+    let _ = sup
+        .teardown_session(&dep, s_claimed_lock, &root_kp, t1 + 20)
+        .unwrap();
+
+    // Run GC at `gc_now = t0 + 350` (`~t1 + 245`) with `retention_grace_s = 200`!
+    let gc_now = t0 + 350;
+    let rep1 = sup.purge_expired_sessions(&dep, gc_now, 200).unwrap();
     let purged_set: BTreeSet<ObjectId> = rep1.purged_sessions().iter().copied().collect();
     assert_eq!(purged_set, BTreeSet::from([s_expired_old, s_revoked_old]));
     assert_eq!(rep1.purged_staged_entries(), 2);
@@ -1680,45 +1930,481 @@ fn retention_bounded_session_gc_preserves_active_grace_applied_and_claimed_attem
     assert_eq!(rep1.retained_due_to_unresolved_attempt(), &[s_claimed_lock]);
     assert_eq!(rep1.retained_active_or_applied(), 2); // `s_active` + `s_applied`!
 
+    // Verify `s_revoked_old`'s linked `ee_review_escalations`, `ee_approval_requests`, and
+    // `ee_approval_votes` were cascaded cleanly with zero orphaned rows!
+    for tbl in [
+        "ee_review_escalations",
+        "ee_approval_requests",
+        "ee_approval_votes",
+    ] {
+        let cnt: i64 = pg_client
+            .query_one(
+                &format!("SELECT COUNT(*) FROM {tbl} WHERE request_id = $1"),
+                &[&esc_rev_old.as_bytes().as_slice()],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(cnt, 0, "expected zero orphaned rows in {tbl}");
+    }
+
     // Verify `s_active`, `s_applied`, `s_in_grace`, and `s_claimed_lock` STILL exist, while
     // `s_expired_old` and `s_revoked_old` were deleted!
     assert_eq!(
-        sup.inspect_session(&dep, s_active, &root_kp, t0 + 300)
+        sup.inspect_session(&dep, s_active, &root_kp, gc_now)
             .unwrap()
             .status(),
         SessionStatus::Active
     );
     assert_eq!(
-        sup.inspect_session(&dep, s_applied, &root_kp, t0 + 300)
+        sup.inspect_session(&dep, s_applied, &root_kp, gc_now)
             .unwrap()
             .status(),
         SessionStatus::Applied
     );
     assert_eq!(
-        sup.inspect_session(&dep, s_claimed_lock, &root_kp, t0 + 300)
+        sup.inspect_session(&dep, s_claimed_lock, &root_kp, gc_now)
             .unwrap()
             .status(),
         SessionStatus::Revoked
     );
     assert!(
-        sup.inspect_session(&dep, s_expired_old, &root_kp, t0 + 300)
+        sup.inspect_session(&dep, s_expired_old, &root_kp, gc_now)
             .is_err()
     );
     assert!(
-        sup.inspect_session(&dep, s_revoked_old, &root_kp, t0 + 300)
+        sup.inspect_session(&dep, s_revoked_old, &root_kp, gc_now)
             .is_err()
     );
 
-    // Once the `CLAIMED` attempt is marked `COMPLETE` & `reconciled = TRUE` (`Failed` = `1`), the
-    // next `purge_expired_sessions` sweep cleanly purges `s_claimed_lock` too!
-    pg_client
-        .execute(
-            "UPDATE attempts SET status = 'COMPLETE', terminal_outcome = 1, reconciled = TRUE \
-             WHERE auth_receipt_id = $1",
-            &[&fake_receipt.as_bytes().as_slice()],
-        )
-        .unwrap();
-    let rep2 = sup.purge_expired_sessions(&dep, t0 + 305, 200).unwrap();
+    // Now reconcile the real `ExecOutcome::Unknown` attempt through `Gateway::reconcile_attempt`
+    // (`ConfirmedNoEffect` -> `ExecOutcome::Failed`, `reconciled = TRUE`), and prove the next
+    // `purge_expired_sessions` sweep cleanly purges `s_claimed_lock`!
+    let rec_out = gw.reconcile_attempt(unk_res.auth_receipt_id).unwrap();
+    assert_eq!(rec_out, AdapterReconcileOutcome::ConfirmedNoEffect);
+    let rep2 = sup.purge_expired_sessions(&dep, gc_now + 5, 200).unwrap();
     assert_eq!(rep2.purged_sessions(), &[s_claimed_lock]);
     assert!(rep2.retained_due_to_unresolved_attempt().is_empty());
+}
+
+struct FaultInjectingWorkspaceAdapter {
+    inner: ReviewedWorkspaceAdapter,
+    inject_uncertain: Arc<AtomicBool>,
+}
+
+impl ResourceAdapter for FaultInjectingWorkspaceAdapter {
+    fn namespace_id(&self) -> u16 {
+        self.inner.namespace_id()
+    }
+
+    fn executor_id(&self) -> &str {
+        self.inner.executor_id()
+    }
+
+    fn derive_cost(&self, call: &TypedToolCall) -> Result<[u64; 2], RuntimeError> {
+        self.inner.derive_cost(call)
+    }
+
+    fn execute(
+        &self,
+        idempotency_key: &[u8; 32],
+        call: &TypedToolCall,
+        profile: ProfileId,
+    ) -> AdapterExecOutcome {
+        if self.inject_uncertain.swap(false, Ordering::SeqCst) {
+            return AdapterExecOutcome::Uncertain(RuntimeError::Executor(
+                "simulated network drop mid-publication".into(),
+            ));
+        }
+        self.inner.execute(idempotency_key, call, profile)
+    }
+
+    fn reconcile(
+        &self,
+        idempotency_key: &[u8; 32],
+        call: &TypedToolCall,
+        profile: ProfileId,
+    ) -> Result<AdapterReconcileOutcome, RuntimeError> {
+        self.inner.reconcile(idempotency_key, call, profile)
+    }
+}
+
+#[test]
+fn kms_cli_pinning_tls_prevalidation_and_v1_v3_sdk_signers() {
+    let tmp = TempTestDir::new("kms-cli-pin");
+    let pg = EphemeralPostgresCluster::start().unwrap();
+    let pg_url = pg.connection_string();
+    let now = now_unix();
+
+    // 1. Pre-validated TLS config & token checks (`Parse, don't validate`):
+    assert!(KmsMtlsIdentity::new(vec![b"bad-cert-der".to_vec()], vec![1, 2, 3]).is_err());
+    assert!(
+        KmsClientConfig::new(
+            KmsTransport::LoopbackTls {
+                addr: "127.0.0.1:8443".parse().unwrap(),
+                server_name: "localhost".into(),
+                pinned_ca_der: vec![b"bad-ca-der".to_vec()],
+                client_identity: None,
+            },
+            "valid-tok",
+            Duration::from_secs(2),
+        )
+        .is_err()
+    );
+    assert!(HermeticKmsEngine::new("bad token with spaces").is_err());
+
+    // 2. Stand up out-of-process KMS holding `root`, `inter`, `gw1`, and `gw2` + vault KEK `v1`:
+    let root_raw = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let inter_raw = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let leaf_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let gw1_raw = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let gw2_raw = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let (root_pub, inter_pub) = (root_raw.public_key(), inter_raw.public_key());
+    let (gw1_pub, gw2_pub) = (gw1_raw.public_key(), gw2_raw.public_key());
+
+    let seed_dir = tmp.path().join("seeds");
+    fs::create_dir_all(&seed_dir).unwrap();
+    save_secret_key(&seed_dir.join("root.key"), &root_raw).unwrap();
+    save_secret_key(&seed_dir.join("inter.key"), &inter_raw).unwrap();
+    save_secret_key(&seed_dir.join("gw1.key"), &gw1_raw).unwrap();
+    save_secret_key(&seed_dir.join("gw2.key"), &gw2_raw).unwrap();
+    let local_gw1_copy = tmp.path().join("local-gw1.key");
+    save_secret_key(&local_gw1_copy, &gw1_raw).unwrap();
+    let gw1_pub_path = tmp.path().join("gw1.pub");
+    let gw2_pub_path = tmp.path().join("gw2.pub");
+    save_public_key(&gw1_pub_path, &gw1_pub).unwrap();
+    save_public_key(&gw2_pub_path, &gw2_pub).unwrap();
+    drop((root_raw, inter_raw, gw1_raw, gw2_raw));
+
+    let kms_sock = tmp.path().join("kms-cli.sock");
+    let kms_tok = "kms_cli_tok_0011223344";
+    let kek_hex = "9999999999999999999999999999999999999999999999999999999999999999";
+    let _kms_proc = ChildGuard(Some(
+        Command::new(ee_bin())
+            .args([
+                "kms-serve-fixture",
+                "--socket",
+                kms_sock.to_str().unwrap(),
+                "--token",
+                kms_tok,
+                "--key",
+                &format!("hsm-root={}", seed_dir.join("root.key").display()),
+                "--key",
+                &format!("hsm-inter={}", seed_dir.join("inter.key").display()),
+                "--key",
+                &format!("hsm-gw1={}", seed_dir.join("gw1.key").display()),
+                "--key",
+                &format!("hsm-gw2={}", seed_dir.join("gw2.key").display()),
+                "--kek",
+                &format!("cli-kek:1={kek_hex}"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    ));
+    wait_for_socket(&kms_sock);
+    fs::remove_dir_all(&seed_dir).unwrap();
+
+    let kms_client = Arc::new(KmsCustodyClient::new(
+        KmsClientConfig::new(
+            KmsTransport::UnixSocket(kms_sock.clone()),
+            kms_tok,
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+    ));
+    let root_kms = KmsCustodySigner::connect_pinned(
+        Arc::clone(&kms_client),
+        CanonicalName::parse("hsm-root").unwrap(),
+        root_pub.clone(),
+    )
+    .unwrap();
+    let inter_kms = KmsCustodySigner::connect_pinned(
+        Arc::clone(&kms_client),
+        CanonicalName::parse("hsm-inter").unwrap(),
+        inter_pub.clone(),
+    )
+    .unwrap();
+
+    // 3. Verify `mint_root_grant` (v1), `attenuate_grant` (v1), `mint_root_grant_v3`, and
+    //    `attenuate_grant_v3` all work over `&KmsCustodySigner` (`DomainSigner`)!
+    let dep = Deployment {
+        audience: CanonicalName::parse("kms-cli-multi").unwrap(),
+        workspace: random_object_id().unwrap(),
+    };
+    let v1_root = mint_root_grant(
+        &root_kms,
+        &inter_pub,
+        dep.clone(),
+        GrantParams {
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "docs").unwrap(),
+            mask: CallOperation::ReadFile.required_mask(),
+            can_delegate: true,
+            not_before: now - 30,
+            exp: now + 900,
+        },
+    )
+    .unwrap();
+    let v1_leaf = attenuate_grant(
+        &inter_kms,
+        &v1_root,
+        &leaf_kp.public_key(),
+        GrantParams {
+            scope: ResourceScope::parse_fs(MatchMode::Exact, "docs/a.txt").unwrap(),
+            mask: CallOperation::ReadFile.required_mask(),
+            can_delegate: false,
+            not_before: now - 20,
+            exp: now + 600,
+        },
+    )
+    .unwrap();
+    let v1_decoded = DelegationChain::decode_exact(&v1_leaf).unwrap();
+    let dep_tether = TombstoneDependency::from_chain_hop(&v1_decoded, 0).unwrap();
+    let v3_root = mint_root_grant_v3(
+        &root_kms,
+        &inter_pub,
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "docs").unwrap(),
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: CallOperation::ReadFile.required_mask(),
+            can_delegate: true,
+            not_before: now - 30,
+            exp: now + 900,
+        },
+        vec![dep_tether],
+    )
+    .unwrap();
+    let v3_leaf = attenuate_grant_v3(
+        &inter_kms,
+        &v3_root,
+        &leaf_kp.public_key(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::Exact, "docs/a.txt").unwrap(),
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: CallOperation::ReadFile.required_mask(),
+            can_delegate: false,
+            not_before: now - 20,
+            exp: now + 600,
+        },
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        DelegationChain::decode_exact(&v3_leaf)
+            .unwrap()
+            .hops()
+            .len(),
+        2
+    );
+
+    // 4. Provision PostgreSQL with TWO active `ReceiptSigner` entries (`gw1_pub` & `gw2_pub`)
+    //    and test `capgate-ee checkpoint` `--gateway-pub`, `--sealed-vault`, and `--vault-min-version`!
+    let mut entries = vec![
+        TrustEntry {
+            role: TrustRole::Root,
+            key: root_pub,
+            valid_from: now - 120,
+            valid_until: now + 3_600,
+            revoked_at: 0,
+        },
+        TrustEntry {
+            role: TrustRole::ReceiptSigner,
+            key: gw1_pub,
+            valid_from: now - 120,
+            valid_until: now + 3_600,
+            revoked_at: 0,
+        },
+        TrustEntry {
+            role: TrustRole::ReceiptSigner,
+            key: gw2_pub,
+            valid_from: now - 120,
+            valid_until: now + 3_600,
+            revoked_at: 0,
+        },
+    ];
+    entries.sort_by_key(|e| (e.role as u8, capgate_crypto::key_id(&e.key)));
+    let trust = TrustBundle { epoch: 1, entries };
+    let policy = PolicyRecord {
+        deployment: dep.clone(),
+        profile: ProfileId::Default,
+        mode: EnforcementMode::Cooperative,
+        epoch: 1,
+        ttl_limit: 3_600,
+        skew: 30,
+        schema: SCHEMA_VERSION_V2,
+        trust_digest: capgate_crypto::trust_digest(SuiteId::HybridEd25519MlDsa65, &trust),
+    };
+    let multi_epoch = capgate_crypto::ValidatedEpoch::validate(policy, trust).unwrap();
+    let _ = PostgresStateBackend::provision(pg_url, &multi_epoch, now - 120, now + 3_600).unwrap();
+
+    let vault_id = CanonicalName::parse("cli-vault").unwrap();
+    let sealed = SealedVaultEnvelope::seal_vault_json(
+        kms_client.as_ref(),
+        &dep,
+        &vault_id,
+        CanonicalName::parse("cli-kek").unwrap(),
+        1,
+        br#"{"secrets":[],"routes":[]}"#,
+    )
+    .unwrap();
+    let sealed_path = tmp.path().join("vault.eesv");
+    fs::write(&sealed_path, sealed.to_bytes()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sealed_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let ws_hex = to_hex(dep.workspace.as_bytes());
+    let ws_dir = tmp.path().join("ws");
+
+    // Negative A: Omitting `--gateway-pub` when 2 active ReceiptSigners exist MUST fail closed!
+    let st_ambig = Command::new(ee_bin())
+        .args([
+            "checkpoint",
+            "--pg-url",
+            pg_url,
+            "--audience",
+            dep.audience.as_str(),
+            "--workspace",
+            &ws_hex,
+            "--workspace-dir",
+            ws_dir.to_str().unwrap(),
+            "--gateway-kms-uri",
+            "hsm-gw1",
+            "--gateway-kms-socket",
+            kms_sock.to_str().unwrap(),
+            "--gateway-kms-token",
+            kms_tok,
+        ])
+        .status()
+        .unwrap();
+    assert!(!st_ambig.success());
+
+    // Negative B: Pinning `--gateway-pub gw2.pub` when KMS URI `hsm-gw1` returns `gw1` (another
+    // valid ReceiptSigner in the SAME TrustBundle!) MUST fail closed!
+    let st_misrouted = Command::new(ee_bin())
+        .args([
+            "checkpoint",
+            "--pg-url",
+            pg_url,
+            "--audience",
+            dep.audience.as_str(),
+            "--workspace",
+            &ws_hex,
+            "--workspace-dir",
+            ws_dir.to_str().unwrap(),
+            "--gateway-pub",
+            gw2_pub_path.to_str().unwrap(),
+            "--gateway-kms-uri",
+            "hsm-gw1",
+            "--gateway-kms-socket",
+            kms_sock.to_str().unwrap(),
+            "--gateway-kms-token",
+            kms_tok,
+        ])
+        .status()
+        .unwrap();
+    assert!(!st_misrouted.success());
+
+    // Negative C: `--vault-min-version 2` against `key_version = 1` sealed vault fails closed on version!
+    let out_rollback = Command::new(ee_bin())
+        .args([
+            "checkpoint",
+            "--pg-url",
+            pg_url,
+            "--audience",
+            dep.audience.as_str(),
+            "--workspace",
+            &ws_hex,
+            "--workspace-dir",
+            ws_dir.to_str().unwrap(),
+            "--gateway-pub",
+            gw1_pub_path.to_str().unwrap(),
+            "--gateway-kms-uri",
+            "hsm-gw1",
+            "--gateway-kms-socket",
+            kms_sock.to_str().unwrap(),
+            "--gateway-kms-token",
+            kms_tok,
+            "--sealed-vault",
+            sealed_path.to_str().unwrap(),
+            "--vault-id",
+            "cli-vault",
+            "--vault-min-version",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_rollback.status.success());
+    let rollback_err = String::from_utf8_lossy(&out_rollback.stderr);
+    assert!(
+        rollback_err.contains("key_version"),
+        "expected key_version rollback failure, got: {rollback_err}"
+    );
+
+    // Positive D: `--gateway-pub gw1.pub` + `--gateway-kms-uri hsm-gw1` + `--sealed-vault` +
+    //             `--vault-min-version 1` succeeds!
+    let st_ok = Command::new(ee_bin())
+        .args([
+            "checkpoint",
+            "--pg-url",
+            pg_url,
+            "--audience",
+            dep.audience.as_str(),
+            "--workspace",
+            &ws_hex,
+            "--workspace-dir",
+            ws_dir.to_str().unwrap(),
+            "--gateway-pub",
+            gw1_pub_path.to_str().unwrap(),
+            "--gateway-kms-uri",
+            "hsm-gw1",
+            "--gateway-kms-socket",
+            kms_sock.to_str().unwrap(),
+            "--gateway-kms-token",
+            kms_tok,
+            "--sealed-vault",
+            sealed_path.to_str().unwrap(),
+            "--vault-id",
+            "cli-vault",
+            "--vault-min-version",
+            "1",
+        ])
+        .status()
+        .unwrap();
+    assert!(st_ok.success());
+
+    // Positive E: Local `--gateway-key` paired with KMS-unsealed `--sealed-vault` succeeds!
+    let st_hybrid_ok = Command::new(ee_bin())
+        .args([
+            "checkpoint",
+            "--pg-url",
+            pg_url,
+            "--audience",
+            dep.audience.as_str(),
+            "--workspace",
+            &ws_hex,
+            "--workspace-dir",
+            ws_dir.to_str().unwrap(),
+            "--gateway-key",
+            local_gw1_copy.to_str().unwrap(),
+            "--gateway-kms-socket",
+            kms_sock.to_str().unwrap(),
+            "--gateway-kms-token",
+            kms_tok,
+            "--sealed-vault",
+            sealed_path.to_str().unwrap(),
+            "--vault-id",
+            "cli-vault",
+            "--vault-min-version",
+            "1",
+        ])
+        .status()
+        .unwrap();
+    assert!(st_hybrid_ok.success());
 }

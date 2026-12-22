@@ -20,8 +20,8 @@ const AUDIT_ARCH: u32 = 0xc000_003e;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("unsupported Linux seccomp architecture");
 
-const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
-const FUSE_CTL_SUPER_MAGIC: u64 = 0x6573_5543;
+const FUSE_SUPER_MAGIC: i128 = 0x6573_5546;
+const FUSE_CTL_SUPER_MAGIC: i128 = 0x6573_5543;
 const CONTROL_PROBE_TEXT: &[u8] = b"outside the protected workspace\n";
 const STAGING_TMP_ROOT: &str = "/tmp";
 const STAGING_NEW_ROOT: &str = "/tmp/cg-root";
@@ -264,6 +264,7 @@ fn bootstrap_pid_namespace(
     }
     if inner_pid == 0 {
         let code = match inner_pid1_entry(
+            supervisor_pid,
             bootstrap_pid,
             (host_uid, host_gid),
             child_fuse,
@@ -315,6 +316,7 @@ pub(crate) fn supervise_child_until_exit(
 }
 
 fn inner_pid1_entry(
+    supervisor_pid: libc::pid_t,
     bootstrap_pid: libc::pid_t,
     (host_uid, host_gid): (u32, u32),
     child_fuse: OwnedFd,
@@ -342,8 +344,26 @@ fn inner_pid1_entry(
     drop(child_seccomp);
 
     close_fds_from_3()?;
+    restore_guest_dumpable_for_seccomp(supervisor_pid)?;
     run_pre_exec_self_probe(&spec.forbidden_dirs, &spec.forbidden_files)?;
     exec_scrubbed_guest(&spec.command, &spec.env_pairs)
+}
+
+fn restore_guest_dumpable_for_seccomp(supervisor_pid: libc::pid_t) -> Result<(), String> {
+    // SAFETY: after closing all inherited fds `>= 3`, restore dumpability so the outer supervisor
+    // can inspect guest `mmap` file descriptors via `pidfd_getfd` under Yama.
+    unsafe {
+        check_rc(libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) as _)
+            .map_err(|e| format!("PR_SET_DUMPABLE=1: {e}"))?;
+        let _ = libc::prctl(
+            libc::PR_SET_PTRACER,
+            supervisor_pid as libc::c_ulong,
+            0,
+            0,
+            0,
+        );
+    }
+    Ok(())
 }
 
 fn configure_pdeath_and_pgid(parent_pid: libc::pid_t) -> Result<(), String> {
@@ -653,7 +673,7 @@ fn wait_for_supervisor_ready(ready_r: &mut OwnedFd) -> Result<(), String> {
     // SAFETY: reads 1 byte from owned pipe fd.
     let n = unsafe { check_rc(libc::read(ready_r.as_raw_fd(), b.as_mut_ptr().cast(), 1) as _) }
         .map_err(|e| format!("wait for FUSE supervisor ready byte: {e}"))?;
-    if n != 1 || b != [b'R'] {
+    if n != 1 || b != *b"R" {
         return Err("supervisor closed readiness pipe before FUSE startup".into());
     }
     Ok(())
@@ -812,6 +832,8 @@ fn bind_mount_path(src_str: &str, dst_str: &str, recursive: bool) -> Result<(), 
     Ok(())
 }
 
+const ST_RELATIME_FLAG: libc::c_ulong = 4096;
+
 fn remount_bind_readonly(dst_str: &str) -> Result<(), String> {
     let dst = CString::new(dst_str).map_err(|e| e.to_string())?;
     let mut vfs = MaybeUninit::<libc::statvfs>::uninit();
@@ -835,7 +857,7 @@ fn remount_bind_readonly(dst_str: &str) -> Result<(), String> {
             if (f & libc::ST_NODIRATIME) != 0 {
                 preserved |= libc::MS_NODIRATIME;
             }
-            if (f & libc::ST_RELATIME) != 0 {
+            if (f & ST_RELATIME_FLAG) != 0 {
                 preserved |= libc::MS_RELATIME;
             }
         }
@@ -1159,7 +1181,7 @@ fn evaluate_mmap_notif(
         return Err(libc::EPERM);
     }
     let dev = st.st_dev;
-    let fs_type = stfs.f_type as u64;
+    let fs_type = i128::from(stfs.f_type);
     if dev == blocked_dev || fs_type == FUSE_SUPER_MAGIC || fs_type == FUSE_CTL_SUPER_MAGIC {
         return Err(libc::EPERM);
     }

@@ -350,9 +350,34 @@ fn mode_preflight_auto_selection_and_non_enforced_install_fail_closed() {
 mod linux_kernel_acceptance {
     use super::*;
     use capgate_sdk::{CustodyEpochInput, init_custody_dir};
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::{Child, Stdio};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Child, ChildStdout, Stdio};
     use std::time::{Duration, Instant};
+
+    fn guest_python() -> &'static str {
+        if Path::new("/usr/bin/python3").is_file() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        }
+    }
+
+    fn expect_child_line(out_r: &mut BufReader<ChildStdout>, sess: &mut Child, expected: &str) {
+        let mut line = String::new();
+        let read_res = out_r.read_line(&mut line);
+        if read_res.is_ok() && line.trim() == expected {
+            return;
+        }
+        let status = sess.try_wait().ok().flatten();
+        let mut err_buf = String::new();
+        if let Some(mut se) = sess.stderr.take() {
+            let _ = se.read_to_string(&mut err_buf);
+        }
+        panic!(
+            "expected child stdout line {expected:?}, got {:?} (read_res={read_res:?}, status={status:?}, stderr={err_buf:?})",
+            line.trim()
+        );
+    }
 
     struct ChildKillGuard(Option<Child>);
 
@@ -778,7 +803,7 @@ print("REVOKED_FD_DENIED_OK", flush=True)
                 "--mode",
                 "enforced",
                 "--",
-                "python3",
+                guest_python(),
                 "-c",
                 &py_probe,
             ])
@@ -789,9 +814,7 @@ print("REVOKED_FD_DENIED_OK", flush=True)
             .unwrap();
 
         let mut stdout_a = BufReader::new(sess_a.stdout.take().unwrap());
-        let mut line = String::new();
-        stdout_a.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "READY_HOLDING_FD");
+        expect_child_line(&mut stdout_a, &mut sess_a, "READY_HOLDING_FD");
 
         // Revoke `grant_a` live over `gw.sock` while `sess_a` holds `fd` open!
         let rev_a = env.tmp.path().join("rev-a.bin");
@@ -870,9 +893,7 @@ print("REVOKED_FD_DENIED_OK", flush=True)
 
         // Resume `sess_a` to assert `EACCES` on the held open fd!
         sess_a.stdin.as_mut().unwrap().write_all(b"go\n").unwrap();
-        line.clear();
-        stdout_a.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "REVOKED_FD_DENIED_OK");
+        expect_child_line(&mut stdout_a, &mut sess_a, "REVOKED_FD_DENIED_OK");
         let st_a = sess_a.wait().unwrap();
         assert!(st_a.success());
     }
@@ -962,7 +983,7 @@ print("CASCADE_REVOKED_OK", flush=True)
                 "--mode",
                 "enforced",
                 "--",
-                "python3",
+                guest_python(),
                 "-c",
                 py_hot,
             ])
@@ -973,9 +994,7 @@ print("CASCADE_REVOKED_OK", flush=True)
             .unwrap();
 
         let mut out_r = BufReader::new(sess.stdout.take().unwrap());
-        let mut line = String::new();
-        out_r.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "BEFORE_INSTALL_OK");
+        expect_child_line(&mut out_r, &mut sess, "BEFORE_INSTALL_OK");
 
         // Request -> Approve -> Install `--session <sid>` WITHOUT restarting the running session!
         let access_dir = env.tmp.path().join("access");
@@ -1060,9 +1079,7 @@ print("CASCADE_REVOKED_OK", flush=True)
             .unwrap()
             .write_all(b"installed\n")
             .unwrap();
-        line.clear();
-        out_r.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "AFTER_INSTALL_OK");
+        expect_child_line(&mut out_r, &mut sess, "AFTER_INSTALL_OK");
 
         // Revoke primary `src/auth` grant -> cuts off BOTH open fds (`login.rs` + `stripe.rs`)!
         let rev_p = env.tmp.path().join("rev-p.bin");
@@ -1108,9 +1125,7 @@ print("CASCADE_REVOKED_OK", flush=True)
             .unwrap()
             .write_all(b"revoked\n")
             .unwrap();
-        line.clear();
-        out_r.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "CASCADE_REVOKED_OK");
+        expect_child_line(&mut out_r, &mut sess, "CASCADE_REVOKED_OK");
         assert!(sess.wait().unwrap().success());
     }
 
@@ -1221,7 +1236,7 @@ print("FROZEN_WRITER_DENIED_OK", flush=True)
                 "--changes",
                 "review",
                 "--",
-                "python3",
+                guest_python(),
                 "-c",
                 py_edit,
             ])
@@ -1232,9 +1247,7 @@ print("FROZEN_WRITER_DENIED_OK", flush=True)
             .unwrap();
 
         let mut out_r = BufReader::new(sess.stdout.take().unwrap());
-        let mut line = String::new();
-        out_r.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "EDITS_READY_HOLDING_WRITER");
+        expect_child_line(&mut out_r, &mut sess, "EDITS_READY_HOLDING_WRITER");
 
         // Backing workspace disk file MUST still hold original bytes!
         assert_eq!(
@@ -1266,9 +1279,7 @@ print("FROZEN_WRITER_DENIED_OK", flush=True)
         );
 
         sess.stdin.as_mut().unwrap().write_all(b"frozen\n").unwrap();
-        line.clear();
-        out_r.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "FROZEN_WRITER_DENIED_OK");
+        expect_child_line(&mut out_r, &mut sess, "FROZEN_WRITER_DENIED_OK");
         assert!(sess.wait().unwrap().success());
 
         // Stop `capgate serve` so `session apply`, `checkpoint`, `verify-receipt`, and `audit explain --effect-for` run cleanly!

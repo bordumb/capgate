@@ -554,8 +554,36 @@ impl LocalSessionStore {
             let raw = read_regular_bytes(&meta_path)?;
             views.push(decode_session_record(&raw)?.to_view());
         }
-        views.sort_by_key(|v| *v.session_id().as_bytes());
+        views.sort_by_key(|v| (v.base_revision(), *v.session_id().as_bytes()));
         Ok(views)
+    }
+
+    /// Count added, modified, or deleted entries in an `Active` review session's view relative to
+    /// its starting base snapshot (`Spec 0029 §3.2`).
+    pub fn count_staged_view_changes(&self, session_id: ObjectId) -> Result<usize, RuntimeError> {
+        let rec = self.read_session_record(session_id)?;
+        let (_, base_snap, _) =
+            self.load_base_revision_snapshot(&rec.workspace_name, rec.base_revision)?;
+        let chain = DelegationChain::decode_exact(&rec.worker_chain_bytes)?;
+        let leaf = chain
+            .hops()
+            .last()
+            .ok_or(RuntimeError::Conflict("empty worker grant chain"))?;
+        let base_proj = base_snap.project_authorized(&leaf.body().scope, leaf.excludes());
+        let staged =
+            WorkspaceTreeSnapshot::scan_dir(&self.session_dir(session_id).join("view"), false)?;
+        let mut changed = 0usize;
+        for (path, obj) in staged.entries() {
+            if base_proj.entries().get(path) != Some(obj) {
+                changed += 1;
+            }
+        }
+        for path in base_proj.entries().keys() {
+            if !staged.entries().contains_key(path) {
+                changed += 1;
+            }
+        }
+        Ok(changed)
     }
 
     /// Resolve a full 32-hex session ID or `4..=31`-hex prefix (`Spec 0029 §4.4`).
@@ -625,8 +653,10 @@ impl LocalSessionStore {
                 continue;
             }
             let rec = decode_session_record(&read_regular_bytes(&meta_path)?)?;
-            if rec.status != LocalSessionLifecycle::Active
-                || Some(rec.session_id) == exclude_session
+            if !matches!(
+                rec.status,
+                LocalSessionLifecycle::Active | LocalSessionLifecycle::Frozen
+            ) || Some(rec.session_id) == exclude_session
             {
                 continue;
             }

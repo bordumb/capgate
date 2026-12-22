@@ -15,7 +15,8 @@ use capgate_runtime::{Artifact, local_session::LocalSessionStore, write_artifact
 use capgate_sdk::{
     UnitCatalog, ValidatedEpoch,
     access::{
-        AccessRequestSubmission, AccessRequestView, AccessStore, ApprovalAuthority, ApprovalTerms,
+        AccessRequestStage, AccessRequestSubmission, AccessRequestView, AccessStore,
+        ApprovalAuthority, ApprovalTerms,
     },
     load_public_key, load_secret_key, read_input,
 };
@@ -52,10 +53,19 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
 }
 
 fn run_list(tail: &[String]) -> CliResult<()> {
-    let p = ParsedArgs::parse(tail, &["--home", "--store", "--issued-at"], &["--json"])?;
+    let p = ParsedArgs::parse(
+        tail,
+        &["--home", "--store", "--status", "--issued-at"],
+        &["--json"],
+    )?;
+    let status_filter = parse_access_status_filter(p.opt("--status"))?;
     let home = p.opt_path("--home").map(DeploymentHome::open).transpose()?;
     let store = open_access_store(&p, home.as_ref())?;
-    let views = store.list_requests(p.issued_at()?)?;
+    let views: Vec<AccessRequestView> = store
+        .list_requests(p.issued_at()?)?
+        .into_iter()
+        .filter(|v| status_filter.is_none_or(|st| v.stage() == st))
+        .collect();
     let mut out = std::io::stdout().lock();
     if p.has("--json") {
         let arr: Vec<Value> = views.iter().map(|v| view_json(v, None)).collect();
@@ -80,6 +90,22 @@ fn run_list(tail: &[String]) -> CliResult<()> {
         )?;
     }
     Ok(())
+}
+
+fn parse_access_status_filter(opt: Option<&str>) -> CliResult<Option<AccessRequestStage>> {
+    match opt {
+        None => Ok(None),
+        Some("pending") => Ok(Some(AccessRequestStage::Pending)),
+        Some("approved" | "approved_issued") => Ok(Some(AccessRequestStage::ApprovedIssued)),
+        Some("installed") => Ok(Some(AccessRequestStage::Installed)),
+        Some("denied") => Ok(Some(AccessRequestStage::Denied)),
+        Some("expired") => Ok(Some(AccessRequestStage::Expired)),
+        Some("cancelled") => Ok(Some(AccessRequestStage::Cancelled)),
+        Some(other) => Err(format!(
+            "unknown --status '{other}' (expected pending, approved, installed, denied, expired, or cancelled)"
+        )
+        .into()),
+    }
 }
 
 fn run_request(tail: &[String]) -> CliResult<()> {

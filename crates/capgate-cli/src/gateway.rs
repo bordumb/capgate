@@ -4,7 +4,7 @@ use super::home::{DeploymentHome, resolve_gateway_paths};
 use capgate_protocol::to_hex;
 use capgate_sdk::load_secret_key;
 
-pub(super) fn serve(rest: &[String]) -> CliResult<()> {
+pub(super) fn run_serve(rest: &[String]) -> CliResult<()> {
     #[cfg(not(unix))]
     {
         let _ = rest;
@@ -55,7 +55,7 @@ pub(super) fn serve(rest: &[String]) -> CliResult<()> {
     }
 }
 
-pub(super) fn checkpoint(rest: &[String]) -> CliResult<()> {
+pub(super) fn run_checkpoint(rest: &[String]) -> CliResult<()> {
     let p = ParsedArgs::parse(
         rest,
         &[

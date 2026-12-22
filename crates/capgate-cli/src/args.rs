@@ -153,10 +153,6 @@ impl ParsedArgs {
     }
 
     pub(super) fn resolve_grant_window(&self) -> CliResult<(u64, u64)> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| "system clock before UNIX epoch")?
-            .as_secs();
         match (self.opt("--ttl"), self.opt("--exp")) {
             (Some(_), Some(_)) => Err(CliError::new(
                 "conflicting_expiry",
@@ -165,7 +161,10 @@ impl ParsedArgs {
             .into()),
             (Some(ttl_raw), None) => {
                 let ttl = parse_ttl_duration(ttl_raw)?;
-                let not_before = self.opt_number("--not-before")?.unwrap_or(now);
+                let not_before = match self.opt_number("--not-before")? {
+                    Some(nb) => nb,
+                    None => self.issued_at()?,
+                };
                 let exp = not_before
                     .checked_add(ttl)
                     .ok_or("grant expiry timestamp overflow")?;

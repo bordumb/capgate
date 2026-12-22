@@ -1,11 +1,12 @@
-//! Outside-project registry linking canonical project directories (by path + `(dev, ino)`)
+//! Outside-project registry linking canonical project directories (by path + `(dev, ino, btime)`)
 //! to private `0700` deployment homes under `<account_home>/.capgate/projects/` (`Spec 0029 §3.1`).
 //!
 //! Security invariants:
 //! - Resolves `<account_home>` strictly from the OS user database (`getpwuid_r(geteuid())`),
 //!   NEVER consulting `$HOME`, `CAPGATE_*`, or any file inside the project.
 //! - Serializes registry reads/writes with an advisory `flock` lockfile and atomic renames.
-//! - Detects directory replacement at the same path via `(dev, ino)` mismatch and fails closed.
+//! - Detects directory replacement at the same path via `(dev, ino, btime_ns)` mismatch and fails
+//!   closed even when `ext4` recycles a freed inode number.
 
 use super::{
     CliResult,
@@ -16,7 +17,7 @@ use super::{
     },
 };
 use capgate_files::{
-    account_home_dir, lock_private_file_exclusive, open_regular, path_dev_ino_nofollow,
+    account_home_dir, lock_private_file_exclusive, open_regular, path_identity_nofollow,
     read_bounded,
 };
 use capgate_protocol::{EnforcementMode, ProfileId, to_hex};
@@ -30,13 +31,17 @@ pub(super) struct ProjectLink {
     pub project_path: PathBuf,
     pub dev: u64,
     pub ino: u64,
+    pub btime_ns: Option<u128>,
     pub home_dir: PathBuf,
 }
 
 pub(super) enum LinkOutcome {
     Created(DeploymentHome),
     AlreadyLinked(DeploymentHome),
-    Relinked(DeploymentHome),
+    Relinked {
+        home: DeploymentHome,
+        previous_home_dir: PathBuf,
+    },
 }
 
 /// Fail closed if running inside an active Capgate session (`Spec 0029 §3.1`).
@@ -66,8 +71,20 @@ pub(super) fn private_registry_root() -> CliResult<PathBuf> {
     Ok(root)
 }
 
+fn identity_matches(link: &ProjectLink, dev: u64, ino: u64, btime_ns: Option<u128>) -> bool {
+    if (dev, ino) != (link.dev, link.ino) {
+        return false;
+    }
+    if let (Some(cur), Some(stored)) = (btime_ns, link.btime_ns)
+        && cur != stored
+    {
+        return false;
+    }
+    true
+}
+
 /// Find the linked project covering `start_dir` (checking `start_dir` and ancestors).
-/// Fails closed if the directory at the recorded path was replaced (different `(dev, ino)`).
+/// Fails closed if the directory at the recorded path was replaced.
 pub(super) fn find_linked_project(
     start_dir: &Path,
 ) -> CliResult<Option<(ProjectLink, DeploymentHome)>> {
@@ -78,18 +95,9 @@ pub(super) fn find_linked_project(
     let mut cursor: Option<&Path> = Some(canon_start.as_path());
     while let Some(dir) = cursor {
         if let Some(link) = links.iter().find(|l| l.project_path == dir) {
-            let (cur_dev, cur_ino) = path_dev_ino_nofollow(&link.project_path)?;
-            if (cur_dev, cur_ino) != (link.dev, link.ino) {
-                return Err(CliError::new(
-                    "directory_replaced",
-                    format!(
-                        "directory '{}' was replaced since it was linked to Capgate",
-                        link.project_path.display()
-                    ),
-                )
-                .with_why("directory inode changed; refusing to reuse the previous deployment home")
-                .with_next(vec!["capgate".into(), "init".into(), "--relink".into()])
-                .into());
+            let (dev, ino, btime_ns) = path_identity_nofollow(&link.project_path)?;
+            if !identity_matches(link, dev, ino, btime_ns) {
+                return Err(replaced_directory_error(&link.project_path).into());
             }
             let home = DeploymentHome::open(&link.home_dir)?;
             return Ok(Some((link.clone(), home)));
@@ -97,6 +105,46 @@ pub(super) fn find_linked_project(
         cursor = dir.parent();
     }
     Ok(None)
+}
+
+/// Inspect an exact existing link for `project_dir` (returning `Ok(Some(home))` if linked with
+/// matching identity, `Ok(None)` if unlinked, or `Err(directory_replaced)` if inode/btime changed).
+pub(super) fn inspect_exact_project_link(project_dir: &Path) -> CliResult<Option<DeploymentHome>> {
+    let root = private_registry_root()?;
+    let _lock = lock_registry(&root)?;
+    let meta = std::fs::symlink_metadata(project_dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CliError::new(
+            "invalid_project_dir",
+            format!(
+                "'{}' must be an existing non-symlink directory",
+                project_dir.display()
+            ),
+        )
+        .into());
+    }
+    let canon = project_dir.canonicalize()?;
+    let (dev, ino, btime_ns) = path_identity_nofollow(&canon)?;
+    let links = read_registry(&root)?;
+    let Some(existing) = links.iter().find(|l| l.project_path == canon) else {
+        return Ok(None);
+    };
+    if !identity_matches(existing, dev, ino, btime_ns) {
+        return Err(replaced_directory_error(&canon).into());
+    }
+    Ok(Some(DeploymentHome::open(&existing.home_dir)?))
+}
+
+/// Return the previous deployment home path if `project_dir` has an existing link entry.
+pub(super) fn existing_link_home_dir(project_dir: &Path) -> CliResult<Option<PathBuf>> {
+    let root = private_registry_root()?;
+    let _lock = lock_registry(&root)?;
+    let canon = project_dir.canonicalize()?;
+    let links = read_registry(&root)?;
+    Ok(links
+        .into_iter()
+        .find(|l| l.project_path == canon)
+        .map(|l| l.home_dir))
 }
 
 /// Link `project_dir` to a private `0700` deployment home outside the project (`Spec 0029 §3.1`).
@@ -119,45 +167,55 @@ pub(super) fn link_or_inspect_project(
         .into());
     }
     let canon_project = project_dir.canonicalize()?;
-    let (dev, ino) = path_dev_ino_nofollow(&canon_project)?;
+    let (dev, ino, btime_ns) = path_identity_nofollow(&canon_project)?;
     let mut links = read_registry(&root)?;
     if let Some(pos) = links.iter().position(|l| l.project_path == canon_project) {
-        let existing = &links[pos];
-        if (existing.dev, existing.ino) == (dev, ino) && !relink {
-            let home = DeploymentHome::open(&existing.home_dir)?;
-            return Ok(LinkOutcome::AlreadyLinked(home));
+        let matched = identity_matches(&links[pos], dev, ino, btime_ns);
+        if matched && !relink {
+            return Ok(LinkOutcome::AlreadyLinked(DeploymentHome::open(
+                &links[pos].home_dir,
+            )?));
         }
-        if (existing.dev, existing.ino) != (dev, ino) && !relink {
-            return Err(CliError::new(
-                "directory_replaced",
-                format!(
-                    "directory '{}' was replaced since it was previously linked",
-                    canon_project.display()
-                ),
-            )
-            .with_why("pass --relink to create a fresh deployment home for the new directory")
-            .with_next(vec!["capgate".into(), "init".into(), "--relink".into()])
-            .into());
+        if !matched && !relink {
+            return Err(replaced_directory_error(&canon_project).into());
         }
+        let previous_home_dir = links[pos].home_dir.clone();
         let (home, _) = create_project_home(&root, &canon_project, mode)?;
         links[pos] = ProjectLink {
             project_path: canon_project,
             dev,
             ino,
+            btime_ns,
             home_dir: home.root().to_path_buf(),
         };
         write_registry(&root, &links)?;
-        return Ok(LinkOutcome::Relinked(home));
+        return Ok(LinkOutcome::Relinked {
+            home,
+            previous_home_dir,
+        });
     }
     let (home, _) = create_project_home(&root, &canon_project, mode)?;
     links.push(ProjectLink {
         project_path: canon_project,
         dev,
         ino,
+        btime_ns,
         home_dir: home.root().to_path_buf(),
     });
     write_registry(&root, &links)?;
     Ok(LinkOutcome::Created(home))
+}
+
+fn replaced_directory_error(path: &Path) -> CliError {
+    CliError::new(
+        "directory_replaced",
+        format!(
+            "directory '{}' was replaced since it was linked to Capgate",
+            path.display()
+        ),
+    )
+    .with_why("directory identity changed; pass --relink to create a fresh deployment home while keeping the old records")
+    .with_next(vec!["capgate".into(), "init".into(), "--relink".into()])
 }
 
 fn create_project_home(
@@ -250,6 +308,10 @@ fn read_registry(root: &Path) -> CliResult<Vec<ProjectLink>> {
             .get("ino")
             .and_then(Value::as_u64)
             .ok_or("missing ino")?;
+        let btime_ns = item
+            .get("btime_ns")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u128>().ok());
         let h = item
             .get("home_dir")
             .and_then(Value::as_str)
@@ -258,6 +320,7 @@ fn read_registry(root: &Path) -> CliResult<Vec<ProjectLink>> {
             project_path: PathBuf::from(p),
             dev,
             ino,
+            btime_ns,
             home_dir: PathBuf::from(h),
         });
     }
@@ -272,6 +335,7 @@ fn write_registry(root: &Path, links: &[ProjectLink]) -> CliResult<()> {
                 "project_path": l.project_path.display().to_string(),
                 "dev": l.dev,
                 "ino": l.ino,
+                "btime_ns": l.btime_ns.map(|b| b.to_string()),
                 "home_dir": l.home_dir.display().to_string(),
             })
         })

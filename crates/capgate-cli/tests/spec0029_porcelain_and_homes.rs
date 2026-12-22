@@ -327,20 +327,54 @@ fn spawn_home_server(home: &Path, sock: &Path) -> Child {
             "--socket",
             sock.to_str().unwrap(),
             "--max-requests",
-            "10",
+            "25",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn serve");
-    for _ in 0..50 {
-        if sock.exists() {
+    for _ in 0..100 {
+        if socket_ready(sock) {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    assert!(sock.exists(), "socket did not appear");
+    assert!(socket_ready(sock), "socket did not reach mode 0600");
     server
+}
+
+fn socket_ready(sock: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(sock).is_ok_and(|m| (m.mode() & 0o077) == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        sock.exists()
+    }
+}
+
+fn lock_registry() -> std::sync::MutexGuard<'static, ()> {
+    REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn run_capgate_with_stdin(cwd: Option<&Path>, args: &[&str], stdin_bytes: &[u8]) -> Output {
+    use std::io::Write;
+    let mut cmd = Command::new(bin());
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_remove("CAPGATE_SESSION_ID");
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd.spawn().expect("spawn capgate");
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(stdin_bytes);
+    }
+    child.wait_with_output().expect("wait capgate")
 }
 
 fn build_test_epoch(now: u64) -> (ValidatedEpoch, KeyPair) {
@@ -529,7 +563,7 @@ fn sec21_run_and_freeze_reject_expired_and_not_yet_valid_grants_before_child_exe
 
 #[test]
 fn sec3_everyday_init_ignores_home_env_and_detects_replaced_directory() {
-    let _serial = REGISTRY_TEST_LOCK.lock().expect("lock");
+    let _serial = lock_registry();
     let tmp = TempDirGuard::new("everyday-init");
     let (proj, mut cleanup) = setup_dirty_project(tmp.path());
     let fake_home = tmp.path().join("attacker-home");
@@ -547,11 +581,7 @@ fn sec3_everyday_init_ignores_home_env_and_detects_replaced_directory() {
             && home_dir.starts_with(account_home_dir().unwrap().join(".capgate"))
     );
     assert_eq!(v1["status"].as_str(), Some("created"));
-    let init2 = run_capgate(
-        Some(&proj),
-        &["init", "--mode", "cooperative", "--json"],
-        &[],
-    );
+    let init2 = run_capgate(Some(&proj), &["init", "--json"], &[]);
     assert_eq!(json_out(&init2)["status"].as_str(), Some("already_linked"));
     assert!(
         !run_capgate(
@@ -562,8 +592,10 @@ fn sec3_everyday_init_ignores_home_env_and_detects_replaced_directory() {
         .status
         .success()
     );
+    let repl = tmp.path().join("myproj-repl");
+    fs::create_dir_all(repl.join("src")).unwrap();
     fs::remove_dir_all(&proj).unwrap();
-    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::rename(&repl, &proj).unwrap();
     let rep = run_capgate(
         Some(&proj),
         &["init", "--mode", "cooperative", "--json"],
@@ -578,11 +610,15 @@ fn sec3_everyday_init_ignores_home_env_and_detects_replaced_directory() {
     let v_rel = json_out(&rel);
     cleanup.track_home(PathBuf::from(v_rel["home_dir"].as_str().unwrap()));
     assert_eq!(v_rel["status"].as_str(), Some("relinked"));
+    assert_eq!(
+        v_rel["previous_home_dir"].as_str(),
+        Some(home_dir.to_str().unwrap())
+    );
 }
 
 #[test]
 fn sec3_everyday_run_negative_controls_and_exit_codes() {
-    let _serial = REGISTRY_TEST_LOCK.lock().expect("lock");
+    let _serial = lock_registry();
     let tmp = TempDirGuard::new("everyday-neg");
     let (proj, mut cleanup) = setup_dirty_project(tmp.path());
     let init = run_capgate(
@@ -637,7 +673,7 @@ fn sec3_everyday_run_negative_controls_and_exit_codes() {
 
 #[test]
 fn sec3_everyday_run_review_writeback_conflict_and_crash_journal_resume() {
-    let _serial = REGISTRY_TEST_LOCK.lock().expect("lock");
+    let _serial = lock_registry();
     let tmp = TempDirGuard::new("everyday-flow");
     let (proj, mut cleanup) = setup_dirty_project(tmp.path());
     let init = run_capgate(
@@ -843,6 +879,24 @@ const INVALID_GRANT_FLAG_CASES: &[&[&str]] = &[
     ],
 ];
 
+fn execute_denial_hint_and_check_pending(deny: &Output, home: &Path) {
+    let deny_err = String::from_utf8_lossy(&deny.stderr);
+    let hint_line = deny_err
+        .lines()
+        .find_map(|l| l.strip_prefix("hint: "))
+        .expect("runnable hint line");
+    assert!(deny.status.success() && hint_line.starts_with("capgate access request "));
+    let hint_argv: Vec<&str> = hint_line.split_whitespace().skip(1).collect();
+    assert!(run_capgate(None, &hint_argv, &[]).status.success());
+    let hs = home.to_str().unwrap();
+    let pend = run_capgate(
+        None,
+        &["access", "list", "--home", hs, "--status", "pending"],
+        &[],
+    );
+    assert!(String::from_utf8_lossy(&pend.stdout).contains("secret.txt"));
+}
+
 #[test]
 fn sec4_expert_home_ttl_named_quota_call_and_negative_controls() {
     let tmp = TempDirGuard::new("expert-call");
@@ -881,8 +935,10 @@ fn sec4_expert_home_ttl_named_quota_call_and_negative_controls() {
             .status
             .success()
     );
-    let deny = call_read(&home, None, &g_fs, &leaf_k, "secret.txt", true);
-    assert!(deny.status.success() && String::from_utf8_lossy(&deny.stderr).contains("hint:"));
+    execute_denial_hint_and_check_pending(
+        &call_read(&home, None, &g_fs, &leaf_k, "secret.txt", true),
+        &home,
+    );
     assert!(
         call_read(&home, None, &g_fs, &leaf_k, "src/app.txt", false)
             .status
@@ -955,18 +1011,17 @@ fn sec4_expert_session_apply_default_and_sibling_revoke() {
             && String::from_utf8_lossy(&a1.stdout).contains("Project files: not written")
     );
     assert_eq!(fs::read_to_string(ws.join("src/app.txt")).unwrap(), "v1\n");
+    let app_list = run_capgate(
+        None,
+        &["session", "list", "--home", hs, "--status", "applied"],
+        &[],
+    );
+    assert!(String::from_utf8_lossy(&app_list.stdout).contains(&s1_id[..8]));
 
     let sid_a = run_expert_session(&home, &grant, false, "true");
-    let sid_b = run_expert_session(&home, &grant, false, "true");
-    let r_args = [
-        "session",
-        "revoke",
-        "--home",
-        hs,
-        "--session",
-        &sid_a[..8],
-        "--json",
-    ];
+    let sid_b = run_expert_session(&home, &grant, true, "echo b >> src/app.txt");
+    assert!(freeze_session(&home, &sid_b[..8], None).status.success());
+    let r_args = ["session", "revoke", "--home", hs, &sid_a[..8], "--json"];
     let srev_val = json_out(&run_capgate(None, &r_args, &[]));
     let also: Vec<&str> = srev_val["also_ended"]
         .as_array()
@@ -983,6 +1038,48 @@ fn sec4_expert_session_apply_default_and_sibling_revoke() {
     );
 }
 
+fn verify_access_request_status_filters(hs: &str, grant: &Path, leaf_k: &Path) {
+    let req_args = [
+        "access",
+        "request",
+        "--home",
+        hs,
+        "--session-chain",
+        grant.to_str().unwrap(),
+        "--leaf-key",
+        leaf_k.to_str().unwrap(),
+        "--scope",
+        "secret.txt",
+        "--ops",
+        "read_file",
+        "--duration",
+        "5m",
+        "--json",
+    ];
+    let rid = json_out(&run_capgate(None, &req_args, &[]))["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pend = run_capgate(
+        None,
+        &["access", "list", "--home", hs, "--status", "pending"],
+        &[],
+    );
+    let denied = run_capgate(
+        None,
+        &["access", "list", "--home", hs, "--status", "denied"],
+        &[],
+    );
+    let insp = run_capgate(
+        None,
+        &["access", "inspect", "--home", hs, "--request", &rid[..8]],
+        &[],
+    );
+    assert!(String::from_utf8_lossy(&pend.stdout).contains(&rid[..8]));
+    assert!(!String::from_utf8_lossy(&denied.stdout).contains(&rid[..8]));
+    assert!(String::from_utf8_lossy(&insp.stdout).contains(&rid));
+}
+
 #[test]
 fn sec4_expert_apply_with_write_project_and_access_list_short_ids() {
     let tmp = TempDirGuard::new("expert-wb");
@@ -997,8 +1094,6 @@ fn sec4_expert_apply_with_write_project_and_access_list_short_ids() {
         "30m",
     );
     mint_reviewer_grant(&home, &aud, &rev_cap);
-    let hs = home.to_str().unwrap();
-
     let sid = run_expert_session(&home, &grant, true, "echo wb-ok >> src/app.txt");
     assert!(freeze_session(&home, &sid[..8], None).status.success());
     let app = apply_expert_session(&home, &sid[..8], &rev_cap, true);
@@ -1010,37 +1105,7 @@ fn sec4_expert_apply_with_write_project_and_access_list_short_ids() {
             .unwrap()
             .contains("wb-ok")
     );
-
-    let (gs, ks) = (grant.to_str().unwrap(), leaf_k.to_str().unwrap());
-    let req_args = [
-        "access",
-        "request",
-        "--home",
-        hs,
-        "--session-chain",
-        gs,
-        "--leaf-key",
-        ks,
-        "--scope",
-        "secret.txt",
-        "--ops",
-        "read_file",
-        "--duration",
-        "5m",
-        "--json",
-    ];
-    let rid = json_out(&run_capgate(None, &req_args, &[]))["request_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let list_out = run_capgate(None, &["access", "list", "--home", hs], &[]);
-    let insp_out = run_capgate(
-        None,
-        &["access", "inspect", "--home", hs, "--request", &rid[..8]],
-        &[],
-    );
-    assert!(String::from_utf8_lossy(&list_out.stdout).contains(&rid[..8]));
-    assert!(String::from_utf8_lossy(&insp_out.stdout).contains(&rid));
+    verify_access_request_status_filters(home.to_str().unwrap(), &grant, &leaf_k);
 }
 
 #[cfg(unix)]
@@ -1104,4 +1169,187 @@ fn sec44_short_id_prefix_collision_fails_closed() {
         matches!(resolve_hex_id_prefix("abcd", &[a, b]), Err(capgate_protocol::IdPrefixError::Ambiguous { matches, .. }) if matches.len() == 2)
     );
     assert_eq!(resolve_hex_id_prefix("abcd0001", &[a, b]).unwrap(), a);
+}
+
+fn decide_timed(sub: &str, home: &Path, sid_short: &str, rev_cap: &Path, ts: u64) -> Output {
+    let ts_s = ts.to_string();
+    let rkey = home.join("keys/reviewer.key");
+    let args = [
+        "session",
+        sub,
+        "--home",
+        home.to_str().unwrap(),
+        "--session",
+        sid_short,
+        "--reviewer-chain",
+        rev_cap.to_str().unwrap(),
+        "--reviewer-key",
+        rkey.to_str().unwrap(),
+        "--issued-at",
+        &ts_s,
+    ];
+    run_capgate(None, &args, &[])
+}
+
+#[test]
+fn sec21_apply_rejects_expired_worker_while_discard_remains_allowed() {
+    let tmp = TempDirGuard::new("sec21-apply");
+    let (_, home, aud) = setup_expert_home(tmp.path(), None);
+    let (_, leaf_pub) = keygen_ed25519(tmp.path(), "leaf");
+    let now = unix_now();
+    let ts_start = now.to_string();
+    let (grant, rev_cap) = (tmp.path().join("leaf.cap"), tmp.path().join("rev.cap"));
+    let extra = [
+        "--match",
+        "prefix",
+        "--scope",
+        "src",
+        "--ops",
+        "read_file,list_directory,write_file",
+        "--issued-at",
+        &ts_start,
+        "--ttl",
+        "5s",
+    ];
+    assert!(
+        mint_grant_with_extra(&home, &leaf_pub, &grant, &extra)
+            .status
+            .success()
+    );
+    mint_reviewer_grant(&home, &aud, &rev_cap);
+    let ok = run_timed_cmd(&home, &grant, now, true, "echo m >> src/app.txt");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let sid = json_out(&ok)["session_id"].as_str().unwrap().to_owned();
+    assert!(
+        freeze_session(&home, &sid[..8], Some(&ts_start))
+            .status
+            .success()
+    );
+    let app = decide_timed("apply", &home, &sid[..8], &rev_cap, now + 10);
+    assert!(!app.status.success() && String::from_utf8_lossy(&app.stderr).contains("expired"));
+    let disc = decide_timed("discard", &home, &sid[..8], &rev_cap, now + 10);
+    assert!(
+        disc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&disc.stderr)
+    );
+}
+
+#[test]
+fn sec3_non_tty_review_discard_fails_closed_without_review_id() {
+    let _serial = lock_registry();
+    let tmp = TempDirGuard::new("non-tty-disc");
+    let (proj, mut cleanup) = setup_dirty_project(tmp.path());
+    let init = run_capgate(
+        Some(&proj),
+        &["init", "--mode", "cooperative", "--json"],
+        &[],
+    );
+    cleanup.track_home(PathBuf::from(json_out(&init)["home_dir"].as_str().unwrap()));
+    assert!(
+        run_capgate(
+            Some(&proj),
+            &[
+                "run",
+                "--allow",
+                "src/auth",
+                "--",
+                "sh",
+                "-c",
+                "echo d >> src/auth/login.rs"
+            ],
+            &[],
+        )
+        .status
+        .success()
+    );
+    let denied = run_capgate_with_stdin(Some(&proj), &["review", "--discard", "--json"], b"yes\n");
+    assert!(!denied.status.success());
+    let err_j = json_err(&denied);
+    assert_eq!(err_j["code"].as_str(), Some("review_tty_required"));
+    let next = err_j["next_command"].as_array().unwrap();
+    let (sid_s, rev_id) = (next[2].as_str().unwrap(), next[4].as_str().unwrap());
+    let ok = run_capgate(
+        Some(&proj),
+        &["review", sid_s, "--discard", rev_id, "--json"],
+        &[],
+    );
+    assert!(ok.status.success() && json_out(&ok)["status"].as_str() == Some("discarded"));
+}
+
+#[cfg(unix)]
+fn inject_partial_writeback_fault(proj: &Path, home_dir: &Path, full_sid: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(proj.join("src/auth/sub/helper.rs"), "pub fn h() {}\n").unwrap();
+    let jpath = home_dir.join("writeback").join(format!("{full_sid}.json"));
+    let mut jdoc: Value = serde_json::from_slice(&fs::read(&jpath).unwrap()).unwrap();
+    jdoc["stage"] = Value::String("in_progress".into());
+    fs::write(&jpath, serde_json::to_vec_pretty(&jdoc).unwrap()).unwrap();
+    fs::set_permissions(proj.join("src/auth/sub"), fs::Permissions::from_mode(0o500)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn sec34_interrupted_two_file_writeback_reports_count_and_resumes() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = lock_registry();
+    let tmp = TempDirGuard::new("wb-2file");
+    let (proj, mut cleanup) = setup_dirty_project(tmp.path());
+    fs::create_dir_all(proj.join("src/auth/sub")).unwrap();
+    fs::write(proj.join("src/auth/sub/helper.rs"), "pub fn h() {}\n").unwrap();
+    let init = run_capgate(
+        Some(&proj),
+        &["init", "--mode", "cooperative", "--json"],
+        &[],
+    );
+    let home_dir = PathBuf::from(json_out(&init)["home_dir"].as_str().unwrap());
+    cleanup.track_home(home_dir.clone());
+    let cmd = "echo '// a' >> src/auth/login.rs; echo '// b' >> src/auth/sub/helper.rs";
+    assert!(
+        run_capgate(
+            Some(&proj),
+            &["run", "--allow", "src/auth", "--", "sh", "-c", cmd],
+            &[]
+        )
+        .status
+        .success()
+    );
+    let next = json_err(&run_capgate(Some(&proj), &["review", "--json"], &[]))["next_command"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let (sid_s, rev_id) = (next[2].as_str().unwrap(), next[4].as_str().unwrap());
+    let app_j = json_out(&run_capgate(
+        Some(&proj),
+        &["review", sid_s, "--apply", rev_id, "--json"],
+        &[],
+    ));
+    inject_partial_writeback_fault(&proj, &home_dir, app_j["session_id"].as_str().unwrap());
+    let fail = run_capgate(Some(&proj), &["review", sid_s, "--json"], &[]);
+    fs::set_permissions(proj.join("src/auth/sub"), fs::Permissions::from_mode(0o755)).unwrap();
+    let fail_j = json_err(&fail);
+    assert!(!fail.status.success() && fail_j["code"].as_str() == Some("writeback_incomplete"));
+    assert_eq!(fail_j["receipt_approved"].as_bool(), Some(true));
+    assert_eq!(fail_j["files_total"].as_u64(), Some(2));
+    assert_eq!(fail_j["files_unwritten"].as_u64(), Some(1));
+    assert!(
+        fail_j["message"]
+            .as_str()
+            .unwrap()
+            .contains("1 of 2 files are not written yet")
+    );
+    let res = run_capgate(Some(&proj), &["review", sid_s, "--json"], &[]);
+    assert_eq!(
+        json_out(&res)["writeback_status"].as_str(),
+        Some("resumed_written")
+    );
+    assert!(
+        fs::read_to_string(proj.join("src/auth/sub/helper.rs"))
+            .unwrap()
+            .contains("// b")
+    );
 }

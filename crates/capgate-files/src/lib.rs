@@ -440,15 +440,27 @@ fn extract_passwd_home(result: *mut libc::passwd) -> Result<std::path::PathBuf, 
 
 /// Return `(dev, ino)` for `path` without following a final symlink (`Spec 0029 §3.1`).
 pub fn path_dev_ino_nofollow(path: &Path) -> Result<(u64, u64), InputError> {
+    let (dev, ino, _) = path_identity_nofollow(path)?;
+    Ok((dev, ino))
+}
+
+/// Return `(dev, ino, btime_ns)` for `path` without following a final symlink so directory
+/// replacement is detected even when the OS recycles a freed inode number (`Spec 0029 §3.1`).
+pub fn path_identity_nofollow(path: &Path) -> Result<(u64, u64, Option<u128>), InputError> {
     let meta = std::fs::symlink_metadata(path)?;
+    let btime_ns = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Ok((meta.dev(), meta.ino()))
+        Ok((meta.dev(), meta.ino(), btime_ns))
     }
     #[cfg(not(unix))]
     {
-        let _ = meta;
+        let _ = btime_ns;
         Err(InputError::Invalid("device/inode identity requires Unix"))
     }
 }

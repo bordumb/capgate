@@ -12,7 +12,10 @@ use super::{
     format::CliError,
     help::{detect_help_mode, render_command_help},
     home::{DeploymentHome, mode_str, reject_home_conflicts, resolve_gateway_paths},
-    writeback::{execute_journaled_writeback, preflight_project_writeback},
+    writeback::{
+        execute_journaled_writeback, has_incomplete_journal, interrupted_writeback_error,
+        preflight_project_writeback,
+    },
 };
 use capgate_protocol::{
     CanonicalName, DecisionKind, DelegationChain, EnforcementMode, ExecOutcome, ObjectId,
@@ -443,10 +446,19 @@ fn cmd_check(flags: &[String]) -> CliResult<()> {
 }
 
 fn cmd_list(flags: &[String]) -> CliResult<()> {
-    let p = ParsedArgs::parse(flags, &["--home", "--session-store"], &["--json"])?;
+    let p = ParsedArgs::parse(
+        flags,
+        &["--home", "--session-store", "--status"],
+        &["--json"],
+    )?;
+    let status_filter = parse_session_status_filter(p.opt("--status"))?;
     let home = p.opt_path("--home").map(DeploymentHome::open).transpose()?;
     let store = open_session_store(&p, home.as_ref())?;
-    let views = store.list_sessions()?;
+    let views: Vec<LocalSessionView> = store
+        .list_sessions()?
+        .into_iter()
+        .filter(|v| status_filter.is_none_or(|s| v.status().as_str() == s))
+        .collect();
     let mut out = std::io::stdout().lock();
     if p.has("--json") {
         let arr: Vec<Value> = views.iter().map(format_session_json).collect();
@@ -465,9 +477,10 @@ fn cmd_list(flags: &[String]) -> CliResult<()> {
         );
         writeln!(
             out,
-            "{}  {:<12} {:<11} {:<9} {:<9} review={}",
+            "{}  {:<12} r{:<4} {:<11} {:<9} {:<9} review={}",
             &sid[..8],
             v.workspace_name().as_str(),
+            v.base_revision(),
             mode_str(v.mode()),
             v.changes().as_str(),
             v.status().as_str(),
@@ -475,6 +488,20 @@ fn cmd_list(flags: &[String]) -> CliResult<()> {
         )?;
     }
     Ok(())
+}
+
+fn parse_session_status_filter(opt: Option<&str>) -> CliResult<Option<&'static str>> {
+    match opt {
+        None => Ok(None),
+        Some("active") => Ok(Some("active")),
+        Some("frozen") => Ok(Some("frozen")),
+        Some("applied") => Ok(Some("applied")),
+        Some("discarded") => Ok(Some("discarded")),
+        Some(other) => Err(format!(
+            "unknown --status '{other}' (expected active, frozen, applied, or discarded)"
+        )
+        .into()),
+    }
 }
 
 fn cmd_init_workspace(flags: &[String]) -> CliResult<()> {
@@ -662,20 +689,54 @@ fn cmd_decision(flags: &[String], op_bit: u8) -> CliResult<()> {
     let session_store = open_session_store(&p, home.as_ref())?;
     let owned_gw = resolve_gateway_paths(&p, home.as_ref())?;
     let session_id = session_store.resolve_session_id(p.req("--session")?)?;
-    let expected_review_id = p
-        .opt("--review")
-        .map(|raw| session_store.resolve_review_id(raw))
-        .transpose()?;
     let write_project = p.has("--write-project");
-    if write_project {
+    if op_bit == OP_BIT_WORKSPACE_APPLY && write_project {
+        let journals_dir = resolve_journals_dir(home.as_ref(), &session_store);
+        if has_incomplete_journal(&journals_dir, session_id)
+            && let Ok(existing) = session_store.inspect_session(session_id)
+            && existing.status().as_str() == "applied"
+        {
+            return resume_applied_writeback(
+                &session_store,
+                &existing,
+                &journals_dir,
+                &owned_gw.workspace,
+                flags,
+                p.has("--json"),
+            );
+        }
         let (manifest, base_snap, _) =
             session_store.read_session_writeback_snapshots(session_id)?;
         preflight_project_writeback(&owned_gw.workspace, &manifest, &base_snap)?;
     }
+    execute_fresh_decision(
+        &p,
+        flags,
+        home.as_ref(),
+        &session_store,
+        &owned_gw,
+        session_id,
+        op_bit,
+    )
+}
+
+fn execute_fresh_decision(
+    p: &ParsedArgs,
+    flags: &[String],
+    home: Option<&DeploymentHome>,
+    session_store: &LocalSessionStore,
+    owned_gw: &super::home::OwnedGatewayPaths,
+    session_id: ObjectId,
+    op_bit: u8,
+) -> CliResult<()> {
+    let expected_review_id = p
+        .opt("--review")
+        .map(|raw| session_store.resolve_review_id(raw))
+        .transpose()?;
     let reviewer_chain_bytes = read_input(p.path("--reviewer-chain")?)?;
     let reviewer_key = load_secret_key(p.path("--reviewer-key")?)?;
     let (view, report) = owned_gw.as_config().execute_session_decision(
-        &session_store,
+        session_store,
         SessionDecisionParams {
             session_id,
             expected_review_id,
@@ -688,21 +749,72 @@ fn cmd_decision(flags: &[String], op_bit: u8) -> CliResult<()> {
     )?;
     report.checkpoint?;
     let _ = report.export?;
-    let receipt_hex = ensure_decision_succeeded(&report.receipt)?;
+    let receipt_hex = ensure_decision_succeeded(&report.receipt, home, session_store, session_id)?;
     let wb_status = maybe_execute_project_writeback(
-        write_project,
-        home.as_ref(),
-        &session_store,
+        p.has("--write-project"),
+        home,
+        session_store,
         &owned_gw.workspace,
         session_id,
+        &receipt_hex,
+        flags,
     )?;
     finish_decision_output(
-        &session_store,
+        session_store,
         &view,
         &receipt_hex,
         op_bit,
         wb_status,
         p.has("--json"),
+    )
+}
+
+fn resolve_journals_dir(home: Option<&DeploymentHome>, store: &LocalSessionStore) -> PathBuf {
+    home.map(DeploymentHome::journals_dir)
+        .unwrap_or_else(|| store.root_path().join("writeback"))
+}
+
+fn build_apply_resume_argv(flags: &[String]) -> Vec<String> {
+    let mut argv = vec![
+        "capgate".to_owned(),
+        "session".to_owned(),
+        "apply".to_owned(),
+    ];
+    argv.extend(flags.iter().cloned());
+    argv
+}
+
+fn resume_applied_writeback(
+    session_store: &LocalSessionStore,
+    view: &LocalSessionView,
+    journals_dir: &Path,
+    workspace: &Path,
+    flags: &[String],
+    as_json: bool,
+) -> CliResult<()> {
+    let receipt_hex = view
+        .decision_receipt_id()
+        .map_or_else(|| "unknown".to_owned(), |id| to_hex(id.as_bytes()));
+    let (manifest, base_snap, cand_snap) =
+        session_store.read_session_writeback_snapshots(view.session_id())?;
+    let status = execute_journaled_writeback(
+        journals_dir,
+        workspace,
+        view.session_id(),
+        &manifest,
+        &base_snap,
+        &cand_snap,
+    )
+    .map_err(|fail| {
+        interrupted_writeback_error(&receipt_hex, &fail, build_apply_resume_argv(flags))
+    })?;
+    finish_decision_output(
+        session_store,
+        view,
+        &receipt_hex,
+        OP_BIT_WORKSPACE_APPLY,
+        Some(status.as_str()),
+        as_json,
     )
 }
 
@@ -712,13 +824,13 @@ fn maybe_execute_project_writeback(
     session_store: &LocalSessionStore,
     workspace: &Path,
     session_id: ObjectId,
+    receipt_hex: &str,
+    flags: &[String],
 ) -> CliResult<Option<&'static str>> {
     if !write_project {
         return Ok(None);
     }
-    let journals_dir = home
-        .map(DeploymentHome::journals_dir)
-        .unwrap_or_else(|| session_store.root_path().join("writeback"));
+    let journals_dir = resolve_journals_dir(home, session_store);
     let (manifest, base_snap, cand_snap) =
         session_store.read_session_writeback_snapshots(session_id)?;
     let status = execute_journaled_writeback(
@@ -728,36 +840,79 @@ fn maybe_execute_project_writeback(
         &manifest,
         &base_snap,
         &cand_snap,
-    )?;
+    )
+    .map_err(|fail| {
+        interrupted_writeback_error(receipt_hex, &fail, build_apply_resume_argv(flags))
+    })?;
     Ok(Some(status.as_str()))
 }
 
+const SESSION_REVOKE_VALUE_FLAGS: &[&str] = &[
+    "--home",
+    "--session-store",
+    "--session",
+    "--issuer-key",
+    "--policy",
+    "--socket",
+    "--gateway-pub",
+    "--audience",
+    "--workspace",
+    "--state",
+    "--gateway-key",
+    "--workspace-dir",
+    "--export-jsonl",
+    "--export-sidecar",
+    "--issued-at",
+];
+
+fn extract_optional_session_positional(
+    flags: &[String],
+) -> CliResult<(Option<String>, Vec<String>)> {
+    let mut positional: Option<String> = None;
+    let mut cleaned = Vec::with_capacity(flags.len());
+    let mut i = 0;
+    while i < flags.len() {
+        let cur = &flags[i];
+        if SESSION_REVOKE_VALUE_FLAGS.contains(&cur.as_str()) {
+            cleaned.push(cur.clone());
+            if let Some(val) = flags.get(i + 1) {
+                cleaned.push(val.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if cur.starts_with('-') {
+            cleaned.push(cur.clone());
+            i += 1;
+        } else if positional.is_none() {
+            positional = Some(cur.clone());
+            i += 1;
+        } else {
+            return Err(format!("unexpected extra positional argument: {cur}").into());
+        }
+    }
+    Ok((positional, cleaned))
+}
+
 fn cmd_revoke(flags: &[String]) -> CliResult<()> {
-    let p = ParsedArgs::parse(
-        flags,
-        &[
-            "--home",
-            "--session-store",
-            "--session",
-            "--issuer-key",
-            "--policy",
-            "--socket",
-            "--gateway-pub",
-            "--audience",
-            "--workspace",
-            "--state",
-            "--gateway-key",
-            "--workspace-dir",
-            "--export-jsonl",
-            "--export-sidecar",
-            "--issued-at",
-        ],
-        &["--json"],
-    )?;
+    let (positional_id, cleaned) = extract_optional_session_positional(flags)?;
+    let p = ParsedArgs::parse(&cleaned, SESSION_REVOKE_VALUE_FLAGS, &["--json"])?;
+    let raw_session_id = match (p.opt("--session"), positional_id) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "specify session ID either positionally or with --session, not both".into(),
+            );
+        }
+        (Some(s), None) => s.to_owned(),
+        (None, Some(s)) => s,
+        (None, None) => {
+            return Err("missing required session ID (pass <ID> or --session <ID>)".into());
+        }
+    };
     let home = p.opt_path("--home").map(DeploymentHome::open).transpose()?;
     let store = open_session_store(&p, home.as_ref())?;
     reject_home_conflicts(&p, &["--policy"])?;
-    let session_id = store.resolve_session_id(p.req("--session")?)?;
+    let session_id = store.resolve_session_id(&raw_session_id)?;
     let (issuer, order_bytes, also_ended) =
         sign_session_leaf_revocation(&p, home.as_ref(), &store, session_id)?;
     if p.opt("--socket").is_some() || home.is_some() {
@@ -877,7 +1032,12 @@ fn finish_decision_output(
     print_decision_human(view, op_bit, receipt_hex, writeback_status)
 }
 
-fn ensure_decision_succeeded(receipt: &capgate_runtime::ActionResult) -> CliResult<String> {
+fn ensure_decision_succeeded(
+    receipt: &capgate_runtime::ActionResult,
+    home: Option<&DeploymentHome>,
+    session_store: &LocalSessionStore,
+    session_id: ObjectId,
+) -> CliResult<String> {
     let receipt_hex = to_hex(receipt.auth_receipt_id.as_bytes());
     if receipt.decision.decision != DecisionKind::Allow {
         return Err(format!(
@@ -887,9 +1047,29 @@ fn ensure_decision_succeeded(receipt: &capgate_runtime::ActionResult) -> CliResu
         .into());
     }
     if receipt.outcome == Some(ExecOutcome::PreconditionFailed) {
-        return Err(format!(
-            "stale base revision conflict (PreconditionFailed): receipt={receipt_hex}"
+        let mut next = vec![
+            "capgate".to_owned(),
+            "session".to_owned(),
+            "diff".to_owned(),
+        ];
+        if let Some(h) = home {
+            next.extend(["--home".to_owned(), h.root().display().to_string()]);
+        } else {
+            next.extend([
+                "--session-store".to_owned(),
+                session_store.root_path().display().to_string(),
+            ]);
+        }
+        next.extend([
+            "--session".to_owned(),
+            to_hex(session_id.as_bytes())[..8].to_owned(),
+        ]);
+        return Err(CliError::new(
+            "precondition_failed",
+            format!("stale base revision conflict (PreconditionFailed): receipt={receipt_hex}"),
         )
+        .with_why("another revision was applied after this session started")
+        .with_next(next)
         .into());
     }
     if receipt.outcome != Some(ExecOutcome::Succeeded) {

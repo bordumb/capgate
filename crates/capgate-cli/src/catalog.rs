@@ -451,11 +451,11 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         path: &["review"],
         tier: CommandTier::Everyday,
         summary: "Freeze a session, inspect its escaped diff, and apply or discard changes safely.",
-        usage: "capgate review [<ID>] [--discard | --apply REVIEW_ID] [--json]",
+        usage: "capgate review [<ID>] [--discard [REVIEW_ID] | --apply REVIEW_ID] [--json]",
         flags: &[
             fsw(
                 "--discard",
-                "Discard staged edits and record a signed discard receipt",
+                "Discard staged edits (requires interactive TTY or explicit REVIEW_ID)",
             ),
             fval(
                 "--apply",
@@ -1147,7 +1147,13 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
                 "--not-before",
                 "SEC",
                 Some("now"),
-                "Start Unix time (defaults to now when --ttl is used)",
+                "Start Unix time (defaults to --issued-at or now when --ttl is used)",
+            ),
+            fval(
+                "--issued-at",
+                "SEC",
+                None,
+                "Override base Unix timestamp when computing --ttl without --not-before",
             ),
             fval(
                 "--exp",
@@ -1251,6 +1257,12 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             fval("--mask", "MASK", None, "Narrowed capability bitmask"),
             fval("--ops", "OPS", None, "Narrowed filesystem ops"),
             fval("--not-before", "SEC", Some("now"), "Start Unix time"),
+            fval(
+                "--issued-at",
+                "SEC",
+                None,
+                "Override base Unix timestamp when computing --ttl without --not-before",
+            ),
             fval(
                 "--exp",
                 "SEC",
@@ -1363,6 +1375,12 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             fval("--mask", "MASK", None, "Capability mask"),
             fval("--ops", "OPS", None, "Filesystem ops"),
             fval("--not-before", "SEC", Some("now"), "Start Unix time"),
+            fval(
+                "--issued-at",
+                "SEC",
+                None,
+                "Override base Unix timestamp when computing --ttl without --not-before",
+            ),
             fval("--exp", "SEC", None, "Expiry Unix time"),
             fval("--ttl", "DUR", None, "Relative grant TTL"),
             fval(
@@ -1439,6 +1457,12 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             fval("--mask", "MASK", None, "Capability mask"),
             fval("--ops", "OPS", None, "Filesystem ops"),
             fval("--not-before", "SEC", Some("now"), "Start Unix time"),
+            fval(
+                "--issued-at",
+                "SEC",
+                None,
+                "Override base Unix timestamp when computing --ttl without --not-before",
+            ),
             fval("--exp", "SEC", None, "Expiry Unix time"),
             fval("--ttl", "DUR", None, "Relative grant TTL"),
             fval("--unit-catalog", "PATH", None, "Unit catalog"),
@@ -1609,7 +1633,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         path: &["access", "list"],
         tier: CommandTier::Expert,
         summary: "List access elevation requests with short IDs, stages, scopes, and deadlines.",
-        usage: "capgate access list (--home DIR | --store DIR) [--issued-at SEC] [--json]",
+        usage: "capgate access list (--home DIR | --store DIR) [--status pending|approved|installed|denied|expired|cancelled] [--issued-at SEC] [--json]",
         flags: &[
             fval(
                 "--home",
@@ -1618,6 +1642,12 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
                 "Use <HOME>/access as the access store",
             ),
             fval("--store", "DIR", None, "Explicit access store directory"),
+            fval(
+                "--status",
+                "STAGE",
+                None,
+                "Filter requests by stage (pending, approved, installed, denied, expired, cancelled)",
+            ),
             fval(
                 "--issued-at",
                 "SEC",
@@ -2261,7 +2291,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         path: &["session", "list"],
         tier: CommandTier::Expert,
         summary: "List sessions with short IDs, workspace, mode, changes, status, and review IDs.",
-        usage: "capgate session list (--home DIR | --session-store DIR) [--json]",
+        usage: "capgate session list (--home DIR | --session-store DIR) [--status active|frozen|applied|discarded] [--json]",
         flags: &[
             fval(
                 "--home",
@@ -2274,6 +2304,12 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
                 "DIR",
                 None,
                 "Explicit session store directory",
+            ),
+            fval(
+                "--status",
+                "STATUS",
+                None,
+                "Filter sessions by status (active, frozen, applied, discarded)",
             ),
             fsw("--json", "Emit structured JSON array"),
         ],
@@ -2686,7 +2722,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         path: &["session", "revoke"],
         tier: CommandTier::Expert,
         summary: "Revoke a session's leaf hop by session ID (or short prefix) against a gateway.",
-        usage: "capgate session revoke (--home DIR | --session-store DIR --policy PATH [--audience NAME --workspace ID --state PATH --gateway-key PATH --workspace-dir DIR]) --session ID [--issuer-key PATH] [--socket PATH --gateway-pub PATH] [--issued-at SEC] [--json]",
+        usage: "capgate session revoke (--home DIR | --session-store DIR --policy PATH [--audience NAME --workspace ID --state PATH --gateway-key PATH --workspace-dir DIR]) (<ID> | --session ID) [--issuer-key PATH] [--socket PATH --gateway-pub PATH] [--issued-at SEC] [--json]",
         flags: &[
             fval(
                 "--home",
@@ -3586,4 +3622,84 @@ fn render_fish_completion() -> String {
         ));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn catalog_paths_unique_and_cover_all_top_level_commands() {
+        let mut seen = BTreeSet::new();
+        for cmd in COMMANDS {
+            assert!(
+                seen.insert(cmd.path),
+                "duplicate catalog path: {:?}",
+                cmd.path
+            );
+            let json = command_to_json(cmd);
+            let sections = json["sections"].as_object().expect("sections object");
+            for heading in MANDATORY_VERBOSE_HEADINGS {
+                assert!(
+                    sections.contains_key(heading),
+                    "command {:?} missing heading {heading}",
+                    cmd.path
+                );
+            }
+            assert!(
+                !cmd.examples.is_empty(),
+                "command {:?} has no examples",
+                cmd.path
+            );
+        }
+        for name in TOP_LEVEL_NAMES {
+            assert!(
+                find_command(&[name]).is_some(),
+                "TOP_LEVEL_NAMES entry '{name}' missing from COMMANDS"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_example_flags_exist_on_their_command() {
+        for cmd in COMMANDS {
+            for example in cmd.examples {
+                assert_eq!(example.argv.first().copied(), Some("capgate"));
+                let (target, start) = if example.argv.len() >= 3
+                    && let Some(sub) = find_command(&[example.argv[1], example.argv[2]])
+                {
+                    (sub, 3)
+                } else {
+                    (
+                        find_command(&[example.argv[1]]).expect("example target command"),
+                        2,
+                    )
+                };
+                let known: BTreeSet<&str> = target.flags.iter().map(|f| f.name).collect();
+                let mut i = start;
+                while i < example.argv.len() {
+                    let tok = example.argv[i];
+                    if tok == "--" || matches!(tok, "--help" | "--verbose" | "-h") {
+                        break;
+                    }
+                    if tok.starts_with("--") {
+                        assert!(
+                            known.contains(tok),
+                            "example '{}' on {:?} references undocumented flag {tok}",
+                            example.label,
+                            target.path
+                        );
+                        if let Some(f) = target.flags.iter().find(|f| f.name == tok)
+                            && f.kind != FlagKind::Switch
+                        {
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
 }

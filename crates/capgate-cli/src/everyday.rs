@@ -10,11 +10,14 @@ use super::{
     format::{CliError, closest_match, escape_terminal_text},
     home::{DeploymentHome, init_expert_home, mode_str},
     project_link::{
-        LinkOutcome, ProjectLink, find_linked_project, link_or_inspect_project,
-        refuse_inside_active_session,
+        LinkOutcome, ProjectLink, existing_link_home_dir, find_linked_project,
+        inspect_exact_project_link, link_or_inspect_project, refuse_inside_active_session,
     },
     session::{host_env_allowlist, split_double_dash},
-    writeback::{execute_journaled_writeback, has_incomplete_journal, preflight_project_writeback},
+    writeback::{
+        execute_journaled_writeback, has_incomplete_journal, interrupted_writeback_error,
+        preflight_project_writeback,
+    },
 };
 use capgate_protocol::{
     CallOperation, CanonicalName, DecisionKind, DelegationChain, EnforcementMode, ExecOutcome,
@@ -24,10 +27,10 @@ use capgate_protocol::{
 use capgate_runtime::{
     HostContainmentCapabilities, StateStore,
     local_session::{
-        LocalSessionLifecycle, LocalSessionStore, LocalSessionView,
-        NAMESPACE_LOCAL_WORKSPACE_REVISION, OP_BIT_WORKSPACE_APPLY, OP_BIT_WORKSPACE_DISCARD,
-        SessionChangesMode, SessionDecisionParams, SessionRunParams, WorkspaceTreeSnapshot,
-        run_bounded_subprocess_session,
+        CandidateChangeOp, FrozenCandidateManifest, LocalSessionLifecycle, LocalSessionStore,
+        LocalSessionView, NAMESPACE_LOCAL_WORKSPACE_REVISION, OP_BIT_WORKSPACE_APPLY,
+        OP_BIT_WORKSPACE_DISCARD, SessionChangesMode, SessionDecisionParams, SessionRunParams,
+        WorkspaceTreeSnapshot, run_bounded_subprocess_session,
     },
 };
 use capgate_sdk::{
@@ -63,20 +66,21 @@ Next: capgate init",
     };
     let store = LocalSessionStore::open_or_init(&home.sessions_dir())?;
     let sessions = store.list_sessions()?;
-    let active: Vec<&LocalSessionView> = sessions
+    let active = sessions
         .iter()
         .filter(|s| s.status() == LocalSessionLifecycle::Active)
-        .collect();
+        .count();
     let pending: Vec<&LocalSessionView> = sessions
         .iter()
         .filter(|s| is_pending_review(s, &home))
         .collect();
     writeln!(
         out,
-        "Project: {}\nMode:    {}\nActive:  {}\nPending: {}",
+        "Project: {} ({})\nMode:    {}\nActive:  {}\nPending: {}",
+        home.audience().as_str(),
         escape_terminal_text(&link.project_path.display().to_string()),
         mode_str(home.mode()),
-        active.len(),
+        active,
         pending.len(),
     )?;
     if let Some(first) = pending.first() {
@@ -104,9 +108,65 @@ pub(super) fn init_dispatch(rest: &[String]) -> CliResult<()> {
         Some(d) => d,
         None => std::env::current_dir()?,
     };
+    if !p.has("--relink")
+        && p.opt("--mode").is_none()
+        && let Some(existing) = inspect_exact_project_link(&project_dir)?
+    {
+        return print_everyday_init_outcome(
+            &project_dir,
+            LinkOutcome::AlreadyLinked(existing),
+            p.has("--json"),
+        );
+    }
+    if p.has("--relink") {
+        confirm_relink_if_needed(&project_dir, &p)?;
+    }
     let mode = resolve_everyday_init_mode(&p)?;
     let outcome = link_or_inspect_project(&project_dir, mode, p.has("--relink"))?;
     print_everyday_init_outcome(&project_dir, outcome, p.has("--json"))
+}
+
+fn confirm_relink_if_needed(project_dir: &Path, p: &ParsedArgs) -> CliResult<()> {
+    let Some(prev_home) = existing_link_home_dir(project_dir)? else {
+        return Ok(());
+    };
+    if !std::io::stdin().is_terminal() {
+        if p.opt("--mode").is_none() {
+            return Err(CliError::new(
+                "relink_confirmation_required",
+                format!(
+                    "refusing to relink '{}' without an interactive terminal (previous records kept at {})",
+                    project_dir.display(),
+                    prev_home.display()
+                ),
+            )
+            .with_why("pass --mode cooperative (or --mode enforced) to confirm relinking non-interactively")
+            .with_next(vec![
+                "capgate".into(),
+                "init".into(),
+                "--relink".into(),
+                "--mode".into(),
+                "cooperative".into(),
+            ])
+            .into());
+        }
+        return Ok(());
+    }
+    let mut err = std::io::stderr().lock();
+    write!(
+        err,
+        "Create a fresh deployment home for '{}' (keeping previous records at {})? [y/N]: ",
+        project_dir.display(),
+        prev_home.display()
+    )?;
+    err.flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    let ans = line.trim().to_ascii_lowercase();
+    if ans != "y" && ans != "yes" {
+        return Err(CliError::new("init_cancelled", "relink cancelled").into());
+    }
+    Ok(())
 }
 
 fn resolve_everyday_init_mode(p: &ParsedArgs) -> CliResult<EnforcementMode> {
@@ -174,29 +234,41 @@ fn print_everyday_init_outcome(
     outcome: LinkOutcome,
     as_json: bool,
 ) -> CliResult<()> {
-    let (home, status_label) = match outcome {
-        LinkOutcome::Created(h) => (h, "created"),
-        LinkOutcome::AlreadyLinked(h) => (h, "already_linked"),
-        LinkOutcome::Relinked(h) => (h, "relinked"),
+    let (home, status_label, prev_home) = match outcome {
+        LinkOutcome::Created(h) => (h, "created", None),
+        LinkOutcome::AlreadyLinked(h) => (h, "already_linked", None),
+        LinkOutcome::Relinked {
+            home,
+            previous_home_dir,
+        } => (home, "relinked", Some(previous_home_dir)),
     };
     let mut out = std::io::stdout().lock();
     if as_json {
-        let val = json!({
+        let mut val = json!({
             "status": status_label,
+            "project": home.audience().as_str(),
             "project_dir": project_dir.canonicalize().unwrap_or_else(|_| project_dir.to_path_buf()).display().to_string(),
             "home_dir": home.root().display().to_string(),
             "mode": mode_str(home.mode()),
             "audience": home.audience().as_str(),
             "workspace_id": to_hex(home.workspace_id().as_bytes()),
         });
+        if let Some(prev) = prev_home {
+            val["previous_home_dir"] = json!(prev.display().to_string());
+        }
         writeln!(out, "{val}")?;
     } else {
         writeln!(
             out,
-            "Linked project ({status_label}) · mode={}\n  home={}\n  next: capgate run --allow <path> -- <command>",
+            "Linked project {} ({status_label}) · mode={}\n  home={}",
+            home.audience().as_str(),
             mode_str(home.mode()),
             home.root().display(),
         )?;
+        if let Some(prev) = prev_home {
+            writeln!(out, "  previous_home_kept={}", prev.display())?;
+        }
+        writeln!(out, "  next: capgate run --allow <path> -- <command>")?;
     }
     Ok(())
 }
@@ -233,6 +305,7 @@ fn run_allow_inner(rest: &[String]) -> CliResult<i32> {
     )?;
     p.require_all(&["--allow"])?;
     let (link, home) = require_linked_project()?;
+    require_local_root_key(&home)?;
     let (include, excludes) = parse_and_validate_allow_scopes(&link.project_path, &p)?;
     let ttl_s = p
         .opt("--ttl")
@@ -264,7 +337,12 @@ fn run_allow_inner(rest: &[String]) -> CliResult<i32> {
         },
         leaf_key,
     )?;
-    emit_run_footer(&view, p.has("--json"))?;
+    let changed = if read_only {
+        0
+    } else {
+        store.count_staged_view_changes(session_id).unwrap_or(0)
+    };
+    emit_run_footer(&home, &view, changed, p.has("--json"))?;
     Ok(view.cmd_exit_code().unwrap_or(0))
 }
 
@@ -480,14 +558,24 @@ fn emit_run_banner(
     }
     let _ = writeln!(
         err,
-        "[capgate] session={short} allow={} access={}",
+        "[capgate] project={} session={short} allow={} access={}",
+        home.audience().as_str(),
         escape_terminal_text(include.path_str()),
         if read_only { "read-only" } else { "review" },
+    );
+    let _ = writeln!(
+        err,
+        "[capgate] stop it from another terminal: capgate revoke {short}"
     );
     let _ = err.flush();
 }
 
-fn emit_run_footer(view: &LocalSessionView, as_json: bool) -> CliResult<()> {
+fn emit_run_footer(
+    home: &DeploymentHome,
+    view: &LocalSessionView,
+    changed_files: usize,
+    as_json: bool,
+) -> CliResult<()> {
     let sid = to_hex(view.session_id().as_bytes());
     let mut err = std::io::stderr().lock();
     if as_json {
@@ -495,51 +583,114 @@ fn emit_run_footer(view: &LocalSessionView, as_json: bool) -> CliResult<()> {
             err,
             "{}",
             json!({
+                "project": home.audience().as_str(),
                 "session_id": sid,
                 "mode": mode_str(view.mode()),
                 "changes": view.changes().as_str(),
                 "status": view.status().as_str(),
+                "changed_files": changed_files,
                 "cmd_exit_code": view.cmd_exit_code(),
             })
         )?;
     } else if view.changes() == SessionChangesMode::Review {
-        writeln!(
-            err,
-            "[capgate] session={} finished · next: capgate review {}",
-            &sid[..8],
-            &sid[..8]
-        )?;
+        if changed_files == 0 {
+            writeln!(
+                err,
+                "[capgate] project={} session={} · 0 files changed, nothing to review",
+                home.audience().as_str(),
+                &sid[..8],
+            )?;
+        } else {
+            writeln!(
+                err,
+                "[capgate] project={} session={} · {changed_files} file(s) changed · next: capgate review {}",
+                home.audience().as_str(),
+                &sid[..8],
+                &sid[..8],
+            )?;
+        }
     }
     err.flush()?;
     Ok(())
 }
 
-/// Everyday `capgate review [<ID>] [--discard | --apply <REVIEW_ID>] [--json]` (`Spec 0029 §3.3, §3.4`).
-pub(super) fn review(rest: &[String]) -> CliResult<()> {
-    refuse_inside_active_session()?;
-    let (id_opt, flags) = if rest.first().is_some_and(|a| !a.starts_with('-')) {
-        (Some(rest[0].as_str()), &rest[1..])
-    } else {
-        (None, rest)
+struct ReviewArgs {
+    session_id: Option<String>,
+    apply_review_id: Option<String>,
+    discard: bool,
+    discard_review_id: Option<String>,
+    as_json: bool,
+}
+
+fn parse_review_args(rest: &[String]) -> CliResult<ReviewArgs> {
+    let mut out = ReviewArgs {
+        session_id: None,
+        apply_review_id: None,
+        discard: false,
+        discard_review_id: None,
+        as_json: false,
     };
-    let p = ParsedArgs::parse(flags, &["--apply"], &["--discard", "--json"])?;
-    if p.has("--discard") && p.opt("--apply").is_some() {
+    let mut i = 0usize;
+    if rest.first().is_some_and(|a| !a.starts_with('-')) {
+        out.session_id = Some(rest[0].clone());
+        i = 1;
+    }
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--json" => {
+                out.as_json = true;
+                i += 1;
+            }
+            "--apply" => {
+                let val = rest.get(i + 1).ok_or("missing value for --apply")?;
+                out.apply_review_id = Some(val.clone());
+                i += 2;
+            }
+            "--discard" => {
+                out.discard = true;
+                if let Some(next) = rest.get(i + 1)
+                    && !next.starts_with('-')
+                {
+                    out.discard_review_id = Some(next.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            other => {
+                return Err(CliError::new(
+                    "unknown_flag",
+                    format!("unknown or unexpected argument: {other}"),
+                )
+                .into());
+            }
+        }
+    }
+    if out.discard && out.apply_review_id.is_some() {
         return Err("specify either --discard or --apply REVIEW_ID, not both".into());
     }
+    Ok(out)
+}
+
+/// Everyday `capgate review [<ID>] [--discard [<REVIEW_ID>] | --apply <REVIEW_ID>] [--json]`
+/// (`Spec 0029 §3.3, §3.4`).
+pub(super) fn review(rest: &[String]) -> CliResult<()> {
+    refuse_inside_active_session()?;
+    let args = parse_review_args(rest)?;
     let (link, home) = require_linked_project()?;
     let store = LocalSessionStore::open_or_init(&home.sessions_dir())?;
-    let session_id = resolve_review_target(&store, &home, id_opt)?;
+    let session_id = resolve_review_target(&store, &home, args.session_id.as_deref())?;
     let view = store.inspect_session(session_id)?;
     if view.status() == LocalSessionLifecycle::Applied
         && has_incomplete_journal(&home.journals_dir(), session_id)
     {
-        return resume_interrupted_review(&link, &home, &store, &view, p.has("--json"));
+        return resume_interrupted_review(&link, &home, &store, &view, args.as_json);
     }
-    freeze_and_handle_review(&p, &link, &home, &store, session_id)
+    freeze_and_handle_review(&args, &link, &home, &store, session_id)
 }
 
 fn freeze_and_handle_review(
-    p: &ParsedArgs,
+    args: &ReviewArgs,
     link: &ProjectLink,
     home: &DeploymentHome,
     store: &LocalSessionStore,
@@ -554,35 +705,14 @@ fn freeze_and_handle_review(
         Some(unix_now()?),
     )?;
     drop(live_state);
-    if !p.has("--json") {
-        let mut out = std::io::stdout().lock();
-        write!(out, "{rendered}")?;
-        out.flush()?;
+    if !args.as_json {
+        print_review_summary_and_diff(home, store, session_id, &manifest, &rendered)?;
     }
-    if p.has("--discard") {
-        return submit_everyday_decision(
-            link,
-            home,
-            store,
-            &frozen_view,
-            manifest.review_id(),
-            OP_BIT_WORKSPACE_DISCARD,
-            p.has("--json"),
-        );
+    if args.discard {
+        return handle_discard_decision(args, link, home, store, &frozen_view, &manifest);
     }
-    if let Some(raw_rev) = p.opt("--apply") {
-        let expected = store.resolve_review_id(raw_rev)?;
-        if expected != manifest.review_id() {
-            return Err(CliError::new(
-                "stale_review_id",
-                format!(
-                    "--apply review ID {} does not match frozen review {}",
-                    to_hex(expected.as_bytes()),
-                    to_hex(manifest.review_id().as_bytes())
-                ),
-            )
-            .into());
-        }
+    if let Some(ref raw_rev) = args.apply_review_id {
+        verify_exact_review_id(store, raw_rev, manifest.review_id())?;
         return submit_everyday_decision(
             link,
             home,
@@ -590,47 +720,169 @@ fn freeze_and_handle_review(
             &frozen_view,
             manifest.review_id(),
             OP_BIT_WORKSPACE_APPLY,
-            p.has("--json"),
+            args.as_json,
         );
     }
-    confirm_and_apply_interactive(link, home, store, &frozen_view, &manifest, p.has("--json"))
+    confirm_and_submit_interactive(
+        link,
+        home,
+        store,
+        &frozen_view,
+        &manifest,
+        OP_BIT_WORKSPACE_APPLY,
+        args.as_json,
+    )
 }
 
-fn confirm_and_apply_interactive(
+fn handle_discard_decision(
+    args: &ReviewArgs,
     link: &ProjectLink,
     home: &DeploymentHome,
     store: &LocalSessionStore,
     frozen_view: &LocalSessionView,
-    manifest: &capgate_runtime::local_session::FrozenCandidateManifest,
+    manifest: &FrozenCandidateManifest,
+) -> CliResult<()> {
+    if let Some(ref raw_rev) = args.discard_review_id {
+        verify_exact_review_id(store, raw_rev, manifest.review_id())?;
+        return submit_everyday_decision(
+            link,
+            home,
+            store,
+            frozen_view,
+            manifest.review_id(),
+            OP_BIT_WORKSPACE_DISCARD,
+            args.as_json,
+        );
+    }
+    confirm_and_submit_interactive(
+        link,
+        home,
+        store,
+        frozen_view,
+        manifest,
+        OP_BIT_WORKSPACE_DISCARD,
+        args.as_json,
+    )
+}
+
+fn verify_exact_review_id(
+    store: &LocalSessionStore,
+    raw_rev: &str,
+    expected_review: ObjectId,
+) -> CliResult<()> {
+    let provided = store.resolve_review_id(raw_rev)?;
+    if provided != expected_review {
+        return Err(CliError::new(
+            "stale_review_id",
+            format!(
+                "review ID {} does not match frozen review {}",
+                to_hex(provided.as_bytes()),
+                to_hex(expected_review.as_bytes())
+            ),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn print_review_summary_and_diff(
+    home: &DeploymentHome,
+    store: &LocalSessionStore,
+    session_id: ObjectId,
+    manifest: &FrozenCandidateManifest,
+    rendered: &str,
+) -> CliResult<()> {
+    let deletions = manifest
+        .changes()
+        .iter()
+        .filter(|c| c.op() == CandidateChangeOp::Deleted)
+        .count();
+    let new_execs = count_files_becoming_executable(store, session_id, manifest);
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        "Project: {} · {} changed path(s) · deletions={} · new_executable={}",
+        home.audience().as_str(),
+        manifest.changes().len(),
+        deletions,
+        new_execs,
+    )?;
+    write!(out, "{rendered}")?;
+    out.flush()?;
+    Ok(())
+}
+
+fn count_files_becoming_executable(
+    store: &LocalSessionStore,
+    session_id: ObjectId,
+    manifest: &FrozenCandidateManifest,
+) -> usize {
+    let Ok((_, base_snap, cand_snap)) = store.read_session_writeback_snapshots(session_id) else {
+        return 0;
+    };
+    manifest
+        .changes()
+        .iter()
+        .filter(|ch| {
+            let was_exec = base_snap
+                .entries()
+                .get(ch.path())
+                .is_some_and(|o| (o.mode() & 0o111) != 0);
+            let now_exec = cand_snap
+                .entries()
+                .get(ch.path())
+                .is_some_and(|o| (o.mode() & 0o111) != 0);
+            !was_exec && now_exec
+        })
+        .count()
+}
+
+fn require_local_root_key(home: &DeploymentHome) -> CliResult<()> {
+    if home.has_root_key() && home.root_key_path().is_file() {
+        return Ok(());
+    }
+    Err(CliError::new(
+        "missing_root_key",
+        "this deployment home has no local root.key for everyday 'run --allow'",
+    )
+    .with_why(
+        "use an explicit signed grant with 'capgate run --home <DIR> --grant <FILE> -- <CMD>'",
+    )
+    .with_next(vec![
+        "capgate".into(),
+        "run".into(),
+        "--home".into(),
+        home.root().display().to_string(),
+        "--grant".into(),
+        "<grant.cap>".into(),
+        "--".into(),
+        "<cmd>".into(),
+    ])
+    .into())
+}
+
+fn confirm_and_submit_interactive(
+    link: &ProjectLink,
+    home: &DeploymentHome,
+    store: &LocalSessionStore,
+    frozen_view: &LocalSessionView,
+    manifest: &FrozenCandidateManifest,
+    op_bit: u8,
     as_json: bool,
 ) -> CliResult<()> {
     let sid_short = &to_hex(frozen_view.session_id().as_bytes())[..8];
     let rev_hex = to_hex(manifest.review_id().as_bytes());
+    let is_apply = op_bit == OP_BIT_WORKSPACE_APPLY;
     if !std::io::stdin().is_terminal() {
-        return Err(CliError::new(
-            "review_tty_required",
-            format!(
-                "refusing to apply review {} without an interactive terminal",
-                &rev_hex[..8]
-            ),
-        )
-        .with_why(
-            "pass --apply <REVIEW_ID> to confirm applying this exact frozen diff, or --discard",
-        )
-        .with_next(vec![
-            "capgate".into(),
-            "review".into(),
-            sid_short.to_owned(),
-            "--apply".into(),
-            rev_hex,
-        ])
-        .into());
+        return Err(review_tty_required_error(sid_short, rev_hex, is_apply).into());
     }
+    let verb = if is_apply { "Apply" } else { "Discard" };
     let mut err = std::io::stderr().lock();
     write!(
         err,
-        "Apply {} changed path(s) (review {}) to project files? [y/N]: ",
+        "{verb} these {} changes to {} (review {})? [y/N]: ",
         manifest.changes().len(),
+        home.audience().as_str(),
         &rev_hex[..8]
     )?;
     err.flush()?;
@@ -650,9 +902,31 @@ fn confirm_and_apply_interactive(
         store,
         frozen_view,
         manifest.review_id(),
-        OP_BIT_WORKSPACE_APPLY,
+        op_bit,
         as_json,
     )
+}
+
+fn review_tty_required_error(sid_short: &str, rev_hex: String, is_apply: bool) -> CliError {
+    let flag = if is_apply { "--apply" } else { "--discard" };
+    let verb = if is_apply { "apply" } else { "discard" };
+    CliError::new(
+        "review_tty_required",
+        format!(
+            "refusing to {verb} review {} without an interactive terminal",
+            &rev_hex[..8]
+        ),
+    )
+    .with_why(format!(
+        "pass '{flag} <REVIEW_ID>' to confirm this exact frozen diff"
+    ))
+    .with_next(vec![
+        "capgate".into(),
+        "review".into(),
+        sid_short.to_owned(),
+        flag.to_owned(),
+        rev_hex,
+    ])
 }
 
 fn submit_everyday_decision(
@@ -696,24 +970,40 @@ fn submit_everyday_decision(
         .into());
     }
     let receipt_hex = to_hex(report.receipt.auth_receipt_id.as_bytes());
-    let wb_status = if op_bit == OP_BIT_WORKSPACE_APPLY {
-        let (manifest, base_snap, cand_snap) =
-            store.read_session_writeback_snapshots(view.session_id())?;
-        Some(
-            execute_journaled_writeback(
-                &home.journals_dir(),
-                &link.project_path,
-                view.session_id(),
-                &manifest,
-                &base_snap,
-                &cand_snap,
-            )?
-            .as_str(),
+    let wb_status =
+        run_everyday_writeback(link, home, store, view.session_id(), op_bit, &receipt_hex)?;
+    print_everyday_review_result(home, &updated, &receipt_hex, op_bit, wb_status, as_json)
+}
+
+fn run_everyday_writeback(
+    link: &ProjectLink,
+    home: &DeploymentHome,
+    store: &LocalSessionStore,
+    session_id: ObjectId,
+    op_bit: u8,
+    receipt_hex: &str,
+) -> CliResult<Option<&'static str>> {
+    if op_bit != OP_BIT_WORKSPACE_APPLY {
+        return Ok(None);
+    }
+    let (manifest, base_snap, cand_snap) = store.read_session_writeback_snapshots(session_id)?;
+    let short = to_hex(session_id.as_bytes())[..8].to_owned();
+    let status = execute_journaled_writeback(
+        &home.journals_dir(),
+        &link.project_path,
+        session_id,
+        &manifest,
+        &base_snap,
+        &cand_snap,
+    )
+    .map_err(|failure| {
+        interrupted_writeback_error(
+            receipt_hex,
+            &failure,
+            vec!["capgate".into(), "review".into(), short],
         )
-    } else {
-        None
-    };
-    print_everyday_review_result(&updated, &receipt_hex, op_bit, wb_status, as_json)
+    })?;
+    Ok(Some(status.as_str()))
 }
 
 fn mint_reviewer_grant(
@@ -752,29 +1042,29 @@ fn resume_interrupted_review(
     view: &LocalSessionView,
     as_json: bool,
 ) -> CliResult<()> {
-    let (manifest, base_snap, cand_snap) =
-        store.read_session_writeback_snapshots(view.session_id())?;
-    let status = execute_journaled_writeback(
-        &home.journals_dir(),
-        &link.project_path,
-        view.session_id(),
-        &manifest,
-        &base_snap,
-        &cand_snap,
-    )?;
     let receipt_hex = view
         .decision_receipt_id()
         .map_or_else(|| "committed".to_owned(), |id| to_hex(id.as_bytes()));
+    let wb_status = run_everyday_writeback(
+        link,
+        home,
+        store,
+        view.session_id(),
+        OP_BIT_WORKSPACE_APPLY,
+        &receipt_hex,
+    )?;
     print_everyday_review_result(
+        home,
         view,
         &receipt_hex,
         OP_BIT_WORKSPACE_APPLY,
-        Some(status.as_str()),
+        wb_status,
         as_json,
     )
 }
 
 fn print_everyday_review_result(
+    home: &DeploymentHome,
     view: &LocalSessionView,
     receipt_hex: &str,
     op_bit: u8,
@@ -784,6 +1074,7 @@ fn print_everyday_review_result(
     let mut out = std::io::stdout().lock();
     if as_json {
         let val = json!({
+            "project": home.audience().as_str(),
             "session_id": to_hex(view.session_id().as_bytes()),
             "review_id": view.review_id().map(|id| to_hex(id.as_bytes())),
             "status": view.status().as_str(),
@@ -796,16 +1087,18 @@ fn print_everyday_review_result(
     } else if op_bit == OP_BIT_WORKSPACE_APPLY {
         writeln!(
             out,
-            "Applied session {} · receipt={} · project_files={}",
+            "Applied session {} in {} · receipt={} · project_files={}",
             &to_hex(view.session_id().as_bytes())[..8],
+            home.audience().as_str(),
             receipt_hex,
             wb_status.unwrap_or("not_written"),
         )?;
     } else {
         writeln!(
             out,
-            "Discarded session {} · receipt={receipt_hex}",
+            "Discarded session {} in {} · receipt={receipt_hex}",
             &to_hex(view.session_id().as_bytes())[..8],
+            home.audience().as_str(),
         )?;
     }
     Ok(())
@@ -842,11 +1135,15 @@ pub(super) fn revoke_session(rest: &[String]) -> CliResult<()> {
         &also_ended,
         p.has("--json"),
     )?;
-    if !p.has("--json") && home.mode() == EnforcementMode::Cooperative {
-        writeln!(
-            std::io::stderr().lock(),
-            "Note: in cooperative mode, an already-running command may still be running outside Capgate."
-        )?;
+    if !p.has("--json") {
+        let mut err = std::io::stderr().lock();
+        writeln!(err, "Project: {}", home.audience().as_str())?;
+        if home.mode() == EnforcementMode::Cooperative {
+            writeln!(
+                err,
+                "Note: in cooperative mode, an already-running command may still be running outside Capgate."
+            )?;
+        }
     }
     Ok(())
 }

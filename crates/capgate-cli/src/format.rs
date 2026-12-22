@@ -1,7 +1,7 @@
 //! Structured three-part CLI error formatting, shell-safe quoting, control-character escaping,
 //! edit-distance suggestions, and `NO_COLOR`-aware output (`Spec 0029 §3.6, §3.7`).
 
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use std::fmt;
 use std::io::{IsTerminal, Write};
 
@@ -11,8 +11,9 @@ pub(super) struct CliError {
     pub code: &'static str,
     pub what: String,
     pub why: Option<String>,
-    pub next_command: Option<Vec<String>>,
-    pub help_command: Vec<String>,
+    pub next_command: Option<Box<[String]>>,
+    pub help_command: Box<[String]>,
+    pub extra: Option<Box<Map<String, Value>>>,
     pub exit_code: u8,
 }
 
@@ -23,9 +24,16 @@ impl CliError {
             what: what.into(),
             why: None,
             next_command: None,
-            help_command: vec!["capgate".into(), "--help".into(), "--verbose".into()],
+            help_command: vec!["capgate".into(), "--help".into(), "--verbose".into()]
+                .into_boxed_slice(),
+            extra: None,
             exit_code: 2,
         }
+    }
+
+    pub(super) fn with_extra(mut self, map: Map<String, Value>) -> Self {
+        self.extra = Some(Box::new(map));
+        self
     }
 
     pub(super) fn with_why(mut self, why: impl Into<String>) -> Self {
@@ -34,7 +42,7 @@ impl CliError {
     }
 
     pub(super) fn with_next(mut self, argv: Vec<String>) -> Self {
-        self.next_command = Some(argv);
+        self.next_command = Some(argv.into_boxed_slice());
         self
     }
 
@@ -46,7 +54,7 @@ impl CliError {
         }
         argv.push("--help".to_owned());
         argv.push("--verbose".to_owned());
-        self.help_command = argv;
+        self.help_command = argv.into_boxed_slice();
         self
     }
 
@@ -60,13 +68,18 @@ impl CliError {
     pub(super) fn write_stderr(&self, json_mode: bool) {
         let mut err = std::io::stderr().lock();
         if json_mode {
-            let payload = json!({
+            let mut payload = json!({
                 "code": self.code,
                 "message": escape_terminal_text(&self.what),
                 "why": self.why.as_deref().map(escape_terminal_text),
                 "next_command": self.next_command,
                 "help_command": self.help_command,
             });
+            if let (Some(obj), Some(extra)) = (payload.as_object_mut(), self.extra.as_deref()) {
+                for (k, v) in extra {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
             let _ = writeln!(err, "{payload}");
             let _ = err.flush();
             return;

@@ -85,9 +85,64 @@ pub(super) fn has_incomplete_journal(journals_dir: &Path, session_id: ObjectId) 
     val.get("stage").and_then(Value::as_str) == Some("in_progress")
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct WritebackFailure {
+    pub files_total: usize,
+    pub files_unwritten: usize,
+    pub cause: String,
+}
+
+/// Build the structured `Spec 0029 §3.4` error reporting a committed approval separately from
+/// unfinished project-file writeback (`approved, but <N> of <M> files are not written yet`).
+pub(super) fn interrupted_writeback_error(
+    receipt_hex: &str,
+    failure: &WritebackFailure,
+    resume_argv: Vec<String>,
+) -> CliError {
+    let mut extra = serde_json::Map::new();
+    extra.insert("receipt_approved".into(), json!(true));
+    extra.insert("receipt_id".into(), json!(receipt_hex));
+    extra.insert("project_files_written".into(), json!(false));
+    extra.insert("files_total".into(), json!(failure.files_total));
+    extra.insert("files_unwritten".into(), json!(failure.files_unwritten));
+    CliError::new(
+        "writeback_incomplete",
+        format!(
+            "approved (receipt={receipt_hex}), but {} of {} files are not written yet ({})",
+            failure.files_unwritten, failure.files_total, failure.cause
+        ),
+    )
+    .with_why("the gateway receipt committed, but project-file writeback did not finish; re-run to resume")
+    .with_next(resume_argv)
+    .with_extra(extra)
+}
+
 /// Execute (or safely resume after a crash) Phase 2 journaled atomic writeback of `manifest`
 /// into `project_dir`, followed by full read-back verification before returning `Ok`.
 pub(super) fn execute_journaled_writeback(
+    journals_dir: &Path,
+    project_dir: &Path,
+    session_id: ObjectId,
+    manifest: &FrozenCandidateManifest,
+    base_snap: &WorkspaceTreeSnapshot,
+    candidate_snap: &WorkspaceTreeSnapshot,
+) -> Result<WritebackStatus, WritebackFailure> {
+    run_writeback_steps(
+        journals_dir,
+        project_dir,
+        session_id,
+        manifest,
+        base_snap,
+        candidate_snap,
+    )
+    .map_err(|cause| WritebackFailure {
+        files_total: manifest.changes().len(),
+        files_unwritten: count_unwritten_changes(project_dir, manifest, candidate_snap),
+        cause: cause.to_string(),
+    })
+}
+
+fn run_writeback_steps(
     journals_dir: &Path,
     project_dir: &Path,
     session_id: ObjectId,
@@ -130,6 +185,31 @@ pub(super) fn execute_journaled_writeback(
     } else {
         WritebackStatus::Completed
     })
+}
+
+fn count_unwritten_changes(
+    project_dir: &Path,
+    manifest: &FrozenCandidateManifest,
+    candidate_snap: &WorkspaceTreeSnapshot,
+) -> usize {
+    let mut unwritten = 0usize;
+    for ch in manifest.changes() {
+        let done = match ch.op() {
+            CandidateChangeOp::Added | CandidateChangeOp::Modified => {
+                candidate_snap.entries().get(ch.path()).is_some_and(|obj| {
+                    verify_target_equals_snapshot(project_dir, ch.path(), obj).is_ok()
+                })
+            }
+            CandidateChangeOp::Deleted => matches!(
+                std::fs::symlink_metadata(project_dir.join(ch.path())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ),
+        };
+        if !done {
+            unwritten += 1;
+        }
+    }
+    unwritten
 }
 
 fn journal_path(journals_dir: &Path, session_id: ObjectId) -> PathBuf {

@@ -671,6 +671,12 @@ fn provision_home_epoch(
     Ok((workspace_id, *validated.policy_digest().as_bytes()))
 }
 
+fn req_manifest_str<'a>(val: &'a Value, field: &str) -> CliResult<&'a str> {
+    val.get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing {field} in home-manifest.json").into())
+}
+
 fn parse_home_manifest(root: PathBuf, val: &Value) -> CliResult<DeploymentHome> {
     if val.get("format_version").and_then(Value::as_u64) != Some(HOME_MANIFEST_VERSION) {
         return Err(CliError::new(
@@ -679,57 +685,54 @@ fn parse_home_manifest(root: PathBuf, val: &Value) -> CliResult<DeploymentHome> 
         )
         .into());
     }
-    let audience = CanonicalName::parse(
-        val.get("audience")
-            .and_then(Value::as_str)
-            .ok_or("missing audience in home-manifest.json")?,
-    )?;
-    let workspace_id = parse_id(
-        val.get("workspace_id")
-            .and_then(Value::as_str)
-            .ok_or("missing workspace_id in home-manifest.json")?,
-    )?;
-    let ws_str = val
-        .get("workspace_dir")
-        .and_then(Value::as_str)
-        .ok_or("missing workspace_dir in home-manifest.json")?;
-    let workspace_dir = PathBuf::from(ws_str);
+    let audience = CanonicalName::parse(req_manifest_str(val, "audience")?)?;
+    let workspace_id = parse_id(req_manifest_str(val, "workspace_id")?)?;
+    let workspace_dir = PathBuf::from(req_manifest_str(val, "workspace_dir")?);
     if paths_overlap(&root, &workspace_dir) {
         return Err(CliError::new("invalid_home", "home directory overlaps workspace_dir").into());
     }
-    let profile = parse_profile(
-        val.get("profile")
-            .and_then(Value::as_str)
-            .ok_or("missing profile in home-manifest.json")?,
-    )?;
-    let mode = parse_mode(
-        val.get("mode")
-            .and_then(Value::as_str)
-            .ok_or("missing mode in home-manifest.json")?,
-    )?;
-    let default_ttl_s = val
-        .get("default_ttl_s")
-        .and_then(Value::as_u64)
-        .unwrap_or(3_600);
-    let has_root_key = val
-        .get("has_root_key")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let has_gateway_key = val
-        .get("has_gateway_key")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    validate_manifest_workspace_dir(&root, &workspace_dir)?;
     Ok(DeploymentHome {
         root,
         audience,
         workspace_id,
         workspace_dir,
-        profile,
-        mode,
-        default_ttl_s,
-        has_root_key,
-        has_gateway_key,
+        profile: parse_profile(req_manifest_str(val, "profile")?)?,
+        mode: parse_mode(req_manifest_str(val, "mode")?)?,
+        default_ttl_s: val
+            .get("default_ttl_s")
+            .and_then(Value::as_u64)
+            .unwrap_or(3_600),
+        has_root_key: val
+            .get("has_root_key")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        has_gateway_key: val
+            .get("has_gateway_key")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
+}
+
+fn validate_manifest_workspace_dir(root: &Path, workspace_dir: &Path) -> CliResult<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(workspace_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(CliError::new(
+                "invalid_home",
+                "workspace_dir recorded in home-manifest.json is now a symlink or non-directory",
+            )
+            .into());
+        }
+        let canon_ws = workspace_dir.canonicalize()?;
+        if paths_overlap(root, &canon_ws) {
+            return Err(CliError::new(
+                "invalid_home",
+                "home directory overlaps canonical workspace_dir",
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 fn default_suite_for_profile(profile: ProfileId) -> SuiteId {

@@ -1,5 +1,6 @@
 use super::CliResult;
 use super::args::{ParsedArgs, parse_scope_for_ns};
+use super::format::format_shell_command;
 use super::home::{
     DeploymentHome, reject_home_conflicts, resolve_gateway_paths, write_private_file,
 };
@@ -18,48 +19,132 @@ use capgate_sdk::{
 use std::io::Write;
 use std::path::Path;
 
-fn denial_hint(reason: ReasonCode, outcome: Option<ExecOutcome>) -> Option<&'static str> {
+struct CallHintCtx<'a> {
+    home: Option<&'a DeploymentHome>,
+    chain_path: Option<&'a Path>,
+    leaf_key_path: Option<&'a Path>,
+    namespace: Option<&'a str>,
+    scope_path: Option<&'a str>,
+    tool: Option<&'a str>,
+    op_bit: Option<&'a str>,
+}
+
+fn build_access_request_hint(ctx: &CallHintCtx<'_>) -> Option<String> {
+    let chain = ctx.chain_path?;
+    let leaf = ctx.leaf_key_path?;
+    let scope = ctx.scope_path?;
+    let mut argv = vec![
+        "capgate".to_owned(),
+        "access".to_owned(),
+        "request".to_owned(),
+    ];
+    if let Some(h) = ctx.home {
+        argv.push("--home".to_owned());
+        argv.push(h.root().display().to_string());
+    } else {
+        return None;
+    }
+    argv.extend([
+        "--session-chain".to_owned(),
+        chain.display().to_string(),
+        "--leaf-key".to_owned(),
+        leaf.display().to_string(),
+    ]);
+    if let Some(ns) = ctx.namespace {
+        argv.push("--namespace".to_owned());
+        argv.push(ns.to_owned());
+    }
+    argv.extend(["--scope".to_owned(), scope.to_owned()]);
+    if let Some(tool) = ctx.tool {
+        argv.extend(["--ops".to_owned(), tool.to_owned()]);
+    } else if let Some(bit_s) = ctx.op_bit
+        && let Ok(bit) = bit_s.parse::<u32>()
+        && bit < 64
+    {
+        argv.extend(["--mask".to_owned(), (1u64 << bit).to_string()]);
+    } else {
+        return None;
+    }
+    argv.extend(["--duration".to_owned(), "15m".to_owned()]);
+    Some(format_shell_command(&argv))
+}
+
+fn build_audit_explain_hint(home: Option<&DeploymentHome>, receipt_hex: &str) -> String {
+    match home {
+        Some(h) => format_shell_command(&[
+            "capgate".to_owned(),
+            "audit".to_owned(),
+            "explain".to_owned(),
+            "--home".to_owned(),
+            h.root().display().to_string(),
+            "--receipt".to_owned(),
+            receipt_hex.to_owned(),
+        ]),
+        None => "capgate audit explain --help --verbose".to_owned(),
+    }
+}
+
+fn denial_hint(
+    reason: ReasonCode,
+    outcome: Option<ExecOutcome>,
+    receipt_hex: &str,
+    ctx: Option<&CallHintCtx<'_>>,
+) -> Option<String> {
+    let home = ctx.and_then(|c| c.home);
     if outcome == Some(ExecOutcome::PreconditionFailed) {
-        return Some(
-            "target file pre-state changed; re-read the file and re-submit with the new digest",
-        );
+        return Some(build_audit_explain_hint(home, receipt_hex));
     }
     match reason {
-        ReasonCode::Expired => Some("grant window expired; issue a fresh grant with --ttl"),
-        ReasonCode::NotYetValid => {
-            Some("grant not_before is in the future; wait or reissue with current --not-before")
+        ReasonCode::ResourceDenied | ReasonCode::CapDenied => ctx
+            .and_then(build_access_request_hint)
+            .or_else(|| Some(build_audit_explain_hint(home, receipt_hex))),
+        ReasonCode::Expired | ReasonCode::NotYetValid => {
+            Some("capgate grant --help --verbose".to_owned())
         }
-        ReasonCode::ResourceDenied => {
-            Some("path is outside the grant scope or excluded by a carve-out")
+        ReasonCode::Revoked | ReasonCode::QuotaExceeded | ReasonCode::Escalation => {
+            Some(build_audit_explain_hint(home, receipt_hex))
         }
-        ReasonCode::CapDenied => Some("operation bit is not allowed by the grant's --ops/--mask"),
-        ReasonCode::Revoked => {
-            Some("a hop or dependency in this grant chain has been permanently revoked")
-        }
-        ReasonCode::QuotaExceeded => {
-            Some("quota limit reached; inspect usage with 'capgate audit explain'")
-        }
-        ReasonCode::Replay => Some(
-            "sequence number mismatch; only Allow increments seq (re-query next_seq or use 'capgate call')",
-        ),
-        ReasonCode::Escalation => {
-            Some("child hop widens parent authority; narrow scope, ops, or time window")
-        }
+        ReasonCode::Replay => Some("capgate call --help --verbose".to_owned()),
         _ => None,
     }
 }
 
-fn print_receipt(kind: RequestKind, res: &ActionResult, as_json: bool) -> CliResult<()> {
+fn print_receipt(
+    kind: RequestKind,
+    res: &ActionResult,
+    as_json: bool,
+    hint_ctx: Option<&CallHintCtx<'_>>,
+) -> CliResult<()> {
+    let receipt_hex = to_hex(res.auth_receipt_id.as_bytes());
     let hint = if res.decision.decision == DecisionKind::Deny
         || res.outcome == Some(ExecOutcome::PreconditionFailed)
     {
-        denial_hint(res.decision.reason, res.outcome)
+        denial_hint(res.decision.reason, res.outcome, &receipt_hex, hint_ctx)
     } else {
         None
     };
-    let line = if as_json {
-        let receipt_hex = to_hex(res.auth_receipt_id.as_bytes());
-        match kind {
+    let line = format_receipt_line(kind, res, &receipt_hex, hint.as_deref(), as_json);
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}")
+        .and_then(|()| stdout.flush())
+        .map_err(|e| format!("stdout write failed: {e}"))?;
+    if !as_json && let Some(h) = hint {
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "hint: {h}");
+        let _ = stderr.flush();
+    }
+    Ok(())
+}
+
+fn format_receipt_line(
+    kind: RequestKind,
+    res: &ActionResult,
+    receipt_hex: &str,
+    hint: Option<&str>,
+    as_json: bool,
+) -> String {
+    if as_json {
+        return match kind {
             RequestKind::Action => serde_json::json!({
                 "decision": format!("{:?}", res.decision.decision),
                 "reason": format!("{:?}", res.decision.reason),
@@ -76,36 +161,18 @@ fn print_receipt(kind: RequestKind, res: &ActionResult, as_json: bool) -> CliRes
                 "receipt_id": receipt_hex,
             })
             .to_string(),
-        }
-    } else {
-        match kind {
-            RequestKind::Action => format!(
-                "decision={:?} reason={:?} replayed={} outcome={:?} receipt_id={}",
-                res.decision.decision,
-                res.decision.reason,
-                res.replayed,
-                res.outcome,
-                to_hex(res.auth_receipt_id.as_bytes())
-            ),
-            RequestKind::Revoke => format!(
-                "decision={:?} reason={:?} replayed={} receipt_id={}",
-                res.decision.decision,
-                res.decision.reason,
-                res.replayed,
-                to_hex(res.auth_receipt_id.as_bytes())
-            ),
-        }
-    };
-    let mut stdout = std::io::stdout().lock();
-    writeln!(stdout, "{line}")
-        .and_then(|()| stdout.flush())
-        .map_err(|e| format!("stdout write failed: {e}"))?;
-    if !as_json && let Some(h) = hint {
-        let mut stderr = std::io::stderr().lock();
-        let _ = writeln!(stderr, "hint: {h}");
-        let _ = stderr.flush();
+        };
     }
-    Ok(())
+    match kind {
+        RequestKind::Action => format!(
+            "decision={:?} reason={:?} replayed={} outcome={:?} receipt_id={receipt_hex}",
+            res.decision.decision, res.decision.reason, res.replayed, res.outcome,
+        ),
+        RequestKind::Revoke => format!(
+            "decision={:?} reason={:?} replayed={} receipt_id={receipt_hex}",
+            res.decision.decision, res.decision.reason, res.replayed,
+        ),
+    }
 }
 
 /// One-shot sign-and-submit command (`Spec 0029 §4.5`): queries `next_seq`, signs in memory,
@@ -199,8 +266,22 @@ fn call_via_socket(ctx: &CallExecCtx<'_>, typed_call: TypedToolCall) -> CliResul
         ctx.issued_at,
         typed_call,
     )?;
+    let hint_ctx = CallHintCtx {
+        home: ctx.home,
+        chain_path: ctx.p.opt_path("--chain"),
+        leaf_key_path: ctx.p.opt_path("--leaf-key"),
+        namespace: ctx.p.opt("--namespace"),
+        scope_path: ctx.p.opt("--path"),
+        tool: ctx.p.opt("--tool"),
+        op_bit: ctx.p.opt("--op-bit"),
+    };
     let report = client.submit_action_report(&signed)?;
-    let printed = print_receipt(RequestKind::Action, &report.receipt, ctx.as_json);
+    let printed = print_receipt(
+        RequestKind::Action,
+        &report.receipt,
+        ctx.as_json,
+        Some(&hint_ctx),
+    );
     finish_submission(
         RequestKind::Action,
         report,
@@ -235,13 +316,24 @@ fn call_via_local(ctx: &CallExecCtx<'_>, typed_call: TypedToolCall) -> CliResult
     let nonce = capgate_runtime::random_object_id()?;
     let tmp_path = dir.join(format!(".capgate-call-{}.bin", to_hex(nonce.as_bytes())));
     write_private_file(&tmp_path, &signed)?;
+    let hint_ctx = CallHintCtx {
+        home: ctx.home,
+        chain_path: ctx.p.opt_path("--chain"),
+        leaf_key_path: ctx.p.opt_path("--leaf-key"),
+        namespace: ctx.p.opt("--namespace"),
+        scope_path: ctx.p.opt("--path"),
+        tool: ctx.p.opt("--tool"),
+        op_bit: ctx.p.opt("--op-bit"),
+    };
     let mut printed = Ok(());
     let submit_res = owned.as_config().submit_file_with_genesis_check(
         false,
         RequestKind::Action,
         &tmp_path,
         load_secret_key,
-        |receipt| printed = print_receipt(RequestKind::Action, receipt, ctx.as_json),
+        |receipt| {
+            printed = print_receipt(RequestKind::Action, receipt, ctx.as_json, Some(&hint_ctx));
+        },
     );
     let _ = std::fs::remove_file(&tmp_path);
     let report = submit_res?;
@@ -311,6 +403,15 @@ pub(super) fn submit(rest: &[String], kind: RequestKind) -> CliResult<()> {
     let home = p.opt_path("--home").map(DeploymentHome::open).transpose()?;
     let allow_denied = p.has("--allow-denied-receipt");
     let as_json = p.has("--json");
+    let submit_hint_ctx = CallHintCtx {
+        home: home.as_ref(),
+        chain_path: None,
+        leaf_key_path: None,
+        namespace: None,
+        scope_path: None,
+        tool: None,
+        op_bit: None,
+    };
     let (report, checkpoint, printed) = if p.opt("--socket").is_some() {
         #[cfg(not(unix))]
         return Err("remote --socket submission requires Unix".into());
@@ -333,7 +434,7 @@ pub(super) fn submit(rest: &[String], kind: RequestKind) -> CliResult<()> {
                 RequestKind::Action => client.submit_action_report(&bytes)?,
                 RequestKind::Revoke => client.submit_revoke_report(&bytes)?,
             };
-            let printed = print_receipt(kind, &report.receipt, as_json);
+            let printed = print_receipt(kind, &report.receipt, as_json, Some(&submit_hint_ctx));
             (report, Ok(()), printed)
         }
     } else {
@@ -349,7 +450,7 @@ pub(super) fn submit(rest: &[String], kind: RequestKind) -> CliResult<()> {
             kind,
             p.path(input)?,
             load_secret_key,
-            |receipt| printed = print_receipt(kind, receipt, as_json),
+            |receipt| printed = print_receipt(kind, receipt, as_json, Some(&submit_hint_ctx)),
         )?;
         (
             PublishedSubmission {

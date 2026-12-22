@@ -9,7 +9,10 @@ real enforced Linux sessions against a local TLS server. They passed on
 [Approval tests](../../crates/capgate-cli/tests/spec0031_access_names_connections.rs),
 [pipe tests](../../crates/capgate-cli/src/enforced_session/channel/tests.rs) and
 [gateway tests](../../crates/capgate-cli/src/enforced_session/channel/gateway_tests.rs)
-passed on Linux and macOS. Remaining gates, all in
+passed on Linux and macOS. The code that reads untrusted connection bytes is
+[fuzzed](../../fuzz/README.md) against a second, separately written version, and
+[12 deliberate breakages](../../scripts/verification/connection_parser_mutations.py)
+of its checks each fail a test. Remaining gates, all in
 [§7](#7-acceptance-and-negative-controls): a real client inside a session with the
 owner's own plan, a trial with someone who did not build this, and
 [the provider's answer](#36-the-owners-sign-in). No real client has run inside an

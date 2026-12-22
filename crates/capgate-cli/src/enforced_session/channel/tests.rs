@@ -148,6 +148,9 @@ fn ungranted_requests_never_reach_the_opener() {
         "other.example.com:443",
         "api.example.com:444",
         "api.example.com.evil.example:443",
+        "evil-api.example.com:443",
+        "evil.api.example.com:443",
+        "example.com:443",
         "127.0.0.1:443",
         "*.example.com:443",
     ] {
@@ -159,7 +162,7 @@ fn ungranted_requests_never_reach_the_opener() {
     rig.assert_server_untouched();
     let traffic = rig.finish();
     assert_eq!(traffic.opened, 0);
-    assert_eq!(traffic.refused[Refusal::HostNotGranted.reason()], 5);
+    assert_eq!(traffic.refused[Refusal::HostNotGranted.reason()], 8);
 }
 
 #[test]
@@ -170,6 +173,9 @@ fn a_connection_not_encrypted_to_the_host_forwards_no_byte() {
         hello_without_name(),
         hello_for("other.example.com"),
         hello_for("api.example.com.evil.example"),
+        hello_for("evil-api.example.com"),
+        hello_for("evil.api.example.com"),
+        hello_for("example.com"),
         vec![22, 3, 1, 0x40, 0, 1, 0, 0x40, 0],
     ];
     let count = hostile.len() as u64;

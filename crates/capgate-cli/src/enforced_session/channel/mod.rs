@@ -16,6 +16,12 @@ mod grant;
 mod lifecycle;
 #[cfg(any(target_os = "linux", test))]
 mod opener;
+#[cfg(test)]
+mod parser_properties;
+#[cfg(test)]
+mod parser_tests;
+#[cfg(any(target_os = "linux", test))]
+mod public_address;
 #[cfg(any(target_os = "linux", test))]
 mod request;
 mod target;

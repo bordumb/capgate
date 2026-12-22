@@ -71,6 +71,13 @@ jobs:
       - run: cargo build --locked -p capgate-cli && python3 scripts/cli/demo.py
 
       - run: python3 scripts/cli/offline_demo.py
+      - name: Run everyday work stress trials (short mode, Linux Enforced)
+        run: |
+          scripts/stress/run.sh --trial hostile-agent --size short --verify-negative-controls --strict-exit
+          scripts/stress/run.sh --trial constant-breakage --size short --verify-negative-controls --strict-exit
+          scripts/stress/run.sh --trial blind-investigation --size short --verify-negative-controls --strict-exit
+          scripts/stress/run.sh --trial everyday-work --size short --verify-negative-controls
+          scripts/stress/run.sh --trial crowd --size short --verify-negative-controls
 
   release-tests-and-mutations:
     runs-on: ubuntu-latest

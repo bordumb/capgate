@@ -95,12 +95,13 @@ fn checkpoint_snapshot_reopen_bench() {
         let mut seq = 0u64;
         while gw.store().current_log_index().unwrap() + 1 < pre_cp_target {
             seq += 1;
+            let call_now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
             let sub = sign_typed_action(
                 &chain,
                 &leaf,
                 epoch.policy(),
                 seq,
-                now,
+                call_now,
                 TypedToolCall::new_with_schema(
                     SCHEMA_VERSION_V2,
                     CallOperation::ReadFile,
@@ -116,12 +117,13 @@ fn checkpoint_snapshot_reopen_bench() {
         // Append an exact 50-record uncheckpointed tail (16 Allow * 3 = 48 + 2 Deny = 50).
         for _ in 0..16 {
             seq += 1;
+            let call_now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
             let sub = sign_typed_action(
                 &chain,
                 &leaf,
                 epoch.policy(),
                 seq,
-                now,
+                call_now,
                 TypedToolCall::new_with_schema(
                     SCHEMA_VERSION_V2,
                     CallOperation::ReadFile,
@@ -135,12 +137,13 @@ fn checkpoint_snapshot_reopen_bench() {
         }
         let out_scope = ResourceScope::parse_fs(MatchMode::Exact, "other/x").unwrap();
         for _ in 0..2 {
+            let call_now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
             let deny_sub = sign_typed_action(
                 &chain,
                 &leaf,
                 epoch.policy(),
                 seq + 1,
-                now,
+                call_now,
                 TypedToolCall::new_with_schema(
                     SCHEMA_VERSION_V2,
                     CallOperation::ReadFile,

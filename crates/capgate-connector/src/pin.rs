@@ -23,18 +23,45 @@ pub struct ProgramRuntimePolicy {
 
 impl ProgramRuntimePolicy {
     pub fn for_dir(program_dir: PathBuf, expected_dir_sha512: Option<String>) -> Self {
+        let mut search_paths = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/snap/bin"),
+        ];
+        search_paths.extend(hosted_toolcache_bins("node"));
+        search_paths.extend(hosted_toolcache_bins("Python"));
         Self {
             program_dir,
             expected_dir_sha512,
-            search_paths: vec![
-                PathBuf::from("/opt/homebrew/bin"),
-                PathBuf::from("/usr/local/bin"),
-                PathBuf::from("/usr/bin"),
-                PathBuf::from("/bin"),
-            ],
+            search_paths,
             test_transport: None,
         }
     }
+}
+
+fn hosted_toolcache_bins(tool: &str) -> Vec<PathBuf> {
+    let root = Path::new("/opt/hostedtoolcache").join(tool);
+    let Ok(versions) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut ver_dirs: Vec<PathBuf> = versions.flatten().map(|e| e.path()).collect();
+    ver_dirs.sort();
+    ver_dirs.reverse();
+    let mut bins = Vec::new();
+    for ver_dir in ver_dirs {
+        let Ok(archs) = std::fs::read_dir(ver_dir) else {
+            continue;
+        };
+        for arch_entry in archs.flatten() {
+            let bin = arch_entry.path().join("bin");
+            if bin.is_dir() {
+                bins.push(bin);
+            }
+        }
+    }
+    bins
 }
 
 /// Deterministically hash every regular file in a connector program folder (`Spec 0034 §4.2.5`).

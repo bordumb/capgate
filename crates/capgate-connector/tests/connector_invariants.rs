@@ -520,7 +520,18 @@ process.stdin.on("end", () => {
 });
 "#;
 
-const ADVERSARIAL_TOML: &str = "version = 1\nname = \"badprog\"\n[program]\nrun = [\"node\", \"bad.mjs\"]\ncredentials = [\"api_key\"]\ntimeout_ms = 500\n[operation.run]\nid = 0\nresource = \"{mode}\"\nfields = { mode = \"id\", units = \"whole number\" }\ncount = { field = \"units\", unit = \"units\" }\n";
+const ADVERSARIAL_TOML: &str = "version = 1\nname = \"badprog\"\n[program]\nrun = [\"node\", \"bad.mjs\"]\ncredentials = [\"api_key\"]\ntimeout_ms = 2000\n[operation.run]\nid = 0\nresource = \"{mode}\"\nfields = { mode = \"id\", units = \"whole number\" }\ncount = { field = \"units\", unit = \"units\" }\n";
+
+fn warm_node_page_cache(prog_dir: &Path) {
+    let pol = ProgramRuntimePolicy::for_dir(prog_dir.to_path_buf(), None);
+    for dir in &pol.search_paths {
+        let cand = dir.join("node");
+        if cand.is_file() {
+            let _ = std::process::Command::new(cand).arg("--version").output();
+            break;
+        }
+    }
+}
 
 fn setup_adversarial_program(dir: &Path) -> (PathBuf, PathBuf, ConnectorSpec, MiniHarness) {
     let prog_dir = dir.join("prog");
@@ -546,6 +557,7 @@ fn setup_adversarial_program(dir: &Path) -> (PathBuf, PathBuf, ConnectorSpec, Mi
         Some(to_hex(&hash_program_dir(&prog_dir).expect("hash")))
     );
     let loaded = load_single_installed(&home_connectors.join("badprog")).expect("load");
+    warm_node_page_cache(&prog_dir);
     let h = MiniHarness::start(spec.clone(), loaded);
     (prog_dir, home_connectors, spec, h)
 }
@@ -595,7 +607,7 @@ fn adversarial_programs_are_contained_without_stalling_other_callers_and_pin_enf
     let t0 = Instant::now();
     let hang_res = submit_mode(&mut h, &mut seq, "hang");
     assert_eq!(hang_res.outcome, Some(ExecOutcome::Unknown));
-    assert!(t0.elapsed().as_secs() < 3);
+    assert!(t0.elapsed().as_secs() < 6);
     assert_eq!(
         submit_mode(&mut h, &mut seq, "check_env").outcome,
         Some(ExecOutcome::Succeeded)

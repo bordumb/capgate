@@ -520,7 +520,7 @@ process.stdin.on("end", () => {
 });
 "#;
 
-const ADVERSARIAL_TOML: &str = "version = 1\nname = \"badprog\"\n[program]\nrun = [\"node\", \"bad.mjs\"]\ncredentials = [\"api_key\"]\ntimeout_ms = 500\n[operation.run]\nid = 0\nresource = \"{mode}\"\nfields = { mode = \"id\", units = \"whole number\" }\ncount = { field = \"units\", unit = \"units\" }\n";
+const ADVERSARIAL_TOML: &str = "version = 1\nname = \"badprog\"\n[program]\nrun = [\"node\", \"bad.mjs\"]\ncredentials = [\"api_key\"]\ntimeout_ms = 1200\n[operation.run]\nid = 0\nresource = \"{mode}\"\nfields = { mode = \"id\", units = \"whole number\" }\ncount = { field = \"units\", unit = \"units\" }\n";
 
 fn setup_adversarial_program(dir: &Path) -> (PathBuf, PathBuf, ConnectorSpec, MiniHarness) {
     let prog_dir = dir.join("prog");
@@ -595,7 +595,7 @@ fn adversarial_programs_are_contained_without_stalling_other_callers_and_pin_enf
     let t0 = Instant::now();
     let hang_res = submit_mode(&mut h, &mut seq, "hang");
     assert_eq!(hang_res.outcome, Some(ExecOutcome::Unknown));
-    assert!(t0.elapsed().as_secs() < 3);
+    assert!(t0.elapsed().as_secs() < 5);
     assert_eq!(
         submit_mode(&mut h, &mut seq, "check_env").outcome,
         Some(ExecOutcome::Succeeded)

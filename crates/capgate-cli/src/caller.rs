@@ -172,36 +172,42 @@ fn format_receipt_line(
     }
 }
 
+const CALL_VALUE_FLAGS: &[&str] = &[
+    "--home",
+    "--audience",
+    "--workspace",
+    "--state",
+    "--gateway-key",
+    "--workspace-dir",
+    "--export-jsonl",
+    "--export-sidecar",
+    "--socket",
+    "--gateway-pub",
+    "--chain",
+    "--leaf-key",
+    "--policy",
+    "--issued-at",
+    "--namespace",
+    "--tool",
+    "--op-bit",
+    "--path",
+    "--content",
+    "--body-file",
+    "--expected-pre-state",
+    "--offset",
+    "--max-bytes",
+    "--connector",
+    "--op",
+    "--fields-json",
+];
+
 /// One-shot sign-and-submit command (`Spec 0029 §4.5`): queries `next_seq`, signs in memory,
 /// and submits exactly once with zero automatic retries.
 pub(super) fn call(rest: &[String]) -> CliResult<()> {
-    let p = ParsedArgs::parse(
+    let p = ParsedArgs::parse_with_multi(
         rest,
-        &[
-            "--home",
-            "--audience",
-            "--workspace",
-            "--state",
-            "--gateway-key",
-            "--workspace-dir",
-            "--export-jsonl",
-            "--export-sidecar",
-            "--socket",
-            "--gateway-pub",
-            "--chain",
-            "--leaf-key",
-            "--policy",
-            "--issued-at",
-            "--namespace",
-            "--tool",
-            "--op-bit",
-            "--path",
-            "--content",
-            "--body-file",
-            "--expected-pre-state",
-            "--offset",
-            "--max-bytes",
-        ],
+        CALL_VALUE_FLAGS,
+        &["--field"],
         &["--allow-denied-receipt", "--json"],
     )?;
     let home = p.opt_path("--home").map(DeploymentHome::open).transpose()?;
@@ -210,8 +216,11 @@ pub(super) fn call(rest: &[String]) -> CliResult<()> {
         Some(h) => Some(h.policy_path()),
         None => p.opt_path("--policy").map(Path::to_path_buf),
     };
-    let (chain_bytes, leaf, policy, typed_call) =
-        parse_cli_action_inputs(&p, policy_opt.as_deref())?;
+    let (chain_bytes, leaf, policy, typed_call) = if p.opt("--connector").is_some() {
+        super::connector::build_cli_connector_call(&p, home.as_ref(), policy_opt.as_deref())?
+    } else {
+        parse_cli_action_inputs(&p, policy_opt.as_deref())?
+    };
     let chain = capgate_protocol::DelegationChain::decode_exact(&chain_bytes)?;
     let issued_at = p.issued_at()?;
     let allow_denied = p.has("--allow-denied-receipt");
@@ -323,10 +332,12 @@ fn call_via_local(ctx: &CallExecCtx<'_>, typed_call: TypedToolCall) -> CliResult
         op_bit: ctx.p.opt("--op-bit"),
     };
     let mut printed = Ok(());
-    let submit_res = owned.as_config().submit_file_with_genesis_check(
+    let adapters = super::connector::load_home_connector_adapters(ctx.home)?;
+    let submit_res = owned.as_config().submit_file_with_adapters(
         false,
         RequestKind::Action,
         &tmp_path,
+        adapters,
         load_secret_key,
         |receipt| {
             printed = print_receipt(RequestKind::Action, receipt, ctx.as_json, Some(&hint_ctx));

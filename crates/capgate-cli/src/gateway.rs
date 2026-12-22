@@ -43,12 +43,16 @@ pub(super) fn run_serve(rest: &[String]) -> CliResult<()> {
             }
         };
 
-        owned.as_config().serve_with_options(
-            p.path("--socket")?,
-            socket_mode,
-            p.opt_number("--max-requests")?,
-            p.opt_path("--events-jsonl"),
-            p.has("--verify-from-genesis"),
+        let adapters = super::connector::load_home_connector_adapters(home.as_ref())?;
+        owned.as_config().serve_with_adapters(
+            capgate_runtime::ServeOptions {
+                socket: p.path("--socket")?,
+                mode: socket_mode,
+                max_requests: p.opt_number("--max-requests")?,
+                events_jsonl: p.opt_path("--events-jsonl"),
+                verify_from_genesis: p.has("--verify-from-genesis"),
+            },
+            adapters,
             load_secret_key,
         )?;
         Ok(())

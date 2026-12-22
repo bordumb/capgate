@@ -1,0 +1,47 @@
+//! Domain-blind declarative HTTP and subprocess SDK connector engine (`Spec 0034`).
+
+pub mod call;
+pub mod error;
+pub mod http_engine;
+pub mod registry;
+pub mod scaffold;
+pub mod schema;
+pub mod scrub;
+pub mod store;
+pub mod test_harness;
+pub mod tls;
+pub mod toml_parse;
+
+pub use call::{
+    FieldValue, VerifiedConnectorCall, build_connector_call, decode_and_verify_call,
+    offline_cost_verifier, parse_json_fields, peek_connector_name, render_resource_path,
+    substitute_single_pass, validate_fields_and_cost,
+};
+pub use error::{
+    ConnectorError, MAX_CONNECTOR_FILE_BYTES, MAX_HTTP_REQUEST_BYTES, MAX_REPLY_BYTES,
+    MAX_RESOURCE_PATH_BYTES, NAMESPACE_CONNECTOR,
+};
+pub use http_engine::{HttpResponse, encode_form_body, encode_request_target};
+pub use registry::{ConnectorAdapter, LoadedConnector};
+pub use scaffold::{
+    render_http_template, render_owner_summary, render_sdk_script_template, render_sdk_template,
+};
+pub use schema::{
+    ConnectorBackend, ConnectorSpec, CountRule, FieldType, HttpCheckSpec, HttpCredentialPlacement,
+    HttpCredentialSpec, HttpFindSpec, HttpMethod, HttpOperationSteps, HttpOriginSpec, HttpSendBody,
+    HttpSendSpec, OperationSpec, ProgramSpec,
+};
+pub use scrub::{CredentialStore, SCRUBBED_ENCODINGS, SecretValue, check_secret_absent};
+pub use store::{
+    InstallConnectorOptions, InstalledConnectorMeta, hash_program_dir, install_connector,
+    load_installed_connectors, load_single_installed,
+};
+pub use test_harness::{
+    ConnectorCheckRow, ConnectorExamples, ConnectorTestReport, FakeFault, FakeTlsService,
+    OperationExample, RecordedRequest, load_examples_for, run_connector_test_suite,
+};
+pub use tls::{
+    EphemeralLocalTls, HttpRuntimePolicy, build_client_config, generate_local_test_tls,
+    is_disallowed_ip, resolve_and_guard_addr,
+};
+pub use toml_parse::{TomlValue, parse_toml};

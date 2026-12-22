@@ -7,6 +7,9 @@ impl StateStore {
     pub(crate) fn reserved_companion_paths(&self) -> Vec<PathBuf> {
         let mut reserved = database_paths(&self.db_path);
         reserved.push(self.lock_path.clone());
+        reserved.push(crate::pending_journal::pending_observations_dir(
+            &self.db_path,
+        ));
         reserved
     }
 

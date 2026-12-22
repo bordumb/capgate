@@ -77,6 +77,127 @@ impl<S: StateBackend> Gateway<S> {
             )
         })
     }
+
+    /// Save a leaf-signed `OPENED` (0-entry) batch for a fast-mode session (`Spec 0038 §3.4`),
+    /// returning `(log_index, record_hash, next_seq)`.
+    pub(crate) fn commit_fast_opened_marker(
+        &mut self,
+        peer_kid: &[u8; 32],
+        leaf_signer: &dyn DomainSigner,
+        chain: &DelegationChain,
+    ) -> Result<(u64, [u8; 64], u64), RuntimeError> {
+        if leaf_signer.kid() != *peer_kid {
+            return Err(RuntimeError::WrongPrincipal);
+        }
+        self.ensure_admitting_and_catchup()?;
+        let gw_key = Arc::clone(&self.gateway_key);
+        let clock = self.clock.clone();
+        self.store.with_write_tx(TxCommitKind::Event, |tx| {
+            commit_fast_opened_tx(tx, gw_key.as_ref(), &clock, peer_kid, leaf_signer, chain)
+        })
+    }
+}
+
+fn commit_fast_opened_tx(
+    tx: &mut dyn StateWriteTx,
+    gw_key: &dyn DomainSigner,
+    clock: &AnchoredClock,
+    peer_kid: &[u8; 32],
+    leaf_signer: &dyn DomainSigner,
+    chain: &DelegationChain,
+) -> Result<(u64, [u8; 64], u64), RuntimeError> {
+    let gw_kid = gw_key.kid();
+    let ctx = tx.head_context(gw_kid, Some(chain))?;
+    if ctx.epoch.policy().schema < SCHEMA_VERSION_V3
+        || ctx
+            .epoch
+            .policy()
+            .observation
+            .as_ref()
+            .map(ObservationPolicy::release)
+            != Some(ObservationRelease::Fast)
+    {
+        return Err(RuntimeError::Conflict(
+            "active policy does not permit fast observations",
+        ));
+    }
+    let now = sample_and_verify_head(clock, &ctx, gw_kid)?;
+    let verified =
+        verify_chain_against_snapshot(chain, &ctx.epoch, &ctx.trust, &ctx.component_owners, now)?;
+    if &verified.leaf_kid != peer_kid || &verified.leaf_key != leaf_signer.public_key() {
+        return Err(RuntimeError::WrongPrincipal);
+    }
+    let dep = &ctx.epoch.policy().deployment;
+    let (state_seq, state_revoked) =
+        tx.prepare_observation_stream(dep, &verified, chain.hops()[0].raw_signed())?;
+    if state_revoked {
+        return Err(RuntimeError::Conflict("delegation chain has been revoked"));
+    }
+    persist_empty_fast_marker(
+        tx,
+        &ctx,
+        gw_key,
+        leaf_signer,
+        (chain, &verified),
+        (state_seq + 1, now),
+    )
+}
+
+fn persist_empty_fast_marker(
+    tx: &mut dyn StateWriteTx,
+    ctx: &TxHeadContext,
+    gw_key: &dyn DomainSigner,
+    leaf_signer: &dyn DomainSigner,
+    chain_pair: (&DelegationChain, &VerifiedChain),
+    timing: (u64, u64),
+) -> Result<(u64, [u8; 64], u64), RuntimeError> {
+    let (chain, verified) = chain_pair;
+    let (first_seq, now) = timing;
+    let dep = &ctx.epoch.policy().deployment;
+    let batch = ObservationBatch::new(ObservationBatchParams {
+        deployment: dep.clone(),
+        policy_digest: *ctx.epoch.policy_digest().as_bytes(),
+        chain_digest: *verified.chain_digest.as_bytes(),
+        leaf_kid: verified.leaf_kid,
+        batch_id: random_object_id()?,
+        first_seq,
+        flags: capgate_protocol::OBSERVATION_FLAG_OPENED,
+        request_digests: Vec::new(),
+    })?;
+    let leaf_sig = sign_observation_batch(leaf_signer, &batch)?;
+    let common = next_record_common_from_head(ctx, gw_key.kid(), now)?;
+    let log_index = common.log_index;
+    let body = ObservationsRecordBody::new(ObservationsRecordParams {
+        common,
+        chain_bytes: chain.raw().to_vec(),
+        batch_bytes: batch.to_bytes(),
+        leaf_signature: leaf_sig,
+        result_digests: Vec::new(),
+        backend: BackendId::ReferenceRust,
+    })?;
+    let (rec_bytes, rec_hash) = sign_observations_record(gw_key, &body, &[])?;
+    let stream_key = stream_key_for_chain(dep, verified);
+    tx.commit_observations(ObservationsTxCommit {
+        stream_key: &stream_key,
+        hops: chain.hops(),
+        action_ids: &[],
+        final_seq: None,
+        log_index,
+        record_bytes: &rec_bytes,
+        record_hash: rec_hash.as_bytes(),
+        now,
+    })?;
+    let hash_bytes = rec_hash.into_bytes();
+    let _ = maybe_auto_checkpoint_in_tx(
+        tx,
+        gw_key,
+        &ctx.epoch,
+        ctx.non_checkpoint_since_last + 1,
+        log_index,
+        hash_bytes,
+        now,
+    )?;
+    Ok((log_index, hash_bytes, first_seq))
 }
 
 struct StrictObsEnv<'a> {

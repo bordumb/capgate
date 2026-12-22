@@ -236,6 +236,7 @@ impl Gateway {
     ) -> Result<(), RuntimeError> {
         preflight_full(self, paths)?;
         self.recover_incomplete()?;
+        let _ = self.recover_pending_observations()?;
         admit_requests(self, paths, Startup::Listener)
     }
 
@@ -314,6 +315,7 @@ impl GatewayConfig<'_> {
         // A bad destination must never trigger recovery that mutates the log.
         preflight_full(&mut gateway, self.exports)?;
         gateway.recover_incomplete()?;
+        let _ = gateway.recover_pending_observations()?;
         Ok(gateway)
     }
 

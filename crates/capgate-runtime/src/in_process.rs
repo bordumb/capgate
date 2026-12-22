@@ -141,6 +141,33 @@ impl InProcessPort {
         }
         Ok(outcome)
     }
+
+    /// Save a leaf-signed `OPENED` batch marker for a fast-mode embedded session (`Spec 0038 §3.4`),
+    /// returning `(log_index, record_hash, first_seq)`.
+    pub fn open_fast_observation_marker(
+        &self,
+        leaf_signer: &dyn DomainSigner,
+        chain: &DelegationChain,
+    ) -> Result<(u64, [u8; 64], u64), RuntimeError> {
+        if leaf_signer.kid() != self.leaf_kid {
+            return Err(RuntimeError::WrongPrincipal);
+        }
+        let paths = self.export.as_ref().map(|exp| ExportPaths {
+            jsonl: &exp.jsonl_path,
+            sidecar: &exp.sidecar_path,
+        });
+        let mut gw = self
+            .gateway
+            .lock()
+            .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+        preflight(&mut gw, paths)?;
+        let res = gw.commit_fast_opened_marker(&self.leaf_kid, leaf_signer, chain)?;
+        let _ = export(&mut gw, paths)?;
+        if let Some(observer) = &self.observer {
+            observer(&gw);
+        }
+        Ok(res)
+    }
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ mod gateway_workflow;
 mod ipc;
 mod mcp;
 mod observations;
+mod pending_journal;
 mod pins;
 mod replay;
 mod roles;

@@ -13,6 +13,8 @@ pub mod cursor_line;
 mod dispatch;
 mod error;
 pub(crate) mod observations;
+pub mod pending_journal;
+mod pending_recovery;
 mod publication;
 mod recovery;
 mod revocation;
@@ -56,6 +58,8 @@ pub use mcp::{
 };
 pub use observations::ObservationOutcome;
 pub use operations::*;
+pub use pending_journal::pending_observations_dir;
+pub use pending_recovery::PendingRecoveryReport;
 pub use state::*;
 #[cfg(unix)]
 pub use transport::*;
@@ -164,6 +168,9 @@ pub struct Gateway<S: StateBackend = StateStore> {
     /// Live Phase 2 non-filesystem adapter attempts currently executing outside the gateway mutex.
     /// Strictly in-memory; never persisted so crash recovery remains fail-closed (`Spec 0035 §3.3`).
     inflight_attempts: std::collections::BTreeSet<ObjectId>,
+    /// Pending observation journal files preserved intact because they did not follow from the
+    /// last saved log record during startup recovery (`Spec 0038 §3.5`).
+    mismatched_observation_journals: Vec<std::path::PathBuf>,
 }
 
 impl Gateway<StateStore> {
@@ -250,6 +257,7 @@ impl<S: StateBackend> Gateway<S> {
             checkpoint_required_for_admission,
             inflight_worker: None,
             inflight_attempts: std::collections::BTreeSet::new(),
+            mismatched_observation_journals: Vec::new(),
         })
     }
 

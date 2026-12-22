@@ -88,7 +88,8 @@ fn subcommand_help_prints_usage_and_rejects_extra_arguments() {
 
 #[test]
 fn cli_fails_closed_on_missing_or_invalid_inputs() {
-    assert_eq!(capgate().status().unwrap().code(), Some(2));
+    // Bare `capgate` prints project status or welcome overview and exits 0 (Spec 0029 §3.5).
+    assert_eq!(capgate().status().unwrap().code(), Some(0));
     assert_eq!(
         capgate()
             .args(["verify-receipt", "--jsonl", "/nonexistent"])

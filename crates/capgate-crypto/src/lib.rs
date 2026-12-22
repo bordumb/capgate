@@ -37,6 +37,14 @@ pub enum CryptoError {
     KeyRevoked {
         at: u64,
     },
+    GrantNotYetValid {
+        not_before: u64,
+        now: u64,
+    },
+    GrantExpired {
+        expired_at: u64,
+        now: u64,
+    },
     AmbiguousKeyId,
     InvalidDelegation(&'static str),
     BindingMismatch(&'static str),
@@ -88,6 +96,14 @@ impl core::fmt::Display for CryptoError {
             Self::KeyRoleMismatch => write!(f, "key role does not permit this operation"),
             Self::KeyNotValidAt { at } => write!(f, "key not valid at unix time {at}"),
             Self::KeyRevoked { at } => write!(f, "key revoked at or before unix time {at}"),
+            Self::GrantNotYetValid { not_before, now } => write!(
+                f,
+                "grant is not yet valid (valid from unix time {not_before}, current time {now})"
+            ),
+            Self::GrantExpired { expired_at, now } => write!(
+                f,
+                "grant expired at unix time {expired_at} (current time {now})"
+            ),
             Self::AmbiguousKeyId => write!(f, "ambiguous key ID collision"),
             Self::InvalidDelegation(m) => write!(f, "invalid delegation chain: {m}"),
             Self::BindingMismatch(m) => write!(f, "binding mismatch: {m}"),

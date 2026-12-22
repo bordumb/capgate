@@ -66,6 +66,35 @@ impl UnitCatalog {
         ]
     }
 
+    /// Resolve a canonical unit name (or `"0"`/`"1"`) to a numeric quota slot for `namespace_id`
+    /// (`Spec 0029 §4.7`). Fails closed on unknown or ambiguous names.
+    pub fn resolve_slot(&self, namespace_id: u16, unit_or_slot: &str) -> Result<u8, SdkError> {
+        if unit_or_slot == "0" {
+            return Ok(0);
+        }
+        if unit_or_slot == "1" {
+            return Ok(1);
+        }
+        let mut matched: Option<u8> = None;
+        for slot in 0..(MAX_QUOTA_SLOTS as u8) {
+            if self
+                .entries
+                .get(&(namespace_id, slot))
+                .is_some_and(|name| name.as_str() == unit_or_slot)
+            {
+                if matched.is_some() {
+                    return Err(SdkError::InvalidInput(
+                        "ambiguous unit name maps to multiple quota slots",
+                    ));
+                }
+                matched = Some(slot);
+            }
+        }
+        matched.ok_or(SdkError::InvalidInput(
+            "unknown quota unit name for namespace (pass 0/1 or supply --unit-catalog)",
+        ))
+    }
+
     /// Parse a strict TOML (`ns_<N>_slot_<S> = "<label>"` / `[namespace.<N>]\nslot_<S> = "<label>"`)
     /// or strict JSON (`{"<N>":{"<S>":"<label>"}}`) unit catalog, seeded with built-in defaults.
     pub fn parse(text: &str) -> Result<Self, SdkError> {

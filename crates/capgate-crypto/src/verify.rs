@@ -597,6 +597,91 @@ fn collect_hop_dependencies(
     Ok(())
 }
 
+/// Verify monotonic hop-to-hop narrowing and enforce the exact half-open `[max_nb, min_exp)`
+/// validity window matching `evaluate_action` and `evaluate_action_v2` (Spec 0029 §2.1).
+///
+/// No `Policy.skew` grace is applied to grant windows: `now < max_nb` fails with
+/// [`CryptoError::GrantNotYetValid`] and `now >= min_exp` fails with [`CryptoError::GrantExpired`].
+pub fn verify_chain_time_window(
+    chain: &DelegationChain,
+    now: u64,
+) -> Result<(u64, u64), CryptoError> {
+    let hops = chain.hops();
+    let Some(first) = hops.first() else {
+        return Err(CryptoError::InvalidDelegation("empty delegation chain"));
+    };
+    let mut max_nb = first.body().not_before;
+    let mut min_exp = first.body().exp;
+    if max_nb >= min_exp {
+        return Err(CryptoError::InvalidDelegation(
+            "grant not_before must be strictly less than exp",
+        ));
+    }
+    for pair in hops.windows(2) {
+        verify_hop_narrowing(&pair[0], &pair[1])?;
+        max_nb = pair[1].body().not_before;
+        min_exp = pair[1].body().exp;
+    }
+    if now < max_nb {
+        return Err(CryptoError::GrantNotYetValid {
+            not_before: max_nb,
+            now,
+        });
+    }
+    if now >= min_exp {
+        return Err(CryptoError::GrantExpired {
+            expired_at: min_exp,
+            now,
+        });
+    }
+    Ok((max_nb, min_exp))
+}
+
+fn verify_hop_narrowing(
+    parent: &ParsedSignedHop,
+    child: &ParsedSignedHop,
+) -> Result<(), CryptoError> {
+    let pbody = parent.body();
+    let cbody = child.body();
+    if child.namespace_id() != parent.namespace_id() {
+        return Err(CryptoError::InvalidDelegation(
+            "child hop changes parent namespace",
+        ));
+    }
+    if (cbody.mask & !pbody.mask) != 0
+        || cbody.not_before < pbody.not_before
+        || cbody.exp > pbody.exp
+        || cbody.not_before >= cbody.exp
+        || !carve_out_rule_contains(
+            &pbody.scope,
+            parent.excludes(),
+            &cbody.scope,
+            child.excludes(),
+        )
+    {
+        return Err(CryptoError::InvalidDelegation(
+            "child hop widens parent mask, time window, or resource scope",
+        ));
+    }
+    for pq in parent.quotas() {
+        let Some(cq) = child
+            .quotas()
+            .iter()
+            .find(|cq| cq.slot_id() == pq.slot_id())
+        else {
+            return Err(CryptoError::InvalidDelegation(
+                "child hop drops parent quota slot",
+            ));
+        };
+        if cq.max_per_call() > pq.max_per_call() || cq.max_total() > pq.max_total() {
+            return Err(CryptoError::InvalidDelegation(
+                "child hop widens parent quota limit",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Opaque, freshly verified `ActionSubmission` owning its exact signed bytes and evaluation time.
 /// Cannot be cross-paired with a different submission when constructing the CPGE frame.
 #[derive(Debug, Clone)]

@@ -3,7 +3,8 @@ use super::args::ParsedArgs;
 use super::delegate::{
     GRANT_MULTI_FLAGS, ResolvedCliGrant, parse_resolved_attenuation, parse_resolved_root_grant,
 };
-use super::help::{is_help, print_help};
+use super::help::{detect_help_mode, render_command_help};
+use super::home::DeploymentHome;
 use capgate_protocol::{PolicyRecord, to_hex};
 use capgate_runtime::Artifact;
 use capgate_sdk::{
@@ -15,14 +16,6 @@ use capgate_sdk::{
 };
 use std::io::Write;
 use std::path::Path;
-
-const PREPARE_GRANT_USAGE: &str = "Usage: capgate cosign prepare-grant --threshold-pub PATH --child-pub PATH --audience NAME --workspace ID --match <exact|prefix> --scope PATH (--mask MASK | --ops read_file,list_directory,write_file) --not-before SEC --exp SEC --out PATH [--can-delegate]";
-const PREPARE_ATTENUATE_USAGE: &str = "Usage: capgate cosign prepare-attenuate --threshold-pub PATH --parent-chain PATH --child-pub PATH --match <exact|prefix> --scope PATH (--mask MASK | --ops read_file,list_directory,write_file) --not-before SEC --exp SEC --out PATH [--can-delegate]";
-const PREPARE_REVOKE_USAGE: &str = "Usage: capgate cosign prepare-revoke --threshold-pub PATH --target-chain PATH --index <0..7> --policy PATH --out PATH [--issued-at SEC]";
-const SIGN_SHARE_USAGE: &str =
-    "Usage: capgate cosign sign-share --intent PATH --signer-key PATH --out PATH";
-const ASSEMBLE_USAGE: &str =
-    "Usage: capgate cosign assemble --intent PATH --share PATH ... --out PATH";
 
 pub(super) fn threshold_key(rest: &[String]) -> CliResult<()> {
     let p = ParsedArgs::parse_with_multi(rest, &["--threshold", "--out"], &["--member"], &[])?;
@@ -72,12 +65,14 @@ pub(super) fn cosign(rest: &[String]) -> CliResult<()> {
 }
 
 fn cosign_prepare_grant(tail: &[String]) -> CliResult<()> {
-    if is_help(tail) {
-        return print_help(PREPARE_GRANT_USAGE);
+    if let Some(mode) = detect_help_mode(tail) {
+        let _ = render_command_help(&["cosign", "prepare-grant"], mode)?;
+        return Ok(());
     }
     let p = ParsedArgs::parse_with_multi(
         tail,
         &[
+            "--home",
             "--threshold-pub",
             "--child-pub",
             "--audience",
@@ -89,12 +84,15 @@ fn cosign_prepare_grant(tail: &[String]) -> CliResult<()> {
             "--ops",
             "--not-before",
             "--exp",
+            "--ttl",
+            "--unit-catalog",
             "--out",
         ],
         GRANT_MULTI_FLAGS,
         &["--can-delegate"],
     )?;
-    let (deployment, child_pub, resolved) = parse_resolved_root_grant(&p)?;
+    let home = p.opt_path("--home").map(DeploymentHome::open).transpose()?;
+    let (deployment, child_pub, resolved) = parse_resolved_root_grant(&p, home.as_ref())?;
     let threshold_pub = load_public_key(p.path("--threshold-pub")?)?;
     let bytes = match resolved {
         ResolvedCliGrant::V1(params) => {
@@ -111,12 +109,14 @@ fn cosign_prepare_grant(tail: &[String]) -> CliResult<()> {
 }
 
 fn cosign_prepare_attenuate(tail: &[String]) -> CliResult<()> {
-    if is_help(tail) {
-        return print_help(PREPARE_ATTENUATE_USAGE);
+    if let Some(mode) = detect_help_mode(tail) {
+        let _ = render_command_help(&["cosign", "prepare-attenuate"], mode)?;
+        return Ok(());
     }
     let p = ParsedArgs::parse_with_multi(
         tail,
         &[
+            "--home",
             "--threshold-pub",
             "--parent-chain",
             "--child-pub",
@@ -127,12 +127,15 @@ fn cosign_prepare_attenuate(tail: &[String]) -> CliResult<()> {
             "--ops",
             "--not-before",
             "--exp",
+            "--ttl",
+            "--unit-catalog",
             "--out",
         ],
         GRANT_MULTI_FLAGS,
         &["--can-delegate"],
     )?;
-    let (parent_chain, child_pub, resolved) = parse_resolved_attenuation(&p)?;
+    let home = p.opt_path("--home").map(DeploymentHome::open).transpose()?;
+    let (parent_chain, child_pub, resolved) = parse_resolved_attenuation(&p, home.as_ref())?;
     let threshold_pub = load_public_key(p.path("--threshold-pub")?)?;
     let bytes = match resolved {
         ResolvedCliGrant::V1(params) => {
@@ -156,8 +159,9 @@ fn cosign_prepare_attenuate(tail: &[String]) -> CliResult<()> {
 }
 
 fn cosign_prepare_revoke(tail: &[String]) -> CliResult<()> {
-    if is_help(tail) {
-        return print_help(PREPARE_REVOKE_USAGE);
+    if let Some(mode) = detect_help_mode(tail) {
+        let _ = render_command_help(&["cosign", "prepare-revoke"], mode)?;
+        return Ok(());
     }
     let p = ParsedArgs::parse(
         tail,
@@ -192,8 +196,9 @@ fn cosign_prepare_revoke(tail: &[String]) -> CliResult<()> {
 }
 
 fn cosign_sign_share(tail: &[String]) -> CliResult<()> {
-    if is_help(tail) {
-        return print_help(SIGN_SHARE_USAGE);
+    if let Some(mode) = detect_help_mode(tail) {
+        let _ = render_command_help(&["cosign", "sign-share"], mode)?;
+        return Ok(());
     }
     let p = ParsedArgs::parse(tail, &["--intent", "--signer-key", "--out"], &[])?;
     let bytes = sign_threshold_intent_share(
@@ -204,8 +209,9 @@ fn cosign_sign_share(tail: &[String]) -> CliResult<()> {
 }
 
 fn cosign_assemble(tail: &[String]) -> CliResult<()> {
-    if is_help(tail) {
-        return print_help(ASSEMBLE_USAGE);
+    if let Some(mode) = detect_help_mode(tail) {
+        let _ = render_command_help(&["cosign", "assemble"], mode)?;
+        return Ok(());
     }
     let p = ParsedArgs::parse_with_multi(tail, &["--intent", "--out"], &["--share"], &[])?;
     let share_paths = p.multi("--share");

@@ -3,73 +3,63 @@ mod args;
 mod audit;
 mod audit_merge;
 mod caller;
+mod catalog;
 mod custody;
 mod delegate;
 mod demo;
 mod enforced_session;
+mod everyday;
 mod evidence;
+mod format;
 mod gateway;
 mod help;
+mod home;
 mod policy;
+mod project_link;
 mod session;
 mod setup;
 mod threshold;
+mod writeback;
 
 use capgate_protocol::RequestKind;
+use format::{CliError, classify_error, closest_match, wants_json};
 use std::{io::Write, process::ExitCode};
 
 type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-const HELP: &str = "Capgate — signed filesystem grants and offline receipt verification
-
-Usage: capgate <command> [flags]
-
-Quickstart demo
-Setup      keygen, threshold-key, provision, custody init, migrate-epoch-windows
-Delegate   grant, attenuate, revoke, cosign, access
-Gateway    serve, checkpoint
-Session    run, session
-Caller     mcp-proxy, sign-action, submit, submit-revoke
-Evidence   verify-receipt, audit explain, audit merge-enclaves, policy suggest, policy simulate
-  capgate policy suggest --evidence DIR --trust DIR --subject ROLE --out FILE [--inventory FILE]
-  capgate policy simulate --evidence DIR --trust DIR --candidate FILE [--show-paths]
-  capgate audit explain INCIDENT --trust CUSTODY [--path PATH] [--json] [--require-final-anchor]
-
-Split caller
-  capgate mcp-proxy --socket PATH --gateway-pub PATH --chain PATH --leaf-key PATH
-
-Verify a complete log
-  capgate verify-receipt --audience NAME --workspace ID --jsonl PATH --sidecar PATH
-    --trusted-history PATH --effective-intervals PATH --anchor PATH --require-final-anchor
-
-The Rust backend is experimental. Cooperative mode permits independent file access.
-Examples and deployment instructions: https://github.com/bordumb/capgate";
-
 fn run(args: &[String]) -> CliResult<()> {
-    if let [flag] = args {
-        match flag.as_str() {
-            "--version" | "-V" => {
-                return Ok(writeln!(
-                    std::io::stdout().lock(),
-                    "capgate {}",
-                    env!("CARGO_PKG_VERSION")
-                )?);
-            }
-            "--help" | "-h" => return Ok(writeln!(std::io::stdout().lock(), "{HELP}")?),
-            _ => {}
-        }
+    if args.is_empty() {
+        return everyday::bare_status();
     }
-    let cmd = args.first().map(String::as_str).ok_or(
-        "usage: capgate <demo|keygen|threshold-key|provision|custody|migrate-epoch-windows|serve|run|session|grant|attenuate|revoke|cosign|access|sign-action|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt|audit|policy> [flags]",
-    )?;
-    let rest = &args[1..];
-    if help::is_help(rest)
-        && let Some(usage) = help::command_usage(cmd)
+    if let [flag] = args
+        && matches!(flag.as_str(), "--version" | "-V")
     {
-        return help::print_help(usage);
+        writeln!(
+            std::io::stdout().lock(),
+            "capgate {}",
+            env!("CARGO_PKG_VERSION")
+        )?;
+        return Ok(());
     }
+    if let Some(mode) = help::detect_help_mode(args) {
+        return help::render_top_level_help(mode);
+    }
+    let cmd = args[0].as_str();
+    let rest = &args[1..];
+    if let Some(mode) = help::detect_help_mode(rest)
+        && help::render_command_help(&[cmd], mode)?
+    {
+        return Ok(());
+    }
+    dispatch_command(cmd, rest)
+}
 
+fn dispatch_command(cmd: &str, rest: &[String]) -> CliResult<()> {
     match cmd {
+        "init" => everyday::init_dispatch(rest),
+        "review" => everyday::review(rest),
+        "completion" => run_completion(rest),
+        "call" => caller::call(rest),
         "demo" => demo::run(rest),
         "keygen" => setup::keygen(rest),
         "threshold-key" => threshold::threshold_key(rest),
@@ -78,12 +68,12 @@ fn run(args: &[String]) -> CliResult<()> {
         "custody" => custody::run(rest),
         "grant" => delegate::grant(rest),
         "attenuate" => delegate::attenuate(rest),
-        "revoke" => delegate::revoke(rest),
+        "revoke" => dispatch_revoke(rest),
         "cosign" => threshold::cosign(rest),
         "access" => access::run(rest),
         "sign-action" => caller::sign_action(rest),
         "serve" => gateway::serve(rest),
-        "run" => session::run_command(rest),
+        "run" => dispatch_run(rest),
         "session" => session::run_session(rest),
         "submit" => caller::submit(rest, RequestKind::Action),
         "submit-revoke" => caller::submit(rest, RequestKind::Revoke),
@@ -92,16 +82,95 @@ fn run(args: &[String]) -> CliResult<()> {
         "policy" => policy::run(rest),
         "audit" => audit::run(rest),
         "verify-receipt" => evidence::verify_receipt(rest),
-        other => Err(format!("unknown subcommand: {other}").into()),
+        other => Err(unknown_command_error(other).into()),
     }
 }
+
+fn dispatch_run(rest: &[String]) -> CliResult<()> {
+    let before_sep = match rest.iter().position(|a| a == "--") {
+        Some(pos) => &rest[..pos],
+        None => rest,
+    };
+    let has_allow = before_sep.iter().any(|a| a == "--allow");
+    let has_expert = before_sep
+        .iter()
+        .any(|a| matches!(a.as_str(), "--grant" | "--home" | "--workspace" | "--demo"));
+    if has_allow && has_expert {
+        return Err(CliError::new(
+            "conflicting_flags",
+            "cannot combine everyday '--allow' with expert '--grant', '--home', '--workspace', or '--demo'",
+        )
+        .with_exit(125)
+        .into());
+    }
+    if has_allow {
+        everyday::run_allow(rest)
+    } else {
+        session::run_command(rest)
+    }
+}
+
+fn dispatch_revoke(rest: &[String]) -> CliResult<()> {
+    let is_expert = rest.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--home"
+                | "--issuer-key"
+                | "--target-chain"
+                | "--index"
+                | "--policy"
+                | "--out"
+                | "--submit"
+                | "--socket"
+                | "--gateway-pub"
+                | "--issued-at"
+        )
+    });
+    if is_expert {
+        delegate::revoke(rest)
+    } else {
+        everyday::revoke_session(rest)
+    }
+}
+
+fn run_completion(rest: &[String]) -> CliResult<()> {
+    let [shell] = rest else {
+        return Err(
+            CliError::new("missing_shell", "usage: capgate completion <bash|zsh|fish>")
+                .with_next(vec!["capgate".into(), "completion".into(), "zsh".into()])
+                .into(),
+        );
+    };
+    let script = catalog::render_completion_script(shell)
+        .map_err(|msg| CliError::new("unsupported_shell", msg))?;
+    let mut out = std::io::stdout().lock();
+    write!(out, "{script}")?;
+    out.flush()?;
+    Ok(())
+}
+
+fn unknown_command_error(other: &str) -> CliError {
+    let mut err = CliError::new("unknown_command", format!("unknown subcommand: {other}"));
+    if let Some(suggestion) = closest_match(other, catalog::TOP_LEVEL_NAMES, 2) {
+        err = err
+            .with_why(format!("did you mean '{suggestion}'?"))
+            .with_next(vec![
+                "capgate".into(),
+                suggestion.to_owned(),
+                "--help".into(),
+            ]);
+    }
+    err
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            ExitCode::from(2)
+        Err(err) => {
+            let cli = classify_error(err, &args);
+            cli.write_stderr(wants_json(&args));
+            ExitCode::from(cli.exit_code)
         }
     }
 }

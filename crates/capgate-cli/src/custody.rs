@@ -9,10 +9,9 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
     if cmd != "init" {
         return Err("expected custody init".into());
     }
-    if super::help::is_help(flags) {
-        return super::help::print_help(
-            super::help::command_usage("custody").expect("custody usage"),
-        );
+    if let Some(mode) = super::help::detect_help_mode(flags) {
+        let _ = super::help::render_command_help(&["custody", "init"], mode)?;
+        return Ok(());
     }
     let p = ParsedArgs::parse(
         flags,

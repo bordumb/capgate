@@ -3305,3 +3305,77 @@ pub fn to_hex(bytes: &[u8]) -> String {
     }
     out
 }
+
+/// Fail-closed short-ID prefix lookup error (`Spec 0029 §4.4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdPrefixError {
+    InvalidFormat,
+    NotFound,
+    Ambiguous {
+        prefix: String,
+        matches: Vec<ObjectId>,
+    },
+}
+
+impl core::fmt::Display for IdPrefixError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidFormat => {
+                f.write_str("identifier must be 4 to 32 lowercase hexadecimal characters")
+            }
+            Self::NotFound => f.write_str("no matching identifier found"),
+            Self::Ambiguous { prefix, matches } => {
+                let rendered: Vec<String> =
+                    matches.iter().map(|id| to_hex(id.as_bytes())).collect();
+                write!(
+                    f,
+                    "ambiguous identifier prefix '{prefix}' matches {} items: {}",
+                    matches.len(),
+                    rendered.join(", ")
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for IdPrefixError {}
+
+/// Resolve a full 32-hex ID or a `4..=31`-hex prefix against `candidates` (`Spec 0029 §4.4`).
+pub fn resolve_hex_id_prefix(
+    raw: &str,
+    candidates: &[ObjectId],
+) -> Result<ObjectId, IdPrefixError> {
+    if raw.len() < 4
+        || raw.len() > 32
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err(IdPrefixError::InvalidFormat);
+    }
+    if raw.len() == 32 {
+        let bytes = parse_lower_hex(raw).map_err(|_| IdPrefixError::InvalidFormat)?;
+        let arr: [u8; 16] = bytes.try_into().map_err(|_| IdPrefixError::InvalidFormat)?;
+        let id = ObjectId::from_bytes(arr).map_err(|_| IdPrefixError::InvalidFormat)?;
+        return candidates
+            .iter()
+            .copied()
+            .find(|&c| c == id)
+            .ok_or(IdPrefixError::NotFound);
+    }
+    let mut matches: Vec<ObjectId> = candidates
+        .iter()
+        .copied()
+        .filter(|id| to_hex(id.as_bytes()).starts_with(raw))
+        .collect();
+    matches.sort_by_key(|id| *id.as_bytes());
+    matches.dedup();
+    match matches.len() {
+        0 => Err(IdPrefixError::NotFound),
+        1 => Ok(matches[0]),
+        _ => Err(IdPrefixError::Ambiguous {
+            prefix: raw.to_owned(),
+            matches,
+        }),
+    }
+}

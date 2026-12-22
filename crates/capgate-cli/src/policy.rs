@@ -291,12 +291,11 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
     let (cmd, flags) = rest
         .split_first()
         .ok_or("expected policy suggest or simulate")?;
-    if super::help::is_help(flags) {
-        return super::help::print_help(
-            super::help::command_usage("policy").expect("policy usage"),
-        );
+    if let Some(mode) = super::help::detect_help_mode(flags) {
+        let _ = super::help::render_command_help(&["policy", cmd.as_str()], mode)?;
+        return Ok(());
     }
-    let mut values = vec!["--evidence", "--trust", "--unit-catalog"];
+    let mut values = vec!["--home", "--evidence", "--trust", "--unit-catalog"];
     let mut switches = vec!["--show-paths", "--include-writes"];
     match cmd.as_str() {
         "suggest" => {
@@ -315,8 +314,13 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
         _ => return Err("expected policy suggest or simulate".into()),
     }
     let p = ParsedArgs::parse(flags, &values, &switches)?;
+    let home = p
+        .opt_path("--home")
+        .map(super::home::DeploymentHome::open)
+        .transpose()?;
+    super::home::reject_home_conflicts(&p, &["--evidence", "--trust"])?;
     let include_writes = p.has("--include-writes");
-    let units = load_unit_catalog(&p)?;
+    let units = super::home::resolve_unit_catalog(p.opt_path("--unit-catalog"), home.as_ref())?;
     let candidate = p
         .opt_path("--candidate")
         .map(|f| -> CliResult<_> {
@@ -330,9 +334,15 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
         Some(prop) => prop.subject().clone(),
         None => CanonicalName::parse(p.req("--subject")?)?,
     };
-    let trust = p.path("--trust")?;
-    let audit = audit::load(p.path("--evidence")?, trust, false, Default::default())?;
-    let mapping = read_input(&trust.join("tasks.txt"))?;
+    let (evidence_dir, trust_dir) = match home.as_ref() {
+        Some(h) => (h.audit_dir(), h.custody_dir()),
+        None => (
+            p.path("--evidence")?.to_path_buf(),
+            p.path("--trust")?.to_path_buf(),
+        ),
+    };
+    let audit = audit::load(&evidence_dir, &trust_dir, false, Default::default())?;
+    let mapping = read_input(&trust_dir.join("tasks.txt"))?;
     let allow_unanchored = candidate.is_none() && p.has("--allow-unanchored-suffix");
     let set = if allow_unanchored {
         Dataset::select_anchored_prefix(&audit, role, std::str::from_utf8(&mapping)?, false)?

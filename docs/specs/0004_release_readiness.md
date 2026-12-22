@@ -170,6 +170,10 @@ the corresponding license file. The local script never pushes, tags or publishes
 tagged or dispatched builds run through [release.yml](../../.github/workflows/release.yml)
 with GitHub OIDC provenance attestation, automated client acceptance in
 [ci.yml](../../.github/workflows/ci.yml), and protected `release` environment approval.
+Publishing waits until [ci.yml](../../.github/workflows/ci.yml) passes on the exact
+release commit. A failed, missing or cancelled run blocks it. Pull request runs do not
+count because they test a merge commit. If a newer push replaced the run, start one with
+`gh workflow run ci.yml --ref <tag>` and re-run the failed release jobs.
 Each source archive and CLI bundle must contain the exact project license.
 The CLI inventory records bundled SQLite separately from its Rust bindings.
 A preview built from a modified tree is marked as such in `build.json`.

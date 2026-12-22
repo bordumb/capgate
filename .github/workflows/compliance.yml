@@ -49,6 +49,17 @@ jobs:
       - run: python3 scripts/compliance/test_compliance.py
       - run: python3 scripts/compliance/check_licenses.py
 
+  specs:
+    name: Spec status and links
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: python3 scripts/verification/check_spec_status.py
+
   sync-dependabot-licenses:
     name: Auto-sync Dependabot license inventory
     if: >-

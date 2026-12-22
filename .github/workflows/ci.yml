@@ -3,7 +3,17 @@ name: ci
 on:
   push:
     branches: [main]
+    paths: &code
+      # Skip changes that touch only prose. The last matching line decides.
+      # Tests read the vectors and the packages ship the operations guide.
+      - '**'
+      - '!*.md'
+      - '!docs/**'
+      - '!ee/docs/**'
+      - 'docs/vectors/**'
+      - 'docs/operations.md'
   pull_request:
+    paths: *code
   merge_group:
   # Tests any branch or tag by hand, including a release commit whose run was replaced.
   workflow_dispatch:
@@ -31,8 +41,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Check spec status and local evidence links
-        run: python3 scripts/verification/check_spec_status.py
       - run: cargo fmt --all -- --check
       - name: Check SDK and gateway dependencies
         run: |

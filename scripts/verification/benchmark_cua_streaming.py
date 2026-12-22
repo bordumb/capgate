@@ -25,13 +25,14 @@ use std::time::Instant;
 #[ignore = "release benchmark, run alone with --ignored --nocapture"]
 fn cua_streaming_latency_bench() {
     let require_bounded = std::env::var("CAPGATE_REQUIRE_BOUNDED").as_deref() == Ok("1");
-    let (socket_path, root_dir, samples_us) = {
-        let env = LiveCuaGateway::start("bench", standard_support_elements());
+    let (socket_path, db_path, root_dir, samples_us) = {
+        let mut env = LiveCuaGateway::start("bench", standard_support_elements());
+        assert!(env.now >= env.valid_from && env.now < env.valid_until);
         let leaf = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).expect("leaf");
         let chain = mint_root_grant_v2(
             &env.root_key,
             &leaf.public_key(),
-            env.deployment.clone(),
+            env.epoch.policy().deployment.clone(),
             GrantV2Params {
                 namespace_id: NAMESPACE_UI_ELEMENT_BROKER,
                 scope: ResourceScope::parse_resource(
@@ -76,11 +77,13 @@ fn cua_streaming_latency_bench() {
             assert_eq!((out.decision, out.outcome), (DecisionKind::Allow, Some(ExecOutcome::Succeeded)));
             samples_us.push(dt);
         }
-        (env.socket_path.clone(), env.root_dir.clone(), samples_us)
+        let _ = env.stop_and_take_gateway();
+        (env.socket_path.clone(), env.db_path.clone(), env.root_dir.clone(), samples_us)
     };
 
-    // Confirm zero leaked sockets or temp directories after Drop.
+    // Confirm zero leaked sockets, databases, or temp directories after Drop.
     assert!(!socket_path.exists(), "socket leaked after Drop: {}", socket_path.display());
+    assert!(!db_path.exists(), "sqlite db leaked after Drop: {}", db_path.display());
     assert!(!root_dir.exists(), "temp dir leaked after Drop: {}", root_dir.display());
 
     let mut sorted = samples_us;

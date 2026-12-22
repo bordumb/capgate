@@ -2,10 +2,12 @@
 
 mod common;
 
+use capgate_crypto::bundle::{BundleBytesInput, BundleRequirements, verify_bundle_bytes};
 use capgate_cua_stress_test::{
     BridgeError, CapgateWireGate, ElementRecord, FaultMode, IsolatedDisplayProof,
     MASK_COMMIT_ACTION, MASK_ROUTINE_WORKER, McpToolCall, MediationMode,
-    NAMESPACE_UI_ELEMENT_BROKER, PostedOsEvent, UNIT_CATALOG_TOML, UnmediatedWireGate,
+    NAMESPACE_UI_ELEMENT_BROKER, PostedOsEvent, UNIT_CATALOG_TOML, UiCallPayload,
+    UnmediatedWireGate,
 };
 use capgate_protocol::{
     CallOperation, DecisionKind, DelegationChain, ExecOutcome, MatchMode, NAMESPACE_FILESYSTEM,
@@ -15,13 +17,11 @@ use capgate_runtime::AdapterReconcileOutcome;
 use capgate_sdk::access::{AccessRequestSubmission, AccessStore, ApprovalAuthority, ApprovalTerms};
 use capgate_sdk::{
     CallerClient, CustodyEpochInput, GrantV2Params, KeyPair, attenuate_grant_v2,
-    build_threshold_public_key, init_custody_dir, mint_root_grant_v2, sign_revoke_submission,
-    sign_threshold_intent_share, sign_typed_action,
+    build_adapter_call_v2, build_threshold_public_key, init_custody_dir, mint_root_grant_v2,
+    sign_revoke_submission, sign_threshold_intent_share, sign_typed_action,
 };
-use common::{
-    LiveCuaGateway, capgate_cli_binary, count_non_test_code_lines, standard_support_elements,
-};
-use std::path::Path;
+use common::{LiveCuaGateway, standard_support_elements};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn support_scope(path: &str, mode: MatchMode) -> ResourceScope {
@@ -73,6 +73,64 @@ fn connect_gate<'a>(
     .expect("connect wire gate")
 }
 
+fn count_non_test_code_lines(path: &Path) -> usize {
+    let text = std::fs::read_to_string(path).expect("read source file");
+    let mut count = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "#[cfg(test)]" {
+            break;
+        }
+        if !trimmed.is_empty() && !trimmed.starts_with("//") {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn capgate_cli_binary() -> PathBuf {
+    if let Ok(explicit) = std::env::var("CAPGATE_BIN")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit);
+    }
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repo root");
+    for rel in ["target/release/capgate", "target/debug/capgate"] {
+        let candidate = repo_root.join(rel);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    let status = Command::new("cargo")
+        .args(["build", "--locked", "-p", "capgate-cli"])
+        .current_dir(repo_root)
+        .status()
+        .expect("invoke cargo build capgate-cli");
+    assert!(status.success(), "cargo build -p capgate-cli failed");
+    repo_root.join("target/debug/capgate")
+}
+
+fn assert_dir_free_of_cua_tokens(dir: &Path, forbidden: &[&str]) {
+    for entry in std::fs::read_dir(dir).expect("read core dir") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            assert_dir_free_of_cua_tokens(&path, forbidden);
+        } else if path.is_file() {
+            let text = std::fs::read_to_string(&path).expect("read core source");
+            for token in forbidden {
+                assert!(
+                    !text.contains(token),
+                    "core source {} leaked CUA identifier '{token}'",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn gate1_bridge_glue_ceiling_and_honest_mediation_provenance() {
     let bridge_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bridge.rs");
@@ -81,10 +139,93 @@ fn gate1_bridge_glue_ceiling_and_honest_mediation_provenance() {
         loc <= 300,
         "bridge.rs non-test glue LoC ({loc}) exceeds Spec 0025 §3.2 300-LoC ceiling"
     );
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repo root");
+    let forbidden = [
+        "NAMESPACE_UI_ELEMENT_BROKER",
+        "CUI1",
+        "canonical_element_descriptor",
+        "ui_actions",
+        "typed_utf8_bytes",
+    ];
+    for rel in [
+        "crates/capgate-protocol/src",
+        "crates/capgate-crypto/src",
+        "core/evaluator/src",
+    ] {
+        assert_dir_free_of_cua_tokens(&repo_root.join(rel), &forbidden);
+    }
     assert_eq!(MediationMode::Cooperative.as_str(), "cooperative");
     assert!(IsolatedDisplayProof::new("", "xephyr-1").is_err());
     let proof = IsolatedDisplayProof::new("xephyr-container", "disp-99").expect("valid proof");
     assert_eq!(MediationMode::Enforced(proof).as_str(), "enforced");
+}
+
+fn submit_raw_cua_call(
+    client: &mut CallerClient<'_>,
+    parsed: &DelegationChain,
+    leaf: &KeyPair,
+    now: u64,
+    target: &str,
+    payload: UiCallPayload,
+) -> Result<capgate_sdk::CallerActionResult, capgate_sdk::SdkError> {
+    let scope = support_scope(target, MatchMode::Exact);
+    let call = build_adapter_call_v2(
+        leaf.suite(),
+        NAMESPACE_UI_ELEMENT_BROKER,
+        payload.op_bit(),
+        scope,
+        None,
+        payload.encode(),
+    )
+    .expect("build forged call");
+    let sub = sign_typed_action(parsed, leaf, client.policy(), 1, now, call).expect("sign");
+    client.submit_action(&sub)
+}
+
+#[test]
+fn scenario1b_confused_deputy_payload_scope_mismatch_and_missing_pre_state_fail_closed() {
+    let env = LiveCuaGateway::start("s1b", standard_support_elements());
+    let leaf = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).expect("leaf");
+    let mask = MASK_ROUTINE_WORKER | MASK_COMMIT_ACTION;
+    let chain = mint_worker_chain(&env, &leaf, mask, vec![], vec![], false);
+    let parsed = DelegationChain::decode_exact(&chain).expect("decode chain");
+    let mut client = CallerClient::connect(&env.socket_path, &env.gw_pub, &leaf).expect("client");
+
+    let cases = [
+        (
+            "com.browser.app/support.acme.internal/window/open",
+            UiCallPayload::FocusOrNavigate {
+                destination: "com.apple.Terminal/shell.local/window/open".into(),
+            },
+        ),
+        (
+            "com.browser.app/support.acme.internal/textfield/ticket-reply",
+            UiCallPayload::InputText {
+                element_id: 2,
+                text: "unverified".into(),
+            },
+        ),
+        (
+            "com.browser.app/support.acme.internal/button/save-draft",
+            UiCallPayload::CommitAction {
+                element_id: 4,
+                action: "delete-account".into(),
+            },
+        ),
+    ];
+    for (target, payload) in cases {
+        assert!(
+            submit_raw_cua_call(&mut client, &parsed, &leaf, env.now, target, payload).is_err(),
+            "confused-deputy/missing-pre-state call to {target} must fail closed in Tx1"
+        );
+    }
+    assert!(
+        env.app.posted_events().is_empty(),
+        "0 OS events may be posted"
+    );
 }
 
 #[test]
@@ -658,6 +799,45 @@ fn run_audit_explain_cli(
         .expect("run audit explain")
 }
 
+fn assert_wasm_bundle_replay_parity(
+    env: &LiveCuaGateway,
+    trust_dir: &Path,
+    jsonl: &Path,
+    sidecar: &Path,
+    anchor: &Path,
+    bad_jsonl: &Path,
+) {
+    let raw_jsonl = std::fs::read(jsonl).expect("jsonl");
+    let raw_sidecar = std::fs::read(sidecar).expect("sidecar");
+    let raw_hist = std::fs::read(trust_dir.join("history.bin")).expect("history");
+    let raw_iv = std::fs::read(trust_dir.join("intervals.txt")).expect("intervals");
+    let raw_anchor = std::fs::read(anchor).expect("anchor");
+    let reqs = BundleRequirements {
+        strict_verdict: false,
+        require_anchor: true,
+        require_final_anchor: true,
+        redacted: false,
+    };
+    let mut input = BundleBytesInput {
+        deployment: &env.deployment,
+        jsonl: &raw_jsonl,
+        sidecar: &raw_sidecar,
+        trusted_history: &raw_hist,
+        effective_intervals: &raw_iv,
+        anchor: Some(&raw_anchor),
+        witness_proof: None,
+        release_manifest: None,
+        omission_manifest: None,
+    };
+    let ok = verify_bundle_bytes(&input, reqs).expect("Spec 0030 replay ok");
+    assert!(
+        ok.report().anchored && ok.report().allowed_count == 3 && ok.report().denied_count == 1
+    );
+    let raw_bad = std::fs::read(bad_jsonl).expect("bad jsonl");
+    input.jsonl = &raw_bad;
+    assert!(verify_bundle_bytes(&input, reqs).is_err());
+}
+
 fn assert_offline_audit_and_tamper_controls(
     env: &LiveCuaGateway,
     audit_dir: &Path,
@@ -697,6 +877,7 @@ fn assert_offline_audit_and_tamper_controls(
             .status
             .success()
     );
+    assert_wasm_bundle_replay_parity(env, trust_dir, &jsonl, &sidecar, &anchor, &bad_jsonl);
 
     let bad_snap = audit_dir.join("element_post_snapshot_tampered.bin");
     let mut raw_snap = post_snapshot.to_vec();

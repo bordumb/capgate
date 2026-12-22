@@ -178,7 +178,10 @@ impl<'a> CapgateWireGate<'a> {
         let receipt = match self.client.submit_action_report(&sub) {
             Ok(rep) => rep.receipt,
             Err(SdkError::Ipc(IpcClientError::ExecutionUncertain { receipt, .. })) => *receipt,
-            Err(err) => return Err(BridgeError::Sdk(err)),
+            Err(err) => {
+                self.next_seq = None;
+                return Err(BridgeError::Sdk(err));
+            }
         };
         if receipt.decision.decision == DecisionKind::Allow {
             self.next_seq = Some(seq.saturating_add(1));

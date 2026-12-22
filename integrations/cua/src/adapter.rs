@@ -3,7 +3,7 @@
 
 use crate::fixture::{CasActResult, ElementMutation, FixtureApp};
 use capgate_protocol::{
-    AdapterCallV2, MAX_QUOTA_SLOTS, ProfileId, Reader, ScopeKind, TypedToolCall, Writer,
+    AdapterCallV2, MAX_QUOTA_SLOTS, MatchMode, ProfileId, Reader, ScopeKind, TypedToolCall, Writer,
 };
 use capgate_runtime::{AdapterExecOutcome, AdapterReconcileOutcome, ResourceAdapter, RuntimeError};
 
@@ -181,14 +181,15 @@ impl UiElementBrokerAdapter {
             ));
         }
         let scope = adapter_call.target();
-        if scope.kind() != ScopeKind::ResourcePath {
+        if scope.kind() != ScopeKind::ResourcePath || scope.match_mode() != MatchMode::Exact {
             return Err(RuntimeError::State(
-                "UiElementBrokerAdapter requires ScopeKind::ResourcePath".into(),
+                "UiElementBrokerAdapter requires Exact ScopeKind::ResourcePath".into(),
             ));
         }
         let ui_path = parse_canonical_ui_path(scope.path_str())?;
         let payload =
             UiCallPayload::decode_exact(adapter_call.op_bit(), adapter_call.adapter_body())?;
+        validate_payload_matches_scope(adapter_call, scope.path_str(), &ui_path, &payload)?;
         Ok((adapter_call, ui_path, payload))
     }
 }
@@ -235,8 +236,8 @@ impl ResourceAdapter for UiElementBrokerAdapter {
                     effect_digest: None,
                 }
             }
-            UiCallPayload::FocusOrNavigate { destination } => {
-                match self.app.record_focus_or_navigate(&destination) {
+            UiCallPayload::FocusOrNavigate { .. } => {
+                match self.app.record_focus_or_navigate(target_path) {
                     Ok(output) => AdapterExecOutcome::Succeeded {
                         output,
                         effect_digest: None,
@@ -316,6 +317,48 @@ impl UiElementBrokerAdapter {
             CasActResult::Error(msg) => {
                 AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::State(msg))
             }
+        }
+    }
+}
+
+fn validate_payload_matches_scope(
+    adapter_call: &AdapterCallV2,
+    target_path: &str,
+    ui_path: &CanonicalUiPath,
+    payload: &UiCallPayload,
+) -> Result<(), RuntimeError> {
+    match payload {
+        UiCallPayload::Observe => Ok(()),
+        UiCallPayload::FocusOrNavigate { destination } => {
+            if destination != target_path {
+                return Err(RuntimeError::State(
+                    "FocusOrNavigate destination must exactly match authorized ResourceScope"
+                        .into(),
+                ));
+            }
+            Ok(())
+        }
+        UiCallPayload::InputText { .. } => {
+            if adapter_call.expected_pre_state().is_none() {
+                return Err(RuntimeError::State(
+                    "mutating input_text call requires expected_pre_state TOCTOU digest".into(),
+                ));
+            }
+            Ok(())
+        }
+        UiCallPayload::CommitAction { action, .. } => {
+            if action != &ui_path.slug {
+                return Err(RuntimeError::State(
+                    "CommitAction action slug must exactly match authorized ResourceScope slug"
+                        .into(),
+                ));
+            }
+            if adapter_call.expected_pre_state().is_none() {
+                return Err(RuntimeError::State(
+                    "mutating commit_action call requires expected_pre_state TOCTOU digest".into(),
+                ));
+            }
+            Ok(())
         }
     }
 }

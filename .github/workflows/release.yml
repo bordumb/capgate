@@ -65,6 +65,28 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "should_publish=${should_publish}" >> "$GITHUB_OUTPUT"
+          if [[ "$should_publish" == "true" && ( "${GITHUB_EVENT_NAME:-}" == "push" || "${{ inputs.publish_npm }}" == "true" ) ]]; then
+            missing_npm=()
+            for pkg in \
+              @capgate/cli-darwin-arm64 \
+              @capgate/cli-linux-arm64 \
+              @capgate/cli-linux-x64 \
+              @capgate/mcp \
+              @capgate/verifier-wasm; do
+              if ! npm view "$pkg" version >/dev/null 2>&1; then
+                missing_npm+=("$pkg")
+              fi
+            done
+            if (( ${#missing_npm[@]} > 0 )); then
+              echo "error: missing one-time npm bootstrap/OIDC setup for: ${missing_npm[*]}" >&2
+              echo "Run: python3 scripts/release/bootstrap_npm_packages.py" >&2
+              echo "Then bind GitHub OIDC Trusted Publisher (bordumb/capgate, release.yml, environment: release) at:" >&2
+              for pkg in "${missing_npm[@]}"; do
+                echo "  https://www.npmjs.com/package/${pkg}/access" >&2
+              done
+              exit 1
+            fi
+          fi
 
   build-bundles:
     needs: preflight

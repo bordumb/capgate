@@ -14,6 +14,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bootstrap_npm_packages
 import prepare_release
 import verify_release_bundle as vrb
 
@@ -200,6 +201,63 @@ class ReleaseAutomationTests(unittest.TestCase):
         # Malformed header must fail closed.
         with self.assertRaises(ValueError):
             vrb.inspect_wasm_binary(b"not-a-wasm", "bad.wasm")
+
+    def test_prepare_release_handles_optional_ee_workspace_manifest_and_lockfile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.2.0"\n')
+            (root / "Cargo.lock").write_text(
+                'version = 4\n\n[[package]]\nname = "capgate-protocol"\nversion = "0.2.0"\n'
+            )
+            for rel in ("integrations/sessions", "integrations/broker"):
+                (root / rel).mkdir(parents=True)
+                (root / rel / "Cargo.toml").write_text('[package]\nname = "x"\nversion = "0.2.0"\n')
+                (root / rel / "Cargo.lock").write_text(
+                    'version = 4\n\n[[package]]\nname = "capgate-protocol"\nversion = "0.2.0"\n'
+                )
+            for rel, body in (
+                ("packages/mcp-proxy/package.json", '{"version":"0.2.0","optionalDependencies":{"@capgate/cli-linux-x64":"0.2.0"}}\n'),
+                ("packages/sdk/package.json", '{"version":"0.2.0"}\n'),
+            ):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(body)
+
+            orig_root = prepare_release.ROOT
+            try:
+                prepare_release.ROOT = root
+                # Absent optional ee/ directory passes cleanly (pure OSS checkout).
+                self.assertEqual(prepare_release.check_sync("0.2.0"), "0.2.0")
+
+                # Stale ee/Cargo.toml fails closed when ee/ is present.
+                (root / "ee").mkdir()
+                (root / "ee/Cargo.toml").write_text('[workspace.package]\nversion = "0.1.1"\n')
+                (root / "ee/Cargo.lock").write_text(
+                    'version = 4\n\n[[package]]\nname = "capgate-ee-postgres"\nversion = "0.2.0"\n'
+                )
+                with self.assertRaises(ValueError):
+                    prepare_release.check_sync("0.2.0")
+
+                # Stale ee/Cargo.lock fails closed even when ee/Cargo.toml matches.
+                (root / "ee/Cargo.toml").write_text('[workspace.package]\nversion = "0.2.0"\n')
+                (root / "ee/Cargo.lock").write_text(
+                    'version = 4\n\n[[package]]\nname = "capgate-ee-postgres"\nversion = "0.1.1"\n'
+                )
+                with self.assertRaises(ValueError):
+                    prepare_release.check_sync("0.2.0")
+
+                # Synchronized ee/Cargo.toml and ee/Cargo.lock pass cleanly.
+                (root / "ee/Cargo.lock").write_text(
+                    'version = 4\n\n[[package]]\nname = "capgate-ee-postgres"\nversion = "0.2.0"\n'
+                )
+                self.assertEqual(prepare_release.check_sync("0.2.0"), "0.2.0")
+            finally:
+                prepare_release.ROOT = orig_root
+
+    def test_bootstrap_npm_package_selection_is_closed(self):
+        selected = bootstrap_npm_packages.select_packages(["@capgate/verifier-wasm"])
+        self.assertEqual([name for name, _ in selected], ["@capgate/verifier-wasm"])
+        with self.assertRaises(ValueError):
+            bootstrap_npm_packages.select_packages(["@capgate/nonexistent"])
 
 
 if __name__ == "__main__":

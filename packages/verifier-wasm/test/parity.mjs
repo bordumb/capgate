@@ -110,6 +110,16 @@ for (const fault of manifest.negative_controls) {
 }
 
 // 4. Memory-boundary and forged-pointer ABI negative controls (Spec 0030 §4 f).
+assert.throws(
+  () => verifier.verifyBundleFrame(new Uint8Array(0)),
+  RangeError,
+  "empty frame must fail closed in JS with RangeError before wasm alloc",
+);
+assert.throws(
+  () => verifier.verifyBundleFrame(new Uint8Array(MAX_WASM_ALLOC_BYTES + 1)),
+  RangeError,
+  "oversize frame (>32MiB) must fail closed in JS with RangeError before ToInt32 wasm alloc",
+);
 const exports = verifier.rawInstance.exports;
 assert.equal(exports.capgate_wasm_alloc(0), 0, "alloc(0) must return 0");
 assert.equal(

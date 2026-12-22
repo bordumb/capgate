@@ -18,10 +18,12 @@ WORKSPACE_LOCKFILES = (
     Path("integrations/sessions/Cargo.lock"),
     Path("integrations/broker/Cargo.lock"),
     Path("integrations/capgate-wasm/Cargo.lock"),
+    Path("ee/Cargo.lock"),
 )
 
 OPTIONAL_LOCKFILES = {
     Path("integrations/capgate-wasm/Cargo.lock"),
+    Path("ee/Cargo.lock"),
 }
 
 
@@ -62,6 +64,13 @@ def check_sync(expected: str | None = None) -> str:
             raise ValueError(
                 f"{manifest_path.relative_to(ROOT)}: package version {pkg_ver!r} != {version!r}"
             )
+    ee_manifest = ROOT / "ee/Cargo.toml"
+    if ee_manifest.is_file():
+        ee_ver = tomllib.loads(ee_manifest.read_text()).get("workspace", {}).get("package", {}).get("version")
+        if ee_ver != version:
+            raise ValueError(
+                f"ee/Cargo.toml workspace.package.version {ee_ver!r} != {version!r}"
+            )
     for lock_rel in WORKSPACE_LOCKFILES:
         if lock_rel in OPTIONAL_LOCKFILES and not (ROOT / lock_rel).is_file():
             continue
@@ -95,10 +104,14 @@ def check_sync(expected: str | None = None) -> str:
 def set_version(new_version: str) -> None:
     if not SEMVER_RE.fullmatch(new_version):
         raise ValueError(f"invalid semver version: {new_version!r}")
-    for manifest_path in [
+    manifests = [
         ROOT / "Cargo.toml",
         *sorted((ROOT / "integrations").glob("*/Cargo.toml")),
-    ]:
+    ]
+    ee_manifest = ROOT / "ee/Cargo.toml"
+    if ee_manifest.is_file():
+        manifests.append(ee_manifest)
+    for manifest_path in manifests:
         manifest_path.write_text(
             re.sub(
                 r'(^version\s*=\s*)"[^"]+"',
@@ -131,6 +144,13 @@ def set_version(new_version: str) -> None:
                 k: new_version for k in pkg_data["optionalDependencies"]
             }
         pkg_path.write_text(json.dumps(pkg_data, indent=2) + "\n")
+    ee_manifest = ROOT / "ee/Cargo.toml"
+    if ee_manifest.is_file():
+        ee_ver = tomllib.loads(ee_manifest.read_text()).get("workspace", {}).get("package", {}).get("version")
+        if ee_ver != version:
+            raise ValueError(
+                f"ee/Cargo.toml workspace.package.version {ee_ver!r} != {version!r}"
+            )
     for lock_rel in WORKSPACE_LOCKFILES:
         if lock_rel in OPTIONAL_LOCKFILES and not (ROOT / lock_rel).is_file():
             continue

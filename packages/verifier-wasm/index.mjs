@@ -213,6 +213,15 @@ export function encodeInspectChainRequest(req) {
 }
 
 function invokeJsonExport(exports, fnName, frameBytes) {
+  if (
+    !Number.isSafeInteger(frameBytes.length) ||
+    frameBytes.length === 0 ||
+    frameBytes.length > MAX_WASM_ALLOC_BYTES
+  ) {
+    throw new RangeError(
+      `${fnName} frame length ${frameBytes.length} outside allowed 1..=${MAX_WASM_ALLOC_BYTES} bytes`,
+    );
+  }
   const { memory, capgate_wasm_alloc: alloc, capgate_wasm_free: free } = exports;
   const fn = exports[fnName];
   const reqPtr = alloc(frameBytes.length);

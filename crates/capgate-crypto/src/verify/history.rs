@@ -20,6 +20,7 @@ impl<'a> ReplayHistory<'a> {
         let mut role_by_kid: BTreeMap<[u8; 32], TrustRole> = BTreeMap::new();
         let mut cutoffs = BTreeMap::<[u8; 32], u64>::new();
         let mut component_owner: BTreeMap<Vec<u8>, [u8; 32]> = BTreeMap::new();
+        let mut prev_schema: Option<u16> = None;
         for (&map_epoch, epoch) in history {
             if epoch.policy().epoch != map_epoch {
                 return Err(CryptoError::PolicyMismatch(
@@ -31,6 +32,14 @@ impl<'a> ReplayHistory<'a> {
                     "history entry deployment mismatch",
                 ));
             }
+            if let Some(prev) = prev_schema
+                && epoch.policy().schema < prev
+            {
+                return Err(CryptoError::PolicyMismatch(
+                    "policy schema cannot downgrade across epochs",
+                ));
+            }
+            prev_schema = Some(epoch.policy().schema);
             if policy_by_digest
                 .insert(*epoch.policy_digest().as_bytes(), epoch)
                 .is_some()
@@ -101,6 +110,24 @@ impl<'a> ReplayHistory<'a> {
                     "record {expected_index}: unknown policy_digest (missing trust history)"
                 ))
             })
+    }
+
+    pub(super) fn epoch_by_digest(&self, digest: &[u8; 64]) -> Option<&'a ValidatedEpoch> {
+        self.policy_by_digest.get(digest).copied()
+    }
+
+    pub(super) fn merge_component_owners(
+        &mut self,
+        owners: &BTreeMap<Vec<u8>, [u8; 32]>,
+    ) -> Result<(), CryptoError> {
+        for (comp, &base_kid) in owners {
+            if *self.component_owner.entry(comp.clone()).or_insert(base_kid) != base_kid {
+                return Err(CryptoError::InvalidKeyEncoding(
+                    "snapshot component public key disagrees with historical ownership (RFC 10073 §9.3)",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn check_window(

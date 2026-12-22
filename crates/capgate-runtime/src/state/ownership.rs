@@ -31,16 +31,88 @@ pub(super) fn rebuild(conn: &Connection) -> Result<(), RuntimeError> {
     super::trust::rebuild(conn, &revs, &roles)?;
     let (_, delegated) = load_recorded_delegated_identities(conn)?;
     merge(&mut expected, delegated)?;
+    populate_temp_table(conn, &expected)
+}
+
+/// Initialize `temp.historical_trust` and `temp.component_owners` from a verified checkpoint
+/// snapshot plus only the trailing uncheckpointed `Auth` records (`O(tail)`).
+pub(super) fn init_from_snapshot(
+    conn: &Connection,
+    snapshot_owners: &Owners,
+    tail_records: &[Vec<u8>],
+) -> Result<(), RuntimeError> {
+    let (revs, roles, mut expected) = load_historical_trust_invariants(conn)?;
+    super::trust::rebuild(conn, &revs, &roles)?;
+    merge(&mut expected, snapshot_owners.clone())?;
+    for raw in tail_records {
+        merge_tail_record_owners(raw, &mut expected)?;
+    }
+    populate_temp_table(conn, &expected)
+}
+
+fn merge_tail_record_owners(raw: &[u8], expected: &mut Owners) -> Result<(), RuntimeError> {
+    let (domain, body, _) = capgate_protocol::ParsedRecord::peek_header(raw)?;
+    if domain != capgate_protocol::RecordDomain::Auth {
+        return Ok(());
+    }
+    let auth = capgate_protocol::AuthRecordBody::decode_exact(&body)?;
+    let hops = match auth.request_kind {
+        capgate_protocol::RequestKind::Action => {
+            capgate_protocol::ActionSubmission::decode_exact(&auth.evidence)?
+                .chain()
+                .hops()
+                .to_vec()
+        }
+        capgate_protocol::RequestKind::Revoke => {
+            capgate_protocol::RevokeSubmission::decode_exact(&auth.evidence)?
+                .target_chain()
+                .hops()
+                .to_vec()
+        }
+    };
+    for hop in &hops {
+        merge_hop_components(&hop.body().child, expected)?;
+    }
+    Ok(())
+}
+
+fn merge_hop_components(key: &EncodedKey, expected: &mut Owners) -> Result<(), RuntimeError> {
+    for (comp, base_kid) in owned_base_components(key) {
+        if expected
+            .insert(comp, base_kid)
+            .is_some_and(|p| p != base_kid)
+        {
+            return Err(RuntimeError::Epoch(crate::EpochError::SharedComponent));
+        }
+    }
+    Ok(())
+}
+
+fn populate_temp_table(conn: &Connection, expected: &Owners) -> Result<(), RuntimeError> {
     conn.execute_batch(
-        "CREATE TEMP TABLE component_owners (
+        "DROP TABLE IF EXISTS temp.component_owners;
+         CREATE TEMP TABLE component_owners (
             component BLOB PRIMARY KEY, kid BLOB NOT NULL CHECK(length(kid) = 32)
         ) WITHOUT ROWID",
     )
     .map_err(storage)?;
-    for (component, kid) in &expected {
+    for (component, kid) in expected {
         insert(conn, component, kid)?;
     }
-    reconcile(conn, &expected)
+    reconcile(conn, expected)
+}
+
+/// Export all component ownership rows using an indexed primary-key range query (zero FullscanStep).
+pub(super) fn snapshot_all(conn: &Connection) -> Result<Owners, RuntimeError> {
+    let mut stmt = conn
+        .prepare("SELECT component, kid FROM temp.component_owners WHERE component >= X'' ORDER BY component")
+        .map_err(storage)?;
+    let mut rows = stmt.query([]).map_err(storage)?;
+    let mut out = Owners::new();
+    while let Some(row) = rows.next().map_err(storage)? {
+        out.insert(row.get(0).map_err(storage)?, row.get(1).map_err(storage)?);
+    }
+    Ok(out)
 }
 
 fn reconcile(conn: &Connection, expected: &Owners) -> Result<(), RuntimeError> {

@@ -167,6 +167,7 @@ and research requirements.
 - [Spec 0023 — Unified single-host session CLI, staged CoW workspace lifecycle and disconnected edge enclave merge](docs/specs/0023_unified_session_cli_cow_workspaces_and_edge_merge.md)
 - [Spec 0024 — Thirty-second local developer quickstart and README front door](docs/specs/0024_thirty_second_developer_quickstart.md)
 - [Spec 0026 — Single-user Linux Enforced FUSE session supervision, held-handle revocation and live keyring hot-reload](docs/specs/0026_linux_enforced_fuse_sessions_and_hot_reload.md)
+- [Spec 0027 — Cryptographic omission manifests for redacted audit bundles, cross-schema epoch rotation replay and checkpoint-snapshotted startup](docs/specs/0027_redacted_evidence_epoch_upgrade_and_checkpoint_snapshots.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)
 

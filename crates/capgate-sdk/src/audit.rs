@@ -1,7 +1,8 @@
 //! Offline views over verified v1 history. Never include submitted contents
 //! or key material in an event. A caller can inspect originals by log index.
-pub use crate::verified_inputs::{ExternalProofPaths, Fingerprints};
+pub use crate::verified_inputs::{ExternalProofPaths, Fingerprints, RedactedAuditMeta};
 use crate::{ReceiptBundle, SdkError, VerificationRequirements, verified_inputs::VerifiedInputs};
+use capgate_crypto::redaction::{JournalEntry, OmissionKind};
 use capgate_crypto::{AuditVerificationReport, TombstoneKey};
 use capgate_protocol::{
     ActionSubmission, AuthRecordBody, CallOperation, DecisionFrameV1, DecisionKind, Deployment,
@@ -115,6 +116,40 @@ impl ReceiptBundle<'_> {
             .collect();
         Investigation::from_verified_with_inputs(deployment, verified, &supplied_inputs)
     }
+
+    /// Replay a redacted audit bundle (`Spec 0027 §3.1`) paired with `omission-manifest.json`
+    /// for offline incident explanation.
+    pub fn investigate_redacted_with_external_proofs(
+        &self,
+        omission_manifest: &Path,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        external_proofs: ExternalProofPaths<'_>,
+        supplied: SuppliedEvidenceBytes,
+    ) -> Result<Investigation, SdkError> {
+        let mut verified = self.verify_redacted_inputs_with_external_proofs(
+            omission_manifest,
+            deployment,
+            requirements,
+            external_proofs,
+            supplied.outputs,
+            supplied.effects,
+        )?;
+        verified.fingerprints.inputs = supplied
+            .inputs
+            .iter()
+            .map(|(&k, v)| (k, Sha512::digest(v).into()))
+            .collect();
+        Investigation::from_verified_with_inputs(deployment, verified, &supplied.inputs)
+    }
+}
+
+/// Independently supplied output, write-input, and post-mutation effect candidate bytes for audit.
+#[derive(Default)]
+pub struct SuppliedEvidenceBytes {
+    pub outputs: BTreeMap<ObjectId, Vec<u8>>,
+    pub inputs: BTreeMap<ObjectId, Vec<u8>>,
+    pub effects: BTreeMap<ObjectId, Vec<u8>>,
 }
 
 /// Local lookup identifier. Match the permanent tombstone identity, not a
@@ -273,6 +308,11 @@ impl Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventKind {
     Authorization(ObjectId),
+    RedactedAuthorization {
+        receipt: ObjectId,
+        decision: DecisionKind,
+        reason: ReasonCode,
+    },
     Dispatch {
         receipt: ObjectId,
         attempt: ObjectId,
@@ -312,10 +352,29 @@ pub struct Query {
     pub grant: Option<GrantId>,
     pub operation: Option<CallOperation>,
     pub resource: Option<ResourceScope>,
+    /// Optional secondary namespace match when a bare path filter matches either `FsPath` or `ResourcePath`.
+    pub resource_alt: Option<ResourceScope>,
     /// Half-open range of recorded times. Matching actions retain their
     /// complete lifecycle and relevant revocations outside the range.
     pub since: Option<u64>,
     pub until: Option<u64>,
+}
+
+/// Metadata view for an `Action` authorization whose submission was withheld via `OmissionManifest`.
+#[derive(Debug, Clone)]
+pub struct RedactedActionInfo {
+    pub index: u64,
+    pub recorded_at: u64,
+    pub receipt: ObjectId,
+    pub decision: DecisionKind,
+    pub reason: ReasonCode,
+    pub omitted_reason: String,
+    pub action_digest: [u8; 64],
+    pub chain_digest: [u8; 64],
+    pub omitted_byte_len: u64,
+    pub progress: Progress,
+    pub effect_digest: Option<[u8; 64]>,
+    pub effect_verified: bool,
 }
 
 pub struct Investigation {
@@ -323,8 +382,10 @@ pub struct Investigation {
     report: AuditVerificationReport,
     inputs: Fingerprints,
     executable_verified: bool,
+    redacted: Option<RedactedAuditMeta>,
     events: Vec<Event>,
     actions: BTreeMap<ObjectId, Action>,
+    redacted_actions: BTreeMap<ObjectId, RedactedActionInfo>,
     verified_inputs: BTreeSet<ObjectId>,
     raw_submissions: BTreeMap<ObjectId, Vec<u8>>,
 }
@@ -341,6 +402,12 @@ impl Investigation {
     }
     pub const fn executable_verified(&self) -> bool {
         self.executable_verified
+    }
+    pub fn redacted(&self) -> Option<&RedactedAuditMeta> {
+        self.redacted.as_ref()
+    }
+    pub fn redacted_action(&self, receipt: ObjectId) -> Option<&RedactedActionInfo> {
+        self.redacted_actions.get(&receipt)
     }
     pub fn verified_input_ids(&self) -> &BTreeSet<ObjectId> {
         &self.verified_inputs
@@ -409,10 +476,19 @@ impl Investigation {
             let Some(id) = event_action_receipt(&event.kind) else {
                 continue;
             };
-            let action = &self.actions[&id];
-            if action_matches_query(action, id, query) {
+            if let Some(action) = self.actions.get(&id) {
+                if action_matches_query(action, id, query) {
+                    receipts.insert(id);
+                    grants.extend(action.grants.iter().copied());
+                }
+            } else if self.redacted_actions.contains_key(&id)
+                && query.receipt.is_none_or(|r| r == id)
+                && query.operation_id.is_none()
+                && query.grant.is_none()
+                && query.resource.is_none()
+                && query.operation.is_none()
+            {
                 receipts.insert(id);
-                grants.extend(action.grants.iter().copied());
             }
         }
         (receipts, grants)
@@ -424,29 +500,39 @@ impl Investigation {
         supplied_inputs: &BTreeMap<ObjectId, Vec<u8>>,
     ) -> Result<Self, SdkError> {
         let covered = input.report.record_count - input.report.unanchored_suffix_records;
+        let omission_by_idx: BTreeMap<u64, _> = input
+            .redacted
+            .as_ref()
+            .map(|r| {
+                r.manifest
+                    .omissions()
+                    .iter()
+                    .filter(|o| o.kind() == OmissionKind::ActionSubmission)
+                    .map(|o| (o.log_index(), o.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut audit = Self {
             deployment: deployment.clone(),
             report: input.report,
             inputs: input.fingerprints,
             executable_verified: input.executable_verified,
+            redacted: input.redacted,
             actions: BTreeMap::new(),
-            events: Vec::with_capacity(input.records.len()),
+            redacted_actions: BTreeMap::new(),
+            events: Vec::with_capacity(input.entries.len()),
             verified_inputs: BTreeSet::new(),
             raw_submissions: BTreeMap::new(),
         };
-        for raw in input.records {
-            let (domain, body, _) = ParsedRecord::peek_header(&raw)?;
-            let common = ParsedRecord::peek_common(&body)?;
-            let index = common.log_index;
-            let kind =
-                audit.decode_record_event(deployment, domain, &body, index, supplied_inputs)?;
-            audit.events.push(Event {
-                index,
-                recorded_at: common.recorded_at,
-                kind,
-                covered: index <= covered,
-                record_sha512: Sha512::digest(&raw).into(),
-            });
+        for entry in input.entries {
+            match entry {
+                JournalEntry::Verbatim(raw) => {
+                    audit.push_verbatim_entry(deployment, &raw, covered, supplied_inputs)?;
+                }
+                JournalEntry::Redacted(stub) => {
+                    audit.push_redacted_stub_entry(&stub, covered, &omission_by_idx)?;
+                }
+            }
         }
         if audit.verified_inputs.len() != supplied_inputs.len() {
             return Err(SdkError::InvalidInput(
@@ -454,6 +540,75 @@ impl Investigation {
             ));
         }
         Ok(audit)
+    }
+
+    fn push_verbatim_entry(
+        &mut self,
+        deployment: &Deployment,
+        raw: &[u8],
+        covered: u64,
+        supplied_inputs: &BTreeMap<ObjectId, Vec<u8>>,
+    ) -> Result<(), SdkError> {
+        let (domain, body, _) = ParsedRecord::peek_header(raw)?;
+        let common = ParsedRecord::peek_common(&body)?;
+        let index = common.log_index;
+        let kind = self.decode_record_event(deployment, domain, &body, index, supplied_inputs)?;
+        self.events.push(Event {
+            index,
+            recorded_at: common.recorded_at,
+            kind,
+            covered: index <= covered,
+            record_sha512: Sha512::digest(raw).into(),
+        });
+        Ok(())
+    }
+
+    fn push_redacted_stub_entry(
+        &mut self,
+        stub: &capgate_crypto::redaction::RedactedRecordStub,
+        covered: u64,
+        omission_by_idx: &BTreeMap<u64, capgate_crypto::redaction::OmissionEntry>,
+    ) -> Result<(), SdkError> {
+        let index = stub.log_index();
+        let om = omission_by_idx.get(&index).ok_or(SdkError::InvalidInput(
+            "redacted record missing verified omission entry",
+        ))?;
+        let progress = if om.decision() == DecisionKind::Allow {
+            Progress::Pending
+        } else if om.decision() == DecisionKind::Deny {
+            Progress::Denied(om.reason_code())
+        } else {
+            return Err(SdkError::InvalidInput("unexpected redacted revocation"));
+        };
+        self.redacted_actions.insert(
+            stub.receipt_id(),
+            RedactedActionInfo {
+                index,
+                recorded_at: stub.recorded_at(),
+                receipt: stub.receipt_id(),
+                decision: om.decision(),
+                reason: om.reason_code(),
+                omitted_reason: om.reason().to_owned(),
+                action_digest: *om.action_digest(),
+                chain_digest: *om.chain_digest(),
+                omitted_byte_len: om.omitted_byte_len(),
+                progress,
+                effect_digest: None,
+                effect_verified: false,
+            },
+        );
+        self.events.push(Event {
+            index,
+            recorded_at: stub.recorded_at(),
+            kind: EventKind::RedactedAuthorization {
+                receipt: stub.receipt_id(),
+                decision: om.decision(),
+                reason: om.reason_code(),
+            },
+            covered: index <= covered,
+            record_sha512: *stub.record_hash(),
+        });
+        Ok(())
     }
 
     fn decode_record_event(
@@ -497,6 +652,9 @@ impl Investigation {
         if let Some(act) = self.actions.get_mut(&receipt) {
             act.effect_digest = exec.effect_digest;
             act.effect_verified = effect_verified;
+        } else if let Some(ract) = self.redacted_actions.get_mut(&receipt) {
+            ract.effect_digest = exec.effect_digest;
+            ract.effect_verified = effect_verified;
         }
         self.set_progress(
             receipt,
@@ -530,6 +688,11 @@ impl Investigation {
         {
             act.effect_digest = rec.effect_digest().copied();
             act.effect_verified = effect_verified;
+        } else if let Some(ract) = self.redacted_actions.get_mut(&receipt)
+            && rec.effect_digest().is_some()
+        {
+            ract.effect_digest = rec.effect_digest().copied();
+            ract.effect_verified = effect_verified;
         }
         self.set_progress(
             receipt,
@@ -549,11 +712,15 @@ impl Investigation {
     }
 
     fn set_progress(&mut self, receipt: ObjectId, progress: Progress) -> Result<(), SdkError> {
-        self.actions
-            .get_mut(&receipt)
-            .ok_or(SdkError::InvalidInput("missing verified authorization"))?
-            .progress = progress;
-        Ok(())
+        if let Some(act) = self.actions.get_mut(&receipt) {
+            act.progress = progress;
+            return Ok(());
+        }
+        if let Some(ract) = self.redacted_actions.get_mut(&receipt) {
+            ract.progress = progress;
+            return Ok(());
+        }
+        Err(SdkError::InvalidInput("missing verified authorization"))
     }
 
     fn authorization(
@@ -676,6 +843,7 @@ impl Investigation {
 fn event_action_receipt(kind: &EventKind) -> Option<ObjectId> {
     match *kind {
         EventKind::Authorization(id)
+        | EventKind::RedactedAuthorization { receipt: id, .. }
         | EventKind::Dispatch { receipt: id, .. }
         | EventKind::Outcome { receipt: id, .. }
         | EventKind::Reconcile { receipt: id, .. } => Some(id),
@@ -689,10 +857,13 @@ fn action_matches_query(action: &Action, id: ObjectId, query: &Query) -> bool {
             .operation_id
             .is_none_or(|oid| oid == action.operation_id)
         && query.grant.is_none_or(|g| action.grants.contains(&g))
-        && query
-            .resource
-            .as_ref()
-            .is_none_or(|scope| scope.contains(action.resource()))
+        && query.resource.as_ref().is_none_or(|scope| {
+            scope.contains(action.resource())
+                || query
+                    .resource_alt
+                    .as_ref()
+                    .is_some_and(|alt| alt.contains(action.resource()))
+        })
         && query.operation.is_none_or(|op| {
             action.namespace_id == NAMESPACE_FILESYSTEM && action.operation == Some(op)
         })

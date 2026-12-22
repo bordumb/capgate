@@ -74,11 +74,11 @@ capgate access install --store DIR --request ID --leaf-key PATH [--session ID --
         "serve" => Some(
             "Usage: capgate serve --audience NAME --workspace ID --state PATH --gateway-key PATH \
 --workspace-dir DIR --socket PATH [--socket-mode <0600|0660>] \
-[--export-jsonl PATH --export-sidecar PATH] [--events-jsonl PATH] [--max-requests N]",
+[--export-jsonl PATH --export-sidecar PATH] [--events-jsonl PATH] [--max-requests N] [--verify-from-genesis]",
         ),
         "checkpoint" => Some(
             "Usage: capgate checkpoint --audience NAME --workspace ID --state PATH --gateway-key PATH \
---workspace-dir DIR [--export-jsonl PATH --export-sidecar PATH] [--out-anchor PATH]",
+--workspace-dir DIR [--export-jsonl PATH --export-sidecar PATH] [--out-anchor PATH] [--verify-from-genesis]",
         ),
         "run" => Some(
             "Usage: capgate run (--workspace NAME --session-store DIR | --demo [--session-store DIR]) \
@@ -113,18 +113,18 @@ Note: Only Allow increments stream seq; after a Deny receipt, reuse the same --s
             "Usage:\n  \
 Split caller: capgate submit --socket PATH --gateway-pub PATH --leaf-key PATH --submission PATH [--allow-denied-receipt] [--json]\n  \
 Local store:  capgate submit --audience NAME --workspace ID --state PATH --gateway-key PATH \
---workspace-dir DIR --submission PATH [--export-jsonl PATH --export-sidecar PATH] [--allow-denied-receipt] [--json]",
+--workspace-dir DIR --submission PATH [--export-jsonl PATH --export-sidecar PATH] [--allow-denied-receipt] [--verify-from-genesis] [--json]",
         ),
         "submit-revoke" => Some(
             "Usage:\n  \
 Split caller: capgate submit-revoke --socket PATH --gateway-pub PATH --issuer-key PATH --revocation PATH [--json]\n  \
 Local store:  capgate submit-revoke --audience NAME --workspace ID --state PATH --gateway-key PATH \
---workspace-dir DIR --revocation PATH [--export-jsonl PATH --export-sidecar PATH] [--json]",
+--workspace-dir DIR --revocation PATH [--export-jsonl PATH --export-sidecar PATH] [--verify-from-genesis] [--json]",
         ),
         "verify-receipt" => Some(
             "Usage: capgate verify-receipt --audience NAME --workspace ID --jsonl PATH --sidecar PATH \
 --trusted-history PATH --effective-intervals PATH [--anchor PATH] [--witness-proof PATH --witness-key PATH] \
-[--require-anchor] [--require-final-anchor] \
+[--require-anchor] [--require-final-anchor] [--redacted [--omission-manifest PATH]] \
 [--strict-verdict --release-manifest PATH --publisher-key PATH] [--unit-catalog PATH] [--check-host-claim] [--json]",
         ),
         "audit" => Some(
@@ -135,6 +135,8 @@ capgate audit explain INCIDENT --trust CUSTODY [--path PATH] [--operation TOOL] 
 [--effect-for RECEIPT --effect FILE] [--witness-proof PATH --witness-key PATH] \
 [--unit-catalog PATH] [--show-paths] [--require-final-anchor] \
 [--strict-verdict --release-manifest PATH --publisher-key PATH] [--json]\n  \
+capgate audit redact --evidence SRC_DIR --trust CUSTODY --out DST_DIR [--keep-path PREFIX ...] \
+[--keep-receipt ID ...] [--withhold-all-payloads] [--require-final-anchor] [--json]\n  \
 capgate audit merge-enclaves --mission-trust PATH (--mission-grant PATH | [--namespace ID] --mission-quota SLOT:TOTAL ...) \
 --enclave DIR ... --trust DIR ... [--label NAME ...] [--unit-catalog PATH] [--allow-host-asserted-costs] [--require-final-anchor] [--json]",
         ),

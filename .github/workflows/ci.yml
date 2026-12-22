@@ -99,6 +99,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: python3 scripts/verification/benchmark_epochs.py HEAD --require-bounded
       - run: python3 scripts/verification/benchmark_history.py HEAD --require-bounded
+      - run: python3 scripts/verification/benchmark_checkpoint_reopen.py HEAD --require-bounded
 
   packaged-cli:
     runs-on: ${{ matrix.os }}

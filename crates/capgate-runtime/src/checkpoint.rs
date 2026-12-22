@@ -153,5 +153,6 @@ fn build_and_commit_checkpoint(
     .to_bytes();
     let (rec_bytes, rec_hash) = sign_log_record(gateway_key, RecordDomain::Checkpoint, &body)?;
     tx.commit_checkpoint(log_index, &rec_bytes, rec_hash.as_bytes(), now)?;
+    tx.commit_checkpoint_snapshot(gateway_key, epoch, log_index, rec_hash.as_bytes(), now)?;
     Ok((log_index, rec_hash.into_bytes()))
 }

@@ -4,23 +4,23 @@ use super::history::ReplayHistory;
 use super::*;
 use capgate_protocol::{CanonicalName, RecordCommon, TypedToolCall, decode_read_slice_output};
 
-struct RecordChain {
-    prev_hash: [u8; 64],
-    last_recorded_at: u64,
-    last_epoch: Option<u64>,
+pub(super) struct RecordChain {
+    pub(super) prev_hash: [u8; 64],
+    pub(super) last_recorded_at: u64,
+    pub(super) last_epoch: Option<u64>,
 }
 
-struct AuthenticatedRecord<'a> {
-    domain: RecordDomain,
-    body: Vec<u8>,
-    common: RecordCommon,
-    epoch: &'a ValidatedEpoch,
-    signer_suite: SuiteId,
-    hash: [u8; 64],
+pub(super) struct AuthenticatedRecord<'a> {
+    pub(super) domain: RecordDomain,
+    pub(super) body: Vec<u8>,
+    pub(super) common: RecordCommon,
+    pub(super) epoch: &'a ValidatedEpoch,
+    pub(super) signer_suite: SuiteId,
+    pub(super) hash: [u8; 64],
 }
 
 impl RecordChain {
-    fn authenticate<'a>(
+    pub(super) fn authenticate<'a>(
         &mut self,
         raw: &[u8],
         expected_index: u64,
@@ -106,56 +106,56 @@ impl RecordChain {
 
 // Only unfinished authorizations retain their signed submission. A dispatch
 // binds all three fields together for the eventual terminal record.
-struct PendingAllow {
-    verified: VerifiedAction,
-    reserved_cost: [u64; MAX_QUOTA_SLOTS],
-    dispatched: Option<DispatchClaim>,
+pub(super) struct PendingAllow {
+    pub(super) verified: VerifiedAction,
+    pub(super) reserved_cost: [u64; MAX_QUOTA_SLOTS],
+    pub(super) dispatched: Option<DispatchClaim>,
 }
-struct DispatchClaim {
-    attempt: ObjectId,
-    at: u64,
-    executor: CanonicalName,
+pub(super) struct DispatchClaim {
+    pub(super) attempt: ObjectId,
+    pub(super) at: u64,
+    pub(super) executor: CanonicalName,
 }
-struct UnresolvedAttempt {
-    verified: VerifiedAction,
-    reserved_cost: [u64; MAX_QUOTA_SLOTS],
-    attempt: ObjectId,
-    executor: CanonicalName,
-    prior_outcome: ExecOutcome,
+pub(super) struct UnresolvedAttempt {
+    pub(super) verified: VerifiedAction,
+    pub(super) reserved_cost: [u64; MAX_QUOTA_SLOTS],
+    pub(super) attempt: ObjectId,
+    pub(super) executor: CanonicalName,
+    pub(super) prior_outcome: ExecOutcome,
 }
 
 #[derive(Default)]
-struct Replay {
+pub(super) struct Replay {
     // All records have already been checked against one deployment.
-    root_bindings: BTreeMap<([u8; 32], ObjectId), Vec<u8>>,
-    streams: BTreeMap<StreamKey, u64>,
-    tombstones: BTreeSet<TombstoneKey>,
-    action_ids: BTreeSet<(StreamKey, ObjectId)>,
-    order_ids: BTreeSet<([u8; 32], ObjectId)>,
-    used_receipt_ids: BTreeSet<ObjectId>,
-    used_attempt_ids: BTreeSet<ObjectId>,
-    pending: BTreeMap<ObjectId, PendingAllow>,
-    unresolved: BTreeMap<ObjectId, UnresolvedAttempt>,
-    active_root_hops: BTreeMap<TombstoneKey, RootHopSummary>,
-    quota_meta: BTreeMap<TombstoneKey, MeteredHopMeta>,
-    quota_settled: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
-    quota_reserved: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
-    quota_released: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
-    verified_output_ids: BTreeSet<ObjectId>,
-    verified_effect_ids: BTreeSet<ObjectId>,
-    checkpoints_verified: u64,
-    anchor_seen_at: Option<u64>,
-    backends_seen: BTreeSet<u8>,
-    host_assertions: Vec<String>,
-    allowed_count: u64,
-    denied_count: u64,
-    revoked_count: u64,
-    succeeded_count: u64,
-    failed_count: u64,
-    not_executed_count: u64,
-    unknown_count: u64,
-    precondition_failed_count: u64,
-    reconciled_count: u64,
+    pub(super) root_bindings: BTreeMap<([u8; 32], ObjectId), Vec<u8>>,
+    pub(super) streams: BTreeMap<StreamKey, u64>,
+    pub(super) tombstones: BTreeSet<TombstoneKey>,
+    pub(super) action_ids: BTreeSet<(StreamKey, ObjectId)>,
+    pub(super) order_ids: BTreeSet<([u8; 32], ObjectId)>,
+    pub(super) used_receipt_ids: BTreeSet<ObjectId>,
+    pub(super) used_attempt_ids: BTreeSet<ObjectId>,
+    pub(super) pending: BTreeMap<ObjectId, PendingAllow>,
+    pub(super) unresolved: BTreeMap<ObjectId, UnresolvedAttempt>,
+    pub(super) active_root_hops: BTreeMap<TombstoneKey, RootHopSummary>,
+    pub(super) quota_meta: BTreeMap<TombstoneKey, MeteredHopMeta>,
+    pub(super) quota_settled: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
+    pub(super) quota_reserved: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
+    pub(super) quota_released: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
+    pub(super) verified_output_ids: BTreeSet<ObjectId>,
+    pub(super) verified_effect_ids: BTreeSet<ObjectId>,
+    pub(super) checkpoints_verified: u64,
+    pub(super) anchor_seen_at: Option<u64>,
+    pub(super) backends_seen: BTreeSet<u8>,
+    pub(super) host_assertions: Vec<String>,
+    pub(super) allowed_count: u64,
+    pub(super) denied_count: u64,
+    pub(super) revoked_count: u64,
+    pub(super) succeeded_count: u64,
+    pub(super) failed_count: u64,
+    pub(super) not_executed_count: u64,
+    pub(super) unknown_count: u64,
+    pub(super) precondition_failed_count: u64,
+    pub(super) reconciled_count: u64,
 }
 
 pub(super) fn verify_log_inner(
@@ -204,7 +204,7 @@ pub(super) fn verify_log_inner(
 }
 
 impl Replay {
-    fn authorize(
+    pub(super) fn authorize(
         &mut self,
         record: &AuthenticatedRecord<'_>,
         trust: &mut ReplayHistory<'_>,
@@ -451,7 +451,7 @@ impl Replay {
         Ok(())
     }
 
-    fn dispatch(
+    pub(super) fn dispatch(
         &mut self,
         record: &AuthenticatedRecord<'_>,
         trust: &mut ReplayHistory<'_>,
@@ -549,7 +549,7 @@ impl Replay {
         }
     }
 
-    fn execute(
+    pub(super) fn execute(
         &mut self,
         record: &AuthenticatedRecord<'_>,
         options: &VerifyOptions,
@@ -598,7 +598,7 @@ impl Replay {
         Ok(())
     }
 
-    fn verify_effect_slot(
+    pub(super) fn verify_effect_slot(
         &mut self,
         auth_receipt_id: ObjectId,
         output_digest: [u8; 64],
@@ -722,7 +722,7 @@ impl Replay {
         Ok(())
     }
 
-    fn reconcile(
+    pub(super) fn reconcile(
         &mut self,
         record: &AuthenticatedRecord<'_>,
         options: &VerifyOptions,
@@ -857,7 +857,7 @@ impl Replay {
         Ok(())
     }
 
-    fn checkpoint(
+    pub(super) fn checkpoint(
         &mut self,
         record: &AuthenticatedRecord<'_>,
         options: &VerifyOptions,
@@ -881,6 +881,16 @@ impl Replay {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn finish_report(
+        self,
+        record_count: u64,
+        prev_hash: [u8; 64],
+        highest_activated_epoch: Option<u64>,
+        options: &VerifyOptions,
+    ) -> Result<AuditVerificationReport, CryptoError> {
+        self.finish(record_count, prev_hash, highest_activated_epoch, options)
     }
 
     fn finish(
@@ -1027,6 +1037,7 @@ impl Replay {
                     ceiling,
                 }
             });
+            let settled = self.quota_settled.get(&tk).copied().unwrap_or([0; 2]);
             let entry = self
                 .quota_reserved
                 .entry(tk)
@@ -1038,6 +1049,17 @@ impl Replay {
                         "record {record_index}: quota reservation overflow"
                     ))
                 })?;
+                let total = settled[s].checked_add(entry[s]).ok_or_else(|| {
+                    CryptoError::LogVerificationFailed(format!(
+                        "record {record_index}: quota total overflow"
+                    ))
+                })?;
+                if total > q.max_total() {
+                    return Err(CryptoError::LogVerificationFailed(format!(
+                        "record {record_index}: cumulative quota {total} exceeds hop ceiling {}",
+                        q.max_total()
+                    )));
+                }
             }
         }
         Ok(())

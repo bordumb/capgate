@@ -11,6 +11,7 @@ pub(crate) mod ownership;
 mod paths;
 pub(crate) mod quotas;
 mod replay;
+mod snapshots;
 pub(crate) mod trust;
 
 use crate::RuntimeError;
@@ -126,6 +127,7 @@ pub struct StateStore {
     db_identity: (u64, u64),
     lock_path: PathBuf,
     _lock_file: std::sync::Arc<DbInodeLock>,
+    last_open_replayed_records: u64,
 }
 
 impl StateStore {
@@ -219,6 +221,7 @@ impl StateStore {
         configure_and_verify_pragmas(&conn)?;
         conn.execute_batch(SCHEMA_SQL)
             .and_then(|()| conn.execute_batch(CREATE_SCHEDULE_TABLES))
+            .and_then(|()| conn.execute_batch(snapshots::CREATE_SNAPSHOT_TABLES))
             .map_err(|e| RuntimeError::State(e.to_string()))?;
 
         let tx = conn
@@ -267,16 +270,27 @@ impl StateStore {
             db_identity,
             lock_path,
             _lock_file: std::sync::Arc::new(DbInodeLock(lock_file)),
+            last_open_replayed_records: 0,
         })
     }
 
-    /// Open an already-provisioned store with inode-bound lock (rejecting symlinks) and full
-    /// signed-log replay reconciliation against durable state.
+    /// Open an already-provisioned store with inode-bound lock (rejecting symlinks), using a
+    /// verified signed checkpoint snapshot for bounded `O(tail)` replay when present or falling
+    /// back to full genesis replay when no snapshot table/row exists (`Spec 0027 §3.3`).
     pub fn open_existing(
         path: &Path,
         expected_deployment: &Deployment,
     ) -> Result<Self, RuntimeError> {
-        Self::open_inner(path, expected_deployment, None)
+        Self::open_inner(path, expected_deployment, OpenMode::SnapshotAccelerated)
+    }
+
+    /// Open an already-provisioned store performing full `#1..=head` genesis verification even
+    /// when a signed checkpoint snapshot is persisted (`Spec 0027 §3.3`, `--verify-from-genesis`).
+    pub fn open_full_genesis(
+        path: &Path,
+        expected_deployment: &Deployment,
+    ) -> Result<Self, RuntimeError> {
+        Self::open_inner(path, expected_deployment, OpenMode::FullGenesis)
     }
 
     /// Install an independently pinned schedule on a store created before epoch windows.
@@ -286,13 +300,18 @@ impl StateStore {
         expected_deployment: &Deployment,
         intervals: &[EpochInterval],
     ) -> Result<(), RuntimeError> {
-        Self::open_inner(path, expected_deployment, Some(intervals)).map(drop)
+        Self::open_inner(path, expected_deployment, OpenMode::Migrate(intervals)).map(drop)
+    }
+
+    /// Number of signed log records replayed during the startup open of this store.
+    pub const fn last_open_replayed_records(&self) -> u64 {
+        self.last_open_replayed_records
     }
 
     fn open_inner(
         path: &Path,
         expected_deployment: &Deployment,
-        migration: Option<&[EpochInterval]>,
+        mode: OpenMode<'_>,
     ) -> Result<Self, RuntimeError> {
         let meta = std::fs::symlink_metadata(path)
             .map_err(|_| RuntimeError::State("state store does not exist".into()))?;
@@ -325,32 +344,7 @@ impl StateStore {
             ));
         }
         attempts::init_outcomes(&conn)?;
-        if let Some(intervals) = migration {
-            // A legacy Capgate database is already in WAL mode. Refuse to change
-            // journal mode on an unverified database during migration.
-            let mode: String = conn
-                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-                .map_err(|e| RuntimeError::State(e.to_string()))?;
-            if !mode.eq_ignore_ascii_case("wal") {
-                return Err(RuntimeError::State(
-                    "legacy store must already use WAL".into(),
-                ));
-            }
-            configure_and_verify_pragmas(&conn)?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| RuntimeError::State(e.to_string()))?;
-            install_epoch_windows(&tx, expected_deployment, intervals)?;
-            verify_log_consistency(&tx, expected_deployment)?;
-            tx.commit()
-                .map_err(|e| RuntimeError::State(e.to_string()))?;
-        } else {
-            verify_log_consistency(&conn, expected_deployment)?;
-            configure_and_verify_pragmas(&conn)?;
-        }
-        ownership::rebuild(&conn)?;
-        quotas::rebuild(&conn, expected_deployment)?;
-        prepare_lookup_indexes(&conn)?;
+        let replayed = verify_and_prepare_store(&mut conn, expected_deployment, mode)?;
         Ok(Self {
             conn,
             db_path: canon_db,
@@ -359,6 +353,7 @@ impl StateStore {
             db_identity,
             lock_path,
             _lock_file: std::sync::Arc::new(DbInodeLock(lock_file)),
+            last_open_replayed_records: replayed,
         })
     }
 
@@ -395,6 +390,82 @@ impl StateStore {
     ) -> Result<crate::adapter::QuotaPoolCounts, RuntimeError> {
         quotas::usage(&self.conn, tombstone)
     }
+}
+
+enum OpenMode<'a> {
+    SnapshotAccelerated,
+    FullGenesis,
+    Migrate(&'a [EpochInterval]),
+}
+
+fn verify_and_prepare_store(
+    conn: &mut Connection,
+    expected_deployment: &Deployment,
+    mode: OpenMode<'_>,
+) -> Result<u64, RuntimeError> {
+    match mode {
+        OpenMode::Migrate(intervals) => {
+            let jmode: String = conn
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .map_err(|e| RuntimeError::State(e.to_string()))?;
+            if !jmode.eq_ignore_ascii_case("wal") {
+                return Err(RuntimeError::State(
+                    "legacy store must already use WAL".into(),
+                ));
+            }
+            configure_and_verify_pragmas(conn)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| RuntimeError::State(e.to_string()))?;
+            install_epoch_windows(&tx, expected_deployment, intervals)?;
+            let replayed = verify_log_consistency(&tx, expected_deployment)?;
+            tx.commit()
+                .map_err(|e| RuntimeError::State(e.to_string()))?;
+            finish_full_genesis_setup(conn, expected_deployment)?;
+            Ok(replayed)
+        }
+        OpenMode::FullGenesis => {
+            let replayed = verify_log_consistency(conn, expected_deployment)?;
+            configure_and_verify_pragmas(conn)?;
+            finish_full_genesis_setup(conn, expected_deployment)?;
+            Ok(replayed)
+        }
+        OpenMode::SnapshotAccelerated => {
+            if let Some(tail_replayed) =
+                snapshots::try_open_from_snapshot(conn, expected_deployment)?
+            {
+                configure_and_verify_pragmas(conn)?;
+                conn.execute_batch(snapshots::CREATE_SNAPSHOT_TABLES)
+                    .map_err(|e| RuntimeError::State(e.to_string()))?;
+                prepare_lookup_indexes_fast(conn)?;
+                return Ok(tail_replayed);
+            }
+            let replayed = verify_log_consistency(conn, expected_deployment)?;
+            configure_and_verify_pragmas(conn)?;
+            finish_full_genesis_setup(conn, expected_deployment)?;
+            Ok(replayed)
+        }
+    }
+}
+
+fn finish_full_genesis_setup(
+    conn: &Connection,
+    expected_deployment: &Deployment,
+) -> Result<(), RuntimeError> {
+    conn.execute_batch(snapshots::CREATE_SNAPSHOT_TABLES)
+        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    ownership::rebuild(conn)?;
+    quotas::rebuild(conn, expected_deployment)?;
+    prepare_lookup_indexes(conn)
+}
+
+fn prepare_lookup_indexes_fast(conn: &Connection) -> Result<(), RuntimeError> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS capgate_policy_digest ON epochs(policy_digest);
+         CREATE INDEX IF NOT EXISTS capgate_checkpoints ON log(log_index) WHERE domain = 8;",
+    )
+    .map_err(|e| RuntimeError::State(e.to_string()))?;
+    attempts::ensure_index_present(conn)
 }
 /// Reject symlinks, non-regular files, and multiply-linked (hard-linked) DB files, and lock a
 /// companion lockfile in the canonical parent directory keyed by `(st_dev, st_ino)`.

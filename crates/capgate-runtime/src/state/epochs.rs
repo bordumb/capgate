@@ -49,6 +49,9 @@ impl StateStore {
         if next.policy().epoch <= current.policy().epoch {
             return Err(RuntimeError::Epoch(crate::EpochError::NonIncreasing));
         }
+        if next.policy().schema < current.policy().schema {
+            return Err(RuntimeError::Epoch(crate::EpochError::SchemaDowngrade));
+        }
         // Require persisted window on current epoch so partial epoch_windows can never occur.
         let (cur_from_i, cur_until_i): (i64, i64) = tx
             .query_row(

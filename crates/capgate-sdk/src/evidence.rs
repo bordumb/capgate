@@ -1,12 +1,14 @@
 //! File-based audit verification. The supplied sidecar is evidence, never a trust root.
 use crate::{
     SdkError,
-    verified_inputs::{ExternalProofPaths, Fingerprints, VerifiedInputs},
+    verified_inputs::{ExternalProofPaths, Fingerprints, RedactedAuditMeta, VerifiedInputs},
 };
 type OptionalDigestPair = (Option<[u8; 64]>, Option<[u8; 64]>);
 pub use capgate_crypto::AdapterCostVerifier;
+use capgate_crypto::redaction::{JournalEntry, OmissionManifest, parse_journal_entries};
 use capgate_crypto::{
-    AuditVerificationReport, ValidatedEpoch, VerifyOptions, replay_with_location,
+    AuditVerificationReport, RedactedVerificationReport, ValidatedEpoch, VerifyOptions,
+    replay_with_location, verify_redacted_log_from_genesis,
 };
 use capgate_protocol::{Deployment, PolicyRecord, TrustBundle, Writer, parse_lower_hex, to_hex};
 use sha2::{Digest, Sha512};
@@ -111,7 +113,7 @@ fn read_blob(
 /// Bound each epoch individually so large histories can be read incrementally.
 pub(crate) fn parse_sidecar(file: impl Read) -> Result<BTreeMap<u64, ValidatedEpoch>, SdkError> {
     let mut r = BufReader::new(file);
-    let mut history = BTreeMap::new();
+    let mut history: BTreeMap<u64, ValidatedEpoch> = BTreeMap::new();
     while !r.fill_buf()?.is_empty() {
         let policy = PolicyRecord::decode_exact(&read_blob(&mut r, 4096, "sidecar.policy")?)?;
         let trust = TrustBundle::decode_exact(&read_blob(&mut r, 1_048_576, "sidecar.trust")?)?;
@@ -123,6 +125,14 @@ pub(crate) fn parse_sidecar(file: impl Read) -> Result<BTreeMap<u64, ValidatedEp
         {
             return Err(SdkError::Evidence(
                 "sidecar epochs must be strictly increasing".into(),
+            ));
+        }
+        if history
+            .last_key_value()
+            .is_some_and(|(_, prev_ep)| epoch.policy().schema < prev_ep.policy().schema)
+        {
+            return Err(SdkError::Evidence(
+                "sidecar policy schema cannot downgrade across epochs".into(),
             ));
         }
         history.insert(number, epoch);
@@ -200,39 +210,11 @@ pub fn pack_trusted_history(
     }
     let mut writer = Writer::new();
     let mut intervals_txt = String::new();
-    let mut prev_epoch: Option<u64> = None;
-    let mut prev_until: Option<u64> = None;
+    let mut prev: Option<(u64, u16, u64)> = None;
     for ep in epochs {
-        if ep.valid_from >= ep.valid_until {
-            return Err(SdkError::InvalidInput(
-                "custody interval requires valid_from < valid_until",
-            ));
-        }
-        let policy = PolicyRecord::decode_exact(ep.policy_bytes)?;
-        if &policy.deployment != deployment {
-            return Err(SdkError::InvalidInput(
-                "policy deployment does not match custody deployment",
-            ));
-        }
-        let trust = TrustBundle::decode_exact(ep.trust_bytes)?;
-        let validated = ValidatedEpoch::validate(policy, trust)?;
+        let validated = validate_custody_epoch(deployment, ep, prev)?;
         let epoch_num = validated.policy().epoch;
-        if let Some(prev) = prev_epoch
-            && epoch_num <= prev
-        {
-            return Err(SdkError::InvalidInput(
-                "custody epochs must be strictly increasing",
-            ));
-        }
-        if let Some(pu) = prev_until
-            && ep.valid_from < pu
-        {
-            return Err(SdkError::InvalidInput(
-                "custody effective intervals must not overlap",
-            ));
-        }
-        prev_epoch = Some(epoch_num);
-        prev_until = Some(ep.valid_until);
+        prev = Some((epoch_num, validated.policy().schema, ep.valid_until));
         writer.write_blob(validated.policy_bytes());
         writer.write_blob(validated.trust_bytes());
         intervals_txt.push_str(&format!(
@@ -244,6 +226,44 @@ pub fn pack_trusted_history(
     }
     parse_effective_intervals(intervals_txt.as_bytes()).map_err(SdkError::Evidence)?;
     Ok((writer.into_bytes(), intervals_txt))
+}
+
+fn validate_custody_epoch(
+    deployment: &Deployment,
+    ep: &CustodyEpochInput<'_>,
+    prev: Option<(u64, u16, u64)>,
+) -> Result<ValidatedEpoch, SdkError> {
+    if ep.valid_from >= ep.valid_until {
+        return Err(SdkError::InvalidInput(
+            "custody interval requires valid_from < valid_until",
+        ));
+    }
+    let policy = PolicyRecord::decode_exact(ep.policy_bytes)?;
+    if &policy.deployment != deployment {
+        return Err(SdkError::InvalidInput(
+            "policy deployment does not match custody deployment",
+        ));
+    }
+    let trust = TrustBundle::decode_exact(ep.trust_bytes)?;
+    let validated = ValidatedEpoch::validate(policy, trust)?;
+    if let Some((prev_epoch, prev_schema, prev_until)) = prev {
+        if validated.policy().epoch <= prev_epoch {
+            return Err(SdkError::InvalidInput(
+                "custody epochs must be strictly increasing",
+            ));
+        }
+        if validated.policy().schema < prev_schema {
+            return Err(SdkError::InvalidInput(
+                "custody policy schema cannot downgrade across epochs",
+            ));
+        }
+        if ep.valid_from < prev_until {
+            return Err(SdkError::InvalidInput(
+                "custody effective intervals must not overlap",
+            ));
+        }
+    }
+    Ok(validated)
 }
 
 /// Create a fresh, private (`0700`) custody directory containing `deployment`, `history.bin`,
@@ -302,7 +322,7 @@ pub fn init_custody_dir(
     Ok(())
 }
 
-fn write_private_custody_file(path: &Path, bytes: &[u8]) -> Result<(), SdkError> {
+pub(crate) fn write_private_custody_file(path: &Path, bytes: &[u8]) -> Result<(), SdkError> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -566,9 +586,170 @@ impl ReceiptBundle<'_> {
         );
         Ok(VerifiedInputs {
             report,
-            records: core.records,
+            entries: core
+                .records
+                .into_iter()
+                .map(JournalEntry::Verbatim)
+                .collect(),
             fingerprints,
             executable_verified,
+            redacted: None,
+        })
+    }
+
+    /// Verify a redacted audit bundle (`Spec 0027 §3.1`) paired with an `omission-manifest.json`.
+    pub fn verify_redacted_with_external_proofs(
+        &self,
+        omission_manifest: &Path,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        external_proofs: ExternalProofPaths<'_>,
+        adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
+    ) -> Result<RedactedVerificationReport, SdkError> {
+        let verified = self.verify_redacted_inputs_full(
+            omission_manifest,
+            deployment,
+            requirements,
+            ExtraVerifyInputs {
+                witness_proof: external_proofs.0,
+                release_manifest: external_proofs.1,
+                supplied_outputs: BTreeMap::new(),
+                supplied_effects: BTreeMap::new(),
+                adapter_cost_verifiers,
+            },
+        )?;
+        let meta = verified.redacted.ok_or(SdkError::InvalidInput(
+            "missing redacted verification metadata",
+        ))?;
+        Ok(RedactedVerificationReport {
+            report: verified.report,
+            derived_redacted_report: true,
+            disclosed_actions_replayed: meta.disclosed_actions_replayed,
+            withheld_actions_commitment_checked: meta.withheld_actions_commitment_checked,
+            withheld_outputs_count: meta.withheld_outputs_count,
+            withheld_verifications: meta.withheld_verifications,
+            manifest_sha512: meta.manifest_sha512,
+        })
+    }
+
+    pub(crate) fn verify_redacted_inputs_with_external_proofs(
+        &self,
+        omission_manifest: &Path,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        external_proofs: ExternalProofPaths<'_>,
+        supplied_outputs: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+        supplied_effects: BTreeMap<capgate_protocol::ObjectId, Vec<u8>>,
+    ) -> Result<VerifiedInputs, SdkError> {
+        self.verify_redacted_inputs_full(
+            omission_manifest,
+            deployment,
+            requirements,
+            ExtraVerifyInputs {
+                witness_proof: external_proofs.0,
+                release_manifest: external_proofs.1,
+                supplied_outputs,
+                supplied_effects,
+                adapter_cost_verifiers: BTreeMap::new(),
+            },
+        )
+    }
+
+    fn verify_redacted_inputs_full(
+        &self,
+        omission_manifest: &Path,
+        deployment: &Deployment,
+        requirements: VerificationRequirements,
+        extra: ExtraVerifyInputs<'_>,
+    ) -> Result<VerifiedInputs, SdkError> {
+        let src = self.read_redacted_core_sources(omission_manifest)?;
+        let outputs = hash_supplied_map(&extra.supplied_outputs);
+        let effects = hash_supplied_map(&extra.supplied_effects);
+        let (strict_manifest, manifest_hashes) =
+            load_strict_release_manifest(extra.release_manifest)?;
+        let executable_verified = requirements.strict_verdict && strict_manifest.is_some();
+        let mut opts = VerifyOptions {
+            strict_verdict: requirements.strict_verdict,
+            strict_manifest,
+            require_anchor: requirements.require_anchor,
+            require_final_anchor: requirements.require_final_anchor,
+            effective_intervals: Some(src.intervals),
+            supplied_outputs: extra.supplied_outputs,
+            supplied_effects: extra.supplied_effects,
+            adapter_cost_verifiers: extra.adapter_cost_verifiers,
+            ..Default::default()
+        };
+        let anchor = load_independent_anchor(self.anchor, &mut opts)?;
+        let witness_hashes = load_witness_anchor(
+            extra.witness_proof,
+            deployment,
+            &src.trusted_hist,
+            &mut opts,
+        )?;
+        let redacted_report = verify_redacted_log_from_genesis(
+            &src.entries,
+            &src.manifest,
+            deployment,
+            &src.trusted_hist,
+            &opts,
+        )?;
+        let mut fingerprints = build_verified_fingerprints(
+            (src.journal, src.sidecar, src.history, anchor),
+            witness_hashes,
+            manifest_hashes,
+            (outputs, effects),
+            deployment,
+            &src.windows,
+        );
+        fingerprints.omission_manifest = Some(src.manifest_hash);
+        Ok(finish_redacted_verified_inputs(
+            src.entries,
+            src.manifest,
+            redacted_report,
+            fingerprints,
+            executable_verified,
+        ))
+    }
+
+    fn read_redacted_core_sources(
+        &self,
+        omission_manifest: &Path,
+    ) -> Result<RedactedCoreSources, SdkError> {
+        let jsonl_raw = read_input(self.jsonl).map_err(|cause| SdkError::EvidenceSource {
+            label: "audit.jsonl",
+            cause: Box::new(cause),
+        })?;
+        let journal: [u8; 64] = Sha512::digest(&jsonl_raw).into();
+        let entries = parse_journal_entries(&jsonl_raw, true)?;
+        let manifest_raw =
+            read_input(omission_manifest).map_err(|cause| SdkError::EvidenceSource {
+                label: "omission-manifest.json",
+                cause: Box::new(cause),
+            })?;
+        let manifest_hash: [u8; 64] = Sha512::digest(&manifest_raw).into();
+        let manifest = OmissionManifest::from_json_bytes(&manifest_raw)?;
+        let (sidecar_hist, sidecar) =
+            read_source("sidecar.bin", self.sidecar, |file| parse_sidecar(file))?;
+        let (trusted_hist, history) = read_source("history.bin", self.trusted_history, |file| {
+            parse_sidecar(file)
+        })?;
+        let windows =
+            read_input(self.effective_intervals).map_err(|cause| SdkError::EvidenceSource {
+                label: "intervals.txt",
+                cause: Box::new(cause),
+            })?;
+        let intervals = parse_effective_intervals(&windows).map_err(SdkError::Evidence)?;
+        verify_redacted_sidecar_against_trusted_history(&entries, &sidecar_hist, &trusted_hist)?;
+        Ok(RedactedCoreSources {
+            entries,
+            manifest,
+            manifest_hash,
+            trusted_hist,
+            windows,
+            intervals,
+            journal,
+            sidecar,
+            history,
         })
     }
 
@@ -618,6 +799,42 @@ struct CoreSources {
     history: [u8; 64],
 }
 
+struct RedactedCoreSources {
+    entries: Vec<JournalEntry>,
+    manifest: OmissionManifest,
+    manifest_hash: [u8; 64],
+    trusted_hist: BTreeMap<u64, ValidatedEpoch>,
+    windows: Vec<u8>,
+    intervals: Vec<capgate_crypto::EpochInterval>,
+    journal: [u8; 64],
+    sidecar: [u8; 64],
+    history: [u8; 64],
+}
+
+fn finish_redacted_verified_inputs(
+    entries: Vec<JournalEntry>,
+    manifest: OmissionManifest,
+    redacted_report: RedactedVerificationReport,
+    fingerprints: Fingerprints,
+    executable_verified: bool,
+) -> VerifiedInputs {
+    VerifiedInputs {
+        report: redacted_report.report,
+        entries,
+        fingerprints,
+        executable_verified,
+        redacted: Some(RedactedAuditMeta {
+            manifest,
+            disclosed_actions_replayed: redacted_report.disclosed_actions_replayed,
+            withheld_actions_commitment_checked: redacted_report
+                .withheld_actions_commitment_checked,
+            withheld_outputs_count: redacted_report.withheld_outputs_count,
+            withheld_verifications: redacted_report.withheld_verifications,
+            manifest_sha512: redacted_report.manifest_sha512,
+        }),
+    }
+}
+
 fn build_verified_fingerprints(
     sources: ([u8; 64], [u8; 64], [u8; 64], Option<[u8; 64]>),
     witness_hashes: (Option<[u8; 64]>, Option<[u8; 64]>),
@@ -638,6 +855,7 @@ fn build_verified_fingerprints(
         witness_key: witness_hashes.1,
         release_manifest: manifest_hashes.0,
         publisher_key: manifest_hashes.1,
+        omission_manifest: None,
         outputs: supplied.0,
         inputs: BTreeMap::new(),
         effects: supplied.1,
@@ -653,6 +871,45 @@ fn hash_supplied_map(
         .iter()
         .map(|(&k, v)| (k, Sha512::digest(v).into()))
         .collect()
+}
+
+fn verify_redacted_sidecar_against_trusted_history(
+    entries: &[JournalEntry],
+    sidecar_hist: &BTreeMap<u64, ValidatedEpoch>,
+    trusted_hist: &BTreeMap<u64, ValidatedEpoch>,
+) -> Result<(), SdkError> {
+    let sidecar_digests: BTreeSet<[u8; 64]> = sidecar_hist
+        .values()
+        .map(|ep| *ep.policy_digest().as_bytes())
+        .collect();
+    for (i, entry) in entries.iter().enumerate() {
+        let policy_digest = match entry {
+            JournalEntry::Verbatim(raw) => capgate_protocol::ParsedRecord::peek_header(raw)
+                .and_then(|(_, body, _)| capgate_protocol::ParsedRecord::peek_common(&body))
+                .map(|c| c.policy_digest)
+                .map_err(|e| SdkError::Evidence(format!("audit.jsonl record {}: {e}", i + 1)))?,
+            JournalEntry::Redacted(stub) => *stub.policy_digest(),
+        };
+        if !sidecar_digests.contains(&policy_digest) {
+            return Err(SdkError::Evidence(format!(
+                "record {}: referenced policy digest missing from sidecar",
+                i + 1
+            )));
+        }
+    }
+    for (ep_num, sc_ep) in sidecar_hist {
+        let tr_ep = trusted_hist.get(ep_num).ok_or_else(|| {
+            SdkError::Evidence(format!(
+                "sidecar epoch {ep_num} missing from trusted history"
+            ))
+        })?;
+        if sc_ep.policy_bytes() != tr_ep.policy_bytes()
+            || sc_ep.trust_bytes() != tr_ep.trust_bytes()
+        {
+            return Err(SdkError::HistoryMismatch { epoch: *ep_num });
+        }
+    }
+    Ok(())
 }
 
 fn verify_sidecar_against_trusted_history(

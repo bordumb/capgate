@@ -261,6 +261,24 @@ impl StateWriteTx for SqliteWriteTx<'_> {
         )?;
         advance_clock_hwm(&self.tx, now)
     }
+
+    fn commit_checkpoint_snapshot(
+        &mut self,
+        gateway_key: &dyn capgate_crypto::DomainSigner,
+        epoch: &ValidatedEpoch,
+        checkpoint_log_index: u64,
+        head_record_hash: &[u8; 64],
+        now: u64,
+    ) -> Result<(), RuntimeError> {
+        snapshots::persist_checkpoint_snapshot(
+            &self.tx,
+            gateway_key,
+            epoch,
+            checkpoint_log_index,
+            head_record_hash,
+            now,
+        )
+    }
 }
 
 impl StateBackend for StateStore {
@@ -435,6 +453,44 @@ fn bind_or_verify_root_grant(
     }
 }
 
+fn authenticate_cached_auth_record(
+    tx: &rusqlite::Transaction<'_>,
+    orig_rec: &[u8],
+    expected_kind: RequestKind,
+    submission_bytes: &[u8],
+) -> Result<(ObjectId, DecisionFrameV1), RuntimeError> {
+    let (_, raw_body, _) = ParsedRecord::peek_header(orig_rec)?;
+    let common = ParsedRecord::peek_common(&raw_body)?;
+    let stored_log: Vec<u8> = tx
+        .query_row(
+            "SELECT record_bytes FROM log WHERE log_index = ?1",
+            params![common.log_index as i64],
+            |r| r.get(0),
+        )
+        .map_err(|_| {
+            RuntimeError::State("cached auth_record references missing signed log row".into())
+        })?;
+    if stored_log.as_slice() != orig_rec {
+        return Err(RuntimeError::State(
+            "cached auth_record disagrees with signed log record_bytes".into(),
+        ));
+    }
+    let (_, body) = attempts::authenticate_stored_log_record(
+        tx,
+        common.log_index,
+        orig_rec,
+        RecordDomain::Auth,
+    )?;
+    let auth = AuthRecordBody::decode_exact(&body)?;
+    if auth.request_kind != expected_kind || auth.evidence.as_slice() != submission_bytes {
+        return Err(RuntimeError::State(
+            "cached auth_record kind or evidence disagrees with submission".into(),
+        ));
+    }
+    let (_, dp) = decode_envelope(&auth.decision)?;
+    Ok((auth.receipt_id, DecisionFrameV1::decode_exact(dp)?))
+}
+
 fn lookup_replayed_action(
     tx: &rusqlite::Transaction<'_>,
     sk: &[u8],
@@ -455,10 +511,12 @@ fn lookup_replayed_action(
     if orig_sub != submission_bytes {
         return Err(RuntimeError::ActionIdReuse);
     }
-    let (_, body, _) = ParsedRecord::peek_header(&orig_rec)?;
-    let auth = AuthRecordBody::decode_exact(&body)?;
-    let (_, dp) = decode_envelope(&auth.decision)?;
-    Ok(Some((auth.receipt_id, DecisionFrameV1::decode_exact(dp)?)))
+    Ok(Some(authenticate_cached_auth_record(
+        tx,
+        &orig_rec,
+        RequestKind::Action,
+        submission_bytes,
+    )?))
 }
 
 fn load_action_stream_state(
@@ -694,6 +752,7 @@ fn persist_action_rows(
             ],
         )
         .map_err(sql_err)?;
+        attempts::record_authorized_at(tx, commit.auth_receipt_id, commit.now)?;
     }
     Ok(())
 }
@@ -732,7 +791,7 @@ fn commit_complete_exec(
     now: u64,
 ) -> Result<(), RuntimeError> {
     insert_log_row(tx, rec.0, RecordDomain::Exec, rec.1, rec.2)?;
-    attempts::finish(tx, auth_receipt_id, outcome)?;
+    attempts::finish(tx, auth_receipt_id, outcome, rec.0)?;
     match outcome {
         ExecOutcome::Succeeded => quotas::settle(tx, auth_receipt_id)?,
         ExecOutcome::NotExecuted | ExecOutcome::PreconditionFailed | ExecOutcome::Failed => {
@@ -753,7 +812,7 @@ fn commit_complete_reconcile(
     now: u64,
 ) -> Result<(), RuntimeError> {
     insert_log_row(tx, rec.0, RecordDomain::Reconcile, rec.1, rec.2)?;
-    attempts::record_reconciled(tx, auth_receipt_id, resolved_outcome)?;
+    attempts::record_reconciled_in_tx(tx, auth_receipt_id, resolved_outcome, rec.0)?;
     match resolved_outcome {
         ExecOutcome::Succeeded => quotas::settle(tx, auth_receipt_id)?,
         ExecOutcome::Failed => quotas::release(tx, auth_receipt_id)?,
@@ -790,12 +849,10 @@ fn lookup_replayed_revoke(
     if orig_sub != revoke_bytes {
         return Err(RuntimeError::OrderIdReuse);
     }
-    let (_, body, _) = ParsedRecord::peek_header(&orig_rec)?;
-    let auth = AuthRecordBody::decode_exact(&body)?;
-    let (_, dp) = decode_envelope(&auth.decision)?;
-    let dec = DecisionFrameV1::decode_exact(dp)?;
+    let (auth_receipt_id, dec) =
+        authenticate_cached_auth_record(tx, &orig_rec, RequestKind::Revoke, revoke_bytes)?;
     Ok(Some(ActionResult {
-        auth_receipt_id: auth.receipt_id,
+        auth_receipt_id,
         decision: dec,
         replayed: true,
         outcome: None,

@@ -4,7 +4,9 @@
 pub mod digest;
 #[cfg(unix)]
 pub mod ipc_wire;
+pub mod redaction;
 pub mod slh_dsa;
+pub mod snapshot;
 pub mod stage2;
 pub mod suite;
 pub mod verify;

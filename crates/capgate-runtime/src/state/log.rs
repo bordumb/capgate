@@ -210,24 +210,11 @@ fn load_log_records_conn(conn: &Connection) -> Result<Vec<Vec<u8>>, RuntimeError
 }
 
 pub(crate) fn stream_db_key(s: &StreamKey) -> Vec<u8> {
-    let mut w = capgate_protocol::Writer::new();
-    w.write_blob(&s.deployment_bytes);
-    w.write_bytes(&s.root_kid);
-    w.write_bytes(s.chain_id.as_bytes());
-    w.write_bytes(&s.terminal_hop_digest);
-    w.write_bytes(&s.leaf_kid);
-    w.into_bytes()
+    capgate_crypto::snapshot::encode_stream_db_key(s)
 }
 
 pub(crate) fn tombstone_db_key(t: &TombstoneKey) -> Vec<u8> {
-    let mut w = capgate_protocol::Writer::new();
-    w.write_blob(&t.deployment_bytes);
-    w.write_bytes(&t.root_kid);
-    w.write_bytes(t.chain_id.as_bytes());
-    w.write_bytes(&t.parent_kid);
-    w.write_bytes(&t.previous);
-    w.write_bytes(t.revocation_id.as_bytes());
-    w.into_bytes()
+    capgate_crypto::snapshot::encode_tombstone_db_key(t)
 }
 
 const HEAD_POLICY: &str = "SELECT policy_bytes, trust_bytes FROM epochs WHERE policy_digest = ?1";

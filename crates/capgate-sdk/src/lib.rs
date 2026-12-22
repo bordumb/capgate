@@ -9,17 +9,22 @@ pub mod ipc;
 pub mod keyring;
 pub mod policy;
 mod provisioning;
+pub mod redact;
 pub mod threshold;
 mod verified_inputs;
 
+pub use capgate_crypto::redaction::{
+    JournalEntry, OmissionEntry, OmissionEntryFields, OmissionKind, OmissionManifest,
+    OmissionQuotaReservation, RedactedRecordStub,
+};
 pub use capgate_crypto::stage2::{
     VerifiedStage2Output, derive_stage2_obligations, verify_stage2_obligations,
 };
 pub use capgate_crypto::{
-    AdapterCostVerifier, AuditVerificationReport, DomainSigner, KeyPair, RootHopSummary,
-    TombstoneKey, ValidatedEpoch, VerifiedReleaseManifest, compute_effect_digest,
-    sign_domain_verified, sign_release_manifest, terminal_hop_digest, verify_chain,
-    verify_release_manifest,
+    AdapterCostVerifier, AuditVerificationReport, DomainSigner, KeyPair,
+    RedactedVerificationReport, RootHopSummary, TombstoneKey, ValidatedEpoch,
+    VerifiedReleaseManifest, compute_effect_digest, sign_domain_verified, sign_release_manifest,
+    terminal_hop_digest, verify_chain, verify_release_manifest,
 };
 pub use enclave::{
     EnclaveBundleInput, EnclaveMergeReport, EnclaveSummary, MergeVerificationError,
@@ -40,6 +45,10 @@ pub use keyring::{
 };
 pub use policy::UnitCatalog;
 pub use provisioning::Provisioning;
+pub use redact::{
+    ActionRedactionContext, RedactSourcePaths, RedactionDecision, RedactionFilter,
+    RedactionSummary, redact_audit_bundle, redact_bundle_with_policy,
+};
 pub use threshold::{
     ThresholdIntentKind, assemble_threshold_intent, build_threshold_public_key,
     decode_threshold_attenuation_hop, prepare_threshold_attenuation,

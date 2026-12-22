@@ -224,9 +224,23 @@ impl GatewayConfig<'_> {
         &self,
         load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
     ) -> Result<Gateway, RuntimeError> {
+        self.open_with_genesis_check(false, load_key)
+    }
+
+    /// Open the gateway, optionally forcing full `#1..=head` genesis verification (`--verify-from-genesis`)
+    /// even when a signed checkpoint snapshot exists (`Spec 0027 §3.3`).
+    pub fn open_with_genesis_check<E: Display>(
+        &self,
+        verify_from_genesis: bool,
+        load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
+    ) -> Result<Gateway, RuntimeError> {
         self.check_paths(&[])?;
         let key = load_key(self.gateway_key).map_err(|e| Filesystem(e.to_string()))?;
-        let store = StateStore::open_existing(self.state, &self.deployment)?;
+        let store = if verify_from_genesis {
+            StateStore::open_full_genesis(self.state, &self.deployment)?
+        } else {
+            StateStore::open_existing(self.state, &self.deployment)?
+        };
         let epoch = store.current_epoch()?;
         let executor = WorkspaceExecutor::open(self.workspace, epoch.policy().mode, "local")?;
         let clock = AnchoredClock::from_system_checked(store.clock_high_water()?)?;
@@ -245,7 +259,16 @@ impl GatewayConfig<'_> {
         load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
         startup: Startup,
     ) -> Result<Gateway, RuntimeError> {
-        let mut gw = self.open(load_key)?;
+        self.open_for_requests_with_genesis_check(false, load_key, startup)
+    }
+
+    pub(crate) fn open_for_requests_with_genesis_check<E: Display>(
+        &self,
+        verify_from_genesis: bool,
+        load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
+        startup: Startup,
+    ) -> Result<Gateway, RuntimeError> {
+        let mut gw = self.open_with_genesis_check(verify_from_genesis, load_key)?;
         // A listener must also publish before binding an idle, clean store.
         let publish = match startup {
             Startup::Caller => gw.checkpoint_required_for_admission || gw.export_failed,
@@ -268,10 +291,25 @@ impl GatewayConfig<'_> {
         load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
         committed: impl FnOnce(&ActionResult),
     ) -> Result<SubmissionReport, RuntimeError> {
+        self.submit_file_with_genesis_check(false, kind, input, load_key, committed)
+    }
+
+    pub fn submit_file_with_genesis_check<E: Display>(
+        &self,
+        verify_from_genesis: bool,
+        kind: RequestKind,
+        input: &Path,
+        load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
+        committed: impl FnOnce(&ActionResult),
+    ) -> Result<SubmissionReport, RuntimeError> {
         self.check_paths(&[("submission", input)])?;
         let bytes =
             read_bounded_regular_file(input, MAX_INPUT_BYTES, "submission").map_err(Filesystem)?;
-        let mut gw = self.open_for_requests(load_key, Startup::Caller)?;
+        let mut gw = self.open_for_requests_with_genesis_check(
+            verify_from_genesis,
+            load_key,
+            Startup::Caller,
+        )?;
         let (PublishedSubmission { receipt, export }, checkpoint) = publish_submission(
             &mut gw,
             self.exports,
@@ -356,6 +394,19 @@ impl GatewayConfig<'_> {
         events_jsonl: Option<&Path>,
         load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
     ) -> Result<u64, RuntimeError> {
+        self.serve_with_options(socket, mode, max_requests, events_jsonl, false, load_key)
+    }
+
+    #[cfg(unix)]
+    pub fn serve_with_options<E: Display>(
+        &self,
+        socket: &Path,
+        mode: u32,
+        max_requests: Option<u64>,
+        events_jsonl: Option<&Path>,
+        verify_from_genesis: bool,
+        load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
+    ) -> Result<u64, RuntimeError> {
         let mut checks = vec![("socket", socket)];
         if let Some(ev) = events_jsonl {
             ensure_outside_workspace("events jsonl", ev, self.workspace).map_err(Filesystem)?;
@@ -363,7 +414,11 @@ impl GatewayConfig<'_> {
         }
         self.check_paths(&checks)?;
         ensure_outside_workspace("socket", socket, self.workspace).map_err(Filesystem)?;
-        let mut gw = self.open_for_requests(load_key, Startup::Listener)?;
+        let mut gw = self.open_for_requests_with_genesis_check(
+            verify_from_genesis,
+            load_key,
+            Startup::Listener,
+        )?;
         let exports = self.exports.map(|p| crate::ServerExportConfig {
             jsonl_path: p.jsonl.to_owned(),
             sidecar_path: p.sidecar.to_owned(),
@@ -385,6 +440,15 @@ impl GatewayConfig<'_> {
 
     pub fn checkpoint<E: Display>(
         &self,
+        anchor: Option<&Path>,
+        load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
+    ) -> Result<Checkpoint, RuntimeError> {
+        self.checkpoint_with_genesis_check(false, anchor, load_key)
+    }
+
+    pub fn checkpoint_with_genesis_check<E: Display>(
+        &self,
+        verify_from_genesis: bool,
         anchor: Option<&Path>,
         load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
     ) -> Result<Checkpoint, RuntimeError> {
@@ -414,7 +478,7 @@ impl GatewayConfig<'_> {
         reserved
             .verify_not_db_companion(self.state)
             .map_err(Filesystem)?;
-        let mut gw = self.open(load_key)?;
+        let mut gw = self.open_with_genesis_check(verify_from_genesis, load_key)?;
         if let Some(path) = anchor
             && let Some((idx, hash)) = parse_existing_anchor_pair(path).map_err(Filesystem)?
         {

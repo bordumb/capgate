@@ -77,14 +77,28 @@ pub(super) fn load_with_external_proofs(
     let jsonl = resolve_evidence_jsonl_path(dir)?;
     let intervals = resolve_custody_intervals_path(trust)?;
     let anchor = resolve_optional_anchor_path(trust)?;
-    Ok(ReceiptBundle {
+    let bundle = ReceiptBundle {
         jsonl: &jsonl,
         sidecar: &sidecar,
         trusted_history: &history,
         effective_intervals: &intervals,
         anchor: anchor.as_deref(),
+    };
+    let manifest_path = dir.join("omission-manifest.json");
+    if file_exists_checked(&manifest_path)? {
+        return Ok(bundle.investigate_redacted_with_external_proofs(
+            &manifest_path,
+            &deployment,
+            required,
+            external_proofs,
+            capgate_sdk::audit::SuppliedEvidenceBytes {
+                outputs: supplied.outputs,
+                inputs: supplied.inputs,
+                effects: supplied.effects,
+            },
+        )?);
     }
-    .investigate_with_external_proofs(
+    Ok(bundle.investigate_with_external_proofs(
         &deployment,
         required,
         external_proofs,
@@ -214,6 +228,9 @@ pub(super) fn fingerprints(a: &Investigation) -> Value {
     if let Some(pk) = f.publisher_key {
         val["publisher_key"] = json!(to_hex(&pk));
     }
+    if let Some(om) = f.omission_manifest {
+        val["omission-manifest.json"] = json!(to_hex(&om));
+    }
     if !f.inputs.is_empty() {
         val["supplied_inputs"] = json!(
             f.inputs
@@ -237,6 +254,9 @@ fn event_row(a: &Investigation, e: &Event, paths: bool, units: &UnitCatalog) -> 
     let mut row = match e.kind {
         EventKind::Checkpoint => json!({"kind":"checkpoint","summary":"Signed checkpoint"}),
         EventKind::Authorization(receipt) => format_authorization_row(a, receipt, paths, units),
+        EventKind::RedactedAuthorization { receipt, .. } => {
+            format_redacted_authorization_row(a, receipt)
+        }
         EventKind::Dispatch { receipt, attempt } => {
             json!({"kind":"dispatch","receipt":id(receipt),"attempt":id(attempt),
             "summary":format!("Dispatch claimed · attempt {} · receipt {}",id(attempt),id(receipt))})
@@ -327,6 +347,38 @@ fn format_authorization_row(
     })
 }
 
+fn format_redacted_authorization_row(a: &Investigation, receipt: ObjectId) -> Value {
+    let Some(r) = a.redacted_action(receipt) else {
+        return json!({
+            "kind":"authorization_redacted",
+            "receipt":id(receipt),
+            "summary":format!("Withheld action · receipt {}", id(receipt)),
+        });
+    };
+    let status = match r.progress {
+        Progress::Denied(_) => "denied",
+        Progress::Pending => "pending at supplied head, no dispatch recorded",
+        Progress::Claimed { .. } => "claimed without outcome, reconcile before retry",
+        Progress::Reported { .. } => "see reported outcome",
+        Progress::Reconciled { .. } => "reconciled after uncertain execution",
+    };
+    json!({
+        "kind":"authorization_redacted",
+        "summary":format!(
+            "WITHHELD_ACTION {:?} {:?} (reason={}) · {status} · receipt {}",
+            r.decision, r.reason, r.omitted_reason, id(receipt)
+        ),
+        "receipt":id(receipt),
+        "decision":format!("{:?}", r.decision),
+        "reason":format!("{:?}", r.reason),
+        "omitted_reason":r.omitted_reason,
+        "action_digest":to_hex(&r.action_digest),
+        "chain_digest":to_hex(&r.chain_digest),
+        "omitted_byte_len":r.omitted_byte_len,
+        "status":status,
+    })
+}
+
 fn format_outcome_row(
     a: &Investigation,
     receipt: ObjectId,
@@ -334,19 +386,38 @@ fn format_outcome_row(
     outcome: ExecOutcome,
     output_verified: bool,
 ) -> Value {
-    let act = a.action(receipt).expect("verified action");
-    let detail = describe_outcome_detail(act, outcome, output_verified);
+    let (detail, effect_verified, effect_digest) = if let Some(act) = a.action(receipt) {
+        (
+            describe_outcome_detail(act, outcome, output_verified),
+            act.effect_verified,
+            act.effect_digest().copied(),
+        )
+    } else if let Some(ract) = a.redacted_action(receipt) {
+        let d = match outcome {
+            ExecOutcome::Unknown | ExecOutcome::TimedOut => "reconcile before retry",
+            ExecOutcome::NotExecuted => "reported cancellation",
+            ExecOutcome::PreconditionFailed => {
+                "reported CAS precondition conflict, zero target mutation"
+            }
+            ExecOutcome::Failed => "reported confirmed zero effect / failure",
+            ExecOutcome::Succeeded if output_verified => "supplied bytes match",
+            ExecOutcome::Succeeded => "withheld action succeeded",
+        };
+        (d, ract.effect_verified, ract.effect_digest)
+    } else {
+        ("outcome recorded", false, None)
+    };
     let mut out_val = json!({
         "kind":"outcome",
         "receipt":id(receipt),
         "attempt":id(attempt),
         "outcome":format!("{outcome:?}"),
         "verified_supplied_output":output_verified,
-        "verified_supplied_effect":act.effect_verified,
+        "verified_supplied_effect":effect_verified,
         "summary":format!("Reported {outcome:?} · {detail} · attempt {}", id(attempt)),
     });
-    if let Some(eff) = act.effect_digest() {
-        out_val["signed_host_effect_digest"] = json!(to_hex(eff));
+    if let Some(eff) = effect_digest {
+        out_val["signed_host_effect_digest"] = json!(to_hex(&eff));
     }
     out_val
 }
@@ -358,19 +429,37 @@ fn format_reconcile_row(
     resolved_outcome: ExecOutcome,
     output_verified: bool,
 ) -> Value {
-    let act = a.action(receipt).expect("verified action");
-    let detail = describe_outcome_detail(act, resolved_outcome, output_verified);
+    let (detail, effect_verified, effect_digest) = if let Some(act) = a.action(receipt) {
+        (
+            describe_outcome_detail(act, resolved_outcome, output_verified),
+            act.effect_verified,
+            act.effect_digest().copied(),
+        )
+    } else if let Some(ract) = a.redacted_action(receipt) {
+        let d = if resolved_outcome == ExecOutcome::Succeeded {
+            if output_verified {
+                "supplied bytes match"
+            } else {
+                "withheld action reconciled succeeded"
+            }
+        } else {
+            "reported confirmed zero effect / failure"
+        };
+        (d, ract.effect_verified, ract.effect_digest)
+    } else {
+        ("reconciled", false, None)
+    };
     let mut out_val = json!({
         "kind":"reconcile",
         "receipt":id(receipt),
         "attempt":id(attempt),
         "resolved_outcome":format!("{resolved_outcome:?}"),
         "verified_supplied_output":output_verified,
-        "verified_supplied_effect":act.effect_verified,
+        "verified_supplied_effect":effect_verified,
         "summary":format!("Reconciled {resolved_outcome:?} · {detail} · attempt {}", id(attempt)),
     });
-    if let Some(eff) = act.effect_digest() {
-        out_val["signed_host_effect_digest"] = json!(to_hex(eff));
+    if let Some(eff) = effect_digest {
+        out_val["signed_host_effect_digest"] = json!(to_hex(&eff));
     }
     out_val
 }
@@ -470,8 +559,7 @@ fn explain(
     if !paths {
         omissions.push("paths");
     }
-    Ok(
-        json!({"format":"capgate-audit-1","derived":true,"version":env!("CARGO_PKG_VERSION"),
+    let mut val = json!({"format":"capgate-audit-1","derived":true,"derived_redacted_report":a.redacted().is_some(),"version":env!("CARGO_PKG_VERSION"),
         "reviewed_at":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),"inputs_sha512":fingerprints(a),
         "options":{"path_filter":q.resource.is_some(),"path":q.resource.as_ref().filter(|_|paths).map(|s|s.path_str()),
             "operation_id":q.operation_id.map(id),"operation":q.operation.map(|o|o.tool_name()),"receipt":q.receipt.map(id),"grant":q.grant.map(|g|to_hex(&g)),
@@ -484,8 +572,15 @@ fn explain(
         "unknown":r.unknown_count,"reconciled":r.reconciled_count,"precondition_failed":r.precondition_failed_count,"timed_out":a.actions().filter(|x|matches!(x.progress,Progress::Reported{outcome:ExecOutcome::TimedOut,..})).count(),"outputs_verified":r.verified_output_ids.len(),"inputs_verified":a.verified_input_ids().len(),"effects_verified":a.verified_effect_ids().len(),
         "successful_reads_or_lists_without_output":a.actions().filter(|x|x.namespace_id==NAMESPACE_FILESYSTEM && x.operation!=Some(CallOperation::WriteFile) && matches!(x.progress,Progress::Reported{outcome:ExecOutcome::Succeeded,output_verified:false,..}|Progress::Reconciled{outcome:ExecOutcome::Succeeded,output_verified:false,..})).count()},
         "limits":"An earlier dispatch may complete after revocation. Storage, delivery, identity and effects outside this log remain unverified. Empty results are inconclusive.",
-        "timeline":timeline}),
-    )
+        "timeline":timeline});
+    if let Some(rm) = a.redacted() {
+        val["disclosed_actions_replayed"] = json!(rm.disclosed_actions_replayed);
+        val["withheld_actions_commitment_checked"] = json!(rm.withheld_actions_commitment_checked);
+        val["withheld_outputs"] = json!(rm.withheld_outputs_count);
+        val["withheld_verifications"] = json!(rm.withheld_verifications);
+        val["omission_manifest_sha512"] = json!(to_hex(&rm.manifest_sha512));
+    }
+    Ok(val)
 }
 
 fn print_report(report: Value, machine: bool) -> CliResult<()> {
@@ -500,9 +595,14 @@ fn print_report(report: Value, machine: bool) -> CliResult<()> {
             .as_u64()
             .map_or_else(|| "absent".to_owned(), |index| format!("#{index}"))
     };
+    let header = if report["derived_redacted_report"] == true {
+        "DERIVED REDACTED REPORT"
+    } else {
+        "Derived report"
+    };
     writeln!(
         out,
-        "Derived report · verified from genesis through #{} · latest local checkpoint {}",
+        "{header} · verified from genesis through #{} · latest local checkpoint {}",
         c["records"],
         checkpoint(&c["local_checkpoint"])
     )?;
@@ -537,7 +637,7 @@ fn print_report(report: Value, machine: bool) -> CliResult<()> {
 
 pub(super) fn run(rest: &[String]) -> CliResult<()> {
     if let [cmd, tail @ ..] = rest
-        && (cmd == "explain" || cmd == "merge-enclaves")
+        && (cmd == "explain" || cmd == "merge-enclaves" || cmd == "redact")
         && super::help::is_help(tail)
     {
         return super::help::print_help(super::help::command_usage("audit").expect("audit usage"));
@@ -547,13 +647,18 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
     {
         return super::audit_merge::run_merge_enclaves(tail);
     }
+    if let [cmd, tail @ ..] = rest
+        && cmd == "redact"
+    {
+        return run_redact(tail);
+    }
     let [cmd, dir, flags @ ..] = rest else {
         return Err(
-            "usage: audit <explain INCIDENT --trust CUSTODY | merge-enclaves ...> [--json]".into(),
+            "usage: audit <explain INCIDENT --trust CUSTODY | redact --evidence DIR --trust CUSTODY --out DIR ... | merge-enclaves ...> [--json]".into(),
         );
     };
     if cmd != "explain" {
-        return Err("expected audit explain or audit merge-enclaves".into());
+        return Err("expected audit explain, audit redact, or audit merge-enclaves".into());
     }
     let p = ParsedArgs::parse(
         flags,
@@ -585,14 +690,18 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
             "--strict-verdict",
         ],
     )?;
+    let (resource, resource_alt) = match p.opt("--path") {
+        Some(v) => {
+            let mut scopes = parse_path_filter_scopes(v, MatchMode::Exact)?;
+            let first = scopes.remove(0);
+            let second = scopes.into_iter().next();
+            (Some(first), second)
+        }
+        None => (None, None),
+    };
     let query = Query {
-        resource: p
-            .opt("--path")
-            .map(|v| {
-                ResourceScope::parse_fs(MatchMode::Exact, v)
-                    .or_else(|_| ResourceScope::parse_resource(MatchMode::Exact, v))
-            })
-            .transpose()?,
+        resource,
+        resource_alt,
         operation: p
             .opt("--operation")
             .map(|v| CallOperation::from_tool_name(v).ok_or("unsupported operation"))
@@ -663,4 +772,109 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
         explain(&a, &query, p.has("--show-paths"), strict, &units)?,
         p.has("--json"),
     )
+}
+
+fn run_redact(rest: &[String]) -> CliResult<()> {
+    let p = ParsedArgs::parse_with_multi(
+        rest,
+        &["--evidence", "--trust", "--out"],
+        &["--keep-path", "--keep-receipt"],
+        &[
+            "--withhold-all-payloads",
+            "--require-final-anchor",
+            "--json",
+        ],
+    )?;
+    let evidence_root = p.path("--evidence")?.canonicalize()?;
+    let custody_root = p.path("--trust")?.canonicalize()?;
+    if evidence_root.starts_with(&custody_root) || custody_root.starts_with(&evidence_root) {
+        return Err("supply disjoint independent custody inputs".into());
+    }
+    let out_dir = p.path("--out")?;
+    let (dir, trust) = (evidence_root.as_path(), custody_root.as_path());
+    let (history, sidecar) = (trust.join("history.bin"), dir.join("sidecar.bin"));
+    verify_independent_history_file(&history, &sidecar)?;
+    let deployment = load_deployment_from_custody(trust)?;
+    let jsonl = resolve_evidence_jsonl_path(dir)?;
+    let intervals = resolve_custody_intervals_path(trust)?;
+    let anchor = resolve_optional_anchor_path(trust)?;
+    let filter = parse_redaction_filter(&p)?;
+    let summary = capgate_sdk::redact_audit_bundle(
+        &capgate_sdk::RedactSourcePaths {
+            jsonl: &jsonl,
+            sidecar: &sidecar,
+            trusted_history: &history,
+            effective_intervals: &intervals,
+            anchor: anchor.as_deref(),
+            require_final_anchor: p.has("--require-final-anchor"),
+        },
+        &deployment,
+        out_dir,
+        &filter,
+    )?;
+    print_redact_summary(&summary, out_dir, p.has("--json"));
+    Ok(())
+}
+
+fn parse_path_filter_scopes(raw: &str, mode: MatchMode) -> CliResult<Vec<ResourceScope>> {
+    if let Some(rest) = raw.strip_prefix("fs:") {
+        return Ok(vec![ResourceScope::parse_fs(mode, rest)?]);
+    }
+    if let Some(rest) = raw.strip_prefix("resource:") {
+        return Ok(vec![ResourceScope::parse_resource(mode, rest)?]);
+    }
+    let mut out = Vec::new();
+    let fs_res = ResourceScope::parse_fs(mode, raw);
+    let res_res = ResourceScope::parse_resource(mode, raw);
+    if let Ok(s) = fs_res {
+        out.push(s);
+    }
+    if let Ok(s) = res_res {
+        out.push(s);
+    }
+    if out.is_empty() {
+        return Err(format!("invalid path filter '{raw}'").into());
+    }
+    Ok(out)
+}
+
+fn parse_redaction_filter(p: &ParsedArgs) -> CliResult<capgate_sdk::RedactionFilter> {
+    let mut keep_paths = Vec::new();
+    for raw in p.multi("--keep-path") {
+        keep_paths.extend(parse_path_filter_scopes(raw, MatchMode::PrefixSubtree)?);
+    }
+    let mut keep_receipts = std::collections::BTreeSet::new();
+    for raw in p.multi("--keep-receipt") {
+        keep_receipts.insert(parse_id(raw)?);
+    }
+    Ok(capgate_sdk::RedactionFilter {
+        keep_paths,
+        keep_receipts,
+        withhold_all_payloads: p.has("--withhold-all-payloads"),
+    })
+}
+
+fn print_redact_summary(summary: &capgate_sdk::RedactionSummary, out_dir: &Path, as_json: bool) {
+    if as_json {
+        let out = json!({
+            "derived_redacted_report": true,
+            "out": out_dir.display().to_string(),
+            "records": summary.record_count,
+            "head": to_hex(&summary.head_hash),
+            "disclosed_actions_replayed": summary.disclosed_actions_replayed,
+            "withheld_actions_commitment_checked": summary.withheld_actions_commitment_checked,
+            "manifest_sha512": to_hex(&summary.manifest_sha512),
+        });
+        println!("{out}");
+    } else {
+        println!(
+            "REDACTED records={} disclosed_actions={} withheld_actions={} head={} manifest_sha512={} out={}",
+            summary.record_count,
+            summary.disclosed_actions_replayed,
+            summary.withheld_actions_commitment_checked,
+            to_hex(&summary.head_hash),
+            to_hex(&summary.manifest_sha512),
+            out_dir.display(),
+        );
+    }
 }

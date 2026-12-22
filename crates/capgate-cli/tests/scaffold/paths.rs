@@ -22,7 +22,10 @@ fn reject_secret_mode(mode: u32, args: &[&str]) {
         .unwrap();
     assert_eq!(result.status.code(), Some(2));
     assert_eq!(
-        String::from_utf8_lossy(&result.stderr).trim(),
+        String::from_utf8_lossy(&result.stderr)
+            .lines()
+            .next()
+            .unwrap_or(""),
         format!("error: {error}")
     );
     assert!(!dir.join("result").exists());

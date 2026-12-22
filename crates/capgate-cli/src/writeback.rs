@@ -1,0 +1,498 @@
+//! Two-phase journaled, atomic, symlink-safe project-file writeback (`Spec 0029 §3.4`).
+//!
+//! Shared by everyday `capgate review` and expert `capgate session apply --write-project`.
+//! Never writes to project files before verifying pre-state against the session's starting
+//! snapshot, never follows symlinks, uses same-directory temp files + atomic rename, records a
+//! private crash-recovery journal under the deployment home, and verifies every written file
+//! by reading it back before reporting success.
+
+use super::{
+    CliResult,
+    format::CliError,
+    home::{create_private_dir_0700, write_private_file},
+};
+use capgate_files::{open_regular, read_bounded};
+use capgate_protocol::{ObjectId, to_hex};
+use capgate_runtime::local_session::{
+    CandidateChangeOp, FrozenCandidateManifest, SnapshotEntryKind, SnapshotObject,
+    WorkspaceTreeSnapshot,
+};
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const JOURNAL_VERSION: u64 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WritebackStatus {
+    Completed,
+    ResumedCompleted,
+}
+
+impl WritebackStatus {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "written",
+            Self::ResumedCompleted => "resumed_written",
+        }
+    }
+}
+
+/// Phase 1 pre-check: confirm every changed path in `manifest` still matches `base_snap` on disk
+/// inside `project_dir` (and contains zero symlinks along the path) BEFORE committing apply.
+pub(super) fn preflight_project_writeback(
+    project_dir: &Path,
+    manifest: &FrozenCandidateManifest,
+    base_snap: &WorkspaceTreeSnapshot,
+) -> CliResult<()> {
+    let mut conflicts = Vec::new();
+    for ch in manifest.changes() {
+        if let Err(reason) = verify_path_matches_expected(
+            project_dir,
+            ch.path(),
+            base_snap.entries().get(ch.path()),
+            None,
+        ) {
+            conflicts.push(format!("{}: {reason}", ch.path()));
+        }
+    }
+    if !conflicts.is_empty() {
+        return Err(CliError::new(
+            "writeback_conflict",
+            format!(
+                "project files changed since the session started ({})",
+                conflicts.join("; ")
+            ),
+        )
+        .with_why("refusing to overwrite concurrent edits in the project directory")
+        .into());
+    }
+    Ok(())
+}
+
+/// Return `true` iff a private writeback journal for `session_id` exists in `in_progress` state.
+pub(super) fn has_incomplete_journal(journals_dir: &Path, session_id: ObjectId) -> bool {
+    let path = journal_path(journals_dir, session_id);
+    let Ok(file) = open_regular(&path) else {
+        return false;
+    };
+    let Ok(raw) = read_bounded(file, 64 * 1024) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&raw) else {
+        return false;
+    };
+    val.get("stage").and_then(Value::as_str) == Some("in_progress")
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct WritebackFailure {
+    pub files_total: usize,
+    pub files_unwritten: usize,
+    pub cause: String,
+}
+
+/// Build the structured `Spec 0029 §3.4` error reporting a committed approval separately from
+/// unfinished project-file writeback (`approved, but <N> of <M> files are not written yet`).
+pub(super) fn interrupted_writeback_error(
+    receipt_hex: &str,
+    failure: &WritebackFailure,
+    resume_argv: Vec<String>,
+) -> CliError {
+    let mut extra = serde_json::Map::new();
+    extra.insert("receipt_approved".into(), json!(true));
+    extra.insert("receipt_id".into(), json!(receipt_hex));
+    extra.insert("project_files_written".into(), json!(false));
+    extra.insert("files_total".into(), json!(failure.files_total));
+    extra.insert("files_unwritten".into(), json!(failure.files_unwritten));
+    CliError::new(
+        "writeback_incomplete",
+        format!(
+            "approved (receipt={receipt_hex}), but {} of {} files are not written yet ({})",
+            failure.files_unwritten, failure.files_total, failure.cause
+        ),
+    )
+    .with_why("the gateway receipt committed, but project-file writeback did not finish; re-run to resume")
+    .with_next(resume_argv)
+    .with_extra(extra)
+}
+
+/// Execute (or safely resume after a crash) Phase 2 journaled atomic writeback of `manifest`
+/// into `project_dir`, followed by full read-back verification before returning `Ok`.
+pub(super) fn execute_journaled_writeback(
+    journals_dir: &Path,
+    project_dir: &Path,
+    session_id: ObjectId,
+    manifest: &FrozenCandidateManifest,
+    base_snap: &WorkspaceTreeSnapshot,
+    candidate_snap: &WorkspaceTreeSnapshot,
+) -> Result<WritebackStatus, WritebackFailure> {
+    run_writeback_steps(
+        journals_dir,
+        project_dir,
+        session_id,
+        manifest,
+        base_snap,
+        candidate_snap,
+    )
+    .map_err(|cause| WritebackFailure {
+        files_total: manifest.changes().len(),
+        files_unwritten: count_unwritten_changes(project_dir, manifest, candidate_snap),
+        cause: cause.to_string(),
+    })
+}
+
+fn run_writeback_steps(
+    journals_dir: &Path,
+    project_dir: &Path,
+    session_id: ObjectId,
+    manifest: &FrozenCandidateManifest,
+    base_snap: &WorkspaceTreeSnapshot,
+    candidate_snap: &WorkspaceTreeSnapshot,
+) -> CliResult<WritebackStatus> {
+    create_private_dir_0700(journals_dir)?;
+    let resuming = has_incomplete_journal(journals_dir, session_id);
+    if !resuming {
+        preflight_project_writeback(project_dir, manifest, base_snap)?;
+    }
+    write_journal_stage(
+        journals_dir,
+        project_dir,
+        session_id,
+        manifest.review_id(),
+        "in_progress",
+    )?;
+    for ch in manifest.changes() {
+        apply_single_change(
+            project_dir,
+            ch.path(),
+            ch.op(),
+            base_snap.entries().get(ch.path()),
+            candidate_snap.entries().get(ch.path()),
+            resuming,
+        )?;
+    }
+    verify_all_written_readback(project_dir, manifest, candidate_snap)?;
+    write_journal_stage(
+        journals_dir,
+        project_dir,
+        session_id,
+        manifest.review_id(),
+        "completed",
+    )?;
+    Ok(if resuming {
+        WritebackStatus::ResumedCompleted
+    } else {
+        WritebackStatus::Completed
+    })
+}
+
+fn count_unwritten_changes(
+    project_dir: &Path,
+    manifest: &FrozenCandidateManifest,
+    candidate_snap: &WorkspaceTreeSnapshot,
+) -> usize {
+    let mut unwritten = 0usize;
+    for ch in manifest.changes() {
+        let done = match ch.op() {
+            CandidateChangeOp::Added | CandidateChangeOp::Modified => {
+                candidate_snap.entries().get(ch.path()).is_some_and(|obj| {
+                    verify_target_equals_snapshot(project_dir, ch.path(), obj).is_ok()
+                })
+            }
+            CandidateChangeOp::Deleted => matches!(
+                std::fs::symlink_metadata(project_dir.join(ch.path())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ),
+        };
+        if !done {
+            unwritten += 1;
+        }
+    }
+    unwritten
+}
+
+fn journal_path(journals_dir: &Path, session_id: ObjectId) -> PathBuf {
+    journals_dir.join(format!("{}.json", to_hex(session_id.as_bytes())))
+}
+
+fn write_journal_stage(
+    journals_dir: &Path,
+    project_dir: &Path,
+    session_id: ObjectId,
+    review_id: ObjectId,
+    stage: &str,
+) -> CliResult<()> {
+    let doc = json!({
+        "format_version": JOURNAL_VERSION,
+        "session_id": to_hex(session_id.as_bytes()),
+        "review_id": to_hex(review_id.as_bytes()),
+        "project_dir": project_dir.display().to_string(),
+        "stage": stage,
+    });
+    let bytes = serde_json::to_vec_pretty(&doc)?;
+    write_private_file(&journal_path(journals_dir, session_id), &bytes)
+}
+
+fn apply_single_change(
+    project_dir: &Path,
+    rel: &str,
+    op: CandidateChangeOp,
+    base_obj: Option<&SnapshotObject>,
+    cand_obj: Option<&SnapshotObject>,
+    resuming: bool,
+) -> CliResult<()> {
+    let fallback_cand = if resuming { cand_obj } else { None };
+    match op {
+        CandidateChangeOp::Added | CandidateChangeOp::Modified => {
+            let target_obj = cand_obj.ok_or("candidate snapshot missing changed entry")?;
+            if target_obj.kind() == SnapshotEntryKind::Dir {
+                return ensure_non_symlink_dirs(project_dir, rel);
+            }
+            if resuming && verify_target_equals_snapshot(project_dir, rel, target_obj).is_ok() {
+                return Ok(());
+            }
+            verify_path_matches_expected(project_dir, rel, base_obj, fallback_cand)
+                .map_err(|r| CliError::new("writeback_conflict", format!("{rel}: {r}")))?;
+            write_atomic_file_verified(project_dir, rel, target_obj, base_obj, fallback_cand)
+        }
+        CandidateChangeOp::Deleted => {
+            let full = project_dir.join(rel);
+            if resuming
+                && matches!(std::fs::symlink_metadata(&full), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(());
+            }
+            verify_path_matches_expected(project_dir, rel, base_obj, None)
+                .map_err(|r| CliError::new("writeback_conflict", format!("{rel}: {r}")))?;
+            remove_regular_or_empty_dir(&full, base_obj)
+        }
+    }
+}
+
+fn write_atomic_file_verified(
+    project_dir: &Path,
+    rel: &str,
+    cand_obj: &SnapshotObject,
+    base_obj: Option<&SnapshotObject>,
+    fallback_cand: Option<&SnapshotObject>,
+) -> CliResult<()> {
+    if let Some((parent_rel, _)) = rel.rsplit_once('/') {
+        ensure_non_symlink_dirs(project_dir, parent_rel)?;
+    }
+    let full = project_dir.join(rel);
+    let parent = full.parent().ok_or("target path has no parent directory")?;
+    let nonce = capgate_runtime::random_object_id()?;
+    let tmp = parent.join(format!(".capgate-wb-{}", to_hex(nonce.as_bytes())));
+    let write_res = write_temp_file(&tmp, cand_obj);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(reason) = verify_path_matches_expected(project_dir, rel, base_obj, fallback_cand) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CliError::new("writeback_conflict", format!("{rel}: {reason}")).into());
+    }
+    if let Err(e) = std::fs::rename(&tmp, &full) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+fn write_temp_file(tmp: &Path, obj: &SnapshotObject) -> CliResult<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(obj.mode());
+    }
+    let mut f = opts.open(tmp)?;
+    f.write_all(obj.content())?;
+    f.sync_all()?;
+    Ok(())
+}
+
+fn remove_regular_or_empty_dir(full: &Path, base_obj: Option<&SnapshotObject>) -> CliResult<()> {
+    let meta = std::fs::symlink_metadata(full)?;
+    if meta.file_type().is_symlink() {
+        return Err(CliError::new("writeback_conflict", "refusing to delete symlink").into());
+    }
+    if base_obj.is_some_and(|o| o.kind() == SnapshotEntryKind::Dir) {
+        let _ = std::fs::remove_dir(full);
+        return Ok(());
+    }
+    if !meta.file_type().is_file() {
+        return Err(
+            CliError::new("writeback_conflict", "expected regular file for deletion").into(),
+        );
+    }
+    std::fs::remove_file(full)?;
+    Ok(())
+}
+
+fn ensure_non_symlink_dirs(project_dir: &Path, rel_dir: &str) -> CliResult<()> {
+    let mut cur = project_dir.to_path_buf();
+    for seg in rel_dir.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(CliError::new(
+                        "writeback_conflict",
+                        format!(
+                            "parent component '{}' is a symlink or non-directory",
+                            cur.display()
+                        ),
+                    )
+                    .into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn verify_ancestors_no_symlink(project_dir: &Path, rel: &str) -> Result<(), String> {
+    let mut cur = project_dir.to_path_buf();
+    let segments: Vec<&str> = rel.split('/').collect();
+    for seg in &segments[..segments.len().saturating_sub(1)] {
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("ancestor '{seg}' is a symlink"));
+                }
+                if !meta.is_dir() {
+                    return Err(format!("ancestor '{seg}' is not a directory"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("stat ancestor failed: {e}")),
+        }
+    }
+    Ok(())
+}
+
+fn verify_path_matches_expected(
+    project_dir: &Path,
+    rel: &str,
+    base_obj: Option<&SnapshotObject>,
+    allow_cand: Option<&SnapshotObject>,
+) -> Result<(), String> {
+    verify_ancestors_no_symlink(project_dir, rel)?;
+    let full = project_dir.join(rel);
+    match std::fs::symlink_metadata(&full) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if base_obj.is_none() {
+                Ok(())
+            } else {
+                Err("file was deleted on disk since session started".into())
+            }
+        }
+        Err(e) => Err(format!("stat failed: {e}")),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("target path is a symlink".into());
+            }
+            if let Some(base) = base_obj
+                && verify_target_equals_snapshot(project_dir, rel, base).is_ok()
+            {
+                return Ok(());
+            }
+            if let Some(cand) = allow_cand
+                && verify_target_equals_snapshot(project_dir, rel, cand).is_ok()
+            {
+                return Ok(());
+            }
+            if base_obj.is_none() {
+                Err("file already exists on disk (concurrently added)".into())
+            } else {
+                Err("file contents or mode changed on disk since session started".into())
+            }
+        }
+    }
+}
+
+fn verify_target_equals_snapshot(
+    project_dir: &Path,
+    rel: &str,
+    expected: &SnapshotObject,
+) -> Result<(), String> {
+    let full = project_dir.join(rel);
+    let meta = std::fs::symlink_metadata(&full).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("target is a symlink".into());
+    }
+    if expected.kind() == SnapshotEntryKind::Dir {
+        return if meta.is_dir() {
+            Ok(())
+        } else {
+            Err("expected directory".into())
+        };
+    }
+    let file = open_regular(&full).map_err(|e| e.to_string())?;
+    let bytes = read_bounded(
+        file,
+        capgate_runtime::local_session::MAX_SNAPSHOT_FILE_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    if bytes != expected.content() {
+        return Err("file content mismatch".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let actual_exec = (meta.mode() & 0o111) != 0;
+        let expected_exec = (expected.mode() & 0o111) != 0;
+        if actual_exec != expected_exec {
+            return Err("executable bit mismatch".into());
+        }
+    }
+    Ok(())
+}
+
+fn verify_all_written_readback(
+    project_dir: &Path,
+    manifest: &FrozenCandidateManifest,
+    candidate_snap: &WorkspaceTreeSnapshot,
+) -> CliResult<()> {
+    for ch in manifest.changes() {
+        let full = project_dir.join(ch.path());
+        match ch.op() {
+            CandidateChangeOp::Added | CandidateChangeOp::Modified => {
+                let obj = candidate_snap
+                    .entries()
+                    .get(ch.path())
+                    .ok_or("candidate snapshot missing written path")?;
+                verify_target_equals_snapshot(project_dir, ch.path(), obj).map_err(|r| {
+                    CliError::new(
+                        "writeback_verification_failed",
+                        format!("read-back verification failed for {}: {r}", ch.path()),
+                    )
+                })?;
+            }
+            CandidateChangeOp::Deleted => {
+                if !matches!(
+                    std::fs::symlink_metadata(&full),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                ) {
+                    return Err(CliError::new(
+                        "writeback_verification_failed",
+                        format!("deleted path still exists on disk: {}", ch.path()),
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
+}

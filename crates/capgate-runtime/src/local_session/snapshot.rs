@@ -277,6 +277,128 @@ impl WorkspaceTreeSnapshot {
         enforce_merged_limits(&merged)?;
         Ok(Self { entries: merged })
     }
+
+    /// Scan ONLY the authorized subset (`Include \ {Excludes}`) under `root` without touching
+    /// unrelated files (`.git`, symlinks, or >4 MiB binaries) outside `include` (`Spec 0029 §3.2`).
+    pub fn scan_subset_dir(
+        root: &Path,
+        include: &ResourceScope,
+        excludes: &[ResourceScope],
+    ) -> Result<Self, RuntimeError> {
+        let inc_rel = include.path_str();
+        if inc_rel.is_empty() {
+            return Err(RuntimeError::Filesystem(
+                "subset scan requires a non-empty relative path inside the project".into(),
+            ));
+        }
+        verify_no_symlink_ancestors(root, inc_rel)?;
+        let target = root.join(inc_rel);
+        let meta = std::fs::symlink_metadata(&target).map_err(io_err)?;
+        if meta.file_type().is_symlink() {
+            return Err(RuntimeError::Filesystem(format!(
+                "symlinks are forbidden in managed workspace: {inc_rel}"
+            )));
+        }
+        let mut entries = BTreeMap::new();
+        let mut total_bytes = 0u64;
+        insert_ancestor_dirs(inc_rel, &mut entries);
+        scan_subset_entry(
+            &target,
+            inc_rel.to_owned(),
+            include,
+            excludes,
+            &mut entries,
+            &mut total_bytes,
+        )?;
+        enforce_merged_limits(&entries)?;
+        Ok(Self { entries })
+    }
+}
+
+fn verify_no_symlink_ancestors(root: &Path, rel: &str) -> Result<(), RuntimeError> {
+    let mut cur = root.to_path_buf();
+    for seg in rel.split('/') {
+        cur.push(seg);
+        let meta = std::fs::symlink_metadata(&cur).map_err(io_err)?;
+        if meta.file_type().is_symlink() {
+            return Err(RuntimeError::Filesystem(format!(
+                "path component is a symlink: {}",
+                cur.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn scan_subset_entry(
+    full_path: &Path,
+    rel: String,
+    include: &ResourceScope,
+    excludes: &[ResourceScope],
+    entries: &mut BTreeMap<String, SnapshotObject>,
+    total_bytes: &mut u64,
+) -> Result<(), RuntimeError> {
+    let scope = parse_fs_exact_err(&rel)?;
+    if !carve_out_rule_matches(include, excludes, &scope) {
+        return Ok(());
+    }
+    if entries.len() >= MAX_SNAPSHOT_ENTRIES {
+        return Err(RuntimeError::Filesystem(
+            "workspace exceeds MAX_SNAPSHOT_ENTRIES (4096)".into(),
+        ));
+    }
+    let meta = std::fs::symlink_metadata(full_path).map_err(io_err)?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return Err(RuntimeError::Filesystem(format!(
+            "symlinks are forbidden in managed workspace: {rel}"
+        )));
+    }
+    if ft.is_dir() {
+        entries.insert(
+            rel.clone(),
+            SnapshotObject {
+                kind: SnapshotEntryKind::Dir,
+                rel_path: rel.clone(),
+                mode: 0o755,
+                content: Vec::new(),
+            },
+        );
+        return scan_subset_children(full_path, &rel, include, excludes, entries, total_bytes);
+    }
+    if !ft.is_file() {
+        return Err(RuntimeError::Filesystem(format!(
+            "special files (FIFO/socket/device) are forbidden in managed workspace: {rel}"
+        )));
+    }
+    let obj = read_snapshot_file(full_path, rel, &meta, false, total_bytes)?;
+    entries.insert(obj.rel_path.clone(), obj);
+    Ok(())
+}
+
+fn scan_subset_children(
+    dir: &Path,
+    prefix: &str,
+    include: &ResourceScope,
+    excludes: &[ResourceScope],
+    entries: &mut BTreeMap<String, SnapshotObject>,
+    total_bytes: &mut u64,
+) -> Result<(), RuntimeError> {
+    let mut children = Vec::new();
+    for item in std::fs::read_dir(dir).map_err(io_err)? {
+        let item = item.map_err(io_err)?;
+        let name = item
+            .file_name()
+            .into_string()
+            .map_err(|_| RuntimeError::Filesystem("non-UTF-8 filename in workspace".into()))?;
+        children.push((name, item.path()));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, full_path) in children {
+        let rel = format!("{prefix}/{name}");
+        scan_subset_entry(&full_path, rel, include, excludes, entries, total_bytes)?;
+    }
+    Ok(())
 }
 
 fn scan_subdir(

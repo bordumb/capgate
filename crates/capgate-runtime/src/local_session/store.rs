@@ -299,6 +299,16 @@ impl LocalSessionStore {
         source_dir: &Path,
         profile: ProfileId,
     ) -> Result<WorkspaceHeadView, RuntimeError> {
+        let snapshot = WorkspaceTreeSnapshot::scan_dir(source_dir, false)?;
+        self.init_workspace_from_snapshot(name, &snapshot, profile)
+    }
+
+    pub fn init_workspace_from_snapshot(
+        &self,
+        name: &CanonicalName,
+        snapshot: &WorkspaceTreeSnapshot,
+        profile: ProfileId,
+    ) -> Result<WorkspaceHeadView, RuntimeError> {
         let _guard = self.lock_exclusive()?;
         let ws_dir = self.workspace_dir(name);
         if ws_dir.exists() || std::fs::symlink_metadata(&ws_dir).is_ok() {
@@ -306,7 +316,6 @@ impl LocalSessionStore {
                 "managed workspace already exists in session store",
             ));
         }
-        let snapshot = WorkspaceTreeSnapshot::scan_dir(source_dir, false)?;
         let snap_bytes = snapshot.encode_canonical();
         let snap_sha512: [u8; 64] = Sha512::digest(&snap_bytes).into();
         let eff = *compute_effect_digest(profile, &snap_bytes).as_bytes();
@@ -530,6 +539,140 @@ impl LocalSessionStore {
 
     pub fn inspect_session(&self, session_id: ObjectId) -> Result<LocalSessionView, RuntimeError> {
         Ok(self.read_session_record(session_id)?.to_view())
+    }
+
+    /// List all recorded sessions in deterministic `session_id` order (`Spec 0029 §4.4`).
+    pub fn list_sessions(&self) -> Result<Vec<LocalSessionView>, RuntimeError> {
+        let sessions_dir = self.root.join("sessions");
+        let mut views = Vec::new();
+        for entry in std::fs::read_dir(&sessions_dir).map_err(io_err)? {
+            let entry = entry.map_err(io_err)?;
+            let meta_path = entry.path().join("meta.bin");
+            if !meta_path.is_file() {
+                continue;
+            }
+            let raw = read_regular_bytes(&meta_path)?;
+            views.push(decode_session_record(&raw)?.to_view());
+        }
+        views.sort_by_key(|v| (v.base_revision(), *v.session_id().as_bytes()));
+        Ok(views)
+    }
+
+    /// Count added, modified, or deleted entries in an `Active` review session's view relative to
+    /// its starting base snapshot (`Spec 0029 §3.2`).
+    pub fn count_staged_view_changes(&self, session_id: ObjectId) -> Result<usize, RuntimeError> {
+        let rec = self.read_session_record(session_id)?;
+        let (_, base_snap, _) =
+            self.load_base_revision_snapshot(&rec.workspace_name, rec.base_revision)?;
+        let chain = DelegationChain::decode_exact(&rec.worker_chain_bytes)?;
+        let leaf = chain
+            .hops()
+            .last()
+            .ok_or(RuntimeError::Conflict("empty worker grant chain"))?;
+        let base_proj = base_snap.project_authorized(&leaf.body().scope, leaf.excludes());
+        let staged =
+            WorkspaceTreeSnapshot::scan_dir(&self.session_dir(session_id).join("view"), false)?;
+        let mut changed = 0usize;
+        for (path, obj) in staged.entries() {
+            if base_proj.entries().get(path) != Some(obj) {
+                changed += 1;
+            }
+        }
+        for path in base_proj.entries().keys() {
+            if !staged.entries().contains_key(path) {
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Resolve a full 32-hex session ID or `4..=31`-hex prefix (`Spec 0029 §4.4`).
+    pub fn resolve_session_id(
+        &self,
+        raw: &str,
+    ) -> Result<ObjectId, capgate_protocol::IdPrefixError> {
+        let views = self
+            .list_sessions()
+            .map_err(|_| capgate_protocol::IdPrefixError::NotFound)?;
+        let ids: Vec<ObjectId> = views.iter().map(LocalSessionView::session_id).collect();
+        capgate_protocol::resolve_hex_id_prefix(raw, &ids)
+    }
+
+    /// Resolve a full 32-hex review ID or `4..=31`-hex prefix across frozen sessions (`Spec 0029 §4.4`).
+    pub fn resolve_review_id(
+        &self,
+        raw: &str,
+    ) -> Result<ObjectId, capgate_protocol::IdPrefixError> {
+        let views = self
+            .list_sessions()
+            .map_err(|_| capgate_protocol::IdPrefixError::NotFound)?;
+        let ids: Vec<ObjectId> = views
+            .iter()
+            .filter_map(LocalSessionView::review_id)
+            .collect();
+        capgate_protocol::resolve_hex_id_prefix(raw, &ids)
+    }
+
+    /// Return the stored worker delegation chain bytes for a session (`Spec 0029 §3.5, §4.6`).
+    pub fn read_session_chain_bytes(&self, session_id: ObjectId) -> Result<Vec<u8>, RuntimeError> {
+        Ok(self.read_session_record(session_id)?.worker_chain_bytes)
+    }
+
+    /// Load the verified base snapshot, candidate snapshot, and manifest for a frozen/applied
+    /// session so safe project-file writeback can verify pre-state and write atomically (`Spec 0029 §3.4`).
+    pub fn read_session_writeback_snapshots(
+        &self,
+        session_id: ObjectId,
+    ) -> Result<
+        (
+            FrozenCandidateManifest,
+            WorkspaceTreeSnapshot,
+            WorkspaceTreeSnapshot,
+        ),
+        RuntimeError,
+    > {
+        let rec = self.read_session_record(session_id)?;
+        let (_, base_snap, _) =
+            self.load_base_revision_snapshot(&rec.workspace_name, rec.base_revision)?;
+        let (manifest, candidate_snap, _) = self.verify_frozen_artifacts(&rec)?;
+        Ok((manifest, base_snap, candidate_snap))
+    }
+
+    /// Return other `Active` sessions whose leaf hop shares `target_revocation_id` (`Spec 0029 §4.6`).
+    pub fn list_active_sessions_sharing_revocation_id(
+        &self,
+        target_revocation_id: ObjectId,
+        exclude_session: Option<ObjectId>,
+    ) -> Result<Vec<ObjectId>, RuntimeError> {
+        let sessions_dir = self.root.join("sessions");
+        let mut shared = Vec::new();
+        for entry in std::fs::read_dir(&sessions_dir).map_err(io_err)? {
+            let entry = entry.map_err(io_err)?;
+            let meta_path = entry.path().join("meta.bin");
+            if !meta_path.is_file() {
+                continue;
+            }
+            let rec = decode_session_record(&read_regular_bytes(&meta_path)?)?;
+            if !matches!(
+                rec.status,
+                LocalSessionLifecycle::Active | LocalSessionLifecycle::Frozen
+            ) || Some(rec.session_id) == exclude_session
+            {
+                continue;
+            }
+            let Ok(chain) = DelegationChain::decode_exact(&rec.worker_chain_bytes) else {
+                continue;
+            };
+            if chain
+                .hops()
+                .iter()
+                .any(|h| h.body().revocation_id == target_revocation_id)
+            {
+                shared.push(rec.session_id);
+            }
+        }
+        shared.sort_by_key(|id| *id.as_bytes());
+        Ok(shared)
     }
 
     /// Stage an isolated writable `Include \ {Excludes}` candidate overlay against the current
@@ -923,6 +1066,7 @@ pub(crate) fn verify_worker_chain_live(
 ) -> Result<(ResourceScope, Vec<ResourceScope>), RuntimeError> {
     let chain = DelegationChain::decode_exact(chain_bytes)?;
     let _ = capgate_crypto::verify_chain(&chain, epoch, now)?;
+    let _ = capgate_crypto::verify_chain_time_window(&chain, now)?;
     if let Some(store) = live_state {
         StateBackend::verify_chain_liveness_at(store, epoch, &chain, now)?;
     }

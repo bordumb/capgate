@@ -1,5 +1,5 @@
 use super::CliResult;
-use super::args::{ParsedArgs, parse_mode, parse_profile, parse_suite};
+use super::args::{ParsedArgs, parse_duration_s, parse_mode, parse_profile, parse_suite};
 use capgate_protocol::{SCHEMA_VERSION, SCHEMA_VERSION_V2, to_hex};
 use capgate_runtime::{ProvisionFiles, migrate_epoch_windows};
 use capgate_sdk::{Provisioning, generate_keypair, load_effective_intervals, load_public_key};
@@ -74,7 +74,11 @@ pub(super) fn provision(rest: &[String]) -> CliResult<()> {
         profile: parse_profile(p.req("--profile")?)?,
         mode: parse_mode(p.req("--mode")?)?,
         epoch: epoch_num,
-        ttl_limit: p.opt_number("--ttl-limit")?.unwrap_or(86_400),
+        ttl_limit: p
+            .opt("--ttl-limit")
+            .map(parse_duration_s)
+            .transpose()?
+            .unwrap_or(86_400),
         skew: p.opt_number("--skew")?.unwrap_or(30),
         root: load_public_key(root)?,
         gateway: load_public_key(gateway)?,

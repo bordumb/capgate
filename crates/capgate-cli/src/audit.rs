@@ -638,9 +638,10 @@ fn print_report(report: Value, machine: bool) -> CliResult<()> {
 pub(super) fn run(rest: &[String]) -> CliResult<()> {
     if let [cmd, tail @ ..] = rest
         && (cmd == "explain" || cmd == "merge-enclaves" || cmd == "redact")
-        && super::help::is_help(tail)
+        && let Some(mode) = super::help::detect_help_mode(tail)
     {
-        return super::help::print_help(super::help::command_usage("audit").expect("audit usage"));
+        let _ = super::help::render_command_help(&["audit", cmd.as_str()], mode)?;
+        return Ok(());
     }
     if let [cmd, tail @ ..] = rest
         && cmd == "merge-enclaves"
@@ -652,17 +653,23 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
     {
         return run_redact(tail);
     }
-    let [cmd, dir, flags @ ..] = rest else {
+    let Some((cmd, tail)) = rest.split_first() else {
         return Err(
-            "usage: audit <explain INCIDENT --trust CUSTODY | redact --evidence DIR --trust CUSTODY --out DIR ... | merge-enclaves ...> [--json]".into(),
+            "usage: audit <explain [--home DIR | INCIDENT --trust CUSTODY] | redact ... | merge-enclaves ...> [--json]".into(),
         );
     };
     if cmd != "explain" {
         return Err("expected audit explain, audit redact, or audit merge-enclaves".into());
     }
+    let (explicit_dir, flags) = if tail.first().is_some_and(|a| !a.starts_with('-')) {
+        (Some(PathBuf::from(&tail[0])), &tail[1..])
+    } else {
+        (None, tail)
+    };
     let p = ParsedArgs::parse(
         flags,
         &[
+            "--home",
             "--trust",
             "--path",
             "--operation",
@@ -690,6 +697,23 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
             "--strict-verdict",
         ],
     )?;
+    let home = p
+        .opt_path("--home")
+        .map(super::home::DeploymentHome::open)
+        .transpose()?;
+    if home.is_some() && explicit_dir.is_some() {
+        return Err("cannot supply both INCIDENT positional path and --home".into());
+    }
+    super::home::reject_home_conflicts(&p, &["--trust"])?;
+    let (evidence_dir, trust_dir) = match (home.as_ref(), explicit_dir) {
+        (Some(h), None) => (h.audit_dir(), h.custody_dir()),
+        (None, Some(d)) => (d, p.path("--trust")?.to_path_buf()),
+        _ => {
+            return Err(
+                "audit explain requires either --home DIR or INCIDENT --trust CUSTODY".into(),
+            );
+        }
+    };
     let (resource, resource_alt) = match p.opt("--path") {
         Some(v) => {
             let mut scopes = parse_path_filter_scopes(v, MatchMode::Exact)?;
@@ -752,10 +776,10 @@ pub(super) fn run(rest: &[String]) -> CliResult<()> {
     if !strict_verdict && release_manifest.is_some() {
         return Err("--release-manifest and --publisher-key require --strict-verdict".into());
     }
-    let units = super::policy::load_unit_catalog(&p)?;
+    let units = super::home::resolve_unit_catalog(p.opt_path("--unit-catalog"), home.as_ref())?;
     let a = load_with_external_proofs(
-        Path::new(dir),
-        p.path("--trust")?,
+        &evidence_dir,
+        &trust_dir,
         VerificationRequirements {
             strict_verdict,
             require_final_anchor: strict,

@@ -646,6 +646,8 @@ pub fn submit_reviewed_session_decision<S: StateBackend>(
     let rev_chain = DelegationChain::decode_exact(params.reviewer_chain_bytes)?;
     verify_disjoint_reviewer_chains(&worker_chain, &rev_chain, Some(params.reviewer_key))?;
     if params.op_bit == OP_BIT_WORKSPACE_APPLY {
+        let _ = capgate_crypto::verify_chain(&worker_chain, &epoch, params.now)?;
+        let _ = capgate_crypto::verify_chain_time_window(&worker_chain, params.now)?;
         gw.store()
             .verify_chain_liveness_at(&epoch, &worker_chain, params.now)?;
     }

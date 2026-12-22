@@ -531,6 +531,42 @@ impl AccessStore {
         Ok((rec.to_view(), chain_bytes))
     }
 
+    /// List all stored access requests with expiry state projected at `now` (`Spec 0029 §4.4`).
+    pub fn list_requests(&self, now: u64) -> Result<Vec<AccessRequestView>, SdkError> {
+        let mut records = self.read_raw_records()?;
+        let mut out = Vec::with_capacity(records.len());
+        for rec in &mut records {
+            rec.verify_pop()?;
+            if rec.stage == AccessRequestStage::Pending && now >= rec.deadline_ceiling {
+                rec.stage = AccessRequestStage::Expired;
+            }
+            if rec.stage == AccessRequestStage::ApprovedIssued
+                && rec.approved_exp.is_some_and(|exp| now >= exp)
+            {
+                rec.stage = AccessRequestStage::Expired;
+            }
+            out.push(rec.to_view());
+        }
+        out.sort_by(|a, b| {
+            a.requested_at
+                .cmp(&b.requested_at)
+                .then_with(|| a.request_id.as_bytes().cmp(b.request_id.as_bytes()))
+        });
+        Ok(out)
+    }
+
+    /// Resolve a full 32-hex request ID or `4..=31`-hex prefix (`Spec 0029 §4.4`).
+    pub fn resolve_request_id(
+        &self,
+        raw: &str,
+    ) -> Result<ObjectId, capgate_protocol::IdPrefixError> {
+        let records = self
+            .read_raw_records()
+            .map_err(|_| capgate_protocol::IdPrefixError::NotFound)?;
+        let ids: Vec<ObjectId> = records.iter().map(|r| r.request_id).collect();
+        capgate_protocol::resolve_hex_id_prefix(raw, &ids)
+    }
+
     fn read_raw_records(&self) -> Result<Vec<StoredAccessRecord>, SdkError> {
         let path = self.db_path();
         let file = match open_regular(&path) {

@@ -363,6 +363,108 @@ const fn probe_linux_user_ns_mount_isolation() -> bool {
     false
 }
 
+/// Resolve the current user's account home directory strictly from the OS user database
+/// (`getpwuid_r(geteuid())` on Unix), never consulting `$HOME` or any environment variable
+/// (`Spec 0029 §3.1`).
+pub fn account_home_dir() -> Result<std::path::PathBuf, InputError> {
+    #[cfg(unix)]
+    {
+        unix_account_home_dir()
+    }
+    #[cfg(not(unix))]
+    {
+        Err(InputError::Invalid(
+            "OS user-record home resolution requires Unix",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn unix_account_home_dir() -> Result<std::path::PathBuf, InputError> {
+    // SAFETY: `geteuid` has no preconditions and reads the effective UID.
+    let uid = unsafe { libc::geteuid() };
+    let mut buf_len = 1024usize;
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `pwd`, `buf`, and `result` are valid writable buffers for `getpwuid_r`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < 65_536 {
+            buf_len *= 2;
+            continue;
+        }
+        if rc != 0 {
+            return Err(InputError::Io(io::Error::from_raw_os_error(rc)));
+        }
+        return extract_passwd_home(result);
+    }
+}
+
+#[cfg(unix)]
+fn extract_passwd_home(result: *mut libc::passwd) -> Result<std::path::PathBuf, InputError> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    if result.is_null() {
+        return Err(InputError::Invalid(
+            "current user has no OS user database record",
+        ));
+    }
+    // SAFETY: `getpwuid_r` succeeded with non-null `result`.
+    let dir_ptr = unsafe { (*result).pw_dir };
+    if dir_ptr.is_null() {
+        return Err(InputError::Invalid(
+            "OS user database record has empty home directory",
+        ));
+    }
+    // SAFETY: `pw_dir` is a valid NUL-terminated C string stored in the caller's buffer.
+    let bytes = unsafe { CStr::from_ptr(dir_ptr) }.to_bytes();
+    let path = PathBuf::from(OsStr::from_bytes(bytes));
+    if bytes.is_empty() || !path.is_absolute() {
+        return Err(InputError::Invalid(
+            "OS user database home directory must be an absolute path",
+        ));
+    }
+    Ok(path)
+}
+
+/// Return `(dev, ino)` for `path` without following a final symlink (`Spec 0029 §3.1`).
+pub fn path_dev_ino_nofollow(path: &Path) -> Result<(u64, u64), InputError> {
+    let (dev, ino, _) = path_identity_nofollow(path)?;
+    Ok((dev, ino))
+}
+
+/// Return `(dev, ino, btime_ns)` for `path` without following a final symlink so directory
+/// replacement is detected even when the OS recycles a freed inode number (`Spec 0029 §3.1`).
+pub fn path_identity_nofollow(path: &Path) -> Result<(u64, u64, Option<u128>), InputError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    let btime_ns = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((meta.dev(), meta.ino(), btime_ns))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = btime_ns;
+        Err(InputError::Invalid("device/inode identity requires Unix"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

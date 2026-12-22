@@ -230,7 +230,7 @@ pub fn run_bounded_subprocess_session(
         params.epoch.policy().mode,
         params.host_caps,
     )?;
-    let (session_id, head, leaf_pub, view_dir, projected) = prepare_session_view(store, &params)?;
+    let (session_id, view_dir, projected) = prepare_session_view(store, &params, mode)?;
     let exit_code =
         spawn_scrubbed_in_view(&view_dir, session_id, params.env_allowlist, params.command)?;
     if params.changes == SessionChangesMode::ReadOnly
@@ -240,28 +240,9 @@ pub fn run_bounded_subprocess_session(
             "read-only session view drifted unexpectedly during execution".into(),
         ));
     }
-    let rec = StoredSessionRecord {
-        session_id,
-        workspace_name: params.workspace_name,
-        base_revision: head.revision(),
-        base_effect_digest: *head.effect_digest(),
-        mode,
-        changes: params.changes,
-        status: LocalSessionLifecycle::Active,
-        worker_leaf_pub: leaf_pub,
-        worker_chain_bytes: params.worker_chain_bytes.to_vec(),
-        policy_digest: *policy_digest(params.epoch.policy()).as_bytes(),
-        bound_state_deployment: params
-            .live_state
-            .map(|_| params.epoch.policy().deployment.clone()),
-        cmd_exit_code: Some(exit_code),
-        review_id: None,
-        candidate_sha512: None,
-        last_test_exit_code: None,
-        published_revision: None,
-        decision_receipt_id: None,
-    };
     let _guard = store.lock_exclusive()?;
+    let mut rec = store.read_session_record(session_id)?;
+    rec.cmd_exit_code = Some(exit_code);
     store.save_session_record(&rec)?;
     Ok(rec.to_view())
 }
@@ -269,16 +250,8 @@ pub fn run_bounded_subprocess_session(
 fn prepare_session_view(
     store: &LocalSessionStore,
     params: &SessionRunParams<'_>,
-) -> Result<
-    (
-        ObjectId,
-        super::store::WorkspaceHeadView,
-        capgate_protocol::EncodedKey,
-        PathBuf,
-        WorkspaceTreeSnapshot,
-    ),
-    RuntimeError,
-> {
+    mode: EnforcementMode,
+) -> Result<(ObjectId, PathBuf, WorkspaceTreeSnapshot), RuntimeError> {
     let _guard = store.lock_exclusive()?;
     store.ensure_workspace_mount_clean(&params.workspace_name)?;
     let require_write = params.changes == SessionChangesMode::Review;
@@ -313,7 +286,39 @@ fn prepare_session_view(
     let view_dir = sdir.join("view");
     let projected = base_snap.project_authorized(&include, &excludes);
     projected.materialize_to(&view_dir, !require_write)?;
-    Ok((session_id, head, leaf_pub, view_dir, projected))
+    let rec = build_initial_session_record(session_id, &head, mode, leaf_pub, params);
+    store.save_session_record(&rec)?;
+    Ok((session_id, view_dir, projected))
+}
+
+fn build_initial_session_record(
+    session_id: ObjectId,
+    head: &super::store::WorkspaceHeadView,
+    mode: EnforcementMode,
+    worker_leaf_pub: capgate_protocol::EncodedKey,
+    params: &SessionRunParams<'_>,
+) -> StoredSessionRecord {
+    StoredSessionRecord {
+        session_id,
+        workspace_name: params.workspace_name.clone(),
+        base_revision: head.revision(),
+        base_effect_digest: *head.effect_digest(),
+        mode,
+        changes: params.changes,
+        status: LocalSessionLifecycle::Active,
+        worker_leaf_pub,
+        worker_chain_bytes: params.worker_chain_bytes.to_vec(),
+        policy_digest: *policy_digest(params.epoch.policy()).as_bytes(),
+        bound_state_deployment: params
+            .live_state
+            .map(|_| params.epoch.policy().deployment.clone()),
+        cmd_exit_code: None,
+        review_id: None,
+        candidate_sha512: None,
+        last_test_exit_code: None,
+        published_revision: None,
+        decision_receipt_id: None,
+    }
 }
 
 /// Run an isolated operator check command against a disposable clone of a `Frozen` candidate

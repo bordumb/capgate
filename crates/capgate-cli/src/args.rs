@@ -1,10 +1,11 @@
 use super::CliResult;
+use super::format::{CliError, closest_match};
 use capgate_protocol::{
     CallOperation, CanonicalName, Deployment, EnforcementMode, MatchMode, NAMESPACE_FILESYSTEM,
     ObjectId, ProfileId, QuotaLimit, ResourceScope, SuiteId, parse_lower_hex,
 };
-use capgate_runtime::{Artifact, ExportPaths, GatewayConfig, write_artifact};
-use capgate_sdk::{GrantParams, GrantV2Params};
+use capgate_runtime::{Artifact, write_artifact};
+use capgate_sdk::{GrantParams, GrantV2Params, UnitCatalog};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,7 +22,7 @@ impl ParsedArgs {
         args: &[String],
         value_flags: &[&str],
         bool_flags: &[&str],
-    ) -> Result<Self, String> {
+    ) -> Result<Self, CliError> {
         Self::parse_with_multi(args, value_flags, &[], bool_flags)
     }
 
@@ -30,7 +31,7 @@ impl ParsedArgs {
         value_flags: &[&str],
         multi_flags: &[&str],
         bool_flags: &[&str],
-    ) -> Result<Self, String> {
+    ) -> Result<Self, CliError> {
         let mut values = BTreeMap::new();
         let mut multi_values: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut switches = BTreeSet::new();
@@ -38,29 +39,40 @@ impl ParsedArgs {
         while i < args.len() {
             let flag = &args[i];
             if multi_flags.contains(&flag.as_str()) {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                let val = args.get(i + 1).ok_or_else(|| {
+                    CliError::new("missing_value", format!("missing value for {flag}"))
+                })?;
                 multi_values
                     .entry(flag.clone())
                     .or_default()
                     .push(val.clone());
                 i += 2;
             } else if value_flags.contains(&flag.as_str()) {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                let val = args.get(i + 1).ok_or_else(|| {
+                    CliError::new("missing_value", format!("missing value for {flag}"))
+                })?;
                 if values.insert(flag.clone(), val.clone()).is_some() {
-                    return Err(format!("duplicate flag {flag}"));
+                    return Err(CliError::new(
+                        "duplicate_flag",
+                        format!("duplicate flag {flag}"),
+                    ));
                 }
                 i += 2;
             } else if bool_flags.contains(&flag.as_str()) {
                 if !switches.insert(flag.clone()) {
-                    return Err(format!("duplicate flag {flag}"));
+                    return Err(CliError::new(
+                        "duplicate_flag",
+                        format!("duplicate flag {flag}"),
+                    ));
                 }
                 i += 1;
             } else {
-                return Err(format!("unknown or unexpected argument: {flag}"));
+                return Err(unknown_flag_error(
+                    flag,
+                    value_flags,
+                    multi_flags,
+                    bool_flags,
+                ));
             }
         }
         Ok(Self {
@@ -68,6 +80,24 @@ impl ParsedArgs {
             multi_values,
             switches,
         })
+    }
+
+    /// Report ALL missing required flags together in one structured error (`Spec 0029 §3.6`).
+    pub(super) fn require_all(&self, required: &[&str]) -> Result<(), CliError> {
+        let missing: Vec<&str> = required
+            .iter()
+            .copied()
+            .filter(|f| !self.values.contains_key(*f) && !self.multi_values.contains_key(*f))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let msg = if missing.len() == 1 {
+            format!("missing required flag {}", missing[0])
+        } else {
+            format!("missing required flags: {}", missing.join(", "))
+        };
+        Err(CliError::new("missing_flags", msg))
     }
 
     pub(super) fn multi(&self, flag: &str) -> &[String] {
@@ -122,7 +152,34 @@ impl ParsedArgs {
         })
     }
 
+    pub(super) fn resolve_grant_window(&self) -> CliResult<(u64, u64)> {
+        match (self.opt("--ttl"), self.opt("--exp")) {
+            (Some(_), Some(_)) => Err(CliError::new(
+                "conflicting_expiry",
+                "specify either --ttl or --exp, not both",
+            )
+            .into()),
+            (Some(ttl_raw), None) => {
+                let ttl = parse_ttl_duration(ttl_raw)?;
+                let not_before = match self.opt_number("--not-before")? {
+                    Some(nb) => nb,
+                    None => self.issued_at()?,
+                };
+                let exp = not_before
+                    .checked_add(ttl)
+                    .ok_or("grant expiry timestamp overflow")?;
+                Ok((not_before, exp))
+            }
+            (None, Some(_)) => Ok((self.number("--not-before")?, self.number("--exp")?)),
+            (None, None) => {
+                self.require_all(&["--not-before", "--exp"])?;
+                Err("missing required flag --exp (or --ttl)".into())
+            }
+        }
+    }
+
     pub(super) fn grant(&self) -> CliResult<GrantParams> {
+        let (not_before, exp) = self.resolve_grant_window()?;
         let mode = parse_match_mode(self.req("--match")?)?;
         let scope = ResourceScope::parse_fs_cli(mode, self.req("--scope")?)?;
         let mask = match (self.opt("--mask"), self.opt("--ops")) {
@@ -137,12 +194,16 @@ impl ParsedArgs {
             scope,
             mask,
             can_delegate: self.has("--can-delegate"),
-            not_before: self.number("--not-before")?,
-            exp: self.number("--exp")?,
+            not_before,
+            exp,
         })
     }
 
-    pub(super) fn grant_any_with_force_v2(&self, force_v2: bool) -> CliResult<ParsedGrant> {
+    pub(super) fn grant_any_with_force_v2(
+        &self,
+        force_v2: bool,
+        catalog: &UnitCatalog,
+    ) -> CliResult<ParsedGrant> {
         let ex_exact = self.multi("--exclude-exact");
         let ex_prefix = self.multi("--exclude-prefix");
         let quota_specs = self.multi("--quota");
@@ -165,22 +226,13 @@ impl ParsedArgs {
             .ok_or_else(|| format!("--namespace must be in 1..=65535 (got {ns_u64})"))?;
         let mode = parse_match_mode(self.req("--match")?)?;
         let scope = parse_scope_for_ns(namespace_id, mode, self.req("--scope")?)?;
-        let mut excludes = Vec::with_capacity(ex_exact.len() + ex_prefix.len());
-        for raw in ex_exact {
-            excludes.push(parse_scope_for_ns(namespace_id, MatchMode::Exact, raw)?);
-        }
-        for raw in ex_prefix {
-            excludes.push(parse_scope_for_ns(
-                namespace_id,
-                MatchMode::PrefixSubtree,
-                raw,
-            )?);
-        }
+        let excludes = parse_grant_excludes(namespace_id, ex_exact, ex_prefix)?;
         let quotas = quota_specs
             .iter()
-            .map(|spec| parse_quota_spec(spec))
+            .map(|spec| parse_quota_spec_with_catalog(spec, namespace_id, catalog))
             .collect::<Result<Vec<_>, _>>()?;
         let mask = self.parse_v2_grant_mask(namespace_id)?;
+        let (not_before, exp) = self.resolve_grant_window()?;
         Ok(ParsedGrant::V2(GrantV2Params {
             namespace_id,
             scope,
@@ -188,8 +240,8 @@ impl ParsedArgs {
             quotas,
             mask,
             can_delegate: self.has("--can-delegate"),
-            not_before: self.number("--not-before")?,
-            exp: self.number("--exp")?,
+            not_before,
+            exp,
         }))
     }
 
@@ -240,26 +292,6 @@ impl ParsedArgs {
             .map(|&flag| Ok((flag, self.path(flag)?)))
             .collect::<CliResult<Vec<_>>>()?;
         Ok(write_artifact(self.path("--out")?, artifact, &paths)?)
-    }
-
-    pub(super) fn gateway(&self) -> CliResult<GatewayConfig<'_>> {
-        let exports = match (
-            self.opt_path("--export-jsonl"),
-            self.opt_path("--export-sidecar"),
-        ) {
-            (Some(jsonl), Some(sidecar)) => Some(ExportPaths { jsonl, sidecar }),
-            (None, None) => None,
-            _ => {
-                return Err("--export-jsonl and --export-sidecar must be supplied together".into());
-            }
-        };
-        Ok(GatewayConfig {
-            deployment: self.deployment()?,
-            state: self.path("--state")?,
-            gateway_key: self.path("--gateway-key")?,
-            workspace: self.path("--workspace-dir")?,
-            exports,
-        })
     }
 
     #[cfg(unix)]
@@ -368,36 +400,100 @@ pub(super) fn parse_scope_for_ns(
     }
 }
 
-pub(super) fn parse_quota_spec(spec: &str) -> Result<QuotaLimit, String> {
+pub(super) fn parse_quota_spec_with_catalog(
+    spec: &str,
+    namespace_id: u16,
+    catalog: &UnitCatalog,
+) -> Result<QuotaLimit, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     if parts.len() != 3 {
         return Err(format!(
-            "invalid --quota '{spec}': expected SLOT:MAX_PER_CALL:MAX_TOTAL"
+            "invalid --quota '{spec}': expected UNIT_OR_SLOT:MAX_PER_CALL:MAX_TOTAL"
         ));
     }
-    let slot_u64 = parse_u64(parts[0], "--quota slot")?;
-    let slot = u8::try_from(slot_u64)
-        .map_err(|_| format!("--quota slot out of range (0..=1): {slot_u64}"))?;
+    let slot = catalog
+        .resolve_slot(namespace_id, parts[0])
+        .map_err(|e| format!("invalid --quota unit '{}': {e}", parts[0]))?;
     let max_per_call = parse_u64(parts[1], "--quota max_per_call")?;
     let max_total = parse_u64(parts[2], "--quota max_total")?;
     QuotaLimit::new(slot, max_per_call, max_total).map_err(|e| e.to_string())
 }
 
+/// Strict relative TTL duration `<N><s|m|h|d>` (`N >= 1`, no bare integers, checked arithmetic)
+/// (`Spec 0029 §4.3`).
+pub(super) fn parse_ttl_duration(raw: &str) -> Result<u64, String> {
+    let (digits, mult) = if let Some(v) = raw.strip_suffix('s') {
+        (v, 1u64)
+    } else if let Some(v) = raw.strip_suffix('m') {
+        (v, 60u64)
+    } else if let Some(v) = raw.strip_suffix('h') {
+        (v, 3_600u64)
+    } else if let Some(v) = raw.strip_suffix('d') {
+        (v, 86_400u64)
+    } else {
+        return Err(format!(
+            "invalid --ttl '{raw}': expected positive integer with suffix s, m, h, or d (e.g. 30m, 1h)"
+        ));
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid --ttl '{raw}': expected positive integer"));
+    }
+    let n = parse_u64(digits, "--ttl")?;
+    if n == 0 {
+        return Err("--ttl must be greater than zero".into());
+    }
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("--ttl duration overflow: {raw}"))
+}
+
+/// Accept either `<N><s|m|h|d>` or bare integer seconds (used for `--ttl-limit` and `--duration`).
 pub(super) fn parse_duration_s(raw: &str) -> Result<u64, String> {
-    if let Some(secs) = raw.strip_suffix('s') {
-        return parse_u64(secs, "--duration");
-    }
-    if let Some(mins) = raw.strip_suffix('m') {
-        return parse_u64(mins, "--duration")?
-            .checked_mul(60)
-            .ok_or_else(|| format!("duration overflow: {raw}"));
-    }
-    if let Some(hours) = raw.strip_suffix('h') {
-        return parse_u64(hours, "--duration")?
-            .checked_mul(3600)
-            .ok_or_else(|| format!("duration overflow: {raw}"));
+    if raw.ends_with(['s', 'm', 'h', 'd']) {
+        return parse_ttl_duration(raw);
     }
     parse_u64(raw, "--duration")
+}
+
+fn parse_grant_excludes(
+    namespace_id: u16,
+    ex_exact: &[String],
+    ex_prefix: &[String],
+) -> CliResult<Vec<ResourceScope>> {
+    let mut excludes = Vec::with_capacity(ex_exact.len() + ex_prefix.len());
+    for raw in ex_exact {
+        excludes.push(parse_scope_for_ns(namespace_id, MatchMode::Exact, raw)?);
+    }
+    for raw in ex_prefix {
+        excludes.push(parse_scope_for_ns(
+            namespace_id,
+            MatchMode::PrefixSubtree,
+            raw,
+        )?);
+    }
+    Ok(excludes)
+}
+
+fn unknown_flag_error(
+    flag: &str,
+    value_flags: &[&str],
+    multi_flags: &[&str],
+    bool_flags: &[&str],
+) -> CliError {
+    let mut all: Vec<&str> =
+        Vec::with_capacity(value_flags.len() + multi_flags.len() + bool_flags.len());
+    all.extend_from_slice(value_flags);
+    all.extend_from_slice(multi_flags);
+    all.extend_from_slice(bool_flags);
+    let mut err = CliError::new(
+        "unknown_flag",
+        format!("unknown or unexpected argument: {flag}"),
+    );
+    if flag.starts_with('-')
+        && let Some(suggestion) = closest_match(flag, &all, 2)
+    {
+        err = err.with_why(format!("did you mean '{suggestion}'?"));
+    }
+    err
 }
 
 fn parse_chain_dep_spec(raw: &str) -> Result<(&str, Option<usize>), String> {

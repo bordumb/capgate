@@ -102,6 +102,7 @@ struct FakeServerState {
     fault: FakeFault,
     expecting_find: bool,
     applied_keys: BTreeMap<String, Value>,
+    last_applied_key: Option<String>,
     requests: Vec<RecordedRequest>,
     check_reply: Value,
     send_reply: Value,
@@ -142,6 +143,7 @@ impl FakeTlsService {
             fault: FakeFault::Normal,
             expecting_find: false,
             applied_keys: BTreeMap::new(),
+            last_applied_key: None,
             requests: Vec::new(),
             check_reply,
             send_reply,
@@ -314,6 +316,7 @@ fn read_http_request(stream: &mut impl Read) -> Result<RecordedRequest, Connecto
 fn record_applied_if_key(g: &mut FakeServerState, key: Option<String>) {
     if let Some(k) = key {
         let item = build_matching_item(&g.match_rules, &g.sample_fields, &k, false);
+        g.last_applied_key = Some(k.clone());
         g.applied_keys.entry(k).or_insert(item);
     }
 }
@@ -405,7 +408,20 @@ fn handle_fake_get(
     };
     let reply = match &g.list_path {
         Some(path) => wrap_dot_path(path, Value::Array(items)),
-        None => items.into_iter().next().unwrap_or_else(|| json!({})),
+        None => match fault {
+            FakeFault::FindDuplicateResults => Value::Array(items),
+            FakeFault::NeverAppearInFind | FakeFault::DropBeforeApply => json!({}),
+            FakeFault::FindWrongAmount => g
+                .last_applied_key
+                .as_deref()
+                .map(|k| build_matching_item(&g.match_rules, &g.sample_fields, k, true))
+                .unwrap_or_else(|| json!({})),
+            _ => g
+                .last_applied_key
+                .as_deref()
+                .and_then(|k| g.applied_keys.get(k).cloned())
+                .unwrap_or_else(|| json!({})),
+        },
     };
     (
         200,
@@ -626,7 +642,11 @@ fn synthesize_check_reply(
     let Some(c) = check else {
         return json!({});
     };
-    build_matching_item(&c.require, sample, "", false)
+    let mut root = build_matching_item(&c.require, sample, "", false);
+    for dot_path in c.capture.values() {
+        insert_dot_path(&mut root, dot_path, json!("42"));
+    }
+    root
 }
 
 fn run_budget_checks(

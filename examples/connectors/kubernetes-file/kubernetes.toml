@@ -1,0 +1,60 @@
+version = 1
+name = "kubernetes"
+
+[http]
+origin = "https://kubernetes.default.svc"
+credential = { name = "cluster", send = "bearer" }
+
+[operation.restart]
+id = 0
+resource = "{namespace}/{deployment}"
+fields = { namespace = "id", deployment = "id", pods = "whole number" }
+count = { field = "pods", unit = "pods" }
+
+[operation.restart.check]
+get = "/apis/apps/v1/namespaces/{namespace}/deployments/{deployment}"
+require = { "spec.replicas" = "{pods}" }
+capture = { rv = "metadata.resourceVersion" }
+
+[operation.restart.send]
+patch = "/apis/apps/v1/namespaces/{namespace}/deployments/{deployment}"
+header = { Content-Type = "application/strategic-merge-patch+json" }
+no_effect_status = [404, 409, 422]
+
+[operation.restart.send.json.metadata]
+resourceVersion = "{rv}"
+
+[operation.restart.send.json.spec.template.metadata.annotations]
+"capgate.io/restart-key" = "{key}"
+
+[operation.restart.find]
+get = "/apis/apps/v1/namespaces/{namespace}/deployments/{deployment}"
+match = { "spec.replicas" = "{pods}", "spec.template.metadata.annotations.capgate.io/restart-key" = "{key}" }
+
+[operation.scale]
+id = 1
+resource = "{namespace}/{deployment}"
+fields = { namespace = "id", deployment = "id", replicas = "whole number" }
+count = { field = "replicas", unit = "pods" }
+
+[operation.scale.check]
+get = "/apis/apps/v1/namespaces/{namespace}/deployments/{deployment}"
+capture = { rv = "metadata.resourceVersion" }
+
+[operation.scale.send]
+patch = "/apis/apps/v1/namespaces/{namespace}/deployments/{deployment}"
+header = { Content-Type = "application/strategic-merge-patch+json" }
+no_effect_status = [404, 409, 422]
+
+[operation.scale.send.json.metadata]
+resourceVersion = "{rv}"
+
+[operation.scale.send.json.metadata.annotations]
+"capgate.io/scale-key" = "{key}"
+
+[operation.scale.send.json.spec]
+replicas = "{replicas}"
+
+[operation.scale.find]
+get = "/apis/apps/v1/namespaces/{namespace}/deployments/{deployment}"
+match = { "spec.replicas" = "{replicas}", "metadata.annotations.capgate.io/scale-key" = "{key}" }

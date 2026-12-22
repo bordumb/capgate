@@ -65,19 +65,21 @@ pub fn execute_http_call(
         deadline: Instant::now() + Duration::from_millis(origin.timeout_ms),
     };
 
-    if let Some(check) = &steps.check {
+    let captured = if let Some(check) = &steps.check {
         match run_check_step(&ctx, check, call) {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Some(vars)) => vars,
+            Ok(None) => {
                 return AdapterExecOutcome::PreconditionFailed {
                     observed_effect_digest: None,
                 };
             }
             Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e.into()),
         }
-    }
+    } else {
+        BTreeMap::new()
+    };
 
-    run_send_step(&ctx, &steps.send, call, &key_hex)
+    run_send_step(&ctx, &steps.send, call, &captured, &key_hex)
 }
 
 /// Reconcile an `Unknown` execution via `find` (`GET` ONLY — never re-sends `send`!).
@@ -125,27 +127,39 @@ fn run_check_step(
     ctx: &HttpExecCtx<'_>,
     check: &HttpCheckSpec,
     call: &VerifiedConnectorCall,
-) -> Result<bool, ConnectorError> {
+) -> Result<Option<BTreeMap<String, FieldValue>>, ConnectorError> {
     let target = encode_request_target(&check.path, &call.fields, None)?;
     let mut headers = BTreeMap::new();
     attach_credential_header(ctx.origin, ctx.creds, ctx.declared, &mut headers)?;
     let resp = send_https_request(ctx, HttpMethod::Get, &target, &headers, None)?;
     if !(200..=299).contains(&resp.status) {
-        return Ok(false);
+        return Ok(None);
     }
     ctx.creds.check_no_leak(&resp.body)?;
     let json: Value = serde_json::from_slice(&resp.body)
         .map_err(|_| ConnectorError::HttpProtocol("check reply is not valid JSON".into()))?;
     for (dot_path, expected_toml) in &check.require {
         let Some(actual) = lookup_dot_path(&json, dot_path) else {
-            return Ok(false);
+            return Ok(None);
         };
         let expected = render_expected_json(expected_toml, &call.fields, None)?;
-        if actual != &expected {
-            return Ok(false);
+        if !json_values_equal(actual, &expected) {
+            return Ok(None);
         }
     }
-    Ok(true)
+    let mut captured = BTreeMap::new();
+    for (var, dot_path) in &check.capture {
+        let Some(val) = lookup_dot_path(&json, dot_path) else {
+            return Ok(None);
+        };
+        let scalar = match val {
+            Value::String(s) if !s.is_empty() => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => return Ok(None),
+        };
+        captured.insert(var.clone(), FieldValue::Text(scalar));
+    }
+    Ok(Some(captured))
 }
 
 struct PreparedHttpRequest {
@@ -158,12 +172,17 @@ fn run_send_step(
     ctx: &HttpExecCtx<'_>,
     send: &HttpSendSpec,
     call: &VerifiedConnectorCall,
+    captured: &BTreeMap<String, FieldValue>,
     key_hex: &str,
 ) -> AdapterExecOutcome {
+    let mut effective_fields = call.fields.clone();
+    for (k, v) in captured {
+        effective_fields.insert(k.clone(), v.clone());
+    }
     let req = match build_send_request(
         ctx.origin,
         send,
-        &call.fields,
+        &effective_fields,
         key_hex,
         ctx.creds,
         ctx.declared,
@@ -186,6 +205,14 @@ fn run_send_step(
         }
         Err(e) => return AdapterExecOutcome::Uncertain(e.into()),
     };
+    classify_send_response(ctx, send, resp)
+}
+
+fn classify_send_response(
+    ctx: &HttpExecCtx<'_>,
+    send: &HttpSendSpec,
+    resp: HttpResponse,
+) -> AdapterExecOutcome {
     if (200..=299).contains(&resp.status) {
         if let Err(leak) = ctx.creds.check_no_leak(&resp.body) {
             return AdapterExecOutcome::Uncertain(leak.into());
@@ -242,7 +269,12 @@ fn build_send_request(
                 Some(encode_form_body(form, fields, key_hex)?)
             }
             HttpSendBody::Json(jmap) => {
-                headers.insert("Content-Type".into(), "application/json".into());
+                if !headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("content-type"))
+                {
+                    headers.insert("Content-Type".into(), "application/json".into());
+                }
                 let obj = build_json_object(jmap, fields, Some(key_hex))?;
                 Some(serde_json::to_vec(&Value::Object(obj)).map_err(|e| {
                     ConnectorError::HttpProtocol(format!("JSON serialize failed: {e}"))
@@ -274,7 +306,12 @@ fn evaluate_find_matches(
             Some(arr) => arr.iter().collect(),
             None => return Ok(AdapterReconcileOutcome::StillUncertain),
         },
-        None => vec![json],
+        None => {
+            if json.is_array() {
+                return Ok(AdapterReconcileOutcome::ProviderConflict);
+            }
+            vec![json]
+        }
     };
     let mut key_matched_exact: Vec<&Value> = Vec::new();
     let mut key_conflict = false;
@@ -679,10 +716,16 @@ fn lookup_text(
 
 fn lookup_dot_path<'a>(root: &'a Value, dot_path: &str) -> Option<&'a Value> {
     let mut cur = root;
-    for seg in dot_path.split('.') {
-        cur = cur.as_object()?.get(seg)?;
+    let mut rest = dot_path;
+    loop {
+        let obj = cur.as_object()?;
+        if let Some(exact) = obj.get(rest) {
+            return Some(exact);
+        }
+        let (head, tail) = rest.split_once('.')?;
+        cur = obj.get(head)?;
+        rest = tail;
     }
-    Some(cur)
 }
 
 fn json_values_equal(a: &Value, b: &Value) -> bool {

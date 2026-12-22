@@ -82,11 +82,12 @@ impl HttpMethod {
     }
 }
 
-/// Optional pre-send JSON assertion (`[operation.<op>.check]`).
+/// Optional pre-send JSON assertion & scalar capture (`[operation.<op>.check]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpCheckSpec {
     pub path: String,
     pub require: BTreeMap<String, TomlValue>,
+    pub capture: BTreeMap<String, String>,
 }
 
 /// Body encoding for `send` (`form` or `json`, never raw string concatenation).
@@ -595,7 +596,13 @@ fn parse_http_op_steps(
             &ctx,
         )?),
     };
-    let send = parse_http_send(req_table(tbl, "send", &ctx)?, &op.fields, &ctx)?;
+    let mut send_fields = op.fields.clone();
+    if let Some(ref c) = check {
+        for var in c.capture.keys() {
+            send_fields.insert(var.clone(), FieldType::Id);
+        }
+    }
+    let send = parse_http_send(req_table(tbl, "send", &ctx)?, &send_fields, &ctx)?;
     let find = parse_http_find(req_table(tbl, "find", &ctx)?, &op.fields, &ctx)?;
     Ok(HttpOperationSteps { check, send, find })
 }
@@ -606,18 +613,59 @@ fn parse_http_check(
     ctx: &str,
 ) -> Result<HttpCheckSpec, ConnectorError> {
     let cctx = format!("{ctx}.check");
-    reject_unknown_keys(tbl, &["get", "require"], &cctx)?;
+    reject_unknown_keys(tbl, &["get", "require", "capture"], &cctx)?;
     let path = req_path_template(tbl, "get", &cctx, fields, false)?;
-    let require = req_table(tbl, "require", &cctx)?.clone();
-    if require.is_empty() {
-        return Err(schema_err(&format!("{cctx}.require cannot be empty")));
+    let require = match tbl.get("require") {
+        None => BTreeMap::new(),
+        Some(v) => v
+            .as_table()
+            .ok_or_else(|| schema_err(&format!("{cctx}.require must be a table")))?
+            .clone(),
+    };
+    let capture = parse_check_capture(tbl.get("capture"), fields, &cctx)?;
+    if require.is_empty() && capture.is_empty() {
+        return Err(schema_err(&format!(
+            "{cctx} must specify at least one 'require' or 'capture' entry"
+        )));
     }
     for val in require.values() {
         if let Some(s) = val.as_str() {
             validate_template_placeholders(s, fields, false, &cctx)?;
         }
     }
-    Ok(HttpCheckSpec { path, require })
+    Ok(HttpCheckSpec {
+        path,
+        require,
+        capture,
+    })
+}
+
+fn parse_check_capture(
+    opt: Option<&TomlValue>,
+    fields: &BTreeMap<String, FieldType>,
+    cctx: &str,
+) -> Result<BTreeMap<String, String>, ConnectorError> {
+    let Some(val) = opt else {
+        return Ok(BTreeMap::new());
+    };
+    let tbl = val
+        .as_table()
+        .ok_or_else(|| schema_err(&format!("{cctx}.capture must be a table")))?;
+    let mut out = BTreeMap::new();
+    for (var, path_val) in tbl {
+        validate_ident(var, "capture variable name")?;
+        if var == "key" || fields.contains_key(var) {
+            return Err(schema_err(&format!(
+                "{cctx}.capture variable '{var}' cannot shadow 'key' or an operation field"
+            )));
+        }
+        let dot_path = path_val
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| schema_err(&format!("{cctx}.capture.{var} must be a non-empty path")))?;
+        out.insert(var.clone(), dot_path.to_owned());
+    }
+    Ok(out)
 }
 
 fn parse_http_send(

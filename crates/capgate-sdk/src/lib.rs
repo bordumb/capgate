@@ -18,7 +18,8 @@ pub use capgate_crypto::stage2::{
 pub use capgate_crypto::{
     AdapterCostVerifier, AuditVerificationReport, DomainSigner, KeyPair, RootHopSummary,
     TombstoneKey, ValidatedEpoch, VerifiedReleaseManifest, compute_effect_digest,
-    sign_domain_verified, sign_release_manifest, verify_release_manifest,
+    sign_domain_verified, sign_release_manifest, terminal_hop_digest, verify_chain,
+    verify_release_manifest,
 };
 pub use enclave::{
     EnclaveBundleInput, EnclaveMergeReport, EnclaveSummary, MergeVerificationError,

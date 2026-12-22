@@ -215,7 +215,7 @@ impl Filesystem for LinuxFuseBridge {
     ) {
         let res = self.with_engine(req, |g| {
             let s = entry.to_str().ok_or(VfsFault::Invalid)?;
-            let (attr, fh) = g.create(dir.0, s, mode.0)?;
+            let (attr, fh) = g.create(dir.0, s, u32::from(mode.bits()))?;
             Ok(((attr, fh), g.generation()))
         });
         match res {
@@ -408,7 +408,7 @@ fn apply_setattr_changes(
         latest = Some(engine.truncate(ino, fh.map(|h| h.0), size)?);
     }
     if let Some(mode) = changes.mode {
-        latest = Some(engine.chmod(ino, mode.0)?);
+        latest = Some(engine.chmod(ino, u32::from(mode.bits()))?);
     }
     let attr = match latest {
         Some(a) => a,

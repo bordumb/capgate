@@ -382,8 +382,7 @@ fn query_mount_dev_from_mountinfo(mountpoint: &str) -> Result<u64, String> {
                 .ok_or_else(|| "malformed major:minor in mountinfo".to_owned())?;
             let maj: u32 = maj_s.parse().map_err(|_| "parse mount major")?;
             let min: u32 = min_s.parse().map_err(|_| "parse mount minor")?;
-            // SAFETY: `makedev` is a pure integer bit-packing calculation.
-            return Ok(unsafe { libc::makedev(maj, min) });
+            return Ok(libc::makedev(maj, min));
         }
     }
     Err("mounted FUSE workspace missing from /proc/self/mountinfo".into())
@@ -399,7 +398,7 @@ fn mask_guest_dev_fuse() -> Result<(), String> {
 fn wait_for_supervisor_ready(ready_r: &mut OwnedFd) -> Result<(), String> {
     let mut b = [0u8; 1];
     // SAFETY: reads 1 byte from owned pipe fd.
-    let n = unsafe { check_rc(libc::read(ready_r.as_raw_fd(), b.as_mut_ptr().cast(), 1)) }
+    let n = unsafe { check_rc(libc::read(ready_r.as_raw_fd(), b.as_mut_ptr().cast(), 1) as _) }
         .map_err(|e| format!("wait for FUSE supervisor ready byte: {e}"))?;
     if n != 1 || b != [b'R'] {
         return Err("supervisor closed readiness pipe before FUSE startup".into());

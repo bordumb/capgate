@@ -360,8 +360,8 @@ fn open_preflight_state(
     match req.gateway_mode {
         EnforcedGatewayMode::ExternalSocket { .. } => Ok((None, None)),
         EnforcedGatewayMode::EmbeddedState { state_path, .. } => {
-            let st = StateStore::open(state_path).map_err(|e| e.to_string())?;
             let dep = req.epoch.policy().deployment.clone();
+            let st = StateStore::open_existing(state_path, &dep).map_err(|e| e.to_string())?;
             Ok((Some(st), Some(dep)))
         }
     }
@@ -399,6 +399,7 @@ fn prepare_gateway_endpoint(
                 .map_err(|e| e.to_string())?;
             let prep = PreparedEmbeddedGateway::bind(
                 state_path,
+                &req.epoch.policy().deployment,
                 ws_root,
                 gw_kp,
                 export_paths.map(|(j, s)| (j.to_path_buf(), s.to_path_buf())),
@@ -482,6 +483,7 @@ struct PreparedEmbeddedGateway {
 impl PreparedEmbeddedGateway {
     fn bind(
         state_path: &Path,
+        expected_deployment: &capgate_protocol::Deployment,
         workspace_root: &Path,
         gateway_key: KeyPair,
         export_paths: Option<(PathBuf, PathBuf)>,
@@ -495,7 +497,8 @@ impl PreparedEmbeddedGateway {
             .create(&dir)
             .map_err(|e| format!("create embedded gateway dir: {e}"))?;
         let sock_path = dir.join("gw.sock");
-        let store = StateStore::open(state_path).map_err(|e| e.to_string())?;
+        let store = StateStore::open_existing(state_path, expected_deployment)
+            .map_err(|e| e.to_string())?;
         let hwm = store.clock_high_water_mark().map_err(|e| e.to_string())?;
         let clock = AnchoredClock::from_system_checked(hwm).map_err(|e| e.to_string())?;
         let exec = WorkspaceExecutor::open(

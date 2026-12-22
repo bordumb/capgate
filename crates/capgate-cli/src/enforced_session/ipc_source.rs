@@ -3,7 +3,6 @@
 //! and `Hop.version = 3` `TombstoneDependency` tethering checks (`Spec 0026 §3.2–3.3.1`).
 
 use super::types::{MAX_VFS_READ_FILE_BYTES, VfsFault};
-use capgate_crypto::{terminal_hop_digest, verify_chain};
 use capgate_protocol::{
     CallOperation, DecisionKind, DelegationChain, EncodedKey, ExecOutcome, NAMESPACE_FILESYSTEM,
     PolicyRecord, ReadSlice, Reader, ReasonCode, ResourceScope, SCHEMA_VERSION_V2,
@@ -12,7 +11,7 @@ use capgate_protocol::{
 use capgate_runtime::{GatewayClient, PublishedSubmission, RuntimeError};
 use capgate_sdk::{
     KeyPair, MAX_KEYRING_CHAINS, ValidatedEpoch, extract_chain_dependencies,
-    select_unambiguous_chain_at, sign_typed_action,
+    select_unambiguous_chain_at, sign_typed_action, terminal_hop_digest, verify_chain,
 };
 use std::path::{Path, PathBuf};
 

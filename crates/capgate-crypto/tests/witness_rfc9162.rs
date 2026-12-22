@@ -43,7 +43,7 @@ fn rfc9162_tree_topologies_all_base_suites_and_negative_controls() {
                     (digest, dep, log_idx, head_hash)
                 })
                 .collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.sort_by_key(|a| a.0);
 
             let leaves: Vec<[u8; 64]> = entries
                 .iter()

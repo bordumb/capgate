@@ -134,18 +134,14 @@ impl SiemCursorShipper {
         let mut cur_hash = initial_hash;
         let mut records_shipped = 0u64;
         let mut batches_shipped = 0u64;
-        loop {
-            let Some(batch) = load_and_verify_next_batch(
-                &mut client,
-                deployment,
-                &dep_bytes,
-                sink.sink_id().as_str(),
-                (cur_idx, cur_hash),
-                limit,
-            )?
-            else {
-                break;
-            };
+        while let Some(batch) = load_and_verify_next_batch(
+            &mut client,
+            deployment,
+            &dep_bytes,
+            sink.sink_id().as_str(),
+            (cur_idx, cur_hash),
+            limit,
+        )? {
             deliver_batch_to_sink(sink, deployment, &batch)?;
             advance_cursor_cas(
                 &mut client,

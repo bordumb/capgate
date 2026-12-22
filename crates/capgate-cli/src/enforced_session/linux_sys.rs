@@ -1580,6 +1580,15 @@ fn duplicate_tracee_fd(pid: u32, target_fd: i32) -> Result<(OwnedFd, OwnedFd), i
     }
 }
 
+fn is_readonly_private_exec_mapping(notif: &libc::seccomp_notif) -> bool {
+    let prot = notif.data.args[2];
+    let flags = notif.data.args[3];
+    (prot & (libc::PROT_EXEC as u64)) != 0
+        && (prot & (libc::PROT_WRITE as u64)) == 0
+        && (flags & (libc::MAP_PRIVATE as u64)) != 0
+        && (flags & (libc::MAP_SHARED as u64)) == 0
+}
+
 fn evaluate_mmap_notif(
     listener_fd: RawFd,
     notif: &libc::seccomp_notif,
@@ -1616,7 +1625,13 @@ fn evaluate_mmap_notif(
     if dev == blocked_dev || fs_type == FUSE_SUPER_MAGIC || fs_type == FUSE_CTL_SUPER_MAGIC {
         return Err(libc::EPERM);
     }
-    if !is_single_threaded(notif.pid) {
+    // `/workspace` FUSE is mounted `MS_NOEXEC` (`mount_guest_fuse`), so the kernel's own
+    // `path_noexec` check unconditionally rejects any `PROT_EXEC` mapping of a FUSE fd with
+    // `EPERM` even under a concurrent `dup2` race. Read-only `MAP_PRIVATE | PROT_EXEC` mappings
+    // (such as V8's `RemapEmbeddedBuiltins` remapping `/proc/self/exe` after spawning platform
+    // threads on x86_64) are therefore race-free; all other file-backed mappings stay strictly
+    // single-threaded.
+    if !is_readonly_private_exec_mapping(notif) && !is_single_threaded(notif.pid) {
         return Err(libc::EPERM);
     }
     let mut id = notif.id;

@@ -108,7 +108,7 @@ fn read_blob(
 }
 
 /// Bound each epoch individually so large histories can be read incrementally.
-fn parse_sidecar(file: impl Read) -> Result<BTreeMap<u64, ValidatedEpoch>, SdkError> {
+pub(crate) fn parse_sidecar(file: impl Read) -> Result<BTreeMap<u64, ValidatedEpoch>, SdkError> {
     let mut r = BufReader::new(file);
     let mut history = BTreeMap::new();
     while !r.fill_buf()?.is_empty() {

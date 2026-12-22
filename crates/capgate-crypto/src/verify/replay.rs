@@ -136,6 +136,7 @@ struct Replay {
     used_attempt_ids: BTreeSet<ObjectId>,
     pending: BTreeMap<ObjectId, PendingAllow>,
     unresolved: BTreeMap<ObjectId, UnresolvedAttempt>,
+    active_root_hops: BTreeMap<TombstoneKey, RootHopSummary>,
     quota_meta: BTreeMap<TombstoneKey, MeteredHopMeta>,
     quota_settled: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
     quota_reserved: BTreeMap<TombstoneKey, [u64; MAX_QUOTA_SLOTS]>,
@@ -194,7 +195,12 @@ pub(super) fn verify_log_inner(
         }
     }
     *current = None;
-    replay.finish(records.len() as u64, chain.prev_hash, options)
+    replay.finish(
+        records.len() as u64,
+        chain.prev_hash,
+        chain.last_epoch,
+        options,
+    )
 }
 
 impl Replay {
@@ -357,6 +363,22 @@ impl Replay {
     ) -> Result<(), CryptoError> {
         match dec.decision {
             DecisionKind::Allow => {
+                if let (Some(root_tk), Some(hop0)) = (
+                    verified.chain().tombstones.first(),
+                    verified.submission().chain().hops().first(),
+                ) {
+                    self.active_root_hops
+                        .entry(root_tk.clone())
+                        .or_insert_with(|| RootHopSummary {
+                            namespace_id: hop0.namespace_id(),
+                            scope: hop0.body().scope,
+                            excludes: hop0.excludes().to_vec(),
+                            quotas: hop0.quotas().to_vec(),
+                            mask: hop0.body().mask,
+                            not_before: hop0.body().not_before,
+                            exp: hop0.body().exp,
+                        });
+                }
                 self.reserve_quota(&verified, req_cost, expected_index)?;
                 self.streams.insert(verified.stream().clone(), dec.next_seq);
                 self.pending.insert(
@@ -865,6 +887,7 @@ impl Replay {
         self,
         record_count: u64,
         prev_hash: [u8; 64],
+        highest_activated_epoch: Option<u64>,
         options: &VerifyOptions,
     ) -> Result<AuditVerificationReport, CryptoError> {
         // Reject any supplied output or effect that did not match a verified Exec record.
@@ -927,6 +950,9 @@ impl Replay {
             reconciled_count: self.reconciled_count,
             verified_output_ids: self.verified_output_ids,
             verified_effect_ids: self.verified_effect_ids,
+            highest_activated_epoch,
+            stream_heads: self.streams,
+            active_root_hops: self.active_root_hops,
             quota_meta: self.quota_meta,
             quota_settled: self.quota_settled,
             quota_reserved: self.quota_reserved,

@@ -348,6 +348,34 @@ pub trait StateBackend {
         Ok(QuotaPoolCounts::default())
     }
 
+    fn has_any_tombstone(&self, tombstones: &[TombstoneKey]) -> Result<bool, RuntimeError> {
+        let _ = tombstones;
+        Ok(false)
+    }
+
+    fn verify_chain_liveness_at(
+        &self,
+        epoch: &ValidatedEpoch,
+        chain: &DelegationChain,
+        now: u64,
+    ) -> Result<(), RuntimeError> {
+        let check_at = chain
+            .hops()
+            .iter()
+            .map(|h| h.body().not_before)
+            .max()
+            .unwrap_or(0);
+        let verified = capgate_crypto::verify_chain(chain, epoch, check_at)?;
+        let _ = epoch.lookup_key(&verified.root_kid, capgate_protocol::TrustRole::Root, now)?;
+        for dtk in verified.dependency_tombstones() {
+            let _ = epoch.lookup_key(&dtk.root_kid, capgate_protocol::TrustRole::Root, now)?;
+        }
+        if self.has_any_tombstone(verified.revocation_tombstones())? {
+            return Err(RuntimeError::Conflict("delegation chain has been revoked"));
+        }
+        Ok(())
+    }
+
     fn non_checkpoint_since_last(&self) -> Result<u64, RuntimeError> {
         Ok(self.admission_state()?.non_checkpoint_since_last)
     }

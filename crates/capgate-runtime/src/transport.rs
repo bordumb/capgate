@@ -79,9 +79,27 @@ impl GatewayServer {
         socket_mode: u32,
         export: Option<ServerExportConfig>,
     ) -> Result<Self, RuntimeError> {
-        Self::bind_inner(gateway, socket_path, socket_mode, export, |gw, exp| {
-            gw.validate_export_targets(&exp.jsonl_path, &exp.sidecar_path)
-        })
+        Self::bind_with_events(gateway, socket_path, socket_mode, export, None)
+    }
+
+    /// Bind a fresh Unix domain socket only AFTER optional `--events-jsonl` cursor recovery and
+    /// catch-up flushing succeed so clients observing `socket_path` on disk never race startup
+    /// recovery and invalid event streams never create a transient socket inode.
+    pub fn bind_with_events(
+        gateway: &Gateway,
+        socket_path: &Path,
+        socket_mode: u32,
+        export: Option<ServerExportConfig>,
+        events_path: Option<&Path>,
+    ) -> Result<Self, RuntimeError> {
+        Self::bind_inner(
+            gateway,
+            socket_path,
+            socket_mode,
+            export,
+            events_path,
+            |gw, exp| gw.validate_export_targets(&exp.jsonl_path, &exp.sidecar_path),
+        )
     }
 
     fn bind_inner<S: StateBackend>(
@@ -89,6 +107,7 @@ impl GatewayServer {
         socket_path: &Path,
         socket_mode: u32,
         export: Option<ServerExportConfig>,
+        events_path: Option<&Path>,
         check_export: impl FnOnce(&Gateway<S>, &ServerExportConfig) -> Result<(), RuntimeError>,
     ) -> Result<Self, RuntimeError> {
         if socket_mode != 0o600 && socket_mode != 0o660 {
@@ -153,6 +172,15 @@ impl GatewayServer {
                     .into(),
             ));
         }
+        let prepared_events = match events_path {
+            Some(ev) => Some(Mutex::new(open_and_recover_event_stream(
+                gateway,
+                socket_path,
+                export.as_ref(),
+                ev,
+            )?)),
+            None => None,
+        };
 
         let listener = UnixListener::bind(socket_path)
             .map_err(|e| RuntimeError::State(format!("bind unix socket: {e}")))?;
@@ -170,7 +198,7 @@ impl GatewayServer {
             socket_path: std::path::absolute(socket_path).map_err(ipc_io)?,
             socket_id,
             export,
-            events_stream: None,
+            events_stream: prepared_events,
         };
         // Once created, the kernel can identify aliases on case-folding filesystems.
         gateway.validate_socket_path(socket_path)?;
@@ -209,45 +237,14 @@ impl GatewayServer {
         gateway: &Gateway<S>,
         events_path: &Path,
     ) -> Result<(), RuntimeError> {
-        use std::os::unix::fs::OpenOptionsExt;
-        gateway.validate_socket_path(events_path)?;
-        let norm_ev = crate::state::normalize_export_path_lossless(events_path)?;
-        let norm_sock = crate::state::normalize_export_path_lossless(&self.socket_path)?;
-        if norm_ev == norm_sock {
-            return Err(RuntimeError::State(
-                "events stream path must be distinct from socket path".into(),
-            ));
-        }
-        if let Some(ref exp) = self.export {
-            let norm_j = crate::state::normalize_export_path_lossless(&exp.jsonl_path)?;
-            let norm_s = crate::state::normalize_export_path_lossless(&exp.sidecar_path)?;
-            if norm_ev == norm_j || norm_ev == norm_s {
-                return Err(RuntimeError::State(
-                    "events stream path must be distinct from export destinations".into(),
-                ));
-            }
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(events_path)
-            .map_err(|e| RuntimeError::State(format!("open events stream: {e}")))?;
-        let meta = file.metadata().map_err(ipc_io)?;
-        if !meta.file_type().is_file() || meta.nlink() != 1 || (meta.mode() & 0o7777) != 0o600 {
-            return Err(RuntimeError::State(
-                "events stream must be a single-link 0600 regular file".into(),
-            ));
-        }
-        let cursor = if meta.len() == 0 {
-            0
-        } else {
-            recover_verified_events_cursor(&mut file, gateway)?
-        };
-        self.events_stream = Some(Mutex::new((file, cursor)));
-        self.flush_pending_events_checked(gateway)
+        let pair = open_and_recover_event_stream(
+            gateway,
+            &self.socket_path,
+            self.export.as_ref(),
+            events_path,
+        )?;
+        self.events_stream = Some(Mutex::new(pair));
+        Ok(())
     }
 
     /// Flush any newly committed log records (`action`, `revoke`, `dispatch`, `exec`, `reconcile`,
@@ -264,22 +261,7 @@ impl GatewayServer {
             .lock()
             .map_err(|_| RuntimeError::State("events stream mutex poisoned".into()))?;
         let (ref mut file, ref mut cursor) = *guard;
-        gateway.store().visit_log_records_after(
-            *cursor,
-            &mut |log_index, record_bytes, record_hash| {
-                let line = format_committed_log_event(log_index, record_bytes, record_hash)
-                    .ok_or_else(|| {
-                        RuntimeError::State(format!(
-                            "failed to format committed log event at index {log_index}"
-                        ))
-                    })?;
-                file.write_all(line.as_bytes())
-                    .and_then(|()| file.flush())
-                    .map_err(ipc_io)?;
-                *cursor = log_index;
-                Ok(std::ops::ControlFlow::Continue(()))
-            },
-        )
+        flush_events_to_file(gateway, file, cursor)
     }
 
     /// Best-effort convenience wrapper around [`Self::flush_pending_events_checked`].
@@ -294,7 +276,25 @@ impl GatewayServer {
         socket_path: &Path,
         socket_mode: u32,
     ) -> Result<Self, RuntimeError> {
-        Self::bind_inner(gateway, socket_path, socket_mode, None, |_, _| Ok(()))
+        Self::bind_backend_with_events(gateway, socket_path, socket_mode, None)
+    }
+
+    /// Bind a Unix domain socket for any [`StateBackend`]-backed [`Gateway`] only AFTER optional
+    /// `--events-jsonl` cursor recovery finishes.
+    pub fn bind_backend_with_events<S: StateBackend>(
+        gateway: &Gateway<S>,
+        socket_path: &Path,
+        socket_mode: u32,
+        events_path: Option<&Path>,
+    ) -> Result<Self, RuntimeError> {
+        Self::bind_inner(
+            gateway,
+            socket_path,
+            socket_mode,
+            None,
+            events_path,
+            |_, _| Ok(()),
+        )
     }
 
     /// Attach a live `--events-jsonl` cursor stream to a [`Gateway`] backed by any [`StateBackend`].
@@ -594,6 +594,85 @@ impl GatewayServer {
 }
 
 const MAX_EVENT_LINE_BYTES: usize = 524_288;
+
+fn open_and_recover_event_stream<S: StateBackend>(
+    gateway: &Gateway<S>,
+    socket_path: &Path,
+    export: Option<&ServerExportConfig>,
+    events_path: &Path,
+) -> Result<(std::fs::File, u64), RuntimeError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    validate_distinct_event_stream_path(gateway, socket_path, export, events_path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(events_path)
+        .map_err(|e| RuntimeError::State(format!("open events stream: {e}")))?;
+    let meta = file.metadata().map_err(ipc_io)?;
+    if !meta.file_type().is_file() || meta.nlink() != 1 || (meta.mode() & 0o7777) != 0o600 {
+        return Err(RuntimeError::State(
+            "events stream must be a single-link 0600 regular file".into(),
+        ));
+    }
+    let mut cursor = if meta.len() == 0 {
+        0
+    } else {
+        recover_verified_events_cursor(&mut file, gateway)?
+    };
+    flush_events_to_file(gateway, &mut file, &mut cursor)?;
+    Ok((file, cursor))
+}
+
+fn validate_distinct_event_stream_path<S: StateBackend>(
+    gateway: &Gateway<S>,
+    socket_path: &Path,
+    export: Option<&ServerExportConfig>,
+    events_path: &Path,
+) -> Result<(), RuntimeError> {
+    gateway.validate_socket_path(events_path)?;
+    let norm_ev = crate::state::normalize_export_path_lossless(events_path)?;
+    let norm_sock = crate::state::normalize_export_path_lossless(socket_path)?;
+    if norm_ev == norm_sock {
+        return Err(RuntimeError::State(
+            "events stream path must be distinct from socket path".into(),
+        ));
+    }
+    if let Some(exp) = export {
+        let norm_j = crate::state::normalize_export_path_lossless(&exp.jsonl_path)?;
+        let norm_s = crate::state::normalize_export_path_lossless(&exp.sidecar_path)?;
+        if norm_ev == norm_j || norm_ev == norm_s {
+            return Err(RuntimeError::State(
+                "events stream path must be distinct from export destinations".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn flush_events_to_file<S: StateBackend>(
+    gateway: &Gateway<S>,
+    file: &mut std::fs::File,
+    cursor: &mut u64,
+) -> Result<(), RuntimeError> {
+    gateway
+        .store()
+        .visit_log_records_after(*cursor, &mut |log_index, record_bytes, record_hash| {
+            let line = format_committed_log_event(log_index, record_bytes, record_hash)
+                .ok_or_else(|| {
+                    RuntimeError::State(format!(
+                        "failed to format committed log event at index {log_index}"
+                    ))
+                })?;
+            file.write_all(line.as_bytes())
+                .and_then(|()| file.flush())
+                .map_err(ipc_io)?;
+            *cursor = log_index;
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
+}
 
 fn recover_verified_events_cursor<S: StateBackend>(
     file: &mut std::fs::File,

@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod audit;
+pub mod enclave;
 mod evidence;
 #[cfg(unix)]
 pub mod ipc;
@@ -15,8 +16,13 @@ pub use capgate_crypto::stage2::{
     VerifiedStage2Output, derive_stage2_obligations, verify_stage2_obligations,
 };
 pub use capgate_crypto::{
-    AdapterCostVerifier, AuditVerificationReport, KeyPair, ValidatedEpoch, VerifiedReleaseManifest,
-    compute_effect_digest, sign_release_manifest, verify_release_manifest,
+    AdapterCostVerifier, AuditVerificationReport, KeyPair, RootHopSummary, ValidatedEpoch,
+    VerifiedReleaseManifest, compute_effect_digest, sign_release_manifest, verify_release_manifest,
+};
+pub use enclave::{
+    EnclaveBundleInput, EnclaveMergeReport, EnclaveSummary, MergeVerificationError,
+    MissionAuthority, load_mission_trust_keys, verify_and_merge_enclaves,
+    verify_and_merge_enclaves_with_options,
 };
 pub use evidence::{
     CustodyEpochInput, EventStreamVerificationReport, ReceiptBundle, VerificationRequirements,
@@ -80,6 +86,7 @@ pub enum SdkError {
     #[cfg(unix)]
     Ipc(IpcClientError),
     Keyring(KeyringError),
+    MergeVerificationFailed(MergeVerificationError),
     Io(std::io::Error),
     InvalidInput(&'static str),
 }
@@ -143,6 +150,7 @@ impl core::fmt::Display for SdkError {
             #[cfg(unix)]
             Self::Ipc(e) => write!(f, "{e}"),
             Self::Keyring(e) => write!(f, "{e}"),
+            Self::MergeVerificationFailed(e) => write!(f, "{e}"),
             Self::Evidence(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::InvalidInput(m) => write!(f, "invalid input: {m}"),
@@ -159,6 +167,7 @@ impl std::error::Error for SdkError {
             #[cfg(unix)]
             Self::Ipc(e) => Some(e),
             Self::Keyring(e) => Some(e),
+            Self::MergeVerificationFailed(e) => Some(e),
             Self::Protocol(e) => Some(e),
             _ => None,
         }

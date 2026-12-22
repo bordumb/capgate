@@ -1,6 +1,7 @@
 mod access;
 mod args;
 mod audit;
+mod audit_merge;
 mod caller;
 mod custody;
 mod delegate;
@@ -8,6 +9,7 @@ mod evidence;
 mod gateway;
 mod help;
 mod policy;
+mod session;
 mod setup;
 mod threshold;
 
@@ -23,8 +25,9 @@ Usage: capgate <command> [flags]
 Setup      keygen, threshold-key, provision, custody init, migrate-epoch-windows
 Delegate   grant, attenuate, revoke, cosign, access
 Gateway    serve, checkpoint
+Session    run, session
 Caller     mcp-proxy, sign-action, submit, submit-revoke
-Evidence   verify-receipt, audit explain, policy suggest, policy simulate
+Evidence   verify-receipt, audit explain, audit merge-enclaves, policy suggest, policy simulate
   capgate policy suggest --evidence DIR --trust DIR --subject ROLE --out FILE [--inventory FILE]
   capgate policy simulate --evidence DIR --trust DIR --candidate FILE [--show-paths]
   capgate audit explain INCIDENT --trust CUSTODY [--path PATH] [--json] [--require-final-anchor]
@@ -54,7 +57,7 @@ fn run(args: &[String]) -> CliResult<()> {
         }
     }
     let cmd = args.first().map(String::as_str).ok_or(
-        "usage: capgate <keygen|threshold-key|provision|custody|migrate-epoch-windows|serve|grant|attenuate|revoke|cosign|access|sign-action|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt|audit|policy> [flags]",
+        "usage: capgate <keygen|threshold-key|provision|custody|migrate-epoch-windows|serve|run|session|grant|attenuate|revoke|cosign|access|sign-action|submit|submit-revoke|checkpoint|mcp-proxy|verify-receipt|audit|policy> [flags]",
     )?;
     let rest = &args[1..];
     if help::is_help(rest)
@@ -76,6 +79,8 @@ fn run(args: &[String]) -> CliResult<()> {
         "access" => access::run(rest),
         "sign-action" => caller::sign_action(rest),
         "serve" => gateway::serve(rest),
+        "run" => session::run_command(rest),
+        "session" => session::run_session(rest),
         "submit" => caller::submit(rest, RequestKind::Action),
         "submit-revoke" => caller::submit(rest, RequestKind::Revoke),
         "checkpoint" => gateway::checkpoint(rest),

@@ -349,6 +349,19 @@ impl StateBackend for StateStore {
         self.quota_usage(tombstone)
     }
 
+    fn has_any_tombstone(&self, tombstones: &[TombstoneKey]) -> Result<bool, RuntimeError> {
+        StateStore::has_any_tombstone(self, tombstones)
+    }
+
+    fn verify_chain_liveness_at(
+        &self,
+        epoch: &ValidatedEpoch,
+        chain: &DelegationChain,
+        now: u64,
+    ) -> Result<(), RuntimeError> {
+        StateStore::verify_chain_liveness_at(self, epoch, chain, now)
+    }
+
     fn non_checkpoint_since_last(&self) -> Result<u64, RuntimeError> {
         StateStore::non_checkpoint_since_last(self)
     }
@@ -488,6 +501,161 @@ fn any_tombstone_set(
         }
     }
     Ok(false)
+}
+
+impl StateStore {
+    /// Check whether any tombstone in `tombstones` is permanently recorded in SQLite.
+    pub fn has_any_tombstone(&self, tombstones: &[TombstoneKey]) -> Result<bool, RuntimeError> {
+        has_any_tombstone_conn(&self.conn, tombstones)
+    }
+
+    /// Verify that `chain` remains live under `epoch`, historical trust cutoffs, and permanent
+    /// tombstones at unix time `now`.
+    pub fn verify_chain_liveness_at(
+        &self,
+        epoch: &ValidatedEpoch,
+        chain: &DelegationChain,
+        now: u64,
+    ) -> Result<(), RuntimeError> {
+        ensure_epoch_active_at(&self.conn, epoch.policy().epoch, now)?;
+        let trust_snap = trust::for_chain(&self.conn, [0u8; 32], epoch, chain)?;
+        check_chain_live_against_revs(&self.conn, epoch, &trust_snap.revoked, chain, now)
+    }
+}
+
+fn has_any_tombstone_conn(
+    conn: &Connection,
+    tombstones: &[TombstoneKey],
+) -> Result<bool, RuntimeError> {
+    for t in tombstones {
+        let exists = conn
+            .query_row(
+                "SELECT 1 FROM tombstones WHERE tombstone_key = ?1",
+                params![tombstone_db_key(t)],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .is_some();
+        if exists {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn check_chain_live_against_revs(
+    conn: &Connection,
+    epoch: &ValidatedEpoch,
+    revs: &BTreeMap<[u8; 32], u64>,
+    chain: &DelegationChain,
+    now: u64,
+) -> Result<(), RuntimeError> {
+    let check_at = chain
+        .hops()
+        .iter()
+        .map(|h| h.body().not_before)
+        .max()
+        .unwrap_or(0);
+    let verified = capgate_crypto::verify_chain(chain, epoch, check_at)?;
+    check_root_live_at(epoch, revs, &verified.root_kid, now)?;
+    for dtk in verified.dependency_tombstones() {
+        check_root_live_at(epoch, revs, &dtk.root_kid, now)?;
+    }
+    for h in chain.hops() {
+        for ekid in capgate_crypto::expand_key_kids(&h.body().child) {
+            ensure_not_retroactively_revoked(revs, &ekid, now)?;
+        }
+    }
+    if has_any_tombstone_conn(conn, verified.revocation_tombstones())? {
+        return Err(RuntimeError::Conflict("delegation chain has been revoked"));
+    }
+    Ok(())
+}
+
+fn check_root_live_at(
+    epoch: &ValidatedEpoch,
+    revs: &BTreeMap<[u8; 32], u64>,
+    root_kid: &[u8; 32],
+    now: u64,
+) -> Result<(), RuntimeError> {
+    let entry = epoch.lookup_key(root_kid, TrustRole::Root, now)?;
+    ensure_not_retroactively_revoked(revs, root_kid, now)?;
+    for ekid in capgate_crypto::expand_key_kids(&entry.key) {
+        ensure_not_retroactively_revoked(revs, &ekid, now)?;
+    }
+    Ok(())
+}
+
+/// Read-only SQLite WAL authority validator for `LocalWorkspaceRevisionAdapter`, enforcing
+/// originating worker grant liveness and authenticated reviewer chain lookup even when invoked
+/// directly through `Gateway::submit_action`.
+pub(crate) fn verify_readonly_sqlite_session_decision(
+    db_path: &Path,
+    expected_bound_dep: Option<&Deployment>,
+    idempotency_key: &[u8; 32],
+    worker_chain: &DelegationChain,
+    require_worker_liveness: bool,
+) -> Result<Option<DelegationChain>, RuntimeError> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags).map_err(sql_err)?;
+    let epoch = load_current_epoch(&conn)?;
+    let hwm = load_clock_hwm(&conn)?;
+    if let Some(dep) = expected_bound_dep
+        && &epoch.policy().deployment != dep
+    {
+        return Err(RuntimeError::Conflict(
+            "session bound state deployment disagrees with gateway SQLite store",
+        ));
+    }
+    let claimed =
+        lookup_claimed_attempt_by_idk(&conn, &epoch.policy().deployment, idempotency_key)?;
+    let eval_now = claimed.as_ref().map_or(hwm, |(_, started_at, issued_at)| {
+        hwm.max(*started_at).max(*issued_at)
+    });
+    if require_worker_liveness {
+        ensure_epoch_active_at(&conn, epoch.policy().epoch, eval_now)?;
+        let (revs, _, _) = load_historical_trust_invariants(&conn)?;
+        check_chain_live_against_revs(&conn, &epoch, &revs, worker_chain, eval_now)?;
+    }
+    Ok(claimed.map(|(rev_chain, _, _)| rev_chain))
+}
+
+fn lookup_claimed_attempt_by_idk(
+    conn: &Connection,
+    deployment: &Deployment,
+    idempotency_key: &[u8; 32],
+) -> Result<Option<(DelegationChain, u64, u64)>, RuntimeError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT auth_receipt_id, attempt_id, submission_bytes, COALESCE(started_at, 0) \
+             FROM attempts WHERE status = 'CLAIMED'",
+        )
+        .map_err(sql_err)?;
+    let mut rows = stmt.query([]).map_err(sql_err)?;
+    while let Some(row) = rows.next().map_err(sql_err)? {
+        let rid_raw: Vec<u8> = row.get(0).map_err(sql_err)?;
+        let aid_raw: Vec<u8> = row.get(1).map_err(sql_err)?;
+        let rid = ObjectId::from_bytes(rid_raw.try_into().map_err(|_| {
+            RuntimeError::State("corrupt auth_receipt_id length in attempts".into())
+        })?)?;
+        let aid =
+            ObjectId::from_bytes(aid_raw.try_into().map_err(|_| {
+                RuntimeError::State("corrupt attempt_id length in attempts".into())
+            })?)?;
+        if &crate::adapter::derive_idempotency_key(deployment, rid, aid) == idempotency_key {
+            let sub_bytes: Vec<u8> = row.get(2).map_err(sql_err)?;
+            let started_at = row.get::<_, i64>(3).map_err(sql_err)? as u64;
+            let sub = ActionSubmission::decode_exact(&sub_bytes)?;
+            return Ok(Some((
+                sub.chain().clone(),
+                started_at,
+                sub.action().issued_at(),
+            )));
+        }
+    }
+    Ok(None)
 }
 
 fn persist_action_rows(

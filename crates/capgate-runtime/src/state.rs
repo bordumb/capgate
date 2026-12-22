@@ -3,7 +3,7 @@
 
 pub(crate) mod attempts;
 pub use attempts::{AttemptPhase, IncompleteAttempt};
-mod backend;
+pub(crate) mod backend;
 mod epochs;
 mod exports;
 mod log;

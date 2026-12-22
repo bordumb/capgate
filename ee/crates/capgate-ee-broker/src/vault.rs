@@ -261,20 +261,53 @@ impl SecretlessVault {
         current
     }
 
-    /// Detect whether `candidate` contains any registered vault secret in raw UTF-8, lowercase hex,
-    /// uppercase/mixed-case hex, standard Base64 (padded/unpadded), or Base64url (padded/unpadded)
-    /// encoding (`EE Spec 0004 §3.2.1`).
+    /// Detect whether `candidate` contains any registered vault secret in raw UTF-8, lowercase/upper
+    /// hex, 0/1/2-byte aligned Base64/Base64url (catching `Authorization: Basic` prefixes),
+    /// RFC 3986/full/`x-www-form-urlencoded` percent encodings, or partial `%XX` percent-encoding
+    /// (`EE Spec 0004 §3.2.1`, `EE Spec 0006 §3.2.1`).
     pub fn contains_any_secret_encoding(&self, candidate: &str) -> bool {
         if candidate.is_empty() {
             return false;
         }
         let cand_lower = candidate.to_ascii_lowercase();
+        let decoded_pct = candidate
+            .contains('%')
+            .then(|| percent_decode_bounded(candidate, false));
+        let decoded_form = (candidate.contains('%') || candidate.contains('+'))
+            .then(|| percent_decode_bounded(candidate, true));
         for sec in self.secrets.values() {
-            if secret_matches_any_encoding(sec.as_bytes(), candidate, &cand_lower) {
+            let s = sec.as_bytes();
+            if secret_matches_any_encoding(s, candidate, &cand_lower) {
+                return true;
+            }
+            if let Some(ref d) = decoded_pct
+                && secret_matches_any_encoding(s, d, &d.to_ascii_lowercase())
+            {
+                return true;
+            }
+            if let Some(ref d) = decoded_form
+                && secret_matches_any_encoding(s, d, &d.to_ascii_lowercase())
+            {
                 return true;
             }
         }
         false
+    }
+
+    /// Detect whether raw `candidate` bytes contain any registered vault secret in raw byte form
+    /// or any supported text/URL/hex/Base64 encoding (`EE Spec 0006 §3.2.1`).
+    pub fn contains_any_secret_encoding_bytes(&self, candidate: &[u8]) -> bool {
+        if candidate.is_empty() {
+            return false;
+        }
+        for sec in self.secrets.values() {
+            let needle = sec.as_bytes();
+            if !needle.is_empty() && contains_subslice(candidate, needle) {
+                return true;
+            }
+        }
+        let lossy = String::from_utf8_lossy(candidate);
+        self.contains_any_secret_encoding(&lossy)
     }
 }
 
@@ -291,6 +324,24 @@ fn secret_matches_any_encoding(secret_bytes: &[u8], candidate: &str, cand_lower:
     if cand_lower.contains(hex_low.as_str()) {
         return true;
     }
+    if matches_aligned_base64(secret_bytes, candidate) {
+        return true;
+    }
+    for pct in [
+        Zeroizing::new(percent_encode_lower(secret_bytes, false, false)),
+        Zeroizing::new(percent_encode_lower(secret_bytes, true, false)),
+        Zeroizing::new(percent_encode_lower(secret_bytes, false, true)),
+    ] {
+        if cand_lower.contains(pct.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Check invariant interior Base64 and Base64url substrings across all 3 byte-alignment offsets
+/// (`0`, `1`, `2`), catching shifted encodings such as `Authorization: Basic base64("user:" + secret)`.
+fn matches_aligned_base64(secret_bytes: &[u8], candidate: &str) -> bool {
     for enc in [
         Zeroizing::new(STANDARD.encode(secret_bytes)),
         Zeroizing::new(STANDARD_NO_PAD.encode(secret_bytes)),
@@ -301,7 +352,90 @@ fn secret_matches_any_encoding(secret_bytes: &[u8], candidate: &str, cand_lower:
             return true;
         }
     }
+    let n_bits = secret_bytes.len() * 8;
+    for offset in 0usize..3 {
+        let mut padded = Zeroizing::new(vec![0u8; offset + secret_bytes.len()]);
+        padded[offset..].copy_from_slice(secret_bytes);
+        let start = match offset {
+            0 => 0,
+            1 => 2,
+            _ => 3,
+        };
+        let end = (offset * 8 + n_bits) / 6;
+        if end <= start {
+            continue;
+        }
+        for full in [
+            Zeroizing::new(STANDARD_NO_PAD.encode(padded.as_slice())),
+            Zeroizing::new(URL_SAFE_NO_PAD.encode(padded.as_slice())),
+        ] {
+            if let Some(slice) = full.get(start..end)
+                && !slice.is_empty()
+                && candidate.contains(slice)
+            {
+                return true;
+            }
+        }
+    }
     false
+}
+
+fn percent_decode_bounded(input: &str, plus_as_space: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_encode_lower(bytes: &[u8], encode_all: bool, space_as_plus: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for &b in bytes {
+        if space_as_plus && b == b' ' {
+            out.push('+');
+        } else if !encode_all
+            && (b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+        {
+            out.push((b as char).to_ascii_lowercase());
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 fn replace_subslice(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
@@ -414,4 +548,34 @@ fn validate_base_path(base_path: &str) -> Result<(), RuntimeError> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_detects_shifted_basic_auth_base64_and_partial_percent_encoding() {
+        let mut vault = SecretlessVault::new();
+        let secret = "vlt_Secret_Token_2026!";
+        vault
+            .insert_secret(
+                CanonicalName::parse("api-tok").expect("id"),
+                SecretValue::new(secret.as_bytes().to_vec()).expect("sec"),
+            )
+            .expect("insert");
+
+        // 0 mod 3 prefix ("usr:" -> 4 bytes is 1 mod 3; "us:" -> 3 bytes is 0 mod 3; "user:" -> 5 bytes is 2 mod 3)
+        let basic_0 = STANDARD.encode(format!("us:{secret}"));
+        let basic_1 = STANDARD.encode(format!(":{secret}"));
+        let basic_2 = STANDARD.encode(format!("user:{secret}"));
+        assert!(vault.contains_any_secret_encoding(&format!("Authorization: Basic {basic_0}")));
+        assert!(vault.contains_any_secret_encoding(&format!("Authorization: Basic {basic_1}")));
+        assert!(vault.contains_any_secret_encoding(&format!("Authorization: Basic {basic_2}")));
+
+        // Partial percent-encoding (only a single character encoded)
+        assert!(vault.contains_any_secret_encoding("token=vlt_%53ecret_Token_2026!"));
+        assert!(vault.contains_any_secret_encoding("token=vlt_Secret_Token_2026%21"));
+        assert!(!vault.contains_any_secret_encoding("Authorization: Basic dXNlcjpwdWJsaWM="));
+    }
 }

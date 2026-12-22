@@ -2,6 +2,7 @@
 
 mod approval_cli;
 mod kms_cli;
+mod runner_redaction_cli;
 mod witness_siem_cli;
 
 use capgate_crypto::ValidatedEpoch;
@@ -93,6 +94,11 @@ fn dispatch(args: &[String]) -> EeCliResult<()> {
         "witness-alerts" => witness_siem_cli::cmd_witness_alerts(rest),
         "siem-ship" => witness_siem_cli::cmd_siem_ship(rest),
         "fleet-report" => witness_siem_cli::cmd_fleet_report(rest),
+        "runner-serve" => runner_redaction_cli::cmd_runner_serve(rest),
+        "runner-admit" => runner_redaction_cli::cmd_runner_admit(rest),
+        "runner-teardown" => runner_redaction_cli::cmd_runner_teardown(rest),
+        "runner-status" => runner_redaction_cli::cmd_runner_status(rest),
+        "audit" => runner_redaction_cli::cmd_audit(rest),
         #[cfg(unix)]
         "kms-serve-fixture" => kms_cli::cmd_kms_serve_fixture(rest),
         #[cfg(unix)]
@@ -102,7 +108,7 @@ fn dispatch(args: &[String]) -> EeCliResult<()> {
 }
 
 fn usage() -> &'static str {
-    "usage: capgate-ee <provision-postgres|serve-replica|recover-replica|checkpoint|reconcile|export-bundle|session-check|session-inspect|session-teardown|session-gc|approval-serve|approval-submit|approval-inspect|approval-approve|approval-reject|witness-serve|witness-register|witness-submit|witness-seal-epoch|witness-alerts|siem-ship|fleet-report|kms-serve-fixture> [flags]"
+    "usage: capgate-ee <provision-postgres|serve-replica|recover-replica|checkpoint|reconcile|export-bundle|session-check|session-inspect|session-teardown|session-gc|approval-serve|approval-submit|approval-inspect|approval-approve|approval-reject|witness-serve|witness-register|witness-submit|witness-seal-epoch|witness-alerts|siem-ship|fleet-report|runner-serve|runner-admit|runner-teardown|runner-status|audit|kms-serve-fixture> [flags]"
 }
 
 pub(crate) struct Flags<'a> {

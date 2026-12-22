@@ -207,6 +207,7 @@ dependencies = [
  "capgate-crypto",
  "capgate-ee-broker",
  "capgate-ee-postgres",
+ "capgate-files",
  "capgate-protocol",
  "capgate-runtime",
  "capgate-sdk",

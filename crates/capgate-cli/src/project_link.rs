@@ -20,7 +20,7 @@ use capgate_files::{
     account_home_dir, lock_private_file_exclusive, open_regular, path_identity_nofollow,
     read_bounded,
 };
-use capgate_protocol::{EnforcementMode, ProfileId, to_hex};
+use capgate_protocol::{EnforcementMode, ObservationRelease, ProfileId, to_hex};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -152,6 +152,7 @@ pub(super) fn link_or_inspect_project(
     project_dir: &Path,
     mode: EnforcementMode,
     relink: bool,
+    read_log: Option<ObservationRelease>,
 ) -> CliResult<LinkOutcome> {
     let root = private_registry_root()?;
     let _lock = lock_registry(&root)?;
@@ -180,7 +181,7 @@ pub(super) fn link_or_inspect_project(
             return Err(replaced_directory_error(&canon_project).into());
         }
         let previous_home_dir = links[pos].home_dir.clone();
-        let (home, _) = create_project_home(&root, &canon_project, mode)?;
+        let (home, _) = create_project_home(&root, &canon_project, mode, read_log)?;
         links[pos] = ProjectLink {
             project_path: canon_project,
             dev,
@@ -194,7 +195,7 @@ pub(super) fn link_or_inspect_project(
             previous_home_dir,
         });
     }
-    let (home, _) = create_project_home(&root, &canon_project, mode)?;
+    let (home, _) = create_project_home(&root, &canon_project, mode, read_log)?;
     links.push(ProjectLink {
         project_path: canon_project,
         dev,
@@ -222,6 +223,7 @@ fn create_project_home(
     registry_root: &Path,
     canon_project: &Path,
     mode: EnforcementMode,
+    read_log: Option<ObservationRelease>,
 ) -> CliResult<(DeploymentHome, [u8; 64])> {
     let audience = derive_audience_from_dir(canon_project)?;
     let nonce = capgate_runtime::random_object_id()?;
@@ -241,6 +243,7 @@ fn create_project_home(
         gateway_pub: None,
         unit_catalog: None,
         init_managed_workspace: false,
+        read_log,
     })
 }
 

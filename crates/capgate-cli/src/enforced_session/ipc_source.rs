@@ -650,7 +650,7 @@ impl KeyringGatewaySource {
         call: TypedToolCall,
         now: u64,
     ) -> (Result<Vec<u8>, VfsFault>, bool) {
-        if let Some(obs_res) = self.try_strict_observation(route_idx, &call) {
+        if let Some(obs_res) = self.try_observation(route_idx, &call) {
             return (obs_res, false);
         }
         let mut evicted_supplemental = false;
@@ -691,7 +691,26 @@ impl KeyringGatewaySource {
         (outcome, evicted_supplemental)
     }
 
-    fn try_strict_observation(
+    /// Flush pending fast observations before freezing a review overlay (`Spec 0038 §3.4`).
+    pub fn flush_observations(&self) -> Result<(), String> {
+        if let GatewayTransport::InProcess(port) = &self.transport {
+            port.flush_observations()
+                .map_err(|e| format!("flush pending observations: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Cleanly close any fast observation stream on session shutdown (`Spec 0038 §3.4 item 6`).
+    #[cfg(any(target_os = "linux", test))]
+    pub fn close_observations(&self) -> Result<(), String> {
+        if let GatewayTransport::InProcess(port) = &self.transport {
+            port.close_observations()
+                .map_err(|e| format!("close observation log: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn try_observation(
         &mut self,
         route_idx: usize,
         call: &TypedToolCall,
@@ -702,17 +721,22 @@ impl KeyringGatewaySource {
         let policy = self.epoch.policy();
         let obs = policy.observation.as_ref()?;
         if policy.schema < SCHEMA_VERSION_V3
-            || obs.release() != ObservationRelease::Strict
             || self.routes[route_idx].has_quotas
             || !policy.is_observable(call.namespace_id(), call.requested_caps())
         {
             return None;
         }
-        match port.submit_strict_observation(
-            &self.leaf_key,
-            &self.routes[route_idx].chain,
-            call.clone(),
-        ) {
+        let attempt = match obs.release() {
+            ObservationRelease::Strict => port.submit_strict_observation(
+                &self.leaf_key,
+                &self.routes[route_idx].chain,
+                call.clone(),
+            ),
+            ObservationRelease::Fast => {
+                port.submit_fast_observation(&self.routes[route_idx].chain, call.clone())
+            }
+        };
+        match attempt {
             Ok(ObservationOutcome::Recorded {
                 seq,
                 outcome,

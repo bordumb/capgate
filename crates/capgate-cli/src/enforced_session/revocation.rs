@@ -6,7 +6,7 @@
 //! returns `EACCES` with zero stale window.
 
 #[cfg(any(target_os = "linux", test))]
-use capgate_runtime::StateStore;
+use capgate_runtime::{Gateway, StateStore};
 use capgate_sdk::TombstoneKey;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,6 +47,21 @@ impl SessionRevocationTracker {
         let mut guard = self.lock();
         guard.routes.remove(&route_idx);
         guard.revoked.remove(&route_idx);
+    }
+
+    /// Synchronously inspect `gw` (including fast observation halt state) and its backing `store`
+    /// for any committed revocation or export/observation halt.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn sync_from_gateway(&self, gw: &Gateway) {
+        if gw.is_observation_halted() {
+            let mut guard = self.lock();
+            if !guard.halted {
+                guard.halted = true;
+                self.epoch.fetch_add(1, Ordering::Release);
+            }
+            return;
+        }
+        self.sync_from_store(gw.store());
     }
 
     /// Synchronously inspect `store` for any committed revocation or export halt.

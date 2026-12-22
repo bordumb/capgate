@@ -43,6 +43,7 @@ impl<S: StateBackend> Gateway<S> {
 
     /// Append a signed `AuditCheckpoint` committing the current log head.
     pub fn append_checkpoint(&mut self) -> Result<(u64, [u8; 64]), RuntimeError> {
+        let _ = self.flush_pending_observations()?;
         let gw_key = Arc::clone(&self.gateway_key);
         let clock = self.clock.clone();
         let gw_kid = gw_key.kid();
@@ -59,6 +60,7 @@ impl<S: StateBackend> Gateway<S> {
             )
         })?;
         self.checkpoint_required_for_admission = false;
+        self.fast_observations.cached_head = Some(checkpoint);
         Ok(checkpoint)
     }
 

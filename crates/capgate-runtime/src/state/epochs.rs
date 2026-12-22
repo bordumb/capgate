@@ -6,6 +6,11 @@ impl StateStore {
         load_current_epoch(&self.conn)
     }
 
+    pub fn all_epochs(&self) -> Result<BTreeMap<u64, ValidatedEpoch>, RuntimeError> {
+        let dep = self.current_epoch()?.policy().deployment.clone();
+        load_all_epochs(&self.conn, &dep)
+    }
+
     /// Return the persisted `[valid_from, valid_until)` activation schedule for all stored epochs.
     pub fn epoch_intervals(&self) -> Result<Vec<EpochInterval>, RuntimeError> {
         let current = self.current_epoch()?;

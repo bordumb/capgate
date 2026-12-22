@@ -335,6 +335,9 @@ impl<S: StateBackend> Gateway<S> {
         &mut self,
         input: &ParsedAction<'_>,
     ) -> Result<(ObjectId, DecisionFrameV1, bool), RuntimeError> {
+        // Causal ordering (Spec 0038 §3.4): save any pending fast observations before any
+        // denial, write, external adapter call, or outbound connection is committed.
+        let _ = self.flush_pending_observations()?;
         let gw_key = Arc::clone(&self.gateway_key);
         let exec_mode = self.executor.mode();
         let clock = self.clock.clone();
@@ -342,7 +345,7 @@ impl<S: StateBackend> Gateway<S> {
         let adapters = &self.adapters;
         let inflight_worker = &mut self.inflight_worker;
 
-        self.store.with_write_tx(TxCommitKind::Event, |tx| {
+        let res = self.store.with_write_tx(TxCommitKind::Event, |tx| {
             let mut env = ActionAuthEnv {
                 gw_key: &gw_key,
                 clock: &clock,
@@ -352,7 +355,25 @@ impl<S: StateBackend> Gateway<S> {
                 inflight_worker,
             };
             authorize_action_in_tx(tx, &mut env, input)
-        })
+        })?;
+        if res.1.decision == DecisionKind::Allow && !res.2 {
+            let chain = input.submission.chain();
+            let act = input.submission.action();
+            if let Some(hop0) = chain.hops().first() {
+                let sk = capgate_crypto::StreamKey {
+                    deployment_bytes: act.deployment().to_bytes(),
+                    root_kid: hop0.body().parent_kid,
+                    chain_id: hop0.body().chain_id,
+                    terminal_hop_digest: capgate_crypto::terminal_hop_digest(chain),
+                    leaf_kid: *act.leaf_kid(),
+                };
+                self.fast_observations
+                    .advance_stream_seq(&sk, res.1.next_seq + 1);
+            }
+        }
+        self.fast_observations.cached_head = None;
+        self.fast_observations.cached_clock_hwm = None;
+        Ok(res)
     }
 }
 

@@ -167,14 +167,13 @@ fn in_process_source_skips_socket_handshakes_and_honors_socket_revocation() {
         "inproc-src",
         SCHEMA_VERSION_V2,
         |_| {},
-        move |gw| tracker_srv.sync_from_store(gw.store()),
+        move |gw| tracker_srv.sync_from_gateway(gw),
     );
     let (_relay_sock, connections) = counting_relay(&fx.sock_path);
     let leaf = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
     let chain = read_grant(&fx, &leaf);
     let tracker_obs = Arc::clone(&tracker);
-    let obs: GatewayObserver =
-        Arc::new(move |gw: &Gateway| tracker_obs.sync_from_store(gw.store()));
+    let obs: GatewayObserver = Arc::new(move |gw: &Gateway| tracker_obs.sync_from_gateway(gw));
     let port = InProcessPort::open(
         Arc::clone(&fx.shared_gateway),
         None,
@@ -214,4 +213,5 @@ fn in_process_source_skips_socket_handshakes_and_honors_socket_revocation() {
         read_login(&mut source, fx.now),
         Err(VfsFault::Denied)
     ));
+    source.close_observations().unwrap();
 }

@@ -793,6 +793,12 @@ impl KeyPair {
         }
     }
 
+    /// Clone this keypair while zeroizing the transient seed buffer on drop.
+    pub fn try_clone(&self) -> Result<Self, CryptoError> {
+        let raw = zeroize::Zeroizing::new(self.to_secret_bytes());
+        Self::from_secret_bytes(&raw)
+    }
+
     /// Serialize secret seed material with suite prefix byte (for owner-only key files).
     pub fn to_secret_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(1 + SLH_DSA_SHAKE_256F_SEED_LEN);

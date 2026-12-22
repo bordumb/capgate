@@ -9,21 +9,30 @@
 
 use crate::{
     Gateway, ObservationOutcome, PublishedSubmission, RuntimeError, ServerExportConfig,
+    observation_session::{FastStreamHandle, spawn_fast_batch_worker},
     operations::{ExportPaths, export, preflight, submit_and_publish},
 };
 use capgate_crypto::{DomainSigner, KeyPair, verify_chain};
 use capgate_protocol::{DelegationChain, PolicyRecord, TypedToolCall};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 /// Observer callback invoked synchronously under the gateway lock after a committed call.
 pub type GatewayObserver = Arc<dyn Fn(&Gateway) + Send + Sync>;
+
+struct ActiveFastWorker {
+    handle: Arc<FastStreamHandle>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
 
 /// Embedded-only in-process gateway handle bound strictly to one verified session leaf key.
 pub struct InProcessPort {
     gateway: Arc<Mutex<Gateway>>,
     export: Option<ServerExportConfig>,
     leaf_kid: [u8; 32],
+    leaf_signer: Arc<dyn DomainSigner>,
     observer: Option<GatewayObserver>,
+    fast_workers: Mutex<BTreeMap<Vec<u8>, ActiveFastWorker>>,
 }
 
 impl InProcessPort {
@@ -46,11 +55,14 @@ impl InProcessPort {
         if verified.leaf_key != leaf_key.public_key() {
             return Err(RuntimeError::WrongPrincipal);
         }
+        let cloned_signer: Arc<dyn DomainSigner> = Arc::new(leaf_key.try_clone()?);
         Ok(Self {
             gateway,
             export,
             leaf_kid: verified.leaf_kid,
+            leaf_signer: cloned_signer,
             observer,
+            fast_workers: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -167,6 +179,166 @@ impl InProcessPort {
             observer(&gw);
         }
         Ok(res)
+    }
+
+    /// Execute one fast-mode observation open (`Policy.schema == 3`, `release == Fast`),
+    /// enforcing backpressure (`512` unsaved entries / `1 s` age), full live admission checks,
+    /// OS-buffered pending journal append before byte release, and background batch signing
+    /// (`Spec 0038 §3.4`).
+    pub fn submit_fast_observation(
+        &self,
+        chain: &DelegationChain,
+        call: TypedToolCall,
+    ) -> Result<ObservationOutcome, RuntimeError> {
+        let handle = self.ensure_fast_worker(chain)?;
+        if !handle.wait_backpressure()? {
+            return Ok(ObservationOutcome::FallbackIndividual);
+        }
+        let mut gw = self
+            .gateway
+            .lock()
+            .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+        gw.execute_fast_open(&handle, call)
+    }
+
+    /// Flush all pending fast observations synchronously before a review freeze or external
+    /// checkpoint boundary (`Spec 0038 §3.4`).
+    pub fn flush_observations(&self) -> Result<(), RuntimeError> {
+        let paths = self.export.as_ref().map(|exp| ExportPaths {
+            jsonl: &exp.jsonl_path,
+            sidecar: &exp.sidecar_path,
+        });
+        let mut gw = self
+            .gateway
+            .lock()
+            .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+        let flushed = gw.flush_pending_observations()?;
+        if flushed > 0 {
+            let _ = export(&mut gw, paths)?;
+            if let Some(observer) = &self.observer {
+                observer(&gw);
+            }
+        }
+        Ok(())
+    }
+
+    /// Cleanly close every fast observation stream owned by this port, stopping background
+    /// workers and saving a final leaf-signed `CLOSED` batch (`Spec 0038 §3.4 item 6`).
+    pub fn close_observations(&self) -> Result<(), RuntimeError> {
+        let workers: Vec<ActiveFastWorker> = {
+            let mut map = self
+                .fast_workers
+                .lock()
+                .map_err(|_| RuntimeError::State("fast worker map poisoned".into()))?;
+            std::mem::take(&mut *map).into_values().collect()
+        };
+        if workers.is_empty() {
+            return Ok(());
+        }
+        for w in &workers {
+            w.handle.stop_new_opens();
+        }
+        let paths = self.export.as_ref().map(|exp| ExportPaths {
+            jsonl: &exp.jsonl_path,
+            sidecar: &exp.sidecar_path,
+        });
+        let mut close_err: Option<RuntimeError> = None;
+        {
+            let mut gw = self
+                .gateway
+                .lock()
+                .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+            for w in &workers {
+                if let Err(e) = gw.close_fast_stream(&w.handle)
+                    && close_err.is_none()
+                {
+                    close_err = Some(e);
+                }
+            }
+            if close_err.is_none()
+                && let Err(e) = export(&mut gw, paths)
+            {
+                close_err = Some(e);
+            }
+            if let Some(observer) = &self.observer {
+                observer(&gw);
+            }
+        }
+        for mut w in workers {
+            if let Some(join) = w.join.take() {
+                let _ = join.join();
+            }
+        }
+        if let Some(err) = close_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn ensure_fast_worker(
+        &self,
+        chain: &DelegationChain,
+    ) -> Result<Arc<FastStreamHandle>, RuntimeError> {
+        {
+            let map = self
+                .fast_workers
+                .lock()
+                .map_err(|_| RuntimeError::State("fast worker map poisoned".into()))?;
+            if let Some(existing) = map.get(chain.raw()) {
+                return Ok(Arc::clone(&existing.handle));
+            }
+        }
+        let paths = self.export.as_ref().map(|exp| ExportPaths {
+            jsonl: &exp.jsonl_path,
+            sidecar: &exp.sidecar_path,
+        });
+        let handle = {
+            let mut gw = self
+                .gateway
+                .lock()
+                .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+            preflight(&mut gw, paths)?;
+            let handle =
+                gw.ensure_fast_stream(&self.leaf_kid, Arc::clone(&self.leaf_signer), chain)?;
+            let _ = export(&mut gw, paths)?;
+            handle
+        };
+        let mut map = self
+            .fast_workers
+            .lock()
+            .map_err(|_| RuntimeError::State("fast worker map poisoned".into()))?;
+        if let Some(existing) = map.get(chain.raw()) {
+            return Ok(Arc::clone(&existing.handle));
+        }
+        let join = spawn_fast_batch_worker(
+            Arc::clone(&self.gateway),
+            self.export.clone(),
+            self.observer.clone(),
+            Arc::clone(&handle),
+        )?;
+        map.insert(
+            chain.raw().to_vec(),
+            ActiveFastWorker {
+                handle: Arc::clone(&handle),
+                join: Some(join),
+            },
+        );
+        Ok(handle)
+    }
+}
+
+impl Drop for InProcessPort {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.fast_workers.lock() {
+            let workers: Vec<ActiveFastWorker> = std::mem::take(&mut *map).into_values().collect();
+            drop(map);
+            for mut w in workers {
+                w.handle.stop_worker();
+                if let Some(join) = w.join.take() {
+                    let _ = join.join();
+                }
+            }
+        }
     }
 }
 

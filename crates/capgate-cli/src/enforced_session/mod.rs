@@ -436,7 +436,7 @@ fn run_enforced_supervisor_threads(
         Some(gateway) => {
             let obs: Option<GatewayObserver> = revocation_tracker.as_ref().map(|tracker| {
                 let t = Arc::clone(tracker);
-                Arc::new(move |gw: &Gateway| t.sync_from_store(gw.store())) as GatewayObserver
+                Arc::new(move |gw: &Gateway| t.sync_from_gateway(gw)) as GatewayObserver
             });
             Some(gateway.open_in_process_port(&req.leaf_key, &primary_chain, obs)?)
         }
@@ -496,10 +496,15 @@ fn run_enforced_supervisor_threads(
     let traffic = channel.as_mut().map(RunningEndpoint::shutdown);
     let traffic = traffic.map(Traffic::without_startup_check);
     let degraded_detach = child_detach || !wait_for_fuse_drain(&fuse_done, fuse_join);
+    let obs_closed = engine
+        .lock()
+        .map_err(|_| "VFS mutex poisoned on teardown".to_owned())?
+        .close_observations();
     let settled = match embedded_running.take() {
         Some(mut emb) => emb.shutdown(),
         None => Ok(()),
     };
+    let settled = obs_closed.and(settled);
     let final_overlay = engine
         .lock()
         .map_err(|_| "VFS mutex poisoned on teardown".to_owned())?
@@ -724,6 +729,7 @@ fn collect_forbidden_host_paths(
     } = &req.gateway_mode
     {
         let st_canon = canonical_or_owned(state_path);
+        dirs.push(capgate_runtime::pending_observations_dir(&st_canon));
         let base_s = st_canon.display().to_string();
         files.push(st_canon);
         for suffix in ["-wal", "-shm", ".lock"] {
@@ -906,7 +912,7 @@ impl PreparedEmbeddedGateway {
                         guard.check(gateway.store());
                     }
                     if let Some(tracker) = &revocation {
-                        tracker.sync_from_store(gateway.store());
+                        tracker.sync_from_gateway(gateway);
                     }
                 },
             );

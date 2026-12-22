@@ -87,8 +87,22 @@ impl<S: StateBackend> Gateway<S> {
             return Ok(PendingRecoveryReport::default());
         }
         let mut report = PendingRecoveryReport::default();
+        let mut grouped: BTreeMap<
+            StreamKey,
+            (DelegationChain, Vec<PendingJournalEntry>, Vec<PathBuf>),
+        > = BTreeMap::new();
         for path in journal_paths {
-            self.recover_one_journal_file(&path, &mut scan, &mut report)?;
+            self.collect_one_journal_file(&path, &scan, &mut grouped, &mut report)?;
+        }
+        for (stream_key, (chain, entries, paths)) in grouped {
+            self.commit_grouped_stream_recovery(
+                &stream_key,
+                &chain,
+                &entries,
+                &paths,
+                &mut scan,
+                &mut report,
+            )?;
         }
         let remaining: Vec<(StreamKey, OpenSessionInfo)> = std::mem::take(&mut scan.open_sessions)
             .into_iter()
@@ -109,14 +123,17 @@ impl<S: StateBackend> Gateway<S> {
         &self.mismatched_observation_journals
     }
 
-    fn recover_one_journal_file(
-        &mut self,
+    fn collect_one_journal_file(
+        &self,
         path: &Path,
-        scan: &mut LogScan,
+        scan: &LogScan,
+        grouped: &mut BTreeMap<
+            StreamKey,
+            (DelegationChain, Vec<PendingJournalEntry>, Vec<PathBuf>),
+        >,
         report: &mut PendingRecoveryReport,
     ) -> Result<(), RuntimeError> {
         let Some(parsed) = parse_pending_journal(path)? else {
-            // Empty or torn header before any open was written: safe to discard.
             let _ = std::fs::remove_file(path);
             return Ok(());
         };
@@ -127,27 +144,51 @@ impl<S: StateBackend> Gateway<S> {
             report.mismatched_journals.push(path.to_path_buf());
             return Ok(());
         }
-        let (surviving, skipped, expected_first) =
-            filter_recoverable_entries(&parsed, &chain, &dep, &stream_key, scan)?;
+        let prior_max = grouped
+            .get(&stream_key)
+            .and_then(|(_, es, _)| es.last().map(PendingJournalEntry::seq));
+        let (surviving, skipped, _) =
+            filter_recoverable_entries(&parsed, &chain, &dep, &stream_key, scan, prior_max)?;
         report.skipped_duplicate_entries += skipped;
         let Some(surviving) = surviving else {
             report.mismatched_journals.push(path.to_path_buf());
             return Ok(());
         };
-        if scan.open_sessions.remove(&stream_key).is_some() {
-            let count = surviving.len() as u64;
-            let batches = self.commit_recovered_chunks(&chain, &surviving, expected_first, scan)?;
+        let entry = grouped
+            .entry(stream_key)
+            .or_insert_with(|| (chain, Vec::new(), Vec::new()));
+        entry.1.extend(surviving);
+        entry.2.push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn commit_grouped_stream_recovery(
+        &mut self,
+        stream_key: &StreamKey,
+        chain: &DelegationChain,
+        entries: &[PendingJournalEntry],
+        paths: &[PathBuf],
+        scan: &mut LogScan,
+        report: &mut PendingRecoveryReport,
+    ) -> Result<(), RuntimeError> {
+        let expected_first = scan.stream_seqs.get(stream_key).copied().unwrap_or(0) + 1;
+        if scan.open_sessions.remove(stream_key).is_some() {
+            let count = entries.len() as u64;
+            let batches = self.commit_recovered_chunks(chain, entries, expected_first, scan)?;
             report.recovered_batches += batches;
             report.recovered_entries += count;
             if count == 0 {
                 report.closed_empty_sessions += 1;
             }
-            let _ = std::fs::remove_file(path);
-        } else if surviving.is_empty() {
-            // All entries were already committed and session cleanly closed before crash.
-            let _ = std::fs::remove_file(path);
+            for p in paths {
+                let _ = std::fs::remove_file(p);
+            }
+        } else if entries.is_empty() {
+            for p in paths {
+                let _ = std::fs::remove_file(p);
+            }
         } else {
-            report.mismatched_journals.push(path.to_path_buf());
+            report.mismatched_journals.extend(paths.iter().cloned());
         }
         Ok(())
     }
@@ -470,13 +511,15 @@ fn filter_recoverable_entries(
     dep: &Deployment,
     stream_key: &StreamKey,
     scan: &LogScan,
+    prior_max_seq: Option<u64>,
 ) -> Result<(Option<Vec<PendingJournalEntry>>, u64, u64), RuntimeError> {
     let committed_seq = scan.stream_seqs.get(stream_key).copied().unwrap_or(0);
+    let watermark = prior_max_seq.map_or(committed_seq, |p| p.max(committed_seq));
     let earliest_rev = earliest_revocation_for_chain(chain, dep, &scan.tombstone_times);
     let mut skipped = 0u64;
     let mut surviving = Vec::new();
     for entry in &parsed.entries {
-        if entry.seq() <= committed_seq {
+        if entry.seq() <= watermark {
             skipped += 1;
             continue;
         }
@@ -487,7 +530,7 @@ fn filter_recoverable_entries(
         }
         surviving.push(entry.clone());
     }
-    let expected_first = committed_seq + 1;
+    let expected_first = watermark + 1;
     if let Some(first) = surviving.first()
         && first.seq() != expected_first
     {

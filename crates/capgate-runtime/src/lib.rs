@@ -12,6 +12,7 @@ mod checkpoint;
 pub mod cursor_line;
 mod dispatch;
 mod error;
+pub(crate) mod observation_session;
 pub(crate) mod observations;
 pub mod pending_journal;
 mod pending_recovery;
@@ -171,6 +172,8 @@ pub struct Gateway<S: StateBackend = StateStore> {
     /// Pending observation journal files preserved intact because they did not follow from the
     /// last saved log record during startup recovery (`Spec 0038 §3.5`).
     mismatched_observation_journals: Vec<std::path::PathBuf>,
+    /// Embedded fast-mode observation streams and causal/revocation flush state (`Spec 0038 §3.4`).
+    pub(crate) fast_observations: observation_session::FastObservationCoordinator,
 }
 
 impl Gateway<StateStore> {
@@ -258,6 +261,7 @@ impl<S: StateBackend> Gateway<S> {
             inflight_worker: None,
             inflight_attempts: std::collections::BTreeSet::new(),
             mismatched_observation_journals: Vec::new(),
+            fast_observations: observation_session::FastObservationCoordinator::default(),
         })
     }
 

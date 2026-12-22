@@ -30,6 +30,7 @@ struct CallHintCtx<'a> {
 }
 
 fn build_access_request_hint(ctx: &CallHintCtx<'_>) -> Option<String> {
+    let home = ctx.home?;
     let chain = ctx.chain_path?;
     let leaf = ctx.leaf_key_path?;
     let scope = ctx.scope_path?;
@@ -37,13 +38,9 @@ fn build_access_request_hint(ctx: &CallHintCtx<'_>) -> Option<String> {
         "capgate".to_owned(),
         "access".to_owned(),
         "request".to_owned(),
+        "--home".to_owned(),
+        home.root().display().to_string(),
     ];
-    if let Some(h) = ctx.home {
-        argv.push("--home".to_owned());
-        argv.push(h.root().display().to_string());
-    } else {
-        return None;
-    }
     argv.extend([
         "--session-chain".to_owned(),
         chain.display().to_string(),

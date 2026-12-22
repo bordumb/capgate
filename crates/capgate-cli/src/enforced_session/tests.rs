@@ -8,6 +8,7 @@ use super::control::{
     ControlEndpointGuard, RunningControlServer, send_control_freeze, send_control_install_chain,
 };
 use super::ipc_source::{KeyringGatewaySource, SourceConnectParams};
+use super::setup::passed_env::{PassedVariables, SealGuard};
 use super::types::{INO_ROOT, OverlayBudgets, VfsFault, VfsNodeKind};
 use super::vfs::{EnforcedVfsEngine, VfsInitParams};
 use capgate_protocol::{
@@ -38,10 +39,10 @@ use std::sync::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
-struct TempHarnessDir(PathBuf);
+pub(super) struct TempHarnessDir(PathBuf);
 
 impl TempHarnessDir {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let nonce = random_object_id().unwrap();
         let short = &to_hex(nonce.as_bytes())[..12];
         let dir = std::env::temp_dir().join(format!("cg-vfs-{tag}-{short}"));
@@ -51,7 +52,7 @@ impl TempHarnessDir {
         Self(dir)
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -62,22 +63,32 @@ impl Drop for TempHarnessDir {
     }
 }
 
-struct LiveGatewayFixture {
+pub(super) struct LiveGatewayFixture {
     _tmp: TempHarnessDir,
-    deployment: Deployment,
-    root_kp: KeyPair,
-    gw_pub: capgate_protocol::EncodedKey,
-    epoch: ValidatedEpoch,
-    sock_path: PathBuf,
+    pub(super) deployment: Deployment,
+    pub(super) root_kp: KeyPair,
+    pub(super) gw_pub: capgate_protocol::EncodedKey,
+    pub(super) epoch: ValidatedEpoch,
+    pub(super) sock_path: PathBuf,
     base_snapshot: WorkspaceTreeSnapshot,
     ws_dir: PathBuf,
-    now: u64,
+    pub(super) now: u64,
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LiveGatewayFixture {
     fn start(tag: &str, schema: u16) -> Self {
+        Self::start_observed(tag, schema, |_| {}, |_| {})
+    }
+
+    /// Start with extra gateway `setup` and an `observe` hook run between requests.
+    pub(super) fn start_observed(
+        tag: &str,
+        schema: u16,
+        setup: impl FnOnce(&mut Gateway),
+        observe: impl FnMut(&Gateway) + Send + 'static,
+    ) -> Self {
         let tmp = TempHarnessDir::new(tag);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -149,12 +160,13 @@ impl LiveGatewayFixture {
         let clock = AnchoredClock::from_system_checked(0).unwrap();
         let mut gw =
             Gateway::new(store, EvaluatorBackend::ReferenceRust, gw_kp, exec, clock).unwrap();
+        setup(&mut gw);
         let sock_path = tmp.path().join("gw.sock");
         let server = GatewayServer::bind(&gw, &sock_path, 0o600, None).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let join = std::thread::spawn(move || {
-            let _ = server.serve_until_stopped(&mut gw, u64::MAX, &stop_flag);
+            let _ = server.serve_observed(&mut gw, u64::MAX, &stop_flag, observe);
         });
 
         Self {
@@ -172,7 +184,7 @@ impl LiveGatewayFixture {
         }
     }
 
-    fn revoke_chain_hop(&self, chain: &DelegationChain, hop_index: u8) {
+    pub(super) fn revoke_chain_hop(&self, chain: &DelegationChain, hop_index: u8) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -454,6 +466,10 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
         Arc::clone(&engine),
         session_store,
         session_id,
+        Arc::new(SealGuard::new(
+            PassedVariables::default(),
+            || unreachable!(),
+        )),
     );
 
     // Before hot-reload: `src/payments` is completely invisible (`Denied`):
@@ -726,6 +742,120 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
     ctl_srv.shutdown();
 }
 
+fn start_review_session(
+    store: &LocalSessionStore,
+    fx: &LiveGatewayFixture,
+    workspace: &CanonicalName,
+    worker_chain: &[u8],
+    control_socket: &Path,
+) -> capgate_protocol::ObjectId {
+    if cfg!(target_os = "linux") {
+        return store
+            .prepare_enforced_session(PrepareEnforcedParams {
+                workspace_name: workspace,
+                changes: SessionChangesMode::Review,
+                session_id: None,
+                worker_chain_bytes: worker_chain,
+                epoch: &fx.epoch,
+                live_state: None,
+                bound_state_deployment: None,
+                control_socket_path: control_socket,
+                now: fx.now,
+            })
+            .unwrap()
+            .session_id;
+    }
+    let (view, _) = store
+        .create_staged_review_session(workspace, worker_chain, &fx.epoch, None, fx.now)
+        .unwrap();
+    view.session_id()
+}
+
+#[test]
+fn a_running_session_cannot_be_frozen_while_a_change_holds_a_passed_value() {
+    const TOKEN: &str = "synthetic-token-91c4";
+    let fx = LiveGatewayFixture::start("seal", SCHEMA_VERSION_V2);
+    let tmp = TempHarnessDir::new("seal-store");
+    let worker = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let scope = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/auth").unwrap();
+    let raw = mint_root_grant_v2(
+        &fx.root_kp,
+        &worker.public_key(),
+        fx.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope,
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: CallOperation::ReadFile.required_mask()
+                | CallOperation::ListDirectory.required_mask()
+                | CallOperation::WriteFile.required_mask(),
+            can_delegate: false,
+            not_before: fx.now - 60,
+            exp: fx.now + 3600,
+        },
+    )
+    .unwrap();
+    let store = LocalSessionStore::open_or_init(&tmp.path().join("sessions")).unwrap();
+    let workspace = CanonicalName::parse("proj").unwrap();
+    store
+        .init_workspace(&workspace, &fx.ws_dir, ProfileId::Default)
+        .unwrap();
+    let (ctl_guard, ctl_listener) = ControlEndpointGuard::bind_private().unwrap();
+    let ctl_sock = ctl_guard.socket_path().to_path_buf();
+    let session_id = start_review_session(&store, &fx, &workspace, &raw, &ctl_sock);
+    let engine = EnforcedVfsEngine::new(VfsInitParams {
+        source: KeyringGatewaySource::connect_primary(SourceConnectParams {
+            leaf_key: worker,
+            primary_chain: DelegationChain::decode_exact(&raw).unwrap(),
+            epoch: fx.epoch.clone(),
+            gateway_pub: fx.gw_pub.clone(),
+            gateway_socket: fx.sock_path.clone(),
+            now: fx.now,
+        })
+        .unwrap(),
+        base_snapshot: fx.base_snapshot.clone(),
+        primary_include: scope,
+        primary_excludes: Vec::new(),
+        review_overlay: true,
+        budgets: OverlayBudgets::default(),
+    });
+    let engine = Arc::new(Mutex::new(engine.unwrap()));
+    let names = ["AGENT_TOKEN".to_owned()];
+    let passed = PassedVariables::read(&names, &[], |_| Some(TOKEN.into()));
+    let seal = SealGuard::new(passed.ok().unwrap(), || fx.base_snapshot.clone());
+    let mut server = RunningControlServer::spawn(
+        ctl_guard,
+        ctl_listener,
+        Arc::clone(&engine),
+        store,
+        session_id,
+        Arc::new(seal),
+    );
+
+    let auth = {
+        let mut g = engine.lock().unwrap();
+        let src = g.lookup(INO_ROOT, "src").unwrap();
+        let auth = g.lookup(src.ino, "auth").unwrap();
+        let (file, handle) = g.create(auth.ino, "notes.txt", 0o644, false).unwrap();
+        g.write(file.ino, handle, 0, TOKEN.as_bytes()).unwrap();
+        g.release(file.ino, handle).unwrap();
+        auth.ino
+    };
+    let refused = send_control_freeze(&ctl_sock).unwrap_err();
+    assert!(
+        refused.contains("src/auth/notes.txt contains the value of AGENT_TOKEN"),
+        "{refused}"
+    );
+    assert!(!refused.contains(TOKEN));
+    // The session can still correct the file, and then freezing works.
+    assert!(engine.lock().unwrap().is_writable_mount());
+    engine.lock().unwrap().unlink(auth, "notes.txt").unwrap();
+    send_control_freeze(&ctl_sock).unwrap();
+    assert!(!engine.lock().unwrap().is_writable_mount());
+    server.shutdown();
+}
+
 #[test]
 fn private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_revocation() {
     let fx = LiveGatewayFixture::start("review-ov", SCHEMA_VERSION_V2);
@@ -773,28 +903,7 @@ fn private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_r
     let ctl_sock = ctl_guard.socket_path().to_path_buf();
 
     // Create a session directory in `session_store` so `send_control_freeze` + `freeze_or_diff_session` compose end-to-end:
-    let session_id = if cfg!(target_os = "linux") {
-        session_store
-            .prepare_enforced_session(PrepareEnforcedParams {
-                workspace_name: &ws_name,
-                changes: SessionChangesMode::Review,
-                session_id: None,
-                worker_chain_bytes: &worker_raw,
-                epoch: &fx.epoch,
-                live_state: None,
-                bound_state_deployment: None,
-                control_socket_path: &ctl_sock,
-                now: fx.now,
-            })
-            .unwrap()
-            .session_id
-    } else {
-        session_store
-            .create_staged_review_session(&ws_name, &worker_raw, &fx.epoch, None, fx.now)
-            .unwrap()
-            .0
-            .session_id()
-    };
+    let session_id = start_review_session(&session_store, &fx, &ws_name, &worker_raw, &ctl_sock);
 
     let engine = Arc::new(Mutex::new(
         EnforcedVfsEngine::new(VfsInitParams {
@@ -821,6 +930,10 @@ fn private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_r
         Arc::clone(&engine),
         session_store.clone(),
         session_id,
+        Arc::new(SealGuard::new(
+            PassedVariables::default(),
+            || unreachable!(),
+        )),
     );
 
     let open_writer_handle = {

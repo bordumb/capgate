@@ -207,6 +207,48 @@ pub(crate) fn finish_session<T>(
     }
 }
 
+fn admit_requests(
+    gw: &mut Gateway,
+    paths: Option<ExportPaths<'_>>,
+    startup: Startup,
+) -> Result<(), RuntimeError> {
+    // A listener must also publish before binding an idle, clean store.
+    let publish = match startup {
+        Startup::Caller => gw.checkpoint_required_for_admission || gw.export_failed,
+        #[cfg(unix)]
+        Startup::Listener => true,
+    };
+    if publish {
+        finish_session(gw, paths, Ok(()))?;
+    }
+    gw.ensure_admitting()
+}
+
+/// Lifecycle for a caller that embeds its own [`crate::GatewayServer`] instead of using
+/// [`GatewayConfig::serve`]. Skipping either step leaves a store that admits nothing until the
+/// next checkpoint.
+#[cfg(unix)]
+impl Gateway {
+    /// Recover interrupted attempts, checkpoint and publish. Call before binding the listener.
+    pub fn settle_before_serving(
+        &mut self,
+        paths: Option<ExportPaths<'_>>,
+    ) -> Result<(), RuntimeError> {
+        preflight(self, paths)?;
+        self.recover_incomplete()?;
+        admit_requests(self, paths, Startup::Listener)
+    }
+
+    /// Checkpoint and publish after the listener stops, preserving any serving error.
+    pub fn settle_after_serving<T>(
+        &mut self,
+        paths: Option<ExportPaths<'_>>,
+        served: Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        finish_session(self, paths, served)
+    }
+}
+
 impl GatewayConfig<'_> {
     pub(crate) fn check_paths(&self, extra: &[(&str, &Path)]) -> Result<(), RuntimeError> {
         let mut paths = vec![("gateway key", self.gateway_key)];
@@ -294,16 +336,7 @@ impl GatewayConfig<'_> {
     ) -> Result<Gateway, RuntimeError> {
         let mut gw =
             self.open_with_adapters_and_genesis_check(verify_from_genesis, adapters, load_key)?;
-        // A listener must also publish before binding an idle, clean store.
-        let publish = match startup {
-            Startup::Caller => gw.checkpoint_required_for_admission || gw.export_failed,
-            #[cfg(unix)]
-            Startup::Listener => true,
-        };
-        if publish {
-            finish_session(&mut gw, self.exports, Ok(()))?;
-        }
-        gw.ensure_admitting()?;
+        admit_requests(&mut gw, self.exports, startup)?;
         Ok(gw)
     }
 

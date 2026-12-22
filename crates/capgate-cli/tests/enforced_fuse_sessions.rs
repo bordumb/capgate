@@ -408,10 +408,12 @@ mod linux_kernel_acceptance {
         false
     }
 
-    fn wait_for_path(path: &Path) {
+    /// The gateway creates its socket first and restricts it afterwards.
+    fn wait_for_private_socket(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if fs::symlink_metadata(path).is_ok() {
+            if fs::symlink_metadata(path).is_ok_and(|m| m.permissions().mode() & 0o777 == 0o600) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -578,7 +580,7 @@ mod linux_kernel_acceptance {
                 .spawn()
                 .unwrap();
             let guard = ChildKillGuard(Some(srv));
-            wait_for_path(&gw_sock);
+            wait_for_private_socket(&gw_sock);
 
             Self {
                 tmp,

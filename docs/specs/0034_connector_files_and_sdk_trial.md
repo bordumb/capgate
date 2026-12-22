@@ -396,4 +396,5 @@ this spec may be paid-only.
    result, someone must decide. That needs its own signed record and may need a
    second person.
 3. **How an enforced session calls a connector.** It has no route to the gateway for
-   this today. Decide after this trial and Spec 0031 (outbound channels for enforced sessions).
+   this today. Decide after this trial and
+   [Spec 0031](0031_outbound_channels_for_enforced_sessions.md).

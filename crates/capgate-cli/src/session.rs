@@ -6,8 +6,8 @@ use super::{
     args::{ParsedArgs, RequestedRunMode, parse_id, parse_profile, parse_requested_run_mode},
     delegate::submit_signed_revoke_order,
     enforced_session::{
-        EnforcedGatewayMode, EnforcedSessionRequest, notify_live_session_freeze_if_active,
-        run_enforced_fuse_session,
+        BackingTree, EnforcedGatewayMode, EnforcedSessionRequest,
+        notify_live_session_freeze_if_active, run_enforced_fuse_session, setup::SessionSetup,
     },
     format::CliError,
     help::{detect_help_mode, render_command_help},
@@ -189,8 +189,11 @@ fn execute_enforced_run(
         host_caps,
         env_allowlist: &allowlist,
         now,
+        channel: None,
+        setup: SessionSetup::default(),
         command,
-    })?)
+    })?
+    .view)
 }
 
 struct EnforcedHomePaths {
@@ -307,7 +310,7 @@ fn parse_embedded_state_mode<'a>(
             state_path,
             gateway_key: Box::new(gateway_key),
             gateway_key_path: gw_key_path,
-            workspace_dir: ws_dir,
+            backing_tree: ws_dir.map_or(BackingTree::ManagedHead, BackingTree::WholeDirectory),
             export_paths,
         },
         Vec::new(),

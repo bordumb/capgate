@@ -1,14 +1,19 @@
 //! Single audited `unsafe` Linux kernel syscall boundary for unprivileged user/mount/network/PID
 //! namespace isolation, `pivot_root` minimal rootfs jail, `/dev/fuse` mounting, pre-exec
-//! containment self-probing, `SIGINT`/`SIGTERM` teardown, and `seccomp_unotify` `mmap` supervision
+//! containment self-probing, signal teardown, and `seccomp_unotify` `mmap` supervision
 //! (`Spec 0005 §5`, `Spec 0026 §3.1, §3.4`).
 
-use std::collections::BTreeSet;
+use super::setup::{
+    passed_env::PassedVariables,
+    program::{ProgramDir, SYSTEM_DIRS, opt_dirs},
+};
+use super::startup_check::confirm_only_way_out;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::mem::{MaybeUninit, size_of, zeroed};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -25,9 +30,18 @@ const FUSE_CTL_SUPER_MAGIC: i128 = 0x6573_5543;
 const CONTROL_PROBE_TEXT: &[u8] = b"outside the protected workspace\n";
 const STAGING_TMP_ROOT: &str = "/tmp";
 const STAGING_NEW_ROOT: &str = "/tmp/cg-root";
+const STAGING_EMPTY_DIR: &str = "/tmp/cg-empty";
 const GUEST_WORKSPACE_MOUNT: &str = "/workspace";
 const GUEST_SCRATCH_DIR: &str = "/scratch";
 const GUEST_CONTROL_FILE: &str = "/run/capgate/control.txt";
+
+/// Public certificate lists, so that a client can check who it is talking to.
+const PUBLIC_CERTIFICATES: [&str; 4] = [
+    "/etc/ssl/certs",
+    "/etc/ssl/cert.pem",
+    "/etc/pki/tls/certs",
+    "/etc/pki/ca-trust/extracted",
+];
 
 static TERMINATION_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
@@ -48,6 +62,12 @@ pub(crate) struct LinuxChildSpec {
     pub forbidden_dirs: Vec<PathBuf>,
     pub forbidden_files: Vec<PathBuf>,
     pub env_pairs: Vec<(&'static str, String)>,
+    /// Bind the session's only network endpoint and hand its listener to the supervisor.
+    pub with_endpoint: bool,
+    /// Give the session its own terminal in place of the owner's.
+    pub with_terminal: bool,
+    pub programs: Vec<ProgramDir>,
+    pub passed: PassedVariables,
     pub command: Vec<String>,
 }
 
@@ -59,11 +79,17 @@ pub(crate) struct SpawnedLinuxChild {
     pub blocked_dev: u64,
     pub seccomp_sock: OwnedFd,
     pub ready_writer: File,
+    pub endpoint: Option<TcpListener>,
+    /// Controlling side of the session's own terminal.
+    pub terminal: Option<OwnedFd>,
 }
 
-struct SignalHandlerGuard {
-    old_int: libc::sigaction,
-    old_term: libc::sigaction,
+/// Signals that must end the session tidily, so that its state and the owner's terminal are left
+/// in order.
+const ENDING_SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+pub(super) struct SignalHandlerGuard {
+    before: Vec<(libc::c_int, libc::sigaction)>,
 }
 
 extern "C" fn handle_termination_signal(sig: libc::c_int) {
@@ -71,35 +97,57 @@ extern "C" fn handle_termination_signal(sig: libc::c_int) {
 }
 
 impl SignalHandlerGuard {
-    fn install() -> io::Result<Self> {
+    pub fn install() -> io::Result<Self> {
         TERMINATION_SIGNAL.store(0, Ordering::SeqCst);
-        // SAFETY: installs an async-signal-safe atomic handler for `SIGINT` and `SIGTERM`.
-        unsafe {
-            let mut action: libc::sigaction = zeroed();
-            action.sa_sigaction = handle_termination_signal as *const () as usize;
-            libc::sigemptyset(&mut action.sa_mask);
-            action.sa_flags = 0;
-            let mut old_int: libc::sigaction = zeroed();
-            let mut old_term: libc::sigaction = zeroed();
-            check_rc(libc::sigaction(libc::SIGINT, &action, &mut old_int) as _)?;
-            if let Err(err) = check_rc(libc::sigaction(libc::SIGTERM, &action, &mut old_term) as _)
-            {
-                let _ = libc::sigaction(libc::SIGINT, &old_int, core::ptr::null_mut());
-                return Err(err);
+        let mut guard = Self { before: Vec::new() };
+        for signal in ENDING_SIGNALS {
+            // SAFETY: installs an async-signal-safe handler that only stores to an atomic.
+            unsafe {
+                let mut old: libc::sigaction = zeroed();
+                check_rc(libc::sigaction(signal, core::ptr::null(), &mut old) as _)?;
+                // Under `nohup`, a closed terminal must not end the session.
+                if signal == libc::SIGHUP && old.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                let mut action: libc::sigaction = zeroed();
+                action.sa_sigaction = handle_termination_signal as *const () as usize;
+                libc::sigemptyset(&mut action.sa_mask);
+                check_rc(libc::sigaction(signal, &action, core::ptr::null_mut()) as _)?;
+                guard.before.push((signal, old));
             }
-            Ok(Self { old_int, old_term })
         }
+        Ok(guard)
     }
 }
 
 impl Drop for SignalHandlerGuard {
     fn drop(&mut self) {
-        // SAFETY: restores the prior `SIGINT` and `SIGTERM` dispositions saved at install time.
-        unsafe {
-            let _ = libc::sigaction(libc::SIGINT, &self.old_int, core::ptr::null_mut());
-            let _ = libc::sigaction(libc::SIGTERM, &self.old_term, core::ptr::null_mut());
+        for (signal, old) in &self.before {
+            // SAFETY: restores a disposition saved at install time.
+            unsafe {
+                let _ = libc::sigaction(*signal, old, core::ptr::null_mut());
+            }
         }
     }
+}
+
+/// Make the last close of `socket` drop data the other side has not received.
+pub(super) fn discard_unsent_on_close(socket: &impl AsFd) -> io::Result<()> {
+    let now = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: passes one live `linger` value and its size.
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_fd().as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&raw const now).cast(),
+            size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+    check_rc(rc as _).map(|_| ())
 }
 
 fn check_rc(rc: libc::c_long) -> io::Result<libc::c_long> {
@@ -165,6 +213,7 @@ pub(crate) fn validate_stdio_descriptors() -> Result<(), String> {
 /// mount `/dev/fuse` at `/workspace`, and return the `/dev/fuse` descriptor to the supervisor.
 pub(crate) fn spawn_isolated_fuse_child(spec: LinuxChildSpec) -> Result<SpawnedLinuxChild, String> {
     let (host_uid, host_gid) = current_uid_gid();
+    let (with_endpoint, with_terminal) = (spec.with_endpoint, spec.with_terminal);
     // SAFETY: `getpid` reads the calling process ID.
     let parent_pid = unsafe { libc::getpid() };
     let (parent_fuse, child_fuse) =
@@ -198,8 +247,14 @@ pub(crate) fn spawn_isolated_fuse_child(spec: LinuxChildSpec) -> Result<SpawnedL
     drop(child_fuse);
     drop(child_seccomp);
     drop(ready_r);
-    let (fuse_fd, blocked_dev) = match recv_fd_with_u64(&parent_fuse) {
-        Ok(pair) => pair,
+    let receive = || recv_fd_with_u64(&parent_fuse);
+    let received = with_endpoint
+        .then(receive)
+        .transpose()
+        .and_then(|endpoint| Ok((endpoint, with_terminal.then(receive).transpose()?)))
+        .and_then(|(endpoint, terminal)| Ok((endpoint, terminal, receive()?)));
+    let (endpoint, terminal, (fuse_fd, blocked_dev)) = match received {
+        Ok(handed) => handed,
         Err(e) => {
             reap_failed_child(pid);
             return Err(format!(
@@ -215,6 +270,8 @@ pub(crate) fn spawn_isolated_fuse_child(spec: LinuxChildSpec) -> Result<SpawnedL
         blocked_dev,
         seccomp_sock: parent_seccomp,
         ready_writer: File::from(ready_w),
+        endpoint: endpoint.map(|(fd, _)| TcpListener::from(fd)),
+        terminal: terminal.map(|(fd, _)| fd),
     })
 }
 
@@ -300,6 +357,7 @@ fn bootstrap_pid_namespace(
     Ok(wait_blocking_pid(inner_pid))
 }
 
+/// The caller holds a [`SignalHandlerGuard`], so that an ending signal is seen here.
 pub(crate) fn supervise_child_until_exit(
     mut ready_writer: File,
     seccomp_sock: OwnedFd,
@@ -307,8 +365,6 @@ pub(crate) fn supervise_child_until_exit(
     blocked_dev: u64,
     host_uid: u32,
 ) -> Result<(i32, bool), String> {
-    let _sig_guard = SignalHandlerGuard::install()
-        .map_err(|e| format!("install SIGINT/SIGTERM supervisor handler: {e}"))?;
     ready_writer
         .write_all(b"R")
         .map_err(|e| format!("signal FUSE readiness to child: {e}"))?;
@@ -334,11 +390,27 @@ fn inner_pid1_entry(
     child_fuse: OwnedFd,
     child_seccomp: OwnedFd,
     mut ready_r: OwnedFd,
-    spec: LinuxChildSpec,
+    mut spec: LinuxChildSpec,
 ) -> Result<(), String> {
     configure_inner_pdeath(bootstrap_pid)?;
+    let mut endpoint_port = None;
+    if spec.with_endpoint {
+        let (listener, port) = bind_loopback_endpoint()?;
+        endpoint_port = Some(port);
+        send_fd_with_u64(&child_fuse, listener.as_raw_fd(), u64::from(port))
+            .map_err(|e| format!("handoff endpoint fd: {e}"))?;
+        point_clients_at_endpoint(&mut spec.env_pairs, port);
+    }
     let (fuse_fd, blocked_dev) =
         build_pivot_root_jail(host_uid, host_gid, spec.read_only_mount, &spec)?;
+    let terminal = spec.with_terminal.then(open_session_terminal).transpose()?;
+    let terminal = terminal
+        .map(|(controller, session_side)| {
+            send_fd_with_u64(&child_fuse, controller.as_raw_fd(), 0)
+                .map_err(|e| format!("handoff terminal fd: {e}"))?;
+            Ok::<_, String>(session_side)
+        })
+        .transpose()?;
     send_fd_with_u64(&child_fuse, fuse_fd.as_raw_fd(), blocked_dev)
         .map_err(|e| format!("handoff /dev/fuse fd: {e}"))?;
     drop(fuse_fd);
@@ -355,10 +427,181 @@ fn inner_pid1_entry(
     drop(listener);
     drop(child_seccomp);
 
-    close_fds_from_3()?;
+    close_fds_from_3_except(terminal.as_ref())?;
+    prevent_memory_dumps()?;
     restore_guest_dumpable_for_seccomp(supervisor_pid)?;
     run_pre_exec_self_probe(&spec.forbidden_dirs, &spec.forbidden_files)?;
-    exec_scrubbed_guest(&spec.command, &spec.env_pairs)
+    confirm_only_way_out(endpoint_port)?;
+    match terminal {
+        Some(terminal) => run_guest_on_terminal(terminal, supervisor_pid, &spec),
+        None => exec_scrubbed_guest(&spec),
+    }
+}
+
+/// A dump would store passed values outside the session. The kernel skips a dump file below one
+/// page, and treats exactly 1 as "never" for a collector program, which it starts even for 0.
+fn prevent_memory_dumps() -> Result<(), String> {
+    // SAFETY: both calls use one live `rlimit`.
+    unsafe {
+        let mut limit: libc::rlimit = zeroed();
+        check_rc(libc::getrlimit(libc::RLIMIT_CORE, &mut limit) as _)
+            .map_err(|e| format!("read memory dump limit: {e}"))?;
+        limit.rlim_max = limit.rlim_max.min(1);
+        limit.rlim_cur = limit.rlim_max;
+        check_rc(libc::setrlimit(libc::RLIMIT_CORE, &limit) as _)
+            .map_err(|e| format!("prevent memory dumps: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Start the command as the leader of its own terminal, and wait for it.
+///
+/// The command must not be process 1 here: the kernel ignores Ctrl-C for process 1 unless the
+/// program handles it. This process keeps the supervisor's memory, including keys, so it first
+/// makes itself unreadable to the session.
+fn run_guest_on_terminal(
+    terminal: OwnedFd,
+    supervisor_pid: libc::pid_t,
+    spec: &LinuxChildSpec,
+) -> Result<(), String> {
+    // SAFETY: plain calls on descriptors this process owns. The process is single-threaded, so the
+    // forked child may keep running Rust code.
+    let guest = unsafe {
+        for fd in 0..=2 {
+            if libc::isatty(fd) == 1 {
+                check_rc(libc::dup2(terminal.as_raw_fd(), fd) as _)
+                    .map_err(|e| format!("attach session terminal: {e}"))?;
+            }
+        }
+        check_rc(libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) as _)
+            .map_err(|e| format!("protect session process 1: {e}"))?;
+        check_rc(libc::fork() as _).map_err(|e| format!("fork session command: {e}"))?
+    } as libc::pid_t;
+    if guest == 0 {
+        lead_terminal(terminal)?;
+        restore_guest_dumpable_for_seccomp(supervisor_pid)?;
+        return exec_scrubbed_guest(spec);
+    }
+    drop(terminal);
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: waits for any child, because process 1 also inherits orphans.
+        let ended = unsafe { libc::waitpid(-1, &mut status, 0) };
+        if ended == guest {
+            // SAFETY: leaving process 1 ends every process in the session.
+            unsafe { libc::_exit(decode_status(status)) }
+        }
+        if ended < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return Err("lost track of the session command".into());
+        }
+    }
+}
+
+/// Leave the owner's process session and take `terminal` as the controlling terminal.
+fn lead_terminal(terminal: OwnedFd) -> Result<(), String> {
+    // SAFETY: a forked child is never a group leader, so `setsid` can succeed. `TIOCSCTTY` takes
+    // an integer argument.
+    unsafe {
+        check_rc(libc::setsid() as _).map_err(|e| format!("setsid: {e}"))?;
+        check_rc(libc::ioctl(terminal.as_raw_fd(), libc::TIOCSCTTY as _, 0) as _)
+            .map_err(|e| format!("take session terminal: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Open a new terminal pair. Inside a session it belongs to the session's own `devpts`, which no
+/// other terminal is part of.
+pub(super) fn open_session_terminal() -> Result<(OwnedFd, OwnedFd), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let open = |path: &str| {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(path)
+            .map(OwnedFd::from)
+            .map_err(|e| format!("open {path}: {e}"))
+    };
+    let controller = open("/dev/ptmx")?;
+    let mut number: libc::c_uint = 0;
+    let unlocked: libc::c_int = 0;
+    // SAFETY: both ioctls use a live integer of the size the kernel expects.
+    unsafe {
+        check_rc(libc::ioctl(controller.as_raw_fd(), libc::TIOCSPTLCK as _, &unlocked) as _)
+            .map_err(|e| format!("unlock session terminal: {e}"))?;
+        check_rc(libc::ioctl(controller.as_raw_fd(), libc::TIOCGPTN as _, &mut number) as _)
+            .map_err(|e| format!("number session terminal: {e}"))?;
+    }
+    let session_side = open(&format!("/dev/pts/{number}"))?;
+    Ok((controller, session_side))
+}
+
+/// Saved line settings of a terminal.
+pub(super) struct TerminalMode(libc::termios);
+
+pub(super) fn read_terminal_mode(terminal: &impl AsFd) -> io::Result<TerminalMode> {
+    let mut mode = MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: `tcgetattr` fills `mode` when it succeeds.
+    unsafe {
+        check_rc(libc::tcgetattr(terminal.as_fd().as_raw_fd(), mode.as_mut_ptr()) as _)?;
+        Ok(TerminalMode(mode.assume_init()))
+    }
+}
+
+/// Also discards input that nobody has read yet.
+pub(super) fn set_terminal_mode(terminal: &impl AsFd, mode: &TerminalMode) -> io::Result<()> {
+    // SAFETY: `mode` holds settings read from a terminal.
+    let rc = unsafe { libc::tcsetattr(terminal.as_fd().as_raw_fd(), libc::TCSAFLUSH, &mode.0) };
+    check_rc(rc as _).map(|_| ())
+}
+
+/// Deliver every key unchanged instead of acting on Ctrl-C or line editing here.
+pub(super) fn set_raw_mode(terminal: &impl AsFd, before: &TerminalMode) -> io::Result<()> {
+    let mut raw = TerminalMode(before.0);
+    // SAFETY: edits a private copy of valid settings.
+    unsafe { libc::cfmakeraw(&mut raw.0) };
+    set_terminal_mode(terminal, &raw)
+}
+
+/// Copy the window size, which also tells the session's program about a change.
+pub(super) fn match_window_size(from: &impl AsFd, to: &impl AsFd) -> io::Result<()> {
+    let read = |fd: RawFd| {
+        // SAFETY: all-zero is a valid `winsize`, and the ioctl writes only that struct.
+        unsafe {
+            let mut size: libc::winsize = zeroed();
+            check_rc(libc::ioctl(fd, libc::TIOCGWINSZ as _, &mut size) as _)?;
+            io::Result::Ok(size)
+        }
+    };
+    let (from, to) = (from.as_fd().as_raw_fd(), to.as_fd().as_raw_fd());
+    let (want, have) = (read(from)?, read(to)?);
+    if (want.ws_row, want.ws_col) != (have.ws_row, have.ws_col) {
+        // SAFETY: the ioctl reads one live `winsize`.
+        check_rc(unsafe { libc::ioctl(to, libc::TIOCSWINSZ as _, &want) } as _)?;
+    }
+    Ok(())
+}
+
+/// Whether this process may use `terminal` without the shell stopping it.
+pub(super) fn has_foreground(terminal: &impl AsFd) -> bool {
+    // SAFETY: both calls only read process and terminal state.
+    unsafe { libc::tcgetpgrp(terminal.as_fd().as_raw_fd()) == libc::getpgrp() }
+}
+
+/// Wait for data or a hang-up. Returns `false` when `timeout` passes first.
+pub(super) fn wait_readable(source: &impl AsFd, timeout: std::time::Duration) -> io::Result<bool> {
+    let mut poll = libc::pollfd {
+        fd: source.as_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `poll` lives across the call.
+    match check_rc(unsafe { libc::poll(&mut poll, 1, millis) } as _) {
+        Ok(ready) => Ok(ready > 0),
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 fn restore_guest_dumpable_for_seccomp(supervisor_pid: libc::pid_t) -> Result<(), String> {
@@ -447,6 +690,9 @@ fn build_pivot_root_jail(
     mount_tmpfs_at(STAGING_NEW_ROOT, "size=33554432,mode=0755", false)?;
     create_jail_skeleton(STAGING_NEW_ROOT)?;
     mount_minimal_dev(STAGING_NEW_ROOT)?;
+    if spec.with_terminal {
+        mount_session_terminals(STAGING_NEW_ROOT)?;
+    }
     let (fuse_fd, blocked_dev) = mount_guest_fuse(
         &format!("{STAGING_NEW_ROOT}{GUEST_WORKSPACE_MOUNT}"),
         host_uid,
@@ -496,10 +742,31 @@ fn mount_minimal_dev(root: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Mount a `devpts` that starts empty. `/dev/tty` is each process's own controlling terminal.
+fn mount_session_terminals(root: &str) -> Result<(), String> {
+    let pts = format!("{root}/dev/pts");
+    create_guest_dir(&pts, 0o755)?;
+    let dst = CString::new(pts).map_err(|e| e.to_string())?;
+    // SAFETY: all arguments are valid C strings.
+    unsafe {
+        check_rc(libc::mount(
+            c"devpts".as_ptr(),
+            dst.as_ptr(),
+            c"devpts".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NOEXEC,
+            c"newinstance,ptmxmode=0666,mode=0600".as_ptr().cast(),
+        ) as _)
+        .map_err(|e| format!("mount session terminals: {e}"))?;
+    }
+    std::os::unix::fs::symlink("pts/ptmx", format!("{root}/dev/ptmx"))
+        .map_err(|e| format!("link /dev/ptmx: {e}"))?;
+    let tty = format!("{root}/dev/tty");
+    fs::write(&tty, b"").map_err(|e| format!("create {tty}: {e}"))?;
+    bind_mount_path("/dev/tty", &tty, false)
+}
+
 fn mount_readonly_runtime_roots(root: &str, spec: &LinuxChildSpec) -> Result<(), String> {
-    for sys_dir in [
-        "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
-    ] {
+    for sys_dir in SYSTEM_DIRS {
         mirror_readonly_host_entry(root, sys_dir)?;
     }
     for etc_entry in [
@@ -513,35 +780,82 @@ fn mount_readonly_runtime_roots(root: &str, spec: &LinuxChildSpec) -> Result<(),
     ] {
         mirror_readonly_host_entry(root, etc_entry)?;
     }
-    for opt_root in collect_opt_toolchain_roots(spec) {
+    if spec.with_endpoint {
+        for certificates in PUBLIC_CERTIFICATES {
+            mirror_readonly_host_entry(root, certificates)?;
+        }
+    }
+    let path = spec.env_pairs.iter().find(|(name, _)| *name == "PATH");
+    let search_path = path.map_or("", |(_, value)| value.as_str());
+    for opt_root in opt_dirs(spec.command.first().map(String::as_str), search_path) {
         mirror_readonly_host_entry(root, &opt_root)?;
+    }
+    if !spec.programs.is_empty() {
+        create_guest_dir(STAGING_EMPTY_DIR, 0o555)?;
+    }
+    for program in &spec.programs {
+        mount_program_dir(root, program)?;
     }
     Ok(())
 }
 
-fn collect_opt_toolchain_roots(spec: &LinuxChildSpec) -> BTreeSet<String> {
-    let mut roots = BTreeSet::new();
-    let mut inspect_path = |raw: &str| {
-        if let Some(rest) = raw.strip_prefix("/opt/")
-            && let Some(first) = rest.split('/').next()
-            && !first.is_empty()
-            && first != "."
-            && first != ".."
-        {
-            roots.insert(format!("/opt/{first}"));
-        }
+/// Show one directory at its own path, read-only.
+///
+/// A plain bind mount would let the session connect to the owner's sockets and pipes in there. In
+/// an overlay each file is a separate object, so those lead nowhere, even ones created later.
+fn mount_program_dir(root: &str, program: &ProgramDir) -> Result<(), String> {
+    let path = program
+        .path()
+        .to_str()
+        .ok_or("program directory path is not valid text")?;
+    if SYSTEM_DIRS
+        .iter()
+        .any(|dir| program.path().starts_with(dir))
+    {
+        return Ok(());
+    }
+    let dst = format!("{root}{path}");
+    fs::create_dir_all(&dst).map_err(|e| format!("mkdir {dst}: {e}"))?;
+    let source = open_checked_program_dir(program)?;
+    // An overlay without a writable layer needs two directories. Naming the first by descriptor
+    // uses the very directory that was checked, whatever characters its path has.
+    let layers = format!(
+        "lowerdir=/proc/self/fd/{}:{STAGING_EMPTY_DIR}",
+        source.as_raw_fd()
+    );
+    mount_readonly_overlay(&dst, &layers).map_err(|e| {
+        format!("cannot show {path}: {e}. Another file system may be mounted inside it, or this system does not allow overlay mounts")
+    })
+}
+
+fn mount_readonly_overlay(target: &str, layers: &str) -> io::Result<()> {
+    let (target, layers) = (CString::new(target)?, CString::new(layers)?);
+    // SAFETY: all arguments are valid C strings.
+    let rc = unsafe {
+        libc::mount(
+            c"overlay".as_ptr(),
+            target.as_ptr(),
+            c"overlay".as_ptr(),
+            libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
+            layers.as_ptr().cast(),
+        )
     };
-    if let Some(cmd0) = spec.command.first() {
-        inspect_path(cmd0);
+    check_rc(rc as _).map(|_| ())
+}
+
+fn open_checked_program_dir(program: &ProgramDir) -> Result<File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = program.path().display();
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(program.path())
+        .map_err(|e| format!("open {path}: {e}"))?;
+    let meta = dir.metadata().map_err(|e| format!("stat {path}: {e}"))?;
+    if !program.is_same_dir(&meta) {
+        return Err(format!("{path} was replaced after it was checked"));
     }
-    for (k, v) in &spec.env_pairs {
-        if *k == "PATH" {
-            for entry in v.split(':') {
-                inspect_path(entry);
-            }
-        }
-    }
-    roots
+    Ok(dir)
 }
 
 fn mirror_readonly_host_entry(root: &str, host_path: &str) -> Result<(), String> {
@@ -761,13 +1075,9 @@ fn close_fds_except_three(fd_a: RawFd, fd_b: RawFd, fd_c: RawFd) -> Result<(), S
     Ok(())
 }
 
-fn close_fds_from_3() -> Result<(), String> {
-    // SAFETY: closes all inherited descriptors `>= 3` before pre-exec probe and `execve`.
-    unsafe {
-        check_rc(libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32))
-            .map_err(|e| format!("close_range(3..): {e}"))?;
-    }
-    Ok(())
+fn close_fds_from_3_except(kept: Option<&OwnedFd>) -> Result<(), String> {
+    let kept = kept.map_or(0, AsRawFd::as_raw_fd);
+    close_fds_except_three(kept, 0, 0)
 }
 
 fn run_pre_exec_self_probe(
@@ -810,14 +1120,50 @@ fn run_pre_exec_self_probe(
     Ok(())
 }
 
-fn exec_scrubbed_guest(
-    command: &[String],
-    env_pairs: &[(&'static str, String)],
-) -> Result<(), String> {
+/// Bring up loopback in the session's own network namespace, which has no other interface or
+/// route, and listen on it.
+fn bind_loopback_endpoint() -> Result<(TcpListener, u16), String> {
+    let control =
+        UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("open network control socket: {e}"))?;
+    // SAFETY: `ifreq` is plain data for which all-zero bytes are valid, and `lo` fits its name.
+    // Both ioctls read and write only this live `ifreq`, whose flags field `SIOCGIFFLAGS` sets.
+    unsafe {
+        let mut request: libc::ifreq = std::mem::zeroed();
+        for (slot, byte) in request.ifr_name.iter_mut().zip(b"lo") {
+            *slot = *byte as libc::c_char;
+        }
+        check_rc(libc::ioctl(control.as_raw_fd(), libc::SIOCGIFFLAGS as _, &mut request) as _)
+            .map_err(|e| format!("read loopback state: {e}"))?;
+        request.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+        check_rc(libc::ioctl(control.as_raw_fd(), libc::SIOCSIFFLAGS as _, &request) as _)
+            .map_err(|e| format!("bring up loopback: {e}"))?;
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .map_err(|e| format!("bind session endpoint: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("read session endpoint: {e}"))?
+        .port();
+    Ok((listener, port))
+}
+
+/// Also drop the settings that keep package tools from trying the network at all.
+fn point_clients_at_endpoint(env_pairs: &mut Vec<(&'static str, String)>, port: u16) {
+    const OFFLINE: [&str; 3] = ["CARGO_NET_OFFLINE", "PIP_NO_INDEX", "NPM_CONFIG_OFFLINE"];
+    env_pairs
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("https_proxy") && !OFFLINE.contains(name));
+    for name in ["HTTPS_PROXY", "https_proxy"] {
+        env_pairs.push((name, format!("http://127.0.0.1:{port}")));
+    }
+}
+
+fn exec_scrubbed_guest(spec: &LinuxChildSpec) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
+    let command = &spec.command;
     let mut cmd = std::process::Command::new(&command[0]);
     cmd.args(&command[1..]).env_clear();
-    for (k, v) in env_pairs {
+    cmd.envs(spec.passed.for_exec());
+    for (k, v) in &spec.env_pairs {
         let val = match *k {
             "CAPGATE_SCRATCH_DIR" => GUEST_SCRATCH_DIR.to_owned(),
             "HOME" => format!("{GUEST_SCRATCH_DIR}/home"),
@@ -1106,6 +1452,14 @@ fn verify_seccomp_abi() -> io::Result<()> {
     Ok(())
 }
 
+/// Socket families confined by the session's own network namespace. All others are refused.
+const GUEST_SOCKET_FAMILIES: [libc::c_int; 4] = [
+    libc::AF_UNIX,
+    libc::AF_INET,
+    libc::AF_INET6,
+    libc::AF_NETLINK,
+];
+
 fn build_mount_scoped_bpf() -> Vec<libc::sock_filter> {
     let op = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
     let load = |offset| op(0x20, 0, 0, offset);
@@ -1135,6 +1489,14 @@ fn build_mount_scoped_bpf() -> Vec<libc::sock_filter> {
         libc::SYS_pivot_root,
     ] {
         program.extend([equal(syscall as u32, 0, 1), deny]);
+    }
+    // `CLONE_NEWNET` does not isolate every family: a VM socket still reaches the machine's host.
+    let families = GUEST_SOCKET_FAMILIES.map(|family| family as u32);
+    let count = families.len() as u8;
+    for syscall in [libc::SYS_socket, libc::SYS_socketpair] {
+        program.extend([equal(syscall as u32, 0, count + 3), load(16)]);
+        program.extend((0..count).map(|i| equal(families[usize::from(i)], count - i, 0)));
+        program.extend([deny, allow]);
     }
     program.extend([
         equal(libc::SYS_clone3 as u32, 0, 1),
@@ -1235,12 +1597,28 @@ fn evaluate_mmap_notif(
     seccomp_ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &mut id).map_err(|_| libc::EPERM)
 }
 
+/// Poll the seccomp listener. Receiving waits without a time limit, even on a non-blocking
+/// descriptor, so receive only when a request is ready. Otherwise an ending signal can be missed.
+fn poll_listener(listener_fd: RawFd, timeout_ms: libc::c_int) -> io::Result<libc::c_short> {
+    let mut poll = libc::pollfd {
+        fd: listener_fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `poll` lives across the call.
+    match check_rc(unsafe { libc::poll(&mut poll, 1, timeout_ms) } as _) {
+        Ok(_) => Ok(poll.revents),
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(0),
+        Err(err) => Err(err),
+    }
+}
+
 fn drain_mmap_notifications(
     listener_fd: RawFd,
     blocked_dev: u64,
     client_uid: Option<u32>,
 ) -> io::Result<()> {
-    loop {
+    while poll_listener(listener_fd, 0)? & libc::POLLIN != 0 {
         // SAFETY: `seccomp_notif` must be zero-initialized before `RECV`.
         let mut notif: libc::seccomp_notif = unsafe { zeroed() };
         if let Err(err) = seccomp_ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_RECV, &mut notif) {
@@ -1263,6 +1641,7 @@ fn drain_mmap_notifications(
             }
         }
     }
+    Ok(())
 }
 
 fn supervise_mmap_loop(
@@ -1272,11 +1651,6 @@ fn supervise_mmap_loop(
     client_uid: Option<u32>,
 ) -> io::Result<i32> {
     let listener_fd = listener.as_raw_fd();
-    // SAFETY: marks `listener_fd` non-blocking for `poll` + `RECV` loop.
-    unsafe {
-        let flags = check_rc(libc::fcntl(listener_fd, libc::F_GETFL) as _)? as libc::c_int;
-        check_rc(libc::fcntl(listener_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) as _)?;
-    }
     loop {
         let sig = TERMINATION_SIGNAL.load(Ordering::SeqCst);
         if sig != 0 {
@@ -1287,21 +1661,7 @@ fn supervise_mmap_loop(
         if let Some(code) = try_reap_pid(child_pid)? {
             return Ok(code);
         }
-        let mut pfd = libc::pollfd {
-            fd: listener_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` lives across `poll`.
-        let rc = unsafe { libc::poll(&mut pfd, 1, 10) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(err);
-        }
-        if (pfd.revents & libc::POLLHUP) != 0 {
+        if poll_listener(listener_fd, 10)? & libc::POLLHUP != 0 {
             drain_mmap_notifications(listener_fd, blocked_dev, client_uid)?;
             return Ok(wait_blocking_pid(child_pid));
         }

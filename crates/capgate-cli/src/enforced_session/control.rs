@@ -25,6 +25,8 @@ use std::sync::{
 use std::time::Duration;
 
 #[cfg(any(target_os = "linux", test))]
+use super::setup::passed_env::SealGuard;
+#[cfg(any(target_os = "linux", test))]
 use super::vfs::EnforcedVfsEngine;
 
 const CONTROL_MAGIC: &[u8; 5] = b"CGSC\x01";
@@ -102,12 +104,19 @@ impl RunningControlServer {
         engine: Arc<Mutex<EnforcedVfsEngine>>,
         session_store: LocalSessionStore,
         session_id: ObjectId,
+        seal: Arc<SealGuard>,
     ) -> Self {
         let sock_path = guard.socket_path().to_path_buf();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let join = std::thread::spawn(move || {
-            serve_control_loop(listener, engine, session_store, session_id, stop_flag);
+            serve_control_loop(
+                listener,
+                engine,
+                (session_store, session_id),
+                &seal,
+                &stop_flag,
+            );
         });
         Self {
             sock_path,
@@ -152,9 +161,9 @@ pub(crate) fn send_control_freeze(socket_path: &Path) -> Result<(), String> {
 fn serve_control_loop(
     listener: UnixListener,
     engine: Arc<Mutex<EnforcedVfsEngine>>,
-    session_store: LocalSessionStore,
-    session_id: ObjectId,
-    stop: Arc<AtomicBool>,
+    (session_store, session_id): (LocalSessionStore, ObjectId),
+    seal: &SealGuard,
+    stop: &AtomicBool,
 ) {
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else {
@@ -165,7 +174,7 @@ fn serve_control_loop(
         };
         let _ = stream.set_read_timeout(Some(CONTROL_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT));
-        if handle_one_control_conn(&mut stream, &engine, &session_store, session_id)
+        if handle_one_control_conn(&mut stream, &engine, (&session_store, session_id), seal)
             || stop.load(Ordering::SeqCst)
         {
             break;
@@ -177,8 +186,8 @@ fn serve_control_loop(
 fn handle_one_control_conn(
     stream: &mut UnixStream,
     engine: &Arc<Mutex<EnforcedVfsEngine>>,
-    session_store: &LocalSessionStore,
-    session_id: ObjectId,
+    session: (&LocalSessionStore, ObjectId),
+    seal: &SealGuard,
 ) -> bool {
     let req = read_control_request(stream);
     let (cmd, ts, payload) = match req {
@@ -192,7 +201,7 @@ fn handle_one_control_conn(
         let _ = write_control_reply(stream, RESP_OK, &[]);
         return true;
     }
-    let result = dispatch_control_command(cmd, ts, &payload, engine, session_store, session_id);
+    let result = dispatch_control_command((cmd, ts, &payload), engine, session, seal);
     match result {
         Ok(()) => {
             let _ = write_control_reply(stream, RESP_OK, &[]);
@@ -206,12 +215,10 @@ fn handle_one_control_conn(
 
 #[cfg(any(target_os = "linux", test))]
 fn dispatch_control_command(
-    cmd: u8,
-    ts: u64,
-    payload: &[u8],
+    (cmd, ts, payload): (u8, u64, &[u8]),
     engine: &Arc<Mutex<EnforcedVfsEngine>>,
-    session_store: &LocalSessionStore,
-    session_id: ObjectId,
+    (session_store, session_id): (&LocalSessionStore, ObjectId),
+    seal: &SealGuard,
 ) -> Result<(), String> {
     let mut guard = engine
         .lock()
@@ -229,6 +236,10 @@ fn dispatch_control_command(
         CMD_FREEZE_OVERLAY => {
             if !payload.is_empty() {
                 return Err("unexpected payload on freeze control command".into());
+            }
+            // Checked first, so that the session can still correct the file and try again.
+            if let Some(staged) = guard.export_review_overlay().map_err(|e| e.to_string())? {
+                seal.check(&staged)?;
             }
             let staged = guard.freeze_and_export_overlay()?;
             session_store

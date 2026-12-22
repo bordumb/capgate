@@ -16,7 +16,7 @@ use postgres::{Client, Transaction};
 const SESSION_POP_ROLE: &[u8] = b"capgate/ee/session-pop/v1";
 const SESSION_OPERATOR_ROLE: &[u8] = b"capgate/ee/session-operator/v1";
 
-const SESSION_SCHEMA_SQL: &str = r#"
+pub(crate) const SESSION_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS ee_fleet_sessions (
     session_id BYTEA PRIMARY KEY,
     deployment_bytes BYTEA NOT NULL,
@@ -38,12 +38,18 @@ CREATE TABLE IF NOT EXISTS ee_fleet_sessions (
     oidc_iss TEXT,
     oidc_sub TEXT,
     oidc_roles_json TEXT,
-    terminal_at BIGINT
+    terminal_at BIGINT,
+    leased_uid BIGINT,
+    runner_host TEXT,
+    terminated_by_revocation BOOLEAN NOT NULL DEFAULT FALSE
 );
 ALTER TABLE ee_fleet_sessions ADD COLUMN IF NOT EXISTS oidc_iss TEXT;
 ALTER TABLE ee_fleet_sessions ADD COLUMN IF NOT EXISTS oidc_sub TEXT;
 ALTER TABLE ee_fleet_sessions ADD COLUMN IF NOT EXISTS oidc_roles_json TEXT;
 ALTER TABLE ee_fleet_sessions ADD COLUMN IF NOT EXISTS terminal_at BIGINT;
+ALTER TABLE ee_fleet_sessions ADD COLUMN IF NOT EXISTS leased_uid BIGINT;
+ALTER TABLE ee_fleet_sessions ADD COLUMN IF NOT EXISTS runner_host TEXT;
+ALTER TABLE ee_fleet_sessions ADD COLUMN IF NOT EXISTS terminated_by_revocation BOOLEAN NOT NULL DEFAULT FALSE;
 "#;
 
 /// Versioned v1 private staged editing permissions (`Spec 0007 §3`, `EE Spec 0002 §3.2`).
@@ -351,6 +357,9 @@ pub struct SessionInspection {
     oidc_subject: Option<String>,
     verified_roles: Vec<CanonicalName>,
     terminal_at: Option<u64>,
+    leased_uid: Option<u32>,
+    runner_host: Option<String>,
+    terminated_by_revocation: bool,
 }
 
 impl SessionInspection {
@@ -398,6 +407,15 @@ impl SessionInspection {
     }
     pub fn terminal_at(&self) -> Option<u64> {
         self.terminal_at
+    }
+    pub fn leased_uid(&self) -> Option<u32> {
+        self.leased_uid
+    }
+    pub fn runner_host(&self) -> Option<&str> {
+        self.runner_host.as_deref()
+    }
+    pub fn terminated_by_revocation(&self) -> bool {
+        self.terminated_by_revocation
     }
 }
 
@@ -687,6 +705,9 @@ pub(crate) struct LoadedSessionRow {
     pub oidc_subject: Option<String>,
     pub verified_roles: Vec<CanonicalName>,
     pub terminal_at: Option<u64>,
+    pub leased_uid: Option<u32>,
+    pub runner_host: Option<String>,
+    pub terminated_by_revocation: bool,
 }
 
 impl LoadedSessionRow {
@@ -712,6 +733,9 @@ impl LoadedSessionRow {
             oidc_subject: self.oidc_subject,
             verified_roles: self.verified_roles,
             terminal_at: term,
+            leased_uid: self.leased_uid,
+            runner_host: self.runner_host,
+            terminated_by_revocation: self.terminated_by_revocation,
         }
     }
 }
@@ -727,7 +751,8 @@ pub(crate) fn load_session_row_for_update(
             "SELECT workspace_name, principal_id, leaf_kid, leaf_pub_bytes, chain_bytes, \
                     terminal_hop_digest, edit_scope, base_revision, base_manifest_digest, \
                     session_mode, lease_expires_at, edit_count, status, frozen_review_digest, \
-                    edit_rights_v1, oidc_iss, oidc_sub, oidc_roles_json, terminal_at \
+                    edit_rights_v1, oidc_iss, oidc_sub, oidc_roles_json, terminal_at, \
+                    leased_uid, runner_host, terminated_by_revocation \
              FROM ee_fleet_sessions \
              WHERE session_id = $1 AND deployment_bytes = $2 FOR UPDATE",
             &[&session_id.as_bytes().as_slice(), &dep.as_slice()],
@@ -757,6 +782,10 @@ fn decode_loaded_session(
         .get::<_, Option<i64>>(18)
         .map(|v| u64::try_from(v).map_err(|_| RuntimeError::State("negative terminal_at".into())))
         .transpose()?;
+    let leased_uid = r
+        .get::<_, Option<i64>>(19)
+        .map(|v| u32::try_from(v).map_err(|_| RuntimeError::State("corrupt leased_uid".into())))
+        .transpose()?;
     Ok(LoadedSessionRow {
         session_id,
         workspace_name: CanonicalName::parse(r.get(0))?,
@@ -778,6 +807,9 @@ fn decode_loaded_session(
         oidc_subject: r.get(16),
         verified_roles,
         terminal_at,
+        leased_uid,
+        runner_host: r.get(20),
+        terminated_by_revocation: r.get(21),
     })
 }
 
@@ -905,7 +937,7 @@ fn refresh_expiry_if_needed(
     Ok(current)
 }
 
-fn validate_leaf_grant_for_session(
+pub(crate) fn validate_leaf_grant_for_session(
     hop: &ParsedSignedHop,
     mode: SessionMode,
     edit_scope: Option<&ResourceScope>,
@@ -973,7 +1005,7 @@ pub(crate) fn verify_chain_allows_fs_path(
     Ok(())
 }
 
-fn verify_issuer_or_root_pop(
+pub(crate) fn verify_issuer_or_root_pop(
     deployment: &Deployment,
     session_id: ObjectId,
     chain_bytes: &[u8],
@@ -1027,7 +1059,7 @@ fn build_session_pop_payload(deployment: &Deployment, session_id: ObjectId, now:
     w.into_bytes()
 }
 
-fn lock_deployment_head_for_share(
+pub(crate) fn lock_deployment_head_for_share(
     tx: &mut Transaction<'_>,
     deployment: &Deployment,
 ) -> Result<(), RuntimeError> {

@@ -262,8 +262,9 @@ impl SecretlessVault {
     }
 
     /// Detect whether `candidate` contains any registered vault secret in raw UTF-8, lowercase hex,
-    /// uppercase/mixed-case hex, standard Base64 (padded/unpadded), or Base64url (padded/unpadded)
-    /// encoding (`EE Spec 0004 §3.2.1`).
+    /// uppercase/mixed-case hex, standard Base64 (padded/unpadded), Base64url (padded/unpadded),
+    /// RFC 3986 percent-URL encoding, full percent-encoding, or `x-www-form-urlencoded` form
+    /// (`EE Spec 0004 §3.2.1`, `EE Spec 0006 §3.2.1`).
     pub fn contains_any_secret_encoding(&self, candidate: &str) -> bool {
         if candidate.is_empty() {
             return false;
@@ -275,6 +276,22 @@ impl SecretlessVault {
             }
         }
         false
+    }
+
+    /// Detect whether raw `candidate` bytes contain any registered vault secret in raw byte form
+    /// or any supported text/URL/hex/Base64 encoding (`EE Spec 0006 §3.2.1`).
+    pub fn contains_any_secret_encoding_bytes(&self, candidate: &[u8]) -> bool {
+        if candidate.is_empty() {
+            return false;
+        }
+        for sec in self.secrets.values() {
+            let needle = sec.as_bytes();
+            if !needle.is_empty() && contains_subslice(candidate, needle) {
+                return true;
+            }
+        }
+        let lossy = String::from_utf8_lossy(candidate);
+        self.contains_any_secret_encoding(&lossy)
     }
 }
 
@@ -301,7 +318,42 @@ fn secret_matches_any_encoding(secret_bytes: &[u8], candidate: &str, cand_lower:
             return true;
         }
     }
+    for pct in [
+        Zeroizing::new(percent_encode_lower(secret_bytes, false, false)),
+        Zeroizing::new(percent_encode_lower(secret_bytes, true, false)),
+        Zeroizing::new(percent_encode_lower(secret_bytes, false, true)),
+    ] {
+        if cand_lower.contains(pct.as_str()) {
+            return true;
+        }
+    }
     false
+}
+
+fn percent_encode_lower(bytes: &[u8], encode_all: bool, space_as_plus: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for &b in bytes {
+        if space_as_plus && b == b' ' {
+            out.push('+');
+        } else if !encode_all
+            && (b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+        {
+            out.push((b as char).to_ascii_lowercase());
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 fn replace_subslice(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {

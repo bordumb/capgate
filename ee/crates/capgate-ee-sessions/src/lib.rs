@@ -6,6 +6,8 @@ mod git_forge;
 mod governance;
 mod manifest;
 mod oidc;
+mod runner;
+mod runner_pool;
 mod supervisor;
 mod workspace;
 
@@ -27,6 +29,15 @@ pub use manifest::{
 pub use oidc::{
     OidcAssertionClaims, OidcIssuerPolicy, OidcPrincipalVerifier, RoleCeiling,
     VerifiedOidcIdentity, mint_signed_oidc_assertion,
+};
+pub use runner::{
+    AdmittedRunnerSession, FleetRevocationPollReport, MultiUidRunnerSupervisor, RunnerAdmitParams,
+    RunnerTeardownOutcome,
+};
+pub use runner_pool::{
+    MountContract, RealHostRunnerOps, RunnerCursorStatus, RunnerHandleError, RunnerHandleGate,
+    RunnerIsolationOps, RunnerStatusReport, RunnerUidPool, SessionDirPaths, UidSlotEntry,
+    UidSlotState, detect_current_uid,
 };
 pub use supervisor::{
     FleetSessionSupervisor, HostModeVerdict, RegisteredSession, SessionInspection, SessionMode,

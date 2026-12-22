@@ -1,0 +1,225 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Quantified, zero-axiom AnTT proofs for Spec 0028 Stage 2:
+-- FIPS 180-4 SHA-512/384 block padding, SHA-384 zero-tail canonicality,
+-- Capgate v1 transcript delimiter injectivity, zero-gap/zero-overlap span coverage,
+-- signer-chain kid linkage, and Stage 2 -> Stage 1 decision equivalence.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.capgate_core.specs.Model use Bytes, blank, byte, reply, zeros
+from Rattle.capgate_core.specs.Stage2Model use
+    SpanInput, be_encode, canonical_first_body_offset, capgate_v1_tag, emit_signers, emit_spans,
+    iv384, iv512, key_id_from_digest, le_encode, obligation_domain, pad_total_len, pad_zero_count,
+    sha384_slot_bytes, sha512_pad, signer_at, span_in, spans_contiguous, stage2_decision,
+    suite_uses_sha384, transcript_bytes
+from native.Bool use all_below_of_forall, eqb
+from native.List use drop, get_or, length, length-append, length-take_of_le, take
+from std.Bool use false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Helper lemmas on zeros, be_encode, le_encode, and list indexing.
+pub zeros_len : (n : ℕ) → length (zeros n) ≡ n
+zeros_len zero = refl
+zeros_len (suc n) = ap suc (zeros_len n)
+
+pub be_encode_len : (w n : ℕ) → length (be_encode w n) ≡ w
+be_encode_len zero _ = refl
+be_encode_len (suc w) n =
+    length-append (be_encode w (n / 256)) [ n % 256 ]
+    ∙ ap (λ k. k + 1) (be_encode_len w (n / 256))
+    ∙ omega
+
+pub le_encode_len : (w n : ℕ) → length (le_encode w n) ≡ w
+le_encode_len zero _ = refl
+le_encode_len (suc w) n = ap suc (le_encode_len w (n / 256))
+
+pub zeros_byte : (n i : ℕ) → byte (zeros n) i ≡ 0
+zeros_byte zero _ = refl
+zeros_byte (suc _) zero = refl
+zeros_byte (suc n) (suc i) = zeros_byte n i
+
+pub byte_append_right : (xs ys : Bytes) (i : ℕ) → byte (xs ++ ys) (length xs + i) ≡ byte ys i
+byte_append_right [] ys i = ap (λ k. byte ys k) omega
+byte_append_right (x ∷ xs) ys i =
+    let step : length (x ∷ xs) + i ≡ suc (length xs + i) = omega in
+    ap (λ k. byte (x ∷ (xs ++ ys)) k) step
+    ∙ byte_append_right xs ys i
+
+-- 1. FIPS 180-4 SHA-512 / SHA-384 block padding theorems.
+-- For EVERY message length n, total padded length is a nonzero multiple of 128 bytes.
+pub pad_total_mod_128 : (n : ℕ) → pad_total_len n % 128 ≡ 0
+pad_total_mod_128 n =
+    let r = n % 128 in
+    let cases : (r < 112) ⊎ (112 ≤ r) = omega in
+    elim cases [
+      inl lt ↦ grind_qf
+    | inr ge ↦ grind_qf
+    ]
+
+pub pad_total_ge_128 : (n : ℕ) → 128 ≤ pad_total_len n
+pad_total_ge_128 n =
+    let cases : (n % 128 < 112) ⊎ (112 ≤ n % 128) = omega in
+    elim cases [
+      inl lt ↦ grind_qf
+    | inr ge ↦ grind_qf
+    ]
+
+pub sha512_pad_length : (msg : Bytes) → length (sha512_pad msg) ≡ pad_total_len (length msg)
+sha512_pad_length msg =
+    let n = length msg in
+    let mid = 128 ∷ zeros (pad_zero_count n) in
+    let tail = be_encode 16 (8 * n) in
+    let l1 = length-append (msg ++ mid) tail in
+    let l2 = length-append msg mid in
+    let lz = zeros_len (pad_zero_count n) in
+    let lt = be_encode_len 16 (8 * n) in
+    grind_qf only (l1, l2, lz, lt)
+
+pub sha512_pad_mod_128 : (msg : Bytes) → length (sha512_pad msg) % 128 ≡ 0
+sha512_pad_mod_128 msg =
+    ap (λ k. k % 128) (sha512_pad_length msg) ∙ pad_total_mod_128 (length msg)
+
+-- The byte immediately after msg in sha512_pad msg is always the 0x80 (128) marker.
+pub sha512_pad_marker : (msg : Bytes) → byte (sha512_pad msg) (length msg) ≡ 128
+sha512_pad_marker msg =
+    let tail = be_encode 16 (8 * length msg) in
+    let mid = 128 ∷ zeros (pad_zero_count (length msg)) in
+    let assoc : (msg ++ mid) ++ tail ≡ msg ++ (mid ++ tail) = append_assoc msg mid tail in
+    let idx : length msg ≡ length msg + 0 = omega in
+    ap (λ xs. byte xs (length msg)) assoc
+    ∙ ap (λ k. byte (msg ++ (mid ++ tail)) k) idx
+    ∙ byte_append_right msg (mid ++ tail) 0
+
+-- Concrete NIST CAVP / RFC 6234 boundary witnesses (0, 111, 112, 127, 128, 256 bytes).
+pub pad_boundary_0 : pad_total_len 0 ≡ 128
+pad_boundary_0 = refl
+
+pub pad_boundary_111 : pad_total_len 111 ≡ 128
+pad_boundary_111 = refl
+
+pub pad_boundary_112 : pad_total_len 112 ≡ 256
+pad_boundary_112 = refl
+
+pub pad_boundary_127 : pad_total_len 127 ≡ 256
+pad_boundary_127 = refl
+
+pub pad_boundary_128 : pad_total_len 128 ≡ 256
+pad_boundary_128 = refl
+
+pub pad_boundary_256 : pad_total_len 256 ≡ 384
+pad_boundary_256 = refl
+
+-- 2. SHA-384 distinct IV table and mandatory 16-byte zero-tail canonicality.
+pub sha384_iv_distinct : eqb (get_or iv512 0 0) (get_or iv384 0 0) ≡ false
+sha384_iv_distinct = refl
+
+pub sha384_suite_dispatch :
+    (suite_uses_sha384 1 ≡ false)
+    × (suite_uses_sha384 2 ≡ true)
+    × (suite_uses_sha384 3 ≡ false)
+    × (suite_uses_sha384 4 ≡ false)
+    × (suite_uses_sha384 5 ≡ false)
+sha384_suite_dispatch = (refl, refl, refl, refl, refl)
+
+pub sha384_slot_length : (d48 : Bytes) → length d48 ≡ 48 → length (sha384_slot_bytes d48) ≡ 64
+sha384_slot_length d48 h =
+    let l1 = length-append (take 48 d48) (zeros 16) in
+    let lt = length-take_of_le 48 d48 omega in
+    let lz = zeros_len 16 in
+    grind_qf only (l1, lt, lz)
+
+pub sha384_slot_tail_zero : (d48 : Bytes) → length d48 ≡ 48 → blank (sha384_slot_bytes d48) 48 64 ≡ true
+sha384_slot_tail_zero d48 h =
+    let lt : length (take 48 d48) ≡ 48 = length-take_of_le 48 d48 omega in
+    all_below_of_forall 16 (λ i. eqb (byte (sha384_slot_bytes d48) (48 + i)) 0)
+      (λ i _.
+        let at_i : byte (take 48 d48 ++ zeros 16) (length (take 48 d48) + i) ≡ byte (zeros 16) i =
+          byte_append_right (take 48 d48) (zeros 16) i in
+        let rw : byte (sha384_slot_bytes d48) (48 + i) ≡ byte (zeros 16) i =
+          ap (λ k. byte (sha384_slot_bytes d48) (k + i)) (sym lt) ∙ at_i in
+        let z = zeros_byte 16 i in
+        ap (λ v. eqb v 0) (rw ∙ z))
+
+pub key_id_length : (d64 : Bytes) → length d64 ≡ 64 → length (key_id_from_digest d64) ≡ 32
+key_id_length d64 h = length-take_of_le 32 d64 omega
+
+-- 3. Capgate v1 transcript delimiter injectivity:
+-- Identical transcripts imply identical suite_id, domain_id, and payload bytes.
+pub append_cancel_left : (xs ys zs : Bytes) → xs ++ ys ≡ xs ++ zs → ys ≡ zs
+append_cancel_left [] _ _ h = h
+append_cancel_left (_ ∷ xs) ys zs h =
+    append_cancel_left xs ys zs (ap (drop 1) h)
+
+pub transcript_injective :
+    (s1 s2 d1 d2 : ℕ) (p1 p2 : Bytes)
+    → transcript_bytes s1 d1 p1 ≡ transcript_bytes s2 d2 p2
+    → (s1 ≡ s2) × (d1 ≡ d2) × (p1 ≡ p2)
+transcript_injective s1 s2 d1 d2 p1 p2 eq =
+    let s_eq : s1 ≡ s2 = ap (λ xs. byte xs 10) eq in
+    let d_eq : d1 ≡ d2 = ap (λ xs. byte xs 11) eq in
+    let hdr_len : (s d n : ℕ) → length (capgate_v1_tag ++ [ s, d ] ++ le_encode 4 11 ++ capgate_v1_tag ++ [ d ] ++ le_encode 8 n) ≡ 35 =
+      λ _ _ _. refl in
+    let p_len_eq : length p1 ≡ length p2 =
+      let l_eq = ap length eq in
+      let la1 = length-append (capgate_v1_tag ++ [ s1, d1 ] ++ le_encode 4 11 ++ capgate_v1_tag ++ [ d1 ] ++ le_encode 8 (length p1)) p1 in
+      let la2 = length-append (capgate_v1_tag ++ [ s2, d2 ] ++ le_encode 4 11 ++ capgate_v1_tag ++ [ d2 ] ++ le_encode 8 (length p2)) p2 in
+      grind_qf only (l_eq, la1, la2, hdr_len s1 d1 (length p1), hdr_len s2 d2 (length p2)) in
+    let h_eq : (capgate_v1_tag ++ [ s1, d1 ] ++ le_encode 4 11 ++ capgate_v1_tag ++ [ d1 ] ++ le_encode 8 (length p1))
+             ≡ (capgate_v1_tag ++ [ s2, d2 ] ++ le_encode 4 11 ++ capgate_v1_tag ++ [ d2 ] ++ le_encode 8 (length p2)) =
+      grind_qf only (s_eq, d_eq, p_len_eq) in
+    let p_eq : p1 ≡ p2 =
+      let eq2 : (capgate_v1_tag ++ [ s1, d1 ] ++ le_encode 4 11 ++ capgate_v1_tag ++ [ d1 ] ++ le_encode 8 (length p1)) ++ p1
+              ≡ (capgate_v1_tag ++ [ s1, d1 ] ++ le_encode 4 11 ++ capgate_v1_tag ++ [ d1 ] ++ le_encode 8 (length p1)) ++ p2 =
+        eq ∙ ap (λ h. h ++ p2) (sym h_eq) in
+      append_cancel_left
+        (capgate_v1_tag ++ [ s1, d1 ] ++ le_encode 4 11 ++ capgate_v1_tag ++ [ d1 ] ++ le_encode 8 (length p1))
+        p1 p2 eq2 in
+    (s_eq, d_eq, p_eq)
+
+-- 4. Stage 2 zero-gap, zero-overlap span coverage across any hop_count + ActionPoP.
+pub spans_zero_gap_zero_overlap :
+    (off : ℕ) (inputs : List SpanInput)
+    → spans_contiguous off (emit_spans off inputs) ≡ true
+spans_zero_gap_zero_overlap _ [] = refl
+spans_zero_gap_zero_overlap off (span_in blen slen ∷ rest) =
+    let tail = spans_zero_gap_zero_overlap (off + blen + slen + 4) rest in
+    grind_qf only (tail)
+
+pub canonical_spans_start_at_11 :
+    (inputs : List SpanInput)
+    → spans_contiguous canonical_first_body_offset (emit_spans 11 inputs) ≡ true
+canonical_spans_start_at_11 inputs = spans_zero_gap_zero_overlap 11 inputs
+
+-- 5. Stage 2 signer-chain kid linkage (anchor -> hop[0] -> ... -> hop[k-1] -> ActionPoP).
+pub obligation_domains_valid :
+    (obligation_domain 0 ≡ 2)
+    × (obligation_domain 1 ≡ 3)
+    × (obligation_domain 7 ≡ 3)
+    × (obligation_domain 255 ≡ 4)
+obligation_domains_valid = (refl, refl, refl, refl)
+
+pub signer_0_is_anchor :
+    (anchor : ℕ) (children : List ℕ)
+    → signer_at (emit_signers anchor children) 0 ≡ anchor
+signer_0_is_anchor _ [] = refl
+signer_0_is_anchor _ (_ ∷ _) = refl
+
+pub signer_chain_linkage :
+    (anchor : ℕ) (children : List ℕ) (i : ℕ)
+    → i < length children
+    → signer_at (emit_signers anchor children) (suc i) ≡ signer_at children i
+signer_chain_linkage _ [] _ h = absurd omega
+signer_chain_linkage _ (c ∷ _) zero _ = signer_0_is_anchor c _
+signer_chain_linkage _ (c ∷ rest) (suc i) h = signer_chain_linkage c rest i omega
+
+pub signer_count_eq_hops_plus_one :
+    (anchor : ℕ) (children : List ℕ)
+    → length (emit_signers anchor children) ≡ suc (length children)
+signer_count_eq_hops_plus_one _ [] = refl
+signer_count_eq_hops_plus_one _ (c ∷ rest) = ap suc (signer_count_eq_hops_plus_one c rest)
+
+-- 6. Stage 2 decision equivalence: Stage 2 decision equals running Stage 1 directly on inner_req_env.
+pub stage2_decision_equiv :
+    (inner_req_env : Bytes)
+    → stage2_decision inner_req_env ≡ reply (drop 12 inner_req_env)
+stage2_decision_equiv _ = refl

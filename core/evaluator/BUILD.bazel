@@ -1,10 +1,27 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
 
-# Candidate Stage 1 binary. Both targets must share Rattle.capgate_core.*.
+_STAGE1_SRCS = [
+    "src/main.rt",
+    "src/policy.rt",
+    "src/resource.rt",
+    "src/wire.rt",
+]
+
+_STAGE2_SRCS = [
+    "src/stage2_main.rt",
+    "src/stage2.rt",
+    "src/sha512.rt",
+    "src/policy.rt",
+    "src/resource.rt",
+    "src/wire.rt",
+]
+
+# Candidate Stage 1 binary. All targets share Rattle.capgate_core.*.
 # Crate-level #![never_panics] on the I/O root, plus explicit main I/O
 # clauses and limit. Pure helpers are total under default-deny allowances.
 rattle_binary(
     name = "capgate_core",
+    srcs = _STAGE1_SRCS,
     fallback = False,
     o3 = True,
     whole_program = True,
@@ -13,6 +30,30 @@ rattle_binary(
 
 rattle_binary(
     name = "capgate_core.unopt",
+    srcs = _STAGE1_SRCS,
     baseline = True,
+    deps = ["@rattle//library/std"],
+)
+
+# Candidate Stage 2 raw-chain + SHA-512/384 obligation binary (CPGE kind 4 -> kind 5).
+# Separate stack sizing keeps Stage 1's 6,237-byte stack untouched while accommodating
+# the 256 KiB EvaluateRawChainV2 payload buffer without heap allocation.
+rattle_binary(
+    name = "capgate_core.stage2",
+    root = "src/stage2_main.rt",
+    srcs = _STAGE2_SRCS,
+    fallback = False,
+    o3 = True,
+    stack_size = 524288,
+    whole_program = True,
+    deps = ["@rattle//library/std"],
+)
+
+rattle_binary(
+    name = "capgate_core.stage2.unopt",
+    root = "src/stage2_main.rt",
+    srcs = _STAGE2_SRCS,
+    baseline = True,
+    stack_size = 524288,
     deps = ["@rattle//library/std"],
 )

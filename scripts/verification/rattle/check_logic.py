@@ -92,6 +92,34 @@ MUTATIONS = (
         "set (M.overwrite orig dst ys src i) dst",
         "overwrite_step",
     ),
+    (
+        "Stage2Model",
+        "Stage 2 span offset",
+        "span_out off blen (off + blen) slen",
+        "span_out off blen (off + blen + 1) slen",
+        "spans_zero_gap_zero_overlap",
+    ),
+    (
+        "Stage2Model",
+        "Stage 2 signer_kid propagation",
+        "current ∷ emit_signers child rest",
+        "current ∷ emit_signers current rest",
+        "signer_chain_linkage",
+    ),
+    (
+        "Stage2Model",
+        "Stage 2 SHA-384 zero-tail padding",
+        "take 48 d48 ++ zeros 16",
+        "take 48 d48 ++ (1 ∷ zeros 15)",
+        "sha384_slot_tail_zero",
+    ),
+    (
+        "Stage2Model",
+        "Stage 2 decision forwarding",
+        "stage2_decision inner_req_env = reply (drop 12 inner_req_env)",
+        "stage2_decision inner_req_env = zeros 140",
+        "stage2_decision_equiv",
+    ),
 )
 
 V2_ALLOW_IDX = CASE_INDEX["v2-allow-fs"]
@@ -261,12 +289,12 @@ def assemble(work):
         "native-extensions": ["nat"],
     }
     (work / "antt-project.json").write_text(json.dumps(project))
-    for name in ("Model", "Trace"):
+    for name in ("Model", "Stage2Model", "Trace"):
         shutil.copyfile(SPECS / (name + ".antt"), src / (name + ".antt"))
-    for name in ("Laws", "Loops", "Codec"):
+    for name in ("Laws", "Loops", "Codec", "Stage2Laws"):
         shutil.copyfile(PROOFS / (name + ".antt"), src / (name + ".antt"))
     (src / "Lib.antt").write_text(
-        "pub mod Model\npub mod Trace\npub mod Laws\npub mod Loops\npub mod Codec\npub mod Cases\n"
+        "pub mod Model\npub mod Stage2Model\npub mod Trace\npub mod Laws\npub mod Loops\npub mod Codec\npub mod Stage2Laws\npub mod Cases\n"
     )
     (src / "Cases.antt").write_text("\n".join(witnesses()))
 
@@ -278,8 +306,14 @@ def negatives(antt, work):
         if original.count(old) != 1:
             raise RuntimeError(f"{label} mutation target changed")
         # Quantified laws and loop-step theorems live in their own modules.
+        # Stage 2 model mutations must fail the corresponding Stage2Laws theorem.
         # The other mutations must fail one of the fixed exchange witnesses.
-        target = f"src/{module}.antt" if module in ("Laws", "Loops") else "src/Cases.antt"
+        if module in ("Laws", "Loops", "Stage2Laws"):
+            target = f"src/{module}.antt"
+        elif module == "Stage2Model":
+            target = "src/Stage2Laws.antt"
+        else:
+            target = "src/Cases.antt"
         path.write_text(original.replace(old, new))
         try:
             result = subprocess.run(
@@ -402,7 +436,7 @@ def main():
         inspect_report(
             antt=args.antt,
             work=work,
-            modules=("Model", "Codec", "Trace", "Laws", "Loops", "Cases"),
+            modules=("Model", "Stage2Model", "Codec", "Trace", "Laws", "Loops", "Stage2Laws", "Cases"),
             extensions=["nat"],
         )
         if args.both:
@@ -427,6 +461,14 @@ def main():
                     "Loops.blank_v2_eq_blank",
                     "Loops.overwrite_step",
                     "Loops.automaton_step",
+                    "Stage2Laws.pad_total_mod_128",
+                    "Stage2Laws.sha512_pad_mod_128",
+                    "Stage2Laws.sha512_pad_marker",
+                    "Stage2Laws.sha384_slot_tail_zero",
+                    "Stage2Laws.transcript_injective",
+                    "Stage2Laws.spans_zero_gap_zero_overlap",
+                    "Stage2Laws.signer_chain_linkage",
+                    "Stage2Laws.stage2_decision_equiv",
                 ),
             )
             recheck(

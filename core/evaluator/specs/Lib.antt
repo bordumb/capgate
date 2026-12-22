@@ -2,6 +2,7 @@
 pub mod Adapter
 pub mod Allows
 pub mod Model
+pub mod Stage2Model
 pub mod Trace
 
 pub from Rattle.capgate_core.specs.Adapter use ExchangePrefix, Exits, monitor

@@ -1,0 +1,1830 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure total Stage 2 raw-chain parser, validator, normalized Stage 1 frame builder,
+//! and ObligationsV2 (CPGE kind 4 -> kind 5) encoder (`Spec 0028 §3.2`).
+//! Zero foreign calls, zero heap allocation, fixed stack buffers only.
+
+use crate::resource;
+use crate::sha512;
+use crate::wire;
+
+const MAX_PAYLOAD_BYTES: usize = 262144;
+const MAX_STAGE2_POLICY_BYTES: usize = 256;
+const MAX_CHAIN_BYTES: usize = 131072;
+const MAX_CALL_BYTES: usize = 65536;
+const MAX_ACTION_BODY_BYTES: usize = 66560;
+const MAX_STAGE2_SUBMISSION_BYTES: usize = 247592;
+const MAX_READ_SLICE_BYTES: u32 = 16777216;
+const MAX_TTL_LIMIT_S: u64 = 86400;
+const MAX_SKEW_S: u64 = 30;
+
+#[total]
+pub fn payload_size_stage2(header: &[u8]) -> usize
+    requires { length header.now ≡ 12 }
+    ensures { result ≤ 262144 }
+{
+    if header[0] != b'C' || header[1] != b'P' || header[2] != b'G' || header[3] != b'E'
+        || header[4] != 1 || header[5] != 0 || header[6] != 4 || header[7] != 0
+    {
+        return 0;
+    }
+    let len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    if len == 0 || len > MAX_PAYLOAD_BYTES {
+        return 0;
+    }
+    len
+}
+
+#[total]
+fn rd_u16(b: &[u8], off: usize) -> u16
+    requires { off + 2 ≤ length b.now }
+{
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+#[total]
+fn rd_u32(b: &[u8], off: usize) -> u32
+    requires { off + 4 ≤ length b.now }
+{
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[total]
+fn rd_u64(b: &[u8], off: usize) -> u64
+    requires { off + 8 ≤ length b.now }
+{
+    u64::from_le_bytes([
+        b[off], b[off + 1], b[off + 2], b[off + 3],
+        b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+    ])
+}
+
+#[total]
+fn wr_u16(out: &mut [u8], off: usize, v: u16)
+    requires { off + 2 ≤ length out.old }
+{
+    let b = v.to_le_bytes();
+    out[off] = b[0];
+    out[off + 1] = b[1];
+}
+
+#[total]
+fn wr_u32(out: &mut [u8], off: usize, v: u32)
+    requires { off + 4 ≤ length out.old }
+{
+    let b = v.to_le_bytes();
+    out[off] = b[0];
+    out[off + 1] = b[1];
+    out[off + 2] = b[2];
+    out[off + 3] = b[3];
+}
+
+#[total]
+fn wr_u64(out: &mut [u8], off: usize, v: u64)
+    requires { off + 8 ≤ length out.old }
+{
+    let b = v.to_le_bytes();
+    let mut i = 0;
+    while i < 8 {
+        out[off + i] = b[i];
+        i += 1;
+    }
+}
+
+#[total]
+fn copy_bytes(dst: &mut [u8], doff: usize, src: &[u8], soff: usize, len: usize)
+    requires { doff + len ≤ length dst.old × soff + len ≤ length src.now }
+{
+    let mut i = 0;
+    while i < len {
+        dst[doff + i] = src[soff + i];
+        i += 1;
+    }
+}
+
+#[total]
+fn slice_eq(a: &[u8], aoff: usize, b: &[u8], boff: usize, len: usize) -> bool
+    requires { aoff + len ≤ length a.now × boff + len ≤ length b.now }
+{
+    let mut i = 0;
+    while i < len {
+        if a[aoff + i] != b[boff + i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn slice_lt(a: &[u8], aoff: usize, b: &[u8], boff: usize, len: usize) -> bool
+    requires { aoff + len ≤ length a.now × boff + len ≤ length b.now }
+{
+    let mut i = 0;
+    while i < len {
+        if a[aoff + i] != b[boff + i] {
+            return a[aoff + i] < b[boff + i];
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+fn is_all_zero(b: &[u8], off: usize, len: usize) -> bool
+    requires { off + len ≤ length b.now }
+{
+    let mut i = 0;
+    while i < len {
+        if b[off + i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn arr32_eq(a: &[u8; 32], b: &[u8; 32]) -> bool
+{
+    let mut i = 0;
+    while i < 32 {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn arr32_lt(a: &[u8; 32], b: &[u8; 32]) -> bool
+{
+    let mut i = 0;
+    while i < 32 {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+fn arr64_eq_slice(a: &[u8; 64], b: &[u8], off: usize) -> bool
+    requires { off + 64 ≤ length b.now }
+{
+    let mut i = 0;
+    while i < 64 {
+        if a[i] != b[off + i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn arr32_eq_slice(a: &[u8; 32], b: &[u8], off: usize) -> bool
+    requires { off + 32 ≤ length b.now }
+{
+    let mut i = 0;
+    while i < 32 {
+        if a[i] != b[off + i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn fixed_pk_len(suite: u8) -> usize
+{
+    if suite == 1 {
+        1984
+    } else if suite == 2 {
+        2592
+    } else if suite == 3 {
+        32
+    } else if suite == 4 {
+        64
+    } else {
+        0
+    }
+}
+
+#[total]
+fn fixed_sig_len(suite: u8) -> usize
+{
+    if suite == 1 {
+        3373
+    } else if suite == 2 {
+        4627
+    } else if suite == 3 {
+        64
+    } else if suite == 4 {
+        49856
+    } else {
+        0
+    }
+}
+
+#[total]
+fn is_base_suite(suite: u8) -> bool
+{
+    suite >= 1 && suite <= 4
+}
+
+#[total]
+fn is_threshold_member_suite(suite: u8) -> bool
+{
+    suite >= 1 && suite <= 3
+}
+
+#[total]
+fn commitment_suite(profile: u8) -> u8
+{
+    if profile == 1 {
+        1
+    } else if profile == 2 {
+        2
+    } else if profile == 3 {
+        3
+    } else if profile == 4 {
+        4
+    } else {
+        0
+    }
+}
+
+#[total]
+fn profile_allows_suite(profile: u8, suite: u8) -> bool
+{
+    if profile == 1 {
+        suite == 1 || suite == 2 || suite == 5
+    } else if profile == 2 {
+        suite == 2
+    } else if profile == 3 {
+        suite == 3 || suite == 5
+    } else if profile == 4 {
+        suite == 4 || suite == 1 || suite == 2 || suite == 5
+    } else {
+        false
+    }
+}
+
+#[total]
+fn profile_allows_edge_pair(profile: u8, parent: u8, child: u8) -> bool
+{
+    if profile == 1 {
+        (parent == 1 && child == 1)
+            || (parent == 2 && child == 2)
+            || (parent == 2 && child == 1)
+            || (parent == 5 && (child == 1 || child == 2 || child == 5))
+            || ((parent == 1 || parent == 2) && child == 5)
+    } else if profile == 2 {
+        parent == 2 && child == 2
+    } else if profile == 3 {
+        (parent == 3 || parent == 5) && (child == 3 || child == 5)
+    } else if profile == 4 {
+        (parent == 4 && (child == 4 || child == 1 || child == 2 || child == 5))
+            || (parent == 1 && (child == 1 || child == 5))
+            || (parent == 2 && (child == 2 || child == 1 || child == 5))
+            || (parent == 5 && (child == 1 || child == 2 || child == 5))
+    } else {
+        false
+    }
+}
+
+#[total]
+fn valid_canonical_name(b: &[u8], off: usize, len: usize) -> bool
+    requires { off + len ≤ length b.now }
+{
+    if len == 0 || len > 128 {
+        return false;
+    }
+    let first = b[off];
+    if !((first >= b'a' && first <= b'z') || (first >= b'0' && first <= b'9')) {
+        return false;
+    }
+    let mut i = 1;
+    while i < len {
+        let c = b[off + i];
+        let ok = (c >= b'a' && c <= b'z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'.'
+            || c == b'_'
+            || c == b'-';
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn parse_deployment(b: &[u8], off: usize, end: usize) -> usize
+    requires { end ≤ length b.now }
+{
+    if off + 4 > end {
+        return 0;
+    }
+    let nlen = rd_u32(b, off) as usize;
+    if nlen == 0 || nlen > 128 || off + 4 + nlen + 16 > end {
+        return 0;
+    }
+    if !valid_canonical_name(b, off + 4, nlen) {
+        return 0;
+    }
+    if is_all_zero(b, off + 4 + nlen, 16) {
+        return 0;
+    }
+    off + 4 + nlen + 16
+}
+
+#[total]
+fn parse_encoded_key_end(b: &[u8], off: usize, end: usize) -> usize
+    requires { end ≤ length b.now }
+{
+    if off >= end {
+        return 0;
+    }
+    let suite = b[off];
+    if is_base_suite(suite) {
+        let pk_len = fixed_pk_len(suite);
+        if off + 1 + pk_len > end {
+            return 0;
+        }
+        return off + 1 + pk_len;
+    }
+    if suite != 5 {
+        return 0;
+    }
+    if off + 3 > end {
+        return 0;
+    }
+    let k = b[off + 1];
+    let n = b[off + 2];
+    if k == 0 || k > n || n > 4 {
+        return 0;
+    }
+    let mut cur = off + 3;
+    let mut i: u8 = 0;
+    while i < n {
+        if cur >= end {
+            return 0;
+        }
+        let ms = b[cur];
+        if !is_threshold_member_suite(ms) {
+            return 0;
+        }
+        let mpl = fixed_pk_len(ms);
+        if cur + 1 + mpl > end {
+            return 0;
+        }
+        cur += 1 + mpl;
+        i += 1;
+    }
+    cur
+}
+
+#[total]
+fn add_component_unique(
+    b: &[u8],
+    comp_off: &mut [usize; 80],
+    comp_len: &mut [usize; 80],
+    comp_cnt: &mut usize,
+    off: usize,
+    len: usize,
+) -> bool
+    requires { off + len ≤ length b.now }
+{
+    let cnt = *comp_cnt;
+    let mut i = 0;
+    while i < cnt {
+        if comp_len[i] == len && slice_eq(b, comp_off[i], b, off, len) {
+            return false;
+        }
+        i += 1;
+    }
+    if cnt >= 80 {
+        return false;
+    }
+    comp_off[cnt] = off;
+    comp_len[cnt] = len;
+    *comp_cnt = cnt + 1;
+    true
+}
+
+#[total]
+fn add_key_components(
+    b: &[u8],
+    key_off: usize,
+    key_end: usize,
+    comp_off: &mut [usize; 80],
+    comp_len: &mut [usize; 80],
+    comp_cnt: &mut usize,
+) -> bool
+    requires { key_off < key_end × key_end ≤ length b.now }
+{
+    let suite = b[key_off];
+    if suite == 1 {
+        if key_end - key_off != 1985 {
+            return false;
+        }
+        return add_component_unique(b, comp_off, comp_len, comp_cnt, key_off + 1, 1952)
+            && add_component_unique(b, comp_off, comp_len, comp_cnt, key_off + 1953, 32);
+    }
+    if suite == 2 || suite == 3 || suite == 4 {
+        return add_component_unique(
+            b,
+            comp_off,
+            comp_len,
+            comp_cnt,
+            key_off + 1,
+            key_end - key_off - 1,
+        );
+    }
+    if suite != 5 || key_off + 3 > key_end {
+        return false;
+    }
+    let n = b[key_off + 2];
+    let mut cur = key_off + 3;
+    let mut i: u8 = 0;
+    while i < n {
+        let ms = b[cur];
+        let mpl = fixed_pk_len(ms);
+        if mpl == 0 || cur + 1 + mpl > key_end {
+            return false;
+        }
+        if !add_key_components(b, cur, cur + 1 + mpl, comp_off, comp_len, comp_cnt) {
+            return false;
+        }
+        cur += 1 + mpl;
+        i += 1;
+    }
+    cur == key_end
+}
+
+#[total]
+fn add_kid_unique(
+    seen_kids: &mut [[u8; 32]; 48],
+    seen_cnt: &mut usize,
+    kid: &[u8; 32],
+) -> bool
+{
+    let cnt = *seen_cnt;
+    let mut i = 0;
+    while i < cnt {
+        if arr32_eq(&seen_kids[i], kid) {
+            return false;
+        }
+        i += 1;
+    }
+    if cnt >= 48 {
+        return false;
+    }
+    seen_kids[cnt] = *kid;
+    *seen_cnt = cnt + 1;
+    true
+}
+
+#[total]
+fn validate_key_profile_and_canonical(
+    b: &[u8],
+    key_off: usize,
+    key_end: usize,
+    profile: u8,
+) -> bool
+    requires { key_off < key_end × key_end ≤ length b.now }
+{
+    let suite = b[key_off];
+    if !profile_allows_suite(profile, suite) {
+        return false;
+    }
+    if suite != 5 {
+        return true;
+    }
+    if key_off + 3 > key_end {
+        return false;
+    }
+    let n = b[key_off + 2];
+    let mut cur = key_off + 3;
+    let mut prev_kid = [0u8; 32];
+    let mut has_prev = false;
+    let mut local_off = [0usize; 80];
+    let mut local_len = [0usize; 80];
+    let mut local_cnt: usize = 0;
+    let mut i: u8 = 0;
+    while i < n {
+        let ms = b[cur];
+        let mpl = fixed_pk_len(ms);
+        if !is_threshold_member_suite(ms) || !profile_allows_suite(profile, ms) || cur + 1 + mpl > key_end {
+            return false;
+        }
+        let mkid = sha512::compute_key_id(b.split_at(cur + 1 + mpl).0.split_at(cur).1, ms);
+        if has_prev && !arr32_lt(&prev_kid, &mkid) {
+            return false;
+        }
+        prev_kid = mkid;
+        has_prev = true;
+        if !add_key_components(b, cur, cur + 1 + mpl, &mut local_off, &mut local_len, &mut local_cnt) {
+            return false;
+        }
+        cur += 1 + mpl;
+        i += 1;
+    }
+    cur == key_end
+}
+
+#[total]
+fn extract_base_suites(
+    b: &[u8],
+    key_off: usize,
+    key_end: usize,
+    suites: &mut [u8; 4],
+) -> usize
+    requires { key_off < key_end × key_end ≤ length b.now }
+{
+    let s = b[key_off];
+    if is_base_suite(s) {
+        suites[0] = s;
+        return 1;
+    }
+    if s != 5 || key_off + 3 > key_end {
+        return 0;
+    }
+    let n = b[key_off + 2] as usize;
+    if n == 0 || n > 4 {
+        return 0;
+    }
+    let mut cur = key_off + 3;
+    let mut i = 0;
+    while i < n {
+        if cur >= key_end {
+            return 0;
+        }
+        let ms = b[cur];
+        let mpl = fixed_pk_len(ms);
+        if mpl == 0 || cur + 1 + mpl > key_end {
+            return 0;
+        }
+        suites[i] = ms;
+        cur += 1 + mpl;
+        i += 1;
+    }
+    if cur == key_end { n } else { 0 }
+}
+
+#[total]
+fn validate_edge_profile(
+    b: &[u8],
+    profile: u8,
+    p_off: usize,
+    p_end: usize,
+    c_off: usize,
+    c_end: usize,
+) -> bool
+    requires { p_off < p_end × p_end ≤ length b.now × c_off < c_end × c_end ≤ length b.now }
+{
+    if !profile_allows_edge_pair(profile, b[p_off], b[c_off]) {
+        return false;
+    }
+    let mut ps = [0u8; 4];
+    let mut cs = [0u8; 4];
+    let pn = extract_base_suites(b, p_off, p_end, &mut ps);
+    let cn = extract_base_suites(b, c_off, c_end, &mut cs);
+    if pn == 0 || cn == 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < pn {
+        let mut j = 0;
+        while j < cn {
+            if !profile_allows_edge_pair(profile, ps[i], cs[j]) {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn record_key_kids(
+    b: &[u8],
+    key_off: usize,
+    key_end: usize,
+    seen_kids: &mut [[u8; 32]; 48],
+    seen_cnt: &mut usize,
+    key_kid: &[u8; 32],
+) -> bool
+    requires { key_off < key_end × key_end ≤ length b.now }
+{
+    if !add_kid_unique(seen_kids, seen_cnt, key_kid) {
+        return false;
+    }
+    if b[key_off] != 5 {
+        return true;
+    }
+    let n = b[key_off + 2];
+    let mut cur = key_off + 3;
+    let mut i: u8 = 0;
+    while i < n {
+        let ms = b[cur];
+        let mpl = fixed_pk_len(ms);
+        if mpl == 0 || cur + 1 + mpl > key_end {
+            return false;
+        }
+        let mkid = sha512::compute_key_id(b.split_at(cur + 1 + mpl).0.split_at(cur).1, ms);
+        if !add_kid_unique(seen_kids, seen_cnt, &mkid) {
+            return false;
+        }
+        cur += 1 + mpl;
+        i += 1;
+    }
+    cur == key_end
+}
+
+#[total]
+fn parse_sig_len(b: &[u8], off: usize, end: usize, suite: u8) -> usize
+    requires { end ≤ length b.now }
+{
+    if is_base_suite(suite) {
+        let sl = fixed_sig_len(suite);
+        if off + sl > end {
+            return 0;
+        }
+        return sl;
+    }
+    if suite != 5 || off >= end {
+        return 0;
+    }
+    let bitmap = b[off];
+    if bitmap == 0 || (bitmap >> 4) != 0 {
+        return 0;
+    }
+    let mut pop: usize = 0;
+    let mut bit: u8 = 0;
+    while bit < 4 {
+        if ((bitmap >> bit) & 1) != 0 {
+            pop += 1;
+        }
+        bit += 1;
+    }
+    let mut cur = off + 1;
+    let mut i = 0;
+    while i < pop {
+        if cur >= end {
+            return 0;
+        }
+        let ms = b[cur];
+        if !is_threshold_member_suite(ms) {
+            return 0;
+        }
+        let msl = fixed_sig_len(ms);
+        if cur + 1 + msl > end {
+            return 0;
+        }
+        cur += 1 + msl;
+        i += 1;
+    }
+    cur - off
+}
+
+#[total]
+fn valid_utf8(b: &[u8], off: usize, len: usize) -> bool
+    requires { off + len ≤ length b.now }
+{
+    let mut i = 0;
+    while i < len {
+        let c0 = b[off + i];
+        if c0 < 0x80 {
+            i += 1;
+        } else if c0 >= 0xC2 && c0 <= 0xDF {
+            if i + 1 >= len {
+                return false;
+            }
+            let c1 = b[off + i + 1];
+            if (c1 & 0xC0) != 0x80 {
+                return false;
+            }
+            i += 2;
+        } else if c0 >= 0xE0 && c0 <= 0xEF {
+            if i + 2 >= len {
+                return false;
+            }
+            let c1 = b[off + i + 1];
+            let c2 = b[off + i + 2];
+            if (c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 {
+                return false;
+            }
+            if (c0 == 0xE0 && c1 < 0xA0) || (c0 == 0xED && c1 >= 0xA0) {
+                return false;
+            }
+            i += 3;
+        } else if c0 >= 0xF0 && c0 <= 0xF4 {
+            if i + 3 >= len {
+                return false;
+            }
+            let c1 = b[off + i + 1];
+            let c2 = b[off + i + 2];
+            let c3 = b[off + i + 3];
+            if (c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80 {
+                return false;
+            }
+            if (c0 == 0xF0 && c1 < 0x90) || (c0 == 0xF4 && c1 >= 0x90) {
+                return false;
+            }
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[total]
+fn valid_read_slice(b: &[u8], off: usize, len: usize) -> bool
+    requires { off + len ≤ length b.now }
+{
+    if len != 12 {
+        return false;
+    }
+    let offset = rd_u64(b, off);
+    let max_bytes = rd_u32(b, off + 8);
+    if max_bytes > MAX_READ_SLICE_BYTES {
+        return false;
+    }
+    let max_u64 = max_bytes as u64;
+    offset <= u64::MAX - max_u64
+}
+
+#[total]
+fn write_obligation(
+    out: &mut [u8; 111],
+    index: u8,
+    domain: u8,
+    suite: u8,
+    signer_kid: &[u8; 32],
+    body_offset: u32,
+    body_length: u32,
+    sig_offset: u32,
+    digest: &[u8; 64],
+)
+{
+    out[0] = index;
+    out[1] = domain;
+    out[2] = suite;
+    copy_bytes(out, 3, signer_kid, 0, 32);
+    wr_u32(out, 35, body_offset);
+    wr_u32(out, 39, body_length);
+    wr_u32(out, 43, sig_offset);
+    copy_bytes(out, 47, digest, 0, 64);
+}
+
+#[total]
+fn parse_policy(
+    b: &[u8],
+    pol_start: usize,
+    pol_end: usize,
+    out_dep_start: &mut usize,
+    out_dep_end: &mut usize,
+    out_profile: &mut u8,
+    out_ttl: &mut u64,
+    out_skew: &mut u64,
+    out_schema: &mut u16,
+) -> bool
+    requires { pol_start ≤ pol_end × pol_end ≤ length b.now }
+{
+    if pol_start + 2 > pol_end || rd_u16(b, pol_start) != 1 {
+        return false;
+    }
+    let dep_start = pol_start + 2;
+    let dep_end = parse_deployment(b, dep_start, pol_end);
+    if dep_end == 0 || dep_end + 92 != pol_end {
+        return false;
+    }
+    let profile = b[dep_end];
+    let mode = b[dep_end + 1];
+    if profile < 1 || profile > 4 || (mode != 1 && mode != 2) {
+        return false;
+    }
+    let ttl = rd_u64(b, dep_end + 10);
+    let skew = rd_u64(b, dep_end + 18);
+    let schema = rd_u16(b, dep_end + 26);
+    if ttl == 0 || ttl > MAX_TTL_LIMIT_S || skew > MAX_SKEW_S || (schema != 1 && schema != 2) {
+        return false;
+    }
+    if profile == 2 && !is_all_zero(b, dep_end + 28 + 48, 16) {
+        return false;
+    }
+    *out_dep_start = dep_start;
+    *out_dep_end = dep_end;
+    *out_profile = profile;
+    *out_ttl = ttl;
+    *out_skew = skew;
+    *out_schema = schema;
+    true
+}
+
+#[total]
+fn valid_hop_excludes(
+    b: &[u8],
+    inc_off: usize,
+    ex_cnt: usize,
+    ex_offs: &[usize; 4],
+    kind: u8,
+) -> bool
+    requires { inc_off + 132 ≤ length b.now × ex_cnt ≤ 4 }
+{
+    let mut j = 0;
+    while j < ex_cnt {
+        let eo = ex_offs[j];
+        if eo + 132 > b.len() {
+            return false;
+        }
+        if !resource::valid_kind(b, eo, kind, false)
+            || !resource::contains_v2(b, inc_off, eo)
+            || resource::same_scope(b, inc_off, eo)
+        {
+            return false;
+        }
+        if j > 0 && !resource::scope_lt(b, ex_offs[j - 1], eo) {
+            return false;
+        }
+        j += 1;
+    }
+    let mut a = 0;
+    while a < ex_cnt {
+        let mut c = 0;
+        while c < ex_cnt {
+            if a != c && resource::contains_v2(b, ex_offs[a], ex_offs[c]) {
+                return false;
+            }
+            c += 1;
+        }
+        a += 1;
+    }
+    true
+}
+
+#[total]
+fn deps_are_subset(
+    b: &[u8],
+    p_cnt: usize,
+    p_offs: &[usize; 4],
+    c_cnt: usize,
+    c_offs: &[usize; 4],
+) -> bool
+    requires { p_cnt ≤ 4 × c_cnt ≤ 4 }
+{
+    let mut i = 0;
+    while i < p_cnt {
+        let po = p_offs[i];
+        if po + 160 > b.len() {
+            return false;
+        }
+        let mut found = false;
+        let mut j = 0;
+        while j < c_cnt {
+            let co = c_offs[j];
+            if co + 160 <= b.len() && slice_eq(b, po, b, co, 160) {
+                found = true;
+            }
+            j += 1;
+        }
+        if !found {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn build_v1_inner(
+    payload: &[u8],
+    hop_count: usize,
+    hash_alg: u8,
+    now: u64,
+    leaf_seq: u64,
+    revoked: u8,
+    action_seq: u64,
+    req_caps: u64,
+    req_scope_off: usize,
+    hop_caps: &[u64; 8],
+    hop_nb: &[u64; 8],
+    hop_exp: &[u64; 8],
+    hop_scope_off: &[usize; 8],
+    action_digest: &[u8; 64],
+    chain_digest: &[u8; 64],
+    inner_env: &mut [u8; 1596],
+)
+    requires { hop_count ≤ 8 × req_scope_off + 132 ≤ length payload.now }
+{
+    inner_env[0] = b'C';
+    inner_env[1] = b'P';
+    inner_env[2] = b'G';
+    inner_env[3] = b'E';
+    wr_u16(inner_env, 4, 1);
+    inner_env[6] = 1;
+    inner_env[7] = 0;
+    wr_u32(inner_env, 8, 1584);
+
+    let p = 12;
+    inner_env[p] = b'C';
+    inner_env[p + 1] = b'P';
+    inner_env[p + 2] = b'G';
+    inner_env[p + 3] = b'A';
+    wr_u16(inner_env, p + 4, 1);
+    inner_env[p + 6] = hop_count as u8;
+    inner_env[p + 7] = hash_alg;
+    wr_u64(inner_env, p + 8, now);
+    wr_u64(inner_env, p + 16, leaf_seq);
+    inner_env[p + 24] = revoked;
+    wr_u64(inner_env, p + 32, action_seq);
+    wr_u64(inner_env, p + 40, req_caps);
+    copy_bytes(inner_env, p + 48, payload, req_scope_off, 132);
+    let mut i = 0;
+    while i < hop_count {
+        wr_u64(inner_env, p + 180 + 8 * i, hop_caps[i]);
+        wr_u64(inner_env, p + 244 + 8 * i, hop_nb[i]);
+        wr_u64(inner_env, p + 308 + 8 * i, hop_exp[i]);
+        copy_bytes(inner_env, p + 372 + 132 * i, payload, hop_scope_off[i], 132);
+        i += 1;
+    }
+    copy_bytes(inner_env, p + 1456, action_digest, 0, 64);
+    copy_bytes(inner_env, p + 1520, chain_digest, 0, 64);
+}
+
+#[total]
+fn build_v2_inner(
+    payload: &[u8],
+    hop_count: usize,
+    hash_alg: u8,
+    req_ns: u16,
+    revoked: u8,
+    now: u64,
+    leaf_seq: u64,
+    action_seq: u64,
+    req_caps: u64,
+    req_cost: &[u64; 2],
+    req_scope_off: usize,
+    hop_ns: &[u16; 8],
+    hop_caps: &[u64; 8],
+    hop_nb: &[u64; 8],
+    hop_exp: &[u64; 8],
+    hop_scope_off: &[usize; 8],
+    hop_ex_cnt: &[u8; 8],
+    hop_ex_off: &[[usize; 4]; 8],
+    hop_q_act: &[[u8; 2]; 8],
+    hop_q_pc: &[[u64; 2]; 8],
+    hop_q_tot: &[[u64; 2]; 8],
+    hop_q_used: &[[u64; 2]; 8],
+    action_digest: &[u8; 64],
+    chain_digest: &[u8; 64],
+    inner_env: &mut [u8; 6236],
+)
+    requires { hop_count ≤ 8 × req_scope_off + 132 ≤ length payload.now }
+{
+    inner_env[0] = b'C';
+    inner_env[1] = b'P';
+    inner_env[2] = b'G';
+    inner_env[3] = b'E';
+    wr_u16(inner_env, 4, 1);
+    inner_env[6] = 6;
+    inner_env[7] = 0;
+    wr_u32(inner_env, 8, 6224);
+
+    let p = 12;
+    inner_env[p] = b'C';
+    inner_env[p + 1] = b'P';
+    inner_env[p + 2] = b'G';
+    inner_env[p + 3] = b'2';
+    wr_u16(inner_env, p + 4, 1);
+    inner_env[p + 6] = hop_count as u8;
+    inner_env[p + 7] = hash_alg;
+    wr_u16(inner_env, p + 8, req_ns);
+    inner_env[p + 10] = revoked;
+    wr_u64(inner_env, p + 16, now);
+    wr_u64(inner_env, p + 24, leaf_seq);
+    wr_u64(inner_env, p + 32, action_seq);
+    wr_u64(inner_env, p + 40, req_caps);
+    wr_u64(inner_env, p + 48, req_cost[0]);
+    wr_u64(inner_env, p + 56, req_cost[1]);
+    copy_bytes(inner_env, p + 64, payload, req_scope_off, 132);
+    let mut i = 0;
+    while i < hop_count {
+        wr_u16(inner_env, p + 200 + 2 * i, hop_ns[i]);
+        wr_u64(inner_env, p + 216 + 8 * i, hop_caps[i]);
+        wr_u64(inner_env, p + 280 + 8 * i, hop_nb[i]);
+        wr_u64(inner_env, p + 344 + 8 * i, hop_exp[i]);
+        copy_bytes(inner_env, p + 408 + 132 * i, payload, hop_scope_off[i], 132);
+        let ec = hop_ex_cnt[i] as usize;
+        inner_env[p + 1464 + i] = hop_ex_cnt[i];
+        let mut j = 0;
+        while j < ec {
+            copy_bytes(inner_env, p + 1472 + 528 * i + 132 * j, payload, hop_ex_off[i][j], 132);
+            j += 1;
+        }
+        let mut s = 0;
+        while s < 2 {
+            if hop_q_act[i][s] == 1 {
+                inner_env[p + 5696 + 2 * i + s] = 1;
+                wr_u64(inner_env, p + 5712 + 16 * i + 8 * s, hop_q_pc[i][s]);
+                wr_u64(inner_env, p + 5840 + 16 * i + 8 * s, hop_q_tot[i][s]);
+                wr_u64(inner_env, p + 5968 + 16 * i + 8 * s, hop_q_used[i][s]);
+            }
+            s += 1;
+        }
+        i += 1;
+    }
+    copy_bytes(inner_env, p + 6096, action_digest, 0, 64);
+    copy_bytes(inner_env, p + 6160, chain_digest, 0, 64);
+}
+
+#[total]
+fn write_obligations_v2_envelope(
+    out: &mut [u8],
+    nonce: &[u8],
+    nonce_off: usize,
+    inner_env: &[u8],
+    decision_env: &[u8; 140],
+    obs: &[[u8; 111]; 9],
+    obs_count: usize,
+) -> usize
+    requires { obs_count ≤ 9 × nonce_off + 32 ≤ length nonce.now }
+{
+    let inner_len = inner_env.len();
+    let payload_len = 2 + 32 + 4 + inner_len + 4 + 140 + 1 + 111 * obs_count;
+    let total_len = 12 + payload_len;
+    if total_len > out.len() || payload_len > MAX_PAYLOAD_BYTES {
+        return 0;
+    }
+    out[0] = b'C';
+    out[1] = b'P';
+    out[2] = b'G';
+    out[3] = b'E';
+    wr_u16(out, 4, 1);
+    out[6] = 5;
+    out[7] = 0;
+    wr_u32(out, 8, payload_len as u32);
+
+    let mut pos = 12;
+    wr_u16(out, pos, 2);
+    pos += 2;
+    copy_bytes(out, pos, nonce, nonce_off, 32);
+    pos += 32;
+    wr_u32(out, pos, inner_len as u32);
+    pos += 4;
+    copy_bytes(out, pos, inner_env, 0, inner_len);
+    pos += inner_len;
+    wr_u32(out, pos, 140);
+    pos += 4;
+    copy_bytes(out, pos, decision_env, 0, 140);
+    pos += 140;
+    out[pos] = obs_count as u8;
+    pos += 1;
+    let mut i = 0;
+    while i < obs_count {
+        copy_bytes(out, pos, &obs[i], 0, 111);
+        pos += 111;
+        i += 1;
+    }
+    pos
+}
+
+#[total]
+fn parse_call(
+    b: &[u8],
+    call_start: usize,
+    call_end: usize,
+    policy_schema: u16,
+    profile: u8,
+    leaf_suite: u8,
+    out_any_v2: &mut bool,
+    out_req_ns: &mut u16,
+    out_req_caps: &mut u64,
+    out_req_scope_off: &mut usize,
+) -> bool
+    requires { call_start ≤ call_end × call_end ≤ length b.now }
+{
+    let call_len = call_end - call_start;
+    if call_len < 3 || call_len > MAX_CALL_BYTES {
+        return false;
+    }
+    let schema = rd_u16(b, call_start);
+    if schema != policy_schema || (schema != 1 && schema != 2) {
+        return false;
+    }
+    let op_raw = b[call_start + 2];
+    if op_raw == 0x10 {
+        if schema != 2 {
+            return false;
+        }
+        *out_any_v2 = true;
+        let mut cur = call_start + 3;
+        if cur + 3 + 132 + 1 > call_end {
+            return false;
+        }
+        let ns = rd_u16(b, cur);
+        let op_bit = b[cur + 2];
+        cur += 3;
+        if ns == 0 || op_bit >= 64 {
+            return false;
+        }
+        let scope_off = cur;
+        let kind = resource::expected_kind(ns);
+        if !resource::valid_kind(b, scope_off, kind, true) {
+            return false;
+        }
+        cur += 132;
+        let has_pre = b[cur];
+        cur += 1;
+        if has_pre > 1 {
+            return false;
+        }
+        if has_pre == 1 {
+            if cur + 64 > call_end {
+                return false;
+            }
+            if commitment_suite(profile) == 2 && !is_all_zero(b, cur + 48, 16) {
+                return false;
+            }
+            cur += 64;
+        }
+        if cur + 64 + 4 > call_end {
+            return false;
+        }
+        let args_digest_off = cur;
+        cur += 64;
+        let body_len = rd_u32(b, cur) as usize;
+        cur += 4;
+        if body_len > MAX_CALL_BYTES || cur + body_len != call_end {
+            return false;
+        }
+        if ns == 1 {
+            if op_bit == 0 {
+                if has_pre == 1 {
+                    return false;
+                }
+                if body_len != 0 && !valid_read_slice(b, cur, body_len) {
+                    return false;
+                }
+            } else if op_bit == 1 {
+                if has_pre == 1 || body_len != 0 {
+                    return false;
+                }
+            } else if op_bit != 2 {
+                return false;
+            }
+        }
+        let expected_args = sha512::transcript_digest_slot(
+            leaf_suite,
+            19,
+            b.split_at(cur + body_len).0.split_at(cur).1,
+        );
+        if !arr64_eq_slice(&expected_args, b, args_digest_off) {
+            return false;
+        }
+        *out_req_ns = ns;
+        *out_req_caps = 1u64 << op_bit;
+        *out_req_scope_off = scope_off;
+        return true;
+    }
+    if op_raw < 1 || op_raw > 3 {
+        return false;
+    }
+    let scope_off = call_start + 3;
+    if scope_off + 132 + 4 > call_end {
+        return false;
+    }
+    if !resource::valid_kind(b, scope_off, 1, true) {
+        return false;
+    }
+    let content_len = rd_u32(b, scope_off + 132) as usize;
+    let content_off = scope_off + 136;
+    if content_len > MAX_CALL_BYTES || content_off + content_len != call_end {
+        return false;
+    }
+    if op_raw == 1 {
+        if schema == 2 && content_len != 0 {
+            if !valid_read_slice(b, content_off, content_len) {
+                return false;
+            }
+        } else if content_len != 0 {
+            return false;
+        }
+        *out_req_caps = 1;
+    } else if op_raw == 2 {
+        if content_len != 0 {
+            return false;
+        }
+        *out_req_caps = 2;
+    } else {
+        if !valid_utf8(b, content_off, content_len) {
+            return false;
+        }
+        *out_req_caps = 4;
+    }
+    *out_req_ns = 1;
+    *out_req_scope_off = scope_off;
+    true
+}
+
+#[total]
+pub fn evaluate_raw_chain_v2(payload: &[u8], out: &mut [u8]) -> usize
+    requires { length payload.now ≤ 262144 × 7450 ≤ length out.old }
+{
+    let plen = payload.len();
+    if plen < 38 || rd_u16(payload, 0) != 2 {
+        return 0;
+    }
+    let nonce_off = 2;
+    if is_all_zero(payload, nonce_off, 32) {
+        return 0;
+    }
+    let pol_len = rd_u32(payload, 34) as usize;
+    let pol_start = 38;
+    let pol_end = pol_start + pol_len;
+    if pol_len > MAX_STAGE2_POLICY_BYTES || pol_end > plen {
+        return 0;
+    }
+
+    let mut pol_dep_start: usize = 0;
+    let mut pol_dep_end: usize = 0;
+    let mut profile: u8 = 0;
+    let mut ttl_limit: u64 = 0;
+    let mut skew: u64 = 0;
+    let mut policy_schema: u16 = 0;
+    if !parse_policy(
+        payload,
+        pol_start,
+        pol_end,
+        &mut pol_dep_start,
+        &mut pol_dep_end,
+        &mut profile,
+        &mut ttl_limit,
+        &mut skew,
+        &mut policy_schema,
+    ) {
+        return 0;
+    }
+    let expected_pol_digest = sha512::transcript_digest_slot(
+        commitment_suite(profile),
+        11,
+        payload.split_at(pol_end).0.split_at(pol_start).1,
+    );
+
+    let anchor_off = pol_end;
+    let anchor_end = parse_encoded_key_end(payload, anchor_off, plen);
+    if anchor_end == 0 || !validate_key_profile_and_canonical(payload, anchor_off, anchor_end, profile) {
+        return 0;
+    }
+
+    let mut cur = anchor_end;
+    if cur + 165 > plen {
+        return 0;
+    }
+    let now = rd_u64(payload, cur);
+    let leaf_seq = rd_u64(payload, cur + 8);
+    let revoked = payload[cur + 16];
+    if revoked > 1 {
+        return 0;
+    }
+    cur += 17;
+    let req_cost: [u64; 2] = [rd_u64(payload, cur), rd_u64(payload, cur + 8)];
+    cur += 16;
+    let mut hop_q_used = [[0u64; 2]; 8];
+    let mut qi = 0;
+    while qi < 8 {
+        hop_q_used[qi][0] = rd_u64(payload, cur);
+        hop_q_used[qi][1] = rd_u64(payload, cur + 8);
+        cur += 16;
+        qi += 1;
+    }
+    let sub_len = rd_u32(payload, cur) as usize;
+    let sub_start = cur + 4;
+    if sub_len > MAX_STAGE2_SUBMISSION_BYTES || sub_start + sub_len != plen {
+        return 0;
+    }
+    let sub_end = plen;
+
+    if sub_len < 7 {
+        return 0;
+    }
+    let chain_len = rd_u32(payload, sub_start) as usize;
+    if chain_len < 3 || chain_len > MAX_CHAIN_BYTES || 4 + chain_len > sub_len {
+        return 0;
+    }
+    let chain_start = sub_start + 4;
+    let chain_end = chain_start + chain_len;
+    if rd_u16(payload, chain_start) != 1 {
+        return 0;
+    }
+    let hop_count = payload[chain_start + 2] as usize;
+    if hop_count == 0 || hop_count > 8 {
+        return 0;
+    }
+
+    let mut prev_key_off = anchor_off;
+    let mut prev_key_end = anchor_end;
+    let mut prev_suite = payload[anchor_off];
+    let mut prev_kid = sha512::compute_key_id(
+        payload.split_at(anchor_end).0.split_at(anchor_off).1,
+        prev_suite,
+    );
+    let mut prev_digest = [0u8; 64];
+    let mut seen_kids = [[0u8; 32]; 48];
+    let mut seen_kid_cnt: usize = 0;
+    if !record_key_kids(payload, anchor_off, anchor_end, &mut seen_kids, &mut seen_kid_cnt, &prev_kid) {
+        return 0;
+    }
+    let mut comp_off = [0usize; 80];
+    let mut comp_len = [0usize; 80];
+    let mut comp_cnt: usize = 0;
+    if !add_key_components(payload, anchor_off, anchor_end, &mut comp_off, &mut comp_len, &mut comp_cnt) {
+        return 0;
+    }
+
+    let mut chain_id_off: usize = 0;
+    let mut seen_rev_off = [0usize; 8];
+    let mut prev_can_delegate = true;
+    let mut prev_dep_cnt: usize = 0;
+    let mut prev_dep_off = [0usize; 4];
+
+    let mut any_v2 = false;
+    let mut hop_ns = [1u16; 8];
+    let mut hop_caps = [0u64; 8];
+    let mut hop_nb = [0u64; 8];
+    let mut hop_exp = [0u64; 8];
+    let mut hop_scope_off = [0usize; 8];
+    let mut hop_ex_cnt = [0u8; 8];
+    let mut hop_ex_off = [[0usize; 4]; 8];
+    let mut hop_q_act = [[0u8; 2]; 8];
+    let mut hop_q_pc = [[0u64; 2]; 8];
+    let mut hop_q_tot = [[0u64; 2]; 8];
+    let mut obs = [[0u8; 111]; 9];
+
+    let mut sc = chain_start + 3;
+    let mut hi = 0;
+    while hi < hop_count {
+        let hop_start = sc;
+        if sc + 4 > chain_end {
+            return 0;
+        }
+        let body_len = rd_u32(payload, sc) as usize;
+        let body_start = sc + 4;
+        let body_end = body_start + body_len;
+        if body_len == 0 || body_len > MAX_CHAIN_BYTES || body_end > chain_end {
+            return 0;
+        }
+        let sig_start = body_end;
+        let sig_len = parse_sig_len(payload, sig_start, chain_end, prev_suite);
+        if sig_len == 0 || sig_start + sig_len > chain_end {
+            return 0;
+        }
+        let hop_end = sig_start + sig_len;
+
+        if body_start + 68 > body_end {
+            return 0;
+        }
+        let hver = rd_u16(payload, body_start);
+        if hver != 1 && hver != 2 && hver != 3 {
+            return 0;
+        }
+        if hver >= 2 {
+            any_v2 = true;
+            if policy_schema < 2 {
+                return 0;
+            }
+        }
+        let cid_off = body_start + 2;
+        if is_all_zero(payload, cid_off, 16) {
+            return 0;
+        }
+        if hi == 0 {
+            chain_id_off = cid_off;
+        } else if !slice_eq(payload, cid_off, payload, chain_id_off, 16) {
+            return 0;
+        }
+        if payload[body_start + 18] as usize != hi {
+            return 0;
+        }
+        let rev_off = body_start + 19;
+        if is_all_zero(payload, rev_off, 16) {
+            return 0;
+        }
+        let mut rj = 0;
+        while rj < hi {
+            if slice_eq(payload, rev_off, payload, seen_rev_off[rj], 16) {
+                return 0;
+            }
+            rj += 1;
+        }
+        seen_rev_off[hi] = rev_off;
+
+        if !arr32_eq_slice(&prev_kid, payload, body_start + 35) || payload[body_start + 67] != prev_suite {
+            return 0;
+        }
+        let child_off = body_start + 68;
+        let child_end = parse_encoded_key_end(payload, child_off, body_end);
+        if child_end == 0
+            || !validate_key_profile_and_canonical(payload, child_off, child_end, profile)
+            || !validate_edge_profile(payload, profile, prev_key_off, prev_key_end, child_off, child_end)
+        {
+            return 0;
+        }
+        let dep_start = child_end;
+        let dep_end = parse_deployment(payload, dep_start, body_end);
+        if dep_end == 0
+            || dep_end - dep_start != pol_dep_end - pol_dep_start
+            || !slice_eq(payload, dep_start, payload, pol_dep_start, pol_dep_end - pol_dep_start)
+        {
+            return 0;
+        }
+        let scope_off = dep_end;
+        if scope_off + 221 > body_end {
+            return 0;
+        }
+        let scope_kind = payload[scope_off];
+        if hver == 1 {
+            if !resource::valid_kind(payload, scope_off, 1, false) {
+                return 0;
+            }
+        } else if (scope_kind != 1 && scope_kind != 2)
+            || !resource::valid_kind(payload, scope_off, scope_kind, false)
+        {
+            return 0;
+        }
+        let mask = rd_u64(payload, scope_off + 132);
+        if mask == 0 || (hver == 1 && (mask & !7u64) != 0) {
+            return 0;
+        }
+        let can_del = payload[scope_off + 140];
+        if can_del > 1 {
+            return 0;
+        }
+        if (payload[child_off] == 5 && can_del == 0) || (hi > 0 && !prev_can_delegate) {
+            return 0;
+        }
+        let nb = rd_u64(payload, scope_off + 141);
+        let exp = rd_u64(payload, scope_off + 149);
+        if exp <= nb || exp - nb > ttl_limit {
+            return 0;
+        }
+        if !arr64_eq_slice(&prev_digest, payload, scope_off + 157) {
+            return 0;
+        }
+        let mut hcur = scope_off + 221;
+        let mut curr_ns: u16 = 1;
+        let mut curr_ex_cnt: usize = 0;
+        let mut curr_ex_off = [0usize; 4];
+        if hver >= 2 {
+            if hcur + 3 > body_end {
+                return 0;
+            }
+            curr_ns = rd_u16(payload, hcur);
+            if curr_ns == 0 || (curr_ns == 1) != (scope_kind == 1) {
+                return 0;
+            }
+            if curr_ns == 1 && (mask & !7u64) != 0 {
+                return 0;
+            }
+            curr_ex_cnt = payload[hcur + 2] as usize;
+            hcur += 3;
+            if curr_ex_cnt > 4 || hcur + 132 * curr_ex_cnt + 1 > body_end {
+                return 0;
+            }
+            let mut ej = 0;
+            while ej < curr_ex_cnt {
+                curr_ex_off[ej] = hcur;
+                hcur += 132;
+                ej += 1;
+            }
+            if !valid_hop_excludes(payload, scope_off, curr_ex_cnt, &curr_ex_off, scope_kind) {
+                return 0;
+            }
+            let q_cnt = payload[hcur] as usize;
+            hcur += 1;
+            if q_cnt > 2 || hcur + 17 * q_cnt > body_end {
+                return 0;
+            }
+            let mut prev_slot: u8 = 0;
+            let mut has_slot = false;
+            let mut qj = 0;
+            while qj < q_cnt {
+                let sid = payload[hcur];
+                let qpc = rd_u64(payload, hcur + 1);
+                let qtot = rd_u64(payload, hcur + 9);
+                if sid >= 2 || qpc == 0 || qpc > qtot || (has_slot && sid <= prev_slot) {
+                    return 0;
+                }
+                hop_q_act[hi][sid as usize] = 1;
+                hop_q_pc[hi][sid as usize] = qpc;
+                hop_q_tot[hi][sid as usize] = qtot;
+                prev_slot = sid;
+                has_slot = true;
+                hcur += 17;
+                qj += 1;
+            }
+        }
+        let mut curr_dep_cnt: usize = 0;
+        let mut curr_dep_off = [0usize; 4];
+        if hver == 3 {
+            if hcur + 1 > body_end {
+                return 0;
+            }
+            curr_dep_cnt = payload[hcur] as usize;
+            hcur += 1;
+            if curr_dep_cnt == 0 || curr_dep_cnt > 4 || hcur + 160 * curr_dep_cnt > body_end {
+                return 0;
+            }
+            let mut dj = 0;
+            while dj < curr_dep_cnt {
+                if is_all_zero(payload, hcur, 32)
+                    || is_all_zero(payload, hcur + 32, 16)
+                    || slice_eq(payload, hcur + 32, payload, chain_id_off, 16)
+                    || is_all_zero(payload, hcur + 48, 32)
+                    || is_all_zero(payload, hcur + 144, 16)
+                {
+                    return 0;
+                }
+                if dj > 0 && !slice_lt(payload, curr_dep_off[dj - 1], payload, hcur, 160) {
+                    return 0;
+                }
+                curr_dep_off[dj] = hcur;
+                hcur += 160;
+                dj += 1;
+            }
+        }
+        if hcur != body_end {
+            return 0;
+        }
+        if hi > 0 && !deps_are_subset(payload, prev_dep_cnt, &prev_dep_off, curr_dep_cnt, &curr_dep_off) {
+            return 0;
+        }
+        let child_suite = payload[child_off];
+        let child_kid = sha512::compute_key_id(
+            payload.split_at(child_end).0.split_at(child_off).1,
+            child_suite,
+        );
+        if !record_key_kids(payload, child_off, child_end, &mut seen_kids, &mut seen_kid_cnt, &child_kid)
+            || !add_key_components(payload, child_off, child_end, &mut comp_off, &mut comp_len, &mut comp_cnt)
+        {
+            return 0;
+        }
+
+        let dom: u8 = if hi == 0 { 2 } else { 3 };
+        let ob_digest = sha512::transcript_digest_slot(
+            prev_suite,
+            dom,
+            payload.split_at(body_end).0.split_at(body_start).1,
+        );
+        if is_all_zero(&prev_kid, 0, 32) {
+            return 0;
+        }
+        write_obligation(
+            &mut obs[hi],
+            hi as u8,
+            dom,
+            prev_suite,
+            &prev_kid,
+            (body_start - sub_start) as u32,
+            body_len as u32,
+            (sig_start - sub_start) as u32,
+            &ob_digest,
+        );
+
+        prev_digest = sha512::transcript_digest_slot(
+            prev_suite,
+            9,
+            payload.split_at(hop_end).0.split_at(hop_start).1,
+        );
+        prev_key_off = child_off;
+        prev_key_end = child_end;
+        prev_suite = child_suite;
+        prev_kid = child_kid;
+        prev_can_delegate = can_del == 1;
+        prev_dep_cnt = curr_dep_cnt;
+        prev_dep_off = curr_dep_off;
+
+        hop_ns[hi] = curr_ns;
+        hop_caps[hi] = mask;
+        hop_nb[hi] = nb;
+        hop_exp[hi] = exp;
+        hop_scope_off[hi] = scope_off;
+        hop_ex_cnt[hi] = curr_ex_cnt as u8;
+        hop_ex_off[hi] = curr_ex_off;
+
+        sc = hop_end;
+        hi += 1;
+    }
+    if sc != chain_end || !is_base_suite(prev_suite) {
+        return 0;
+    }
+
+    if sc + 4 > sub_end {
+        return 0;
+    }
+    let act_len = rd_u32(payload, sc) as usize;
+    let act_body_start = sc + 4;
+    let act_body_end = act_body_start + act_len;
+    if act_len == 0 || act_len > MAX_ACTION_BODY_BYTES || act_body_end > sub_end {
+        return 0;
+    }
+    let act_sig_start = act_body_end;
+    let act_sig_len = fixed_sig_len(prev_suite);
+    if act_sig_len == 0 || act_sig_start + act_sig_len != sub_end {
+        return 0;
+    }
+
+    if act_body_start + 2 > act_body_end || rd_u16(payload, act_body_start) != 1 {
+        return 0;
+    }
+    let adep_start = act_body_start + 2;
+    let adep_end = parse_deployment(payload, adep_start, act_body_end);
+    if adep_end == 0
+        || adep_end - adep_start != pol_dep_end - pol_dep_start
+        || !slice_eq(payload, adep_start, payload, pol_dep_start, pol_dep_end - pol_dep_start)
+    {
+        return 0;
+    }
+    if adep_end + 212 > act_body_end {
+        return 0;
+    }
+    if !arr64_eq_slice(&expected_pol_digest, payload, adep_end) {
+        return 0;
+    }
+    if is_all_zero(payload, adep_end + 64, 16)
+        || !slice_eq(payload, adep_end + 64, payload, chain_id_off, 16)
+    {
+        return 0;
+    }
+    let chain_digest = sha512::transcript_digest_slot(
+        prev_suite,
+        10,
+        payload.split_at(chain_end).0.split_at(chain_start).1,
+    );
+    if !arr64_eq_slice(&chain_digest, payload, adep_end + 80) {
+        return 0;
+    }
+    if !arr32_eq_slice(&prev_kid, payload, adep_end + 144) {
+        return 0;
+    }
+    let action_seq = rd_u64(payload, adep_end + 176);
+    if is_all_zero(payload, adep_end + 184, 16) {
+        return 0;
+    }
+    let issued_at = rd_u64(payload, adep_end + 200);
+    let diff = if now >= issued_at { now - issued_at } else { issued_at - now };
+    if diff > skew {
+        return 0;
+    }
+    let call_len = rd_u32(payload, adep_end + 208) as usize;
+    let call_start = adep_end + 212;
+    if call_len > MAX_CALL_BYTES || call_start + call_len != act_body_end {
+        return 0;
+    }
+
+    let mut req_ns: u16 = 1;
+    let mut req_caps: u64 = 0;
+    let mut req_scope_off: usize = 0;
+    if !parse_call(
+        payload,
+        call_start,
+        act_body_end,
+        policy_schema,
+        profile,
+        prev_suite,
+        &mut any_v2,
+        &mut req_ns,
+        &mut req_caps,
+        &mut req_scope_off,
+    ) {
+        return 0;
+    }
+
+    if policy_schema == 1 && any_v2 {
+        return 0;
+    }
+    if !any_v2 {
+        if req_cost[0] != 0 || req_cost[1] != 0 {
+            return 0;
+        }
+        let mut zi = 0;
+        while zi < 8 {
+            if hop_q_used[zi][0] != 0 || hop_q_used[zi][1] != 0 {
+                return 0;
+            }
+            zi += 1;
+        }
+    } else {
+        let mut zi = 0;
+        while zi < 8 {
+            let mut s = 0;
+            while s < 2 {
+                if (zi >= hop_count || hop_q_act[zi][s] == 0) && hop_q_used[zi][s] != 0 {
+                    return 0;
+                }
+                s += 1;
+            }
+            zi += 1;
+        }
+    }
+
+    let action_digest = sha512::transcript_digest_slot(
+        prev_suite,
+        4,
+        payload.split_at(act_body_end).0.split_at(act_body_start).1,
+    );
+    if is_all_zero(&prev_kid, 0, 32) {
+        return 0;
+    }
+    write_obligation(
+        &mut obs[hop_count],
+        255,
+        4,
+        prev_suite,
+        &prev_kid,
+        (act_body_start - sub_start) as u32,
+        act_len as u32,
+        (act_sig_start - sub_start) as u32,
+        &action_digest,
+    );
+
+    let hash_alg: u8 = if prev_suite == 2 { 2 } else { 1 };
+    if !any_v2 {
+        let mut inner_env = [0u8; 1596];
+        build_v1_inner(
+            payload,
+            hop_count,
+            hash_alg,
+            now,
+            leaf_seq,
+            revoked,
+            action_seq,
+            req_caps,
+            req_scope_off,
+            &hop_caps,
+            &hop_nb,
+            &hop_exp,
+            &hop_scope_off,
+            &action_digest,
+            &chain_digest,
+            &mut inner_env,
+        );
+        let decision_env = wire::evaluate(inner_env.split_at(12).1);
+        write_obligations_v2_envelope(
+            out,
+            payload,
+            nonce_off,
+            &inner_env,
+            &decision_env,
+            &obs,
+            hop_count + 1,
+        )
+    } else {
+        let mut inner_env = [0u8; 6236];
+        build_v2_inner(
+            payload,
+            hop_count,
+            hash_alg,
+            req_ns,
+            revoked,
+            now,
+            leaf_seq,
+            action_seq,
+            req_caps,
+            &req_cost,
+            req_scope_off,
+            &hop_ns,
+            &hop_caps,
+            &hop_nb,
+            &hop_exp,
+            &hop_scope_off,
+            &hop_ex_cnt,
+            &hop_ex_off,
+            &hop_q_act,
+            &hop_q_pc,
+            &hop_q_tot,
+            &hop_q_used,
+            &action_digest,
+            &chain_digest,
+            &mut inner_env,
+        );
+        let decision_env = wire::evaluate(inner_env.split_at(12).1);
+        write_obligations_v2_envelope(
+            out,
+            payload,
+            nonce_off,
+            &inner_env,
+            &decision_env,
+            &obs,
+            hop_count + 1,
+        )
+    }
+}

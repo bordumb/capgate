@@ -1,0 +1,138 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Independent mathematical specification of FIPS 180-4 SHA-512/384 padding,
+-- Capgate v1 length-delimited transcripts, Stage 2 zero-gap/zero-overlap span
+-- accounting, signer-chain kid linkage, and Stage 2 -> Stage 1 decision equivalence.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.capgate_core.specs.Model use Bytes, blank, byte, reply, slice, zeros
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- 64-bit right rotation on natural numbers (used by sha512.rt contracts).
+abbrev pub rotr64 : ℕ → ℕ → ℕ
+rotr64 x n = (x / 2 ^ n) + (x % 2 ^ n) * 2 ^ (64 - n)
+
+-- Big-endian natural decoding (dual to Model.le).
+abbrev pub be_acc : ℕ → Bytes → ℕ
+be_acc acc [] = acc
+be_acc acc (x ∷ xs) = be_acc (256 * acc + x) xs
+
+abbrev pub be : Bytes → ℕ
+be xs = be_acc 0 xs
+
+abbrev pub be64_at : Bytes → ℕ → ℕ
+be64_at xs at = be (slice xs at 8)
+
+-- Fixed-width big-endian and little-endian byte encoders.
+abbrev pub be_encode : ℕ → ℕ → Bytes
+be_encode zero _ = []
+be_encode (suc w) n = be_encode w (n / 256) ++ [ n % 256 ]
+
+abbrev pub le_encode : ℕ → ℕ → Bytes
+le_encode zero _ = []
+le_encode (suc w) n = n % 256 ∷ le_encode w (n / 256)
+
+-- FIPS 180-4 §5.1.2 SHA-512/SHA-384 padding (128-byte block, 0x80 marker,
+-- zero fill to 112 mod 128, and 128-bit big-endian bit-length trailer).
+abbrev pub pad_zero_count : ℕ → ℕ
+pad_zero_count n = cond (ltb (n % 128) 112) (111 - n % 128) (239 - n % 128)
+
+abbrev pub pad_total_len : ℕ → ℕ
+pad_total_len n = n + 1 + pad_zero_count n + 16
+
+abbrev pub sha512_pad : Bytes → Bytes
+sha512_pad msg =
+    msg ++ (128 ∷ zeros (pad_zero_count (length msg))) ++ be_encode 16 (8 * length msg)
+
+-- FIPS 180-4 §5.3.5 SHA-512 vs §5.3.4 SHA-384 initial 8-word IV tables.
+abbrev pub iv512 : List ℕ
+iv512 = [
+    7640891576956012808, 13503953896175478587, 4354685564936845355, 11912009170470909681,
+    5840696475078001361, 11170449401992604703, 2270897969802886507, 6620516959819538809
+]
+
+abbrev pub iv384 : List ℕ
+iv384 = [
+    14680500436340154072, 7105036623409894663, 10473403895298316516, 1526699215303891257,
+    7436329637833083697, 10282925794625328401, 15784041429090275239, 5167115440072839076
+]
+
+-- SHA-384 canonical 64-byte slot: 48-byte digest followed by 16 mandatory zero octets.
+abbrev pub sha384_slot_bytes : Bytes → Bytes
+sha384_slot_bytes d48 = take 48 d48 ++ zeros 16
+
+-- FIPS 180-4 80-round message schedule totality predicate (W[0..15] from block, W[16..79] derived).
+abbrev pub schedule_round_total : ℕ → Bool
+schedule_round_total r = ltb r 80
+
+-- Capgate v1 length-delimited transcript framing (`Spec 0001 §4.A.1`):
+-- `b"capgate/v1" || suite:u8 || domain:u8 || 11u32_le || b"capgate/v1" || domain:u8 || len_u64_le(P) || P`.
+abbrev pub capgate_v1_tag : Bytes
+capgate_v1_tag = [ 99, 97, 112, 103, 97, 116, 101, 47, 118, 49 ]
+
+abbrev pub transcript_bytes : ℕ → ℕ → Bytes → Bytes
+transcript_bytes suite dom payload =
+    capgate_v1_tag
+    ++ [ suite, dom ]
+    ++ le_encode 4 11
+    ++ capgate_v1_tag
+    ++ [ dom ]
+    ++ le_encode 8 (length payload)
+    ++ payload
+
+-- Suite 2 (Cnsa2MlDsa87) uses SHA-384; suites 1, 3, 4, 5 use SHA-512.
+abbrev pub suite_uses_sha384 : ℕ → Bool
+suite_uses_sha384 s = eqb s 2
+
+-- key_id(K) = first 32 bytes of D(K.suite, DomainId::KeyId = 1, K_bytes).
+abbrev pub key_id_from_digest : Bytes → Bytes
+key_id_from_digest d64 = take 32 d64
+
+-- Stage 2 Obligation span model (body_len, sig_len per signed object in Submission).
+pub data SpanInput : Type 0 where
+  span_in : (body_len sig_len : ℕ) → SpanInput
+
+pub data SpanOut : Type 0 where
+  span_out : (body_off body_len sig_off sig_len : ℕ) → SpanOut
+
+-- Canonical first hop body_offset inside Submission = 4 (chain_len) + 2 (ver) + 1 (count) + 4 (hop0_len) = 11.
+abbrev pub canonical_first_body_offset : ℕ
+canonical_first_body_offset = 11
+
+-- Sequential cursor stepping: each signed object has `sig_off = body_off + body_len` and the next
+-- object's body starts immediately after the current signature plus its 4-byte u32 length prefix.
+abbrev pub emit_spans : ℕ → List SpanInput → List SpanOut
+emit_spans _ [] = []
+emit_spans off (span_in blen slen ∷ rest) =
+    span_out off blen (off + blen) slen ∷ emit_spans (off + blen + slen + 4) rest
+
+abbrev pub span_end : SpanOut → ℕ
+span_end (span_out bo bl _ sl) = bo + bl + sl
+
+abbrev pub spans_contiguous : ℕ → List SpanOut → Bool
+spans_contiguous _ [] = true
+spans_contiguous expected_off (span_out bo bl so sl ∷ rest) =
+    eqb bo expected_off
+    && eqb so (bo + bl)
+    && spans_contiguous (so + sl + 4) rest
+
+-- Stage 2 signer-chain linkage model:
+-- anchor signs hop 0 (RootGrant = 2); hop[i-1].child signs hop i (DelegationHop = 3);
+-- terminal hop child signs ActionPoP (4) at index 255.
+abbrev pub obligation_domain : ℕ → ℕ
+obligation_domain zero = 2
+obligation_domain (suc i) = cond (ltb (suc i) 8) 3 (cond (eqb (suc i) 255) 4 0)
+
+abbrev pub emit_signers : ℕ → List ℕ → List ℕ
+emit_signers current [] = [ current ]
+emit_signers current (child ∷ rest) = current ∷ emit_signers child rest
+
+abbrev pub signer_at : List ℕ → ℕ → ℕ
+signer_at [] _ = 0
+signer_at (x ∷ _) zero = x
+signer_at (_ ∷ xs) (suc i) = signer_at xs i
+
+-- Stage 2 decision equivalence: Stage 2 MUST delegate inner Stage 1 frame evaluation directly to Model.reply.
+abbrev pub stage2_decision : Bytes → Bytes
+stage2_decision inner_req_env = reply (drop 12 inner_req_env)

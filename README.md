@@ -168,6 +168,7 @@ and research requirements.
 - [Spec 0024 — Thirty-second local developer quickstart and README front door](docs/specs/0024_thirty_second_developer_quickstart.md)
 - [Spec 0026 — Single-user Linux Enforced FUSE session supervision, held-handle revocation and live keyring hot-reload](docs/specs/0026_linux_enforced_fuse_sessions_and_hot_reload.md)
 - [Spec 0027 — Cryptographic omission manifests for redacted audit bundles, cross-schema epoch rotation replay and checkpoint-snapshotted startup](docs/specs/0027_redacted_evidence_epoch_upgrade_and_checkpoint_snapshots.md)
+- [Spec 0028 — Pure-Rattle Stage 2 raw-chain evaluator, verified SHA-512/384 obligations and automated Linux CI qualification](docs/specs/0028_rattle_linux_ci_qualification_and_stage2_evaluator.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)
 

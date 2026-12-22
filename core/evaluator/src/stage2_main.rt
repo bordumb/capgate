@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One Stage 2 CPGE raw-chain exchange (kind 4 -> kind 5).
+//! External supervisor owns the absolute deadline.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod policy;
+mod resource;
+mod sha512;
+mod stage2;
+mod wire;
+
+use std::io;
+use std::os::linux;
+
+fn main() -> u8
+    spec { λ run. limited_to (λ _. call_on "read" 0 ∪ call_on "write" 1) this-clauses run }
+    always io { specs.Own specs.ExchangePrefix io.log }
+    ensures io { specs.Exits result (specs.all_calls io.log) }
+{
+    let mut request = [0u8; 262157];
+    let mut used = 0;
+    let mut target = 12;
+    'intake: loop {
+        // Read exactly the 12-byte CPGE header, then the exact payload, then probe for EOF.
+        let limit = if used == target { target + 1 } else { target };
+        let room = request.split_at_mut(limit).0.split_at_mut(used).1;
+        let count = linux::read(0, room);
+        if count == -4 {
+            continue;
+        }
+        if count < 0 {
+            return 1;
+        }
+        if count == 0 {
+            if used != target || target == 12 {
+                return 1;
+            }
+            break 'intake;
+        }
+        used += count as usize;
+        if used > target {
+            return 1;
+        }
+        if used == 12 {
+            let size = stage2::payload_size_stage2(request.split_at(12).0);
+            if size == 0 {
+                return 1;
+            }
+            target = 12 + size;
+        }
+    }
+    let mut reply = [0u8; 7450];
+    let reply_len = stage2::evaluate_raw_chain_v2(
+        request.split_at(target).0.split_at(12).1,
+        &mut reply,
+    );
+    if reply_len == 0 {
+        return 1;
+    }
+    let mut sent = 0;
+    while sent < reply_len {
+        let rem = reply.split_at(reply_len).0.split_at(sent).1;
+        match io::write(1, rem) {
+            Ok(0) => return 1,
+            Ok(count) => sent += count,
+            Err(error) => {
+                if error.0 != 4 {
+                    return 1;
+                }
+            }
+        }
+    }
+    0
+}

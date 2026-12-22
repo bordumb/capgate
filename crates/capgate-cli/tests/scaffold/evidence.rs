@@ -1065,6 +1065,119 @@ fn strict_verdict_cli_verifies_signed_release_manifest_and_fails_closed_on_fault
         Some(2)
     );
 
+    // 3b. Non-canonical CPGE kinds ([2, 6]) are rejected fail-closed at manifest construction,
+    //     and a raw tampered manifest file with mutated kind bytes fails closed at CLI verification (exit 2).
+    assert!(
+        RattleReleaseManifestBody::new(ReleaseManifestParams {
+            target_triple: "x86_64-linux".into(),
+            source_git_oid: [0x11; 20],
+            rattle_git_oid: [0x22; 20],
+            antt_git_oid: [0x33; 20],
+            x86_model_git_oid: [0x44; 20],
+            guarantee_claim_sha512: [0x55; 64],
+            opt_elf_sha256: [0xc1; 32],
+            opt_elf_sha512: [0xc2; 64],
+            unopt_elf_sha256: [0xd1; 32],
+            unopt_elf_sha512: [0xd2; 64],
+            supported_cpge_kinds: vec![2, 6],
+            zero_axioms: true,
+            full_executable_is_built_from: true,
+            antt_core_both: true,
+            require_guarantee_pin: true,
+        })
+        .is_err()
+    );
+    let mut tampered_kinds = std::fs::read(&manifest_path).unwrap();
+    let idx_k = tampered_kinds
+        .windows(4)
+        .position(|w| w == [3, 1, 2, 6])
+        .expect("canonical [3, 1, 2, 6] kinds vector in manifest");
+    tampered_kinds[idx_k + 1] = 2;
+    let wrong_kinds_manifest = dir.join("wrong_kinds.manifest");
+    std::fs::write(&wrong_kinds_manifest, tampered_kinds).unwrap();
+    assert_eq!(
+        capgate()
+            .args([
+                "verify-receipt",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--jsonl",
+                rattle_jsonl_path.to_str().unwrap(),
+                "--sidecar",
+                sidecar.to_str().unwrap(),
+                "--trusted-history",
+                sidecar.to_str().unwrap(),
+                "--effective-intervals",
+                intervals_file.to_str().unwrap(),
+                "--strict-verdict",
+                "--release-manifest",
+                wrong_kinds_manifest.to_str().unwrap(),
+                "--publisher-key",
+                pub_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+
+    // 3c. Forged ELF digest (manifest signed for a different opt_elf_sha512) MUST fail closed (exit 2).
+    let forged_body = RattleReleaseManifestBody::new(ReleaseManifestParams {
+        target_triple: "x86_64-linux".into(),
+        source_git_oid: [0x11; 20],
+        rattle_git_oid: [0x22; 20],
+        antt_git_oid: [0x33; 20],
+        x86_model_git_oid: [0x44; 20],
+        guarantee_claim_sha512: [0x55; 64],
+        opt_elf_sha256: [0xc1; 32],
+        opt_elf_sha512: [0xc3; 64],
+        unopt_elf_sha256: [0xd1; 32],
+        unopt_elf_sha512: [0xd2; 64],
+        supported_cpge_kinds: vec![1, 2, 6],
+        zero_axioms: true,
+        full_executable_is_built_from: true,
+        antt_core_both: true,
+        require_guarantee_pin: true,
+    })
+    .unwrap();
+    let forged_manifest = dir.join("forged_elf.manifest");
+    std::fs::write(
+        &forged_manifest,
+        sign_release_manifest(&publisher, &forged_body)
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        capgate()
+            .args([
+                "verify-receipt",
+                "--audience",
+                aud,
+                "--workspace",
+                ws_hex,
+                "--jsonl",
+                rattle_jsonl_path.to_str().unwrap(),
+                "--sidecar",
+                sidecar.to_str().unwrap(),
+                "--trusted-history",
+                sidecar.to_str().unwrap(),
+                "--effective-intervals",
+                intervals_file.to_str().unwrap(),
+                "--strict-verdict",
+                "--release-manifest",
+                forged_manifest.to_str().unwrap(),
+                "--publisher-key",
+                pub_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+
     // 4. Sibling forensic entrypoint `capgate audit explain`:
     //    - ReferenceRust incident fails closed under `--strict-verdict`.
     //    - VerifiedRattleElf incident without `--strict-verdict` reports `"executable_verified": false`.

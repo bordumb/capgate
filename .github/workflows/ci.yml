@@ -56,6 +56,8 @@ jobs:
       - run: cargo test --release -p capgate-protocol --locked
       - run: "cargo test --release --locked -p capgate-cli --test library_workflow offline:: -- --include-ignored"
       - run: python3 scripts/verification/offline_mutations.py
+      - name: Run Rattle Stage 1 + Stage 2 differential, NIST CAVP SHA-512/384, and --strict-verdict checks
+        run: python3 scripts/verification/rattle/ci_verify_rattle.py
       - run: node scripts/verification/check_vectors.mjs
       - run: node --check packages/mcp-proxy/src/cli.mjs
       - run: python3 scripts/release/prepare_release.py --check
@@ -86,8 +88,10 @@ jobs:
           done
       - run: python3 scripts/compliance/check_pilot_dependencies.py --offline --require-approved
       - run: python3 integrations/broker/check_mutations.py
-      - name: Compare the Rust projection with the v1 reference evaluator
-        run: python3 scripts/verification/rattle/differential.py
+      - name: Compare Stage 1, Stage 2, and NIST CAVP SHA-512/384 projections with Rust reference
+        run: |
+          cargo fetch --locked
+          python3 scripts/verification/rattle/differential.py
 
   history:
     runs-on: ubuntu-latest

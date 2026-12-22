@@ -1,0 +1,30 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Stage 2 CPGE monitor adapter lifting Stage2Trace onto Rattle's Exchange denotation.
+from Prim.Native.Nat use ℕ
+from Rattle.capgate_core.specs.Adapter use intent
+from Rattle.capgate_core.specs.Model use Bytes
+use Rattle.capgate_core.specs.Stage2Trace as S2
+use Rattle.capgate_core.specs.Trace as T
+from RattleDenotation.Platform use Exchange
+from RattleIntegers.Integer use negsuc, pos
+from native.Bool use eqb
+from native.List use get_or, take
+from std.Bool use cond, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev answer2 : Exchange → T.Outcome
+answer2 call = elim call.result [
+  | negsuc e ↦ cond (eqb e 3) T.interrupted T.error
+  | pos n ↦ T.ok n (take n (get_or call.received 0 []))
+]
+
+abbrev pub monitor2 : S2.Phase2 → List Exchange → S2.Phase2
+monitor2 state [] = state
+monitor2 state (call ∷ tail) = monitor2 (S2.advance2 state (intent call) (answer2 call)) tail
+
+abbrev pub Stage2ExchangePrefix : List Exchange → Type 0
+Stage2ExchangePrefix calls = S2.valid2 (monitor2 (S2.reading2 []) calls) ≡ true
+
+abbrev pub Stage2Exits : ℕ → List Exchange → Type 0
+Stage2Exits code calls = S2.exits2 code (monitor2 (S2.reading2 []) calls) ≡ true

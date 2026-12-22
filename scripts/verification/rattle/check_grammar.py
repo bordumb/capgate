@@ -98,7 +98,7 @@ def main():
             k: str((SYNTAX / v).resolve()) for k, v in project["mounts"].items()
         }
         (work / "antt-project.json").write_text(json.dumps(project))
-        for name in ("policy", "resource", "main", "wire"):
+        for name in ("policy", "resource", "main", "wire", "sha512", "stage2", "stage2_main"):
             parse(antt, SOURCE / (name + ".rt"), work)
 
 

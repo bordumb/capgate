@@ -92,6 +92,48 @@ MUTATIONS = (
         "set (M.overwrite orig dst ys src i) dst",
         "overwrite_step",
     ),
+    (
+        "Stage2Model",
+        "Stage 2 span offset",
+        "span_out off blen (off + blen) slen",
+        "span_out off blen (off + blen + 1) slen",
+        "spans_zero_gap_zero_overlap",
+    ),
+    (
+        "Stage2Model",
+        "Stage 2 signer_kid propagation",
+        "current ∷ emit_signers child rest",
+        "current ∷ emit_signers current rest",
+        "signer_chain_linkage",
+    ),
+    (
+        "Stage2Model",
+        "Stage 2 SHA-384 zero-tail padding",
+        "take 48 d48 ++ zeros 16",
+        "take 48 d48 ++ (1 ∷ zeros 15)",
+        "sha384_slot_tail_zero",
+    ),
+    (
+        "Stage2Model",
+        "Stage 2 decision forwarding",
+        "stage2_decision inner_req_env = reply (drop 12 inner_req_env)",
+        "stage2_decision inner_req_env = zeros 140",
+        "stage2_decision_equiv",
+    ),
+    (
+        "Stage2Model",
+        "Stage 2 end-of-submission cursor check",
+        "&& eqb (so + sl) total_len",
+        "&& eqb (so + sl + 1) total_len",
+        "spans_cover_submission_exact_ok",
+    ),
+    (
+        "Stage2Trace",
+        "Stage 2 CPGE kind = 4 header guard",
+        "&& eqb (byte h 6) 4 &&",
+        "&& eqb (byte h 6) 5 &&",
+        "s2_kind4_header",
+    ),
 )
 
 V2_ALLOW_IDX = CASE_INDEX["v2-allow-fs"]
@@ -174,6 +216,67 @@ incomplete = refl
 
 complete : exits 0 (advance sent (write 1 137 tail) (ok 137 [])) ≡ true
 complete = refl
+
+-- Stage 2 (kind = 4 -> kind = 5) protocol monitor witnesses.
+abbrev s2_empty : Phase2
+s2_empty = reading2 []
+
+abbrev s2_hdr_ok : Bytes
+s2_hdr_ok = [ 67, 80, 71, 69, 1, 0, 4, 0, 16, 0, 0, 0 ]
+
+abbrev s2_hdr_bad_kind : Bytes
+s2_hdr_bad_kind = [ 67, 80, 71, 69, 1, 0, 1, 0, 16, 0, 0, 0 ]
+
+abbrev s2_body16 : Bytes
+s2_body16 = [ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 ]
+
+abbrev s2_reply_ok : Bytes
+s2_reply_ok = [ 67, 80, 71, 69, 1, 0, 5, 0, 4, 0, 0, 0, 2, 0, 1, 1 ]
+
+s2_pending_read : pending2 s2_empty (read 0 12) ≡ true
+s2_pending_read = refl
+
+s2_wrong_fd : pending2 s2_empty (read 1 12) ≡ false
+s2_wrong_fd = refl
+
+abbrev s2_after_hdr : Phase2
+s2_after_hdr = advance2 s2_empty (read 0 12) (ok 12 s2_hdr_ok)
+
+s2_kind4_header : pending2 s2_after_hdr (read 0 16) ≡ true
+s2_kind4_header = refl
+
+s2_bad_kind_rejected : advance2 s2_empty (read 0 12) (ok 12 s2_hdr_bad_kind) ≡ failed2
+s2_bad_kind_rejected = refl
+
+abbrev s2_short : Phase2
+s2_short = advance2 s2_after_hdr (read 0 16) (ok 4 (take 4 s2_body16))
+
+s2_eintr_retry : advance2 s2_short (read 0 12) interrupted ≡ s2_short
+s2_eintr_retry = refl
+
+abbrev s2_received : Phase2
+s2_received = advance2 s2_short (read 0 12) (ok 12 (drop 4 s2_body16))
+
+s2_eof_probe : pending2 s2_received (read 0 1) ≡ true
+s2_eof_probe = refl
+
+s2_trailing_rejected : advance2 s2_received (read 0 1) (ok 1 [ 0 ]) ≡ failed2
+s2_trailing_rejected = refl
+
+abbrev s2_awaiting : Phase2
+s2_awaiting = advance2 s2_received (read 0 1) (ok 0 [])
+
+s2_malformed_exit1 : exits2 1 s2_awaiting ≡ true
+s2_malformed_exit1 = refl
+
+s2_write_variable_reply : pending2 s2_awaiting (write 1 16 s2_reply_ok) ≡ true
+s2_write_variable_reply = refl
+
+abbrev s2_partial_write : Phase2
+s2_partial_write = advance2 s2_awaiting (write 1 16 s2_reply_ok) (ok 6 [])
+
+s2_write_complete : exits2 0 (advance2 s2_partial_write (write 1 10 (drop 6 s2_reply_ok)) (ok 10 [])) ≡ true
+s2_write_complete = refl
 """
 
 
@@ -187,6 +290,8 @@ def literal(data):
 def witnesses():
     yield """use Rattle.capgate_core.crate.proofs.Codec as C
 from Rattle.capgate_core.specs.Model use Bytes, reply
+from Rattle.capgate_core.specs.Stage2Trace use
+    Phase2, advance2, exits2, failed2, pending2, reading2
 from Rattle.capgate_core.specs.Trace use
     Phase, advance, error, exits, failed, interrupted, ok, pending, read, reading, write, writing
 from native.List use drop, take
@@ -261,12 +366,12 @@ def assemble(work):
         "native-extensions": ["nat"],
     }
     (work / "antt-project.json").write_text(json.dumps(project))
-    for name in ("Model", "Trace"):
+    for name in ("Model", "Stage2Model", "Stage2Trace", "Trace"):
         shutil.copyfile(SPECS / (name + ".antt"), src / (name + ".antt"))
-    for name in ("Laws", "Loops", "Codec"):
+    for name in ("Laws", "Loops", "Codec", "Stage2Laws"):
         shutil.copyfile(PROOFS / (name + ".antt"), src / (name + ".antt"))
     (src / "Lib.antt").write_text(
-        "pub mod Model\npub mod Trace\npub mod Laws\npub mod Loops\npub mod Codec\npub mod Cases\n"
+        "pub mod Model\npub mod Stage2Model\npub mod Stage2Trace\npub mod Trace\npub mod Laws\npub mod Loops\npub mod Codec\npub mod Stage2Laws\npub mod Cases\n"
     )
     (src / "Cases.antt").write_text("\n".join(witnesses()))
 
@@ -278,8 +383,14 @@ def negatives(antt, work):
         if original.count(old) != 1:
             raise RuntimeError(f"{label} mutation target changed")
         # Quantified laws and loop-step theorems live in their own modules.
+        # Stage 2 model mutations must fail the corresponding Stage2Laws theorem.
         # The other mutations must fail one of the fixed exchange witnesses.
-        target = f"src/{module}.antt" if module in ("Laws", "Loops") else "src/Cases.antt"
+        if module in ("Laws", "Loops", "Stage2Laws"):
+            target = f"src/{module}.antt"
+        elif module == "Stage2Model":
+            target = "src/Stage2Laws.antt"
+        else:
+            target = "src/Cases.antt"
         path.write_text(original.replace(old, new))
         try:
             result = subprocess.run(
@@ -321,7 +432,7 @@ def check_adapter(antt, work):
     src = work / "src"
     src.mkdir(parents=True)
     (work / "antt-project.json").write_text(json.dumps(project))
-    modules = ("Model", "Trace", "Adapter", "AdapterCases")
+    modules = ("Model", "Trace", "Stage2Trace", "Adapter", "Stage2Adapter", "AdapterCases")
     for name in modules:
         source = Path(__file__).parent if name == "AdapterCases" else SPECS
         shutil.copyfile(source / f"{name}.antt", src / f"{name}.antt")
@@ -402,7 +513,7 @@ def main():
         inspect_report(
             antt=args.antt,
             work=work,
-            modules=("Model", "Codec", "Trace", "Laws", "Loops", "Cases"),
+            modules=("Model", "Stage2Model", "Stage2Trace", "Codec", "Trace", "Laws", "Loops", "Stage2Laws", "Cases"),
             extensions=["nat"],
         )
         if args.both:
@@ -427,6 +538,15 @@ def main():
                     "Loops.blank_v2_eq_blank",
                     "Loops.overwrite_step",
                     "Loops.automaton_step",
+                    "Stage2Laws.pad_total_mod_128",
+                    "Stage2Laws.sha512_pad_mod_128",
+                    "Stage2Laws.sha512_pad_marker",
+                    "Stage2Laws.sha384_slot_tail_zero",
+                    "Stage2Laws.transcript_injective",
+                    "Stage2Laws.spans_zero_gap_zero_overlap",
+                    "Stage2Laws.canonical_spans_cover_submission_exact",
+                    "Stage2Laws.signer_chain_linkage",
+                    "Stage2Laws.stage2_decision_equiv",
                 ),
             )
             recheck(

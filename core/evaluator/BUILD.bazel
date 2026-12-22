@@ -1,10 +1,39 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
 
-# Candidate Stage 1 binary. Both targets must share Rattle.capgate_core.*.
+_STAGE1_SRCS = [
+    "src/main.rt",
+    "src/policy.rt",
+    "src/resource.rt",
+    "src/wire.rt",
+]
+
+exports_files([
+    "src/policy.rt",
+    "src/resource.rt",
+    "src/sha512.rt",
+    "src/stage2.rt",
+    "src/stage2_main.rt",
+    "src/wire.rt",
+    "specs/Allows.antt",
+    "specs/Adapter.antt",
+    "specs/Lib.antt",
+    "specs/Model.antt",
+    "specs/Stage2Adapter.antt",
+    "specs/Stage2Model.antt",
+    "specs/Stage2Trace.antt",
+    "specs/Trace.antt",
+    "proofs/Codec.antt",
+    "proofs/Laws.antt",
+    "proofs/Loops.antt",
+    "proofs/Stage2Laws.antt",
+])
+
+# Candidate Stage 1 binary. Both targets share Rattle.capgate_core.* and core/evaluator/proofs/Invariants.antt.
 # Crate-level #![never_panics] on the I/O root, plus explicit main I/O
 # clauses and limit. Pure helpers are total under default-deny allowances.
 rattle_binary(
     name = "capgate_core",
+    srcs = _STAGE1_SRCS,
     fallback = False,
     o3 = True,
     whole_program = True,
@@ -13,6 +42,7 @@ rattle_binary(
 
 rattle_binary(
     name = "capgate_core.unopt",
+    srcs = _STAGE1_SRCS,
     baseline = True,
     deps = ["@rattle//library/std"],
 )

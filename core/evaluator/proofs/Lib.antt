@@ -4,4 +4,5 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 mod Guarantee
 pub mod Laws
 pub mod Loops
+pub mod Stage2Laws
 mod Codec

@@ -1,0 +1,97 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Stage 2 CPGE protocol monitor (kind = 4 EvaluateRawChainV2 -> kind = 5 ObligationsV2).
+-- Models 1..=262,144-byte payload intake, 1-byte EOF probe, fail-closed exit 1 on malformed
+-- inner payload (zero stdout writes), and variable-length kind = 5 write completion on fd 1.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.capgate_core.specs.Model use Bytes, byte, le, prefix, slice
+from Rattle.capgate_core.specs.Trace use
+    Outcome, Request, error, interrupted, ok, read, write
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use [], ◌++◌, ◌∷◌
+
+pub data Phase2 : Type 0 where
+  reading2 : Bytes → Phase2
+  awaiting_reply2 : Bytes → Phase2
+  writing2 : Bytes → Phase2
+  failed2 : Phase2
+  success2 : Phase2
+  violation2 : Phase2
+
+abbrev same2 : Bytes → Bytes → Bool
+same2 [] [] = true
+same2 (x ∷ xs) (y ∷ ys) = eqb x y && same2 xs ys
+same2 _ _ = false
+
+abbrev pub size_stage2 : Bytes → ℕ
+size_stage2 h =
+    let n = le (slice h 8 4) in
+    cond (prefix h 69 && eqb (byte h 6) 4 && eqb (byte h 7) 0 && ltb 0 n && leb n 262144) n 0
+
+abbrev pub goal_s2 : Bytes → ℕ
+goal_s2 xs = cond (ltb (length xs) 12) 12 (12 + size_stage2 xs)
+
+-- Exactly one extra byte is requested after the complete payload to confirm clean EOF.
+abbrev pub room_s2 : Bytes → ℕ
+room_s2 xs = cond (eqb (length xs) (goal_s2 xs)) 1 (goal_s2 xs - length xs)
+
+abbrev pub valid_s2_reply_frame : Bytes → Bool
+valid_s2_reply_frame rep =
+    let len = length rep in
+    ltb 12 len
+    && leb len 7450
+    && prefix rep 69
+    && eqb (byte rep 6) 5
+    && eqb (byte rep 7) 0
+    && eqb (le (slice rep 8 4)) (len - 12)
+
+abbrev pub pending2 : Phase2 → Request → Bool
+pending2 (reading2 xs) (read fd count) = eqb fd 0 && eqb count (room_s2 xs)
+pending2 (awaiting_reply2 _) (write fd count sent) =
+    eqb fd 1 && eqb count (length sent) && valid_s2_reply_frame sent
+pending2 (writing2 left) (write fd count sent) =
+    eqb fd 1 && eqb count (length left) && same2 left sent
+pending2 _ _ = false
+
+abbrev more2 : Bytes → Phase2
+more2 xs =
+    cond (ltb (length xs) 12) (reading2 xs)
+      (cond (ltb 0 (size_stage2 xs) && leb (length xs) (goal_s2 xs)) (reading2 xs) failed2)
+
+abbrev pub finish2 : Phase2 → Request → Outcome → Phase2
+finish2 (reading2 xs) _ interrupted = reading2 xs
+finish2 (reading2 _) _ error = failed2
+finish2 (reading2 xs) _ (ok zero _) =
+    cond (ltb 12 (length xs) && eqb (length xs) (goal_s2 xs)) (awaiting_reply2 xs) failed2
+finish2 (reading2 xs) _ (ok (suc n) chunk) =
+    cond (leb (suc n) (room_s2 xs) && eqb (length chunk) (suc n)) (more2 (xs ++ chunk)) violation2
+finish2 (awaiting_reply2 req) _ interrupted = awaiting_reply2 req
+finish2 (awaiting_reply2 _) _ error = failed2
+finish2 (awaiting_reply2 _) _ (ok zero _) = failed2
+finish2 (awaiting_reply2 _) (write _ _ sent) (ok (suc n) _) =
+    cond (leb (suc n) (length sent))
+      (cond (eqb (suc n) (length sent)) success2 (writing2 (drop (suc n) sent))) violation2
+finish2 (writing2 left) _ interrupted = writing2 left
+finish2 (writing2 _) _ error = failed2
+finish2 (writing2 _) _ (ok zero _) = failed2
+finish2 (writing2 left) _ (ok (suc n) _) =
+    cond (leb (suc n) (length left))
+      (cond (eqb (suc n) (length left)) success2 (writing2 (drop (suc n) left))) violation2
+finish2 _ _ _ = violation2
+
+abbrev pub advance2 : Phase2 → Request → Outcome → Phase2
+advance2 state request outcome =
+    cond (pending2 state request) (finish2 state request outcome) violation2
+
+abbrev pub valid2 : Phase2 → Bool
+valid2 violation2 = false
+valid2 _ = true
+
+-- Exit 0 requires complete variable-length kind = 5 write; exit 1 covers framing/IO errors OR
+-- fail-closed rejection of a malformed inner EvaluateRawChainV2 payload with zero stdout writes.
+abbrev pub exits2 : ℕ → Phase2 → Bool
+exits2 code success2 = eqb code 0
+exits2 code failed2 = eqb code 1
+exits2 code (awaiting_reply2 _) = eqb code 1
+exits2 _ _ = false

@@ -2,7 +2,11 @@
 pub mod Adapter
 pub mod Allows
 pub mod Model
+pub mod Stage2Adapter
+pub mod Stage2Model
+pub mod Stage2Trace
 pub mod Trace
 
 pub from Rattle.capgate_core.specs.Adapter use ExchangePrefix, Exits, monitor
+pub from Rattle.capgate_core.specs.Stage2Adapter use Stage2ExchangePrefix, Stage2Exits, monitor2
 pub from Rattle.std.specs.System.Io use Own, all_calls

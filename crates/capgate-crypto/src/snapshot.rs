@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const SNAPSHOT_FORMAT_VERSION: u16 = 1;
 pub const SNAPSHOT_CONTEXT_PREFIX: &[u8] = b"capgate/state-snapshot/v1\0";
-const MAX_SNAPSHOT_BLOB_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SNAPSHOT_BLOB_BYTES: usize = 264 * 1024 * 1024;
 const MAX_SNAPSHOT_ENTRIES: usize = 1_000_000;
 
 /// Active (non-settled) attempt phase persisted inside a checkpoint state snapshot.

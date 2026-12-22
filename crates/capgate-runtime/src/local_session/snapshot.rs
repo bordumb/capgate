@@ -10,9 +10,10 @@ use std::io::Write;
 use std::path::Path;
 
 const SNAPSHOT_MAGIC: &[u8; 30] = b"capgate/workspace-snapshot/v1\0";
-pub const MAX_SNAPSHOT_ENTRIES: usize = 4_096;
-pub const MAX_SNAPSHOT_FILE_BYTES: u64 = 4 * 1024 * 1024;
-pub const MAX_SNAPSHOT_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_SNAPSHOT_ENTRIES: usize = 65_536;
+pub const MAX_SNAPSHOT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_SNAPSHOT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SYMLINK_HOPS: usize = 8;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +153,7 @@ impl WorkspaceTreeSnapshot {
         let mut total_bytes = 0u64;
         scan_subdir(
             root,
+            root,
             "",
             require_single_link_files,
             &mut entries,
@@ -201,10 +203,16 @@ impl WorkspaceTreeSnapshot {
                 }
                 SnapshotEntryKind::File => {
                     let mode = effective_materialized_file_mode(obj.mode, read_only_perms);
-                    write_regular_file_exact(&full, &obj.content, mode)?;
+                    write_materialized_file(&full, &obj.content, mode)?;
                 }
             }
         }
+        for dir in created_dirs.iter().rev() {
+            capgate_files::sync_dir(dir)
+                .map_err(|e| RuntimeError::Filesystem(format!("{}: {e}", dir.display())))?;
+        }
+        capgate_files::sync_dir(dest)
+            .map_err(|e| RuntimeError::Filesystem(format!("{}: {e}", dest.display())))?;
         if read_only_perms {
             lock_dirs_read_only(dest, &created_dirs)?;
         }
@@ -302,11 +310,15 @@ impl WorkspaceTreeSnapshot {
         let mut entries = BTreeMap::new();
         let mut total_bytes = 0u64;
         insert_ancestor_dirs(inc_rel, &mut entries);
-        scan_subset_entry(
-            &target,
-            inc_rel.to_owned(),
+        let ctx = SubsetScanCtx {
+            root,
             include,
             excludes,
+        };
+        scan_subset_entry(
+            &ctx,
+            &target,
+            inc_rel.to_owned(),
             &mut entries,
             &mut total_bytes,
         )?;
@@ -330,29 +342,36 @@ fn verify_no_symlink_ancestors(root: &Path, rel: &str) -> Result<(), RuntimeErro
     Ok(())
 }
 
+struct SubsetScanCtx<'a> {
+    root: &'a Path,
+    include: &'a ResourceScope,
+    excludes: &'a [ResourceScope],
+}
+
 fn scan_subset_entry(
+    ctx: &SubsetScanCtx<'_>,
     full_path: &Path,
     rel: String,
-    include: &ResourceScope,
-    excludes: &[ResourceScope],
     entries: &mut BTreeMap<String, SnapshotObject>,
     total_bytes: &mut u64,
 ) -> Result<(), RuntimeError> {
     let scope = parse_fs_exact_err(&rel)?;
-    if !carve_out_rule_matches(include, excludes, &scope) {
+    if !carve_out_rule_matches(ctx.include, ctx.excludes, &scope) {
         return Ok(());
     }
     if entries.len() >= MAX_SNAPSHOT_ENTRIES {
         return Err(RuntimeError::Filesystem(
-            "workspace exceeds MAX_SNAPSHOT_ENTRIES (4096)".into(),
+            "workspace exceeds MAX_SNAPSHOT_ENTRIES (65536)".into(),
         ));
     }
     let meta = std::fs::symlink_metadata(full_path).map_err(io_err)?;
     let ft = meta.file_type();
     if ft.is_symlink() {
-        return Err(RuntimeError::Filesystem(format!(
-            "symlinks are forbidden in managed workspace: {rel}"
-        )));
+        let (target_path, target_meta) =
+            resolve_contained_symlink_target(ctx.root, &rel, Some((ctx.include, ctx.excludes)))?;
+        let obj = read_snapshot_file(&target_path, rel, &target_meta, false, total_bytes)?;
+        entries.insert(obj.rel_path.clone(), obj);
+        return Ok(());
     }
     if ft.is_dir() {
         entries.insert(
@@ -364,7 +383,7 @@ fn scan_subset_entry(
                 content: Vec::new(),
             },
         );
-        return scan_subset_children(full_path, &rel, include, excludes, entries, total_bytes);
+        return scan_subset_children(ctx, full_path, &rel, entries, total_bytes);
     }
     if !ft.is_file() {
         return Err(RuntimeError::Filesystem(format!(
@@ -377,10 +396,9 @@ fn scan_subset_entry(
 }
 
 fn scan_subset_children(
+    ctx: &SubsetScanCtx<'_>,
     dir: &Path,
     prefix: &str,
-    include: &ResourceScope,
-    excludes: &[ResourceScope],
     entries: &mut BTreeMap<String, SnapshotObject>,
     total_bytes: &mut u64,
 ) -> Result<(), RuntimeError> {
@@ -396,12 +414,13 @@ fn scan_subset_children(
     children.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, full_path) in children {
         let rel = format!("{prefix}/{name}");
-        scan_subset_entry(&full_path, rel, include, excludes, entries, total_bytes)?;
+        scan_subset_entry(ctx, &full_path, rel, entries, total_bytes)?;
     }
     Ok(())
 }
 
 fn scan_subdir(
+    root: &Path,
     dir: &Path,
     prefix: &str,
     require_single_link_files: bool,
@@ -426,6 +445,7 @@ fn scan_subdir(
         };
         let _ = parse_fs_exact_err(&rel)?;
         scan_single_entry(
+            root,
             &full_path,
             rel,
             require_single_link_files,
@@ -437,6 +457,7 @@ fn scan_subdir(
 }
 
 fn scan_single_entry(
+    root: &Path,
     full_path: &Path,
     rel: String,
     require_single_link_files: bool,
@@ -445,15 +466,21 @@ fn scan_single_entry(
 ) -> Result<(), RuntimeError> {
     if entries.len() >= MAX_SNAPSHOT_ENTRIES {
         return Err(RuntimeError::Filesystem(
-            "workspace exceeds MAX_SNAPSHOT_ENTRIES (4096)".into(),
+            "workspace exceeds MAX_SNAPSHOT_ENTRIES (65536)".into(),
         ));
     }
     let meta = std::fs::symlink_metadata(full_path).map_err(io_err)?;
     let ft = meta.file_type();
     if ft.is_symlink() {
-        return Err(RuntimeError::Filesystem(format!(
-            "symlinks are forbidden in managed workspace: {rel}"
-        )));
+        if require_single_link_files {
+            return Err(RuntimeError::Filesystem(format!(
+                "symlinks are forbidden in managed workspace: {rel}"
+            )));
+        }
+        let (target_path, target_meta) = resolve_contained_symlink_target(root, &rel, None)?;
+        let obj = read_snapshot_file(&target_path, rel, &target_meta, false, total_bytes)?;
+        entries.insert(obj.rel_path.clone(), obj);
+        return Ok(());
     }
     if ft.is_dir() {
         entries.insert(
@@ -466,6 +493,7 @@ fn scan_single_entry(
             },
         );
         return scan_subdir(
+            root,
             full_path,
             &rel,
             require_single_link_files,
@@ -489,6 +517,78 @@ fn scan_single_entry(
     Ok(())
 }
 
+fn resolve_relative_symlink_path(
+    link_rel: &str,
+    raw_target: &Path,
+) -> Result<String, RuntimeError> {
+    let target_str = raw_target
+        .to_str()
+        .ok_or_else(|| RuntimeError::Filesystem(format!("non-UTF-8 symlink target: {link_rel}")))?;
+    if target_str.is_empty() || target_str.starts_with('/') {
+        return Err(RuntimeError::Filesystem(format!(
+            "absolute or empty symlink is forbidden: {link_rel}"
+        )));
+    }
+    let mut comps: Vec<&str> = match link_rel.rsplit_once('/') {
+        Some((parent, _)) => parent.split('/').collect(),
+        None => Vec::new(),
+    };
+    for seg in target_str.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if comps.pop().is_none() {
+                    return Err(RuntimeError::Filesystem(format!(
+                        "symlink escapes workspace boundary: {link_rel}"
+                    )));
+                }
+            }
+            other => comps.push(other),
+        }
+    }
+    let resolved = comps.join("/");
+    let _ = parse_fs_exact_err(&resolved)?;
+    Ok(resolved)
+}
+
+fn resolve_contained_symlink_target(
+    root: &Path,
+    start_rel: &str,
+    boundary: Option<(&ResourceScope, &[ResourceScope])>,
+) -> Result<(std::path::PathBuf, std::fs::Metadata), RuntimeError> {
+    let mut cur_rel = start_rel.to_owned();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let raw_target = std::fs::read_link(root.join(&cur_rel)).map_err(io_err)?;
+        let next_rel = resolve_relative_symlink_path(&cur_rel, &raw_target)?;
+        if let Some((include, excludes)) = boundary {
+            let next_scope = parse_fs_exact_err(&next_rel)?;
+            if !carve_out_rule_matches(include, excludes, &next_scope) {
+                return Err(RuntimeError::Filesystem(format!(
+                    "symlink escapes allowed subtree: {start_rel} -> {next_rel}"
+                )));
+            }
+        }
+        if let Some((parent_rel, _)) = next_rel.rsplit_once('/') {
+            verify_no_symlink_ancestors(root, parent_rel)?;
+        }
+        let next_full = root.join(&next_rel);
+        let meta = std::fs::symlink_metadata(&next_full).map_err(io_err)?;
+        if meta.file_type().is_symlink() {
+            cur_rel = next_rel;
+            continue;
+        }
+        if !meta.file_type().is_file() {
+            return Err(RuntimeError::Filesystem(format!(
+                "symlink must resolve to a regular file: {start_rel}"
+            )));
+        }
+        return Ok((next_full, meta));
+    }
+    Err(RuntimeError::Filesystem(format!(
+        "symlink exceeds maximum depth ({MAX_SYMLINK_HOPS}) or loops: {start_rel}"
+    )))
+}
+
 fn read_snapshot_file(
     full_path: &Path,
     rel: String,
@@ -508,7 +608,7 @@ fn read_snapshot_file(
         .checked_add(content.len() as u64)
         .filter(|&tot| tot <= MAX_SNAPSHOT_TOTAL_BYTES)
         .ok_or_else(|| {
-            RuntimeError::Filesystem("workspace exceeds MAX_SNAPSHOT_TOTAL_BYTES (32 MiB)".into())
+            RuntimeError::Filesystem("workspace exceeds MAX_SNAPSHOT_TOTAL_BYTES (256 MiB)".into())
         })?;
     let mode = normalize_file_mode(meta);
     Ok(SnapshotObject {
@@ -708,6 +808,21 @@ pub(crate) fn create_private_dir_exact(path: &Path, mode: u32) -> Result<(), Run
     Ok(())
 }
 
+fn write_materialized_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), RuntimeError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut f = opts.open(path).map_err(io_err)?;
+    f.write_all(bytes).map_err(io_err)?;
+    Ok(())
+}
+
 pub(crate) fn write_regular_file_exact(
     path: &Path,
     bytes: &[u8],
@@ -800,4 +915,63 @@ fn lock_dirs_read_only(
     #[cfg(not(unix))]
     let _ = (root, created_dirs);
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn make_tmp_dir(tag: &str) -> std::path::PathBuf {
+        let id = crate::random_object_id().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "cg-snap-{tag}-{}",
+            &capgate_protocol::to_hex(id.as_bytes())[..12]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn contained_relative_symlinks_succeed_while_escapes_loops_and_staged_links_fail_closed() {
+        let dir = make_tmp_dir("symlink");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("secrets")).unwrap();
+        std::fs::write(dir.join("src/lib.txt"), b"ok v1\n").unwrap();
+        std::fs::write(dir.join("secrets/key.txt"), b"top-secret\n").unwrap();
+        symlink("lib.txt", dir.join("src/alias.txt")).unwrap();
+
+        let inc = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src").unwrap();
+        let sub = WorkspaceTreeSnapshot::scan_subset_dir(&dir, &inc, &[]).unwrap();
+        assert_eq!(
+            sub.entries().get("src/alias.txt").unwrap().content(),
+            b"ok v1\n"
+        );
+
+        let whole = WorkspaceTreeSnapshot::scan_dir(&dir, false).unwrap();
+        assert_eq!(
+            whole.entries().get("src/alias.txt").unwrap().content(),
+            b"ok v1\n"
+        );
+        // Staged session view scan (`require_single_link_files = true`) rejects ALL symlinks!
+        assert!(WorkspaceTreeSnapshot::scan_dir(&dir, true).is_err());
+
+        // Relative symlink escaping `--allow src` into `secrets/` fails subset scan.
+        symlink("../secrets/key.txt", dir.join("src/escape.txt")).unwrap();
+        assert!(WorkspaceTreeSnapshot::scan_subset_dir(&dir, &inc, &[]).is_err());
+        std::fs::remove_file(dir.join("src/escape.txt")).unwrap();
+
+        // Absolute symlink fails both subset and whole scans.
+        symlink("/etc/passwd", dir.join("src/abs.txt")).unwrap();
+        assert!(WorkspaceTreeSnapshot::scan_subset_dir(&dir, &inc, &[]).is_err());
+        assert!(WorkspaceTreeSnapshot::scan_dir(&dir, false).is_err());
+        std::fs::remove_file(dir.join("src/abs.txt")).unwrap();
+
+        // Symlink loop fails closed cleanly.
+        symlink("loop_b.txt", dir.join("src/loop_a.txt")).unwrap();
+        symlink("loop_a.txt", dir.join("src/loop_b.txt")).unwrap();
+        assert!(WorkspaceTreeSnapshot::scan_subset_dir(&dir, &inc, &[]).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

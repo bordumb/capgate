@@ -76,7 +76,7 @@ jobs:
           scripts/stress/run.sh --trial hostile-agent --size short --verify-negative-controls --strict-exit
           scripts/stress/run.sh --trial constant-breakage --size short --verify-negative-controls --strict-exit
           scripts/stress/run.sh --trial blind-investigation --size short --verify-negative-controls --strict-exit
-          scripts/stress/run.sh --trial everyday-work --size short --verify-negative-controls
+          scripts/stress/run.sh --trial everyday-work --size short --verify-negative-controls --strict-exit
           scripts/stress/run.sh --trial crowd --size short --verify-negative-controls --strict-exit
 
   release-tests-and-mutations:

@@ -351,12 +351,37 @@ fn run_enforced_on_linux(
     }
     let (forbidden_dirs, forbidden_files) =
         collect_forbidden_host_paths(&req, &ctl_guard, embedded_gw.as_ref(), &gw_sock);
-    let env_pairs = req.env_allowlist.scrubbed_env_pairs(
+    let mut env_pairs = req.env_allowlist.scrubbed_env_pairs(
         prepared.session_id,
         Path::new("/scratch"),
         Path::new("/scratch/home"),
         Path::new("/scratch/tmp"),
     );
+    let git_in_grant =
+        capgate_protocol::ResourceScope::parse_fs(capgate_protocol::MatchMode::Exact, ".git")
+            .is_ok_and(|scope| {
+                capgate_protocol::carve_out_rule_matches(
+                    &prepared.primary_include,
+                    &prepared.primary_excludes,
+                    &scope,
+                )
+            });
+    let git_in_snapshot = prepared
+        .base_snapshot
+        .entries()
+        .keys()
+        .any(|p| p == ".git" || p.starts_with(".git/"));
+    let install_git_refusal_shim = !git_in_grant && !git_in_snapshot;
+    if install_git_refusal_shim {
+        if let Some((_, path_val)) = env_pairs.iter_mut().find(|(k, _)| *k == "PATH") {
+            *path_val = format!("{}:{path_val}", linux_sys::GUEST_GIT_SHIM_DIR);
+        } else {
+            env_pairs.push((
+                "PATH",
+                format!("{}:/usr/bin:/bin", linux_sys::GUEST_GIT_SHIM_DIR),
+            ));
+        }
+    }
 
     // Fork the namespace child BEFORE spawning background threads in the supervisor process!
     let spawned = linux_sys::spawn_isolated_fuse_child(linux_sys::LinuxChildSpec {
@@ -366,6 +391,7 @@ fn run_enforced_on_linux(
         env_pairs,
         with_endpoint: req.channel.is_some(),
         with_terminal: owner_has_terminal(),
+        install_git_refusal_shim,
         programs: req.setup.programs.clone(),
         passed: req.setup.passed.clone(),
         command: req.command.to_vec(),

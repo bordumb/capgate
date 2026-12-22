@@ -17,8 +17,10 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Maximum bytes read from a single `read_file` or `list_directory` execution (16 MiB).
+/// Maximum bytes read from a single whole-file `read_file` or `list_directory` execution (16 MiB).
 pub const MAX_EXEC_READ_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum target file size addressable via bounded `ReadSlice` reads (64 MiB, Spec 0036 §3.2).
+pub const MAX_EXEC_SLICE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum directory entries returned by a single `list_directory` execution.
 pub const MAX_EXEC_DIR_ENTRIES: usize = 10_000;
 /// Default wall-clock execution deadline for a single filesystem tool call.
@@ -1144,9 +1146,9 @@ fn read_slice_bounded(file: std::fs::File, slice: ReadSlice) -> Result<Vec<u8>, 
         ));
     }
     let total_size = meta.len();
-    if total_size > MAX_EXEC_READ_BYTES {
+    if total_size > MAX_EXEC_SLICE_FILE_BYTES {
         return Err(RuntimeError::Executor(
-            "file size exceeds MAX_EXEC_READ_BYTES".into(),
+            "file size exceeds MAX_EXEC_SLICE_FILE_BYTES".into(),
         ));
     }
     let want = slice.expected_len(total_size);

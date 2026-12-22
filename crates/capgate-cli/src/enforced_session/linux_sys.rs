@@ -34,6 +34,15 @@ const STAGING_EMPTY_DIR: &str = "/tmp/cg-empty";
 const GUEST_WORKSPACE_MOUNT: &str = "/workspace";
 const GUEST_SCRATCH_DIR: &str = "/scratch";
 const GUEST_CONTROL_FILE: &str = "/run/capgate/control.txt";
+pub(crate) const GUEST_GIT_SHIM_DIR: &str = "/run/capgate/bin";
+const GUEST_GIT_SHIM: &str = "/run/capgate/bin/git";
+const GUEST_GIT_SHIM_SCRIPT: &[u8] = b"#!/bin/sh\n\
+if [ -e /workspace/.git ] || [ -e .git ]; then\n\
+    exec /usr/bin/git \"$@\"\n\
+fi\n\
+echo \"capgate: refusing 'git': .git is outside the allowed folder in this protected session.\" >&2\n\
+echo \"next: inspect and apply staged changes from the host with 'capgate review'.\" >&2\n\
+exit 126\n";
 
 /// Public certificate lists, so that a client can check who it is talking to.
 const PUBLIC_CERTIFICATES: [&str; 4] = [
@@ -66,6 +75,7 @@ pub(crate) struct LinuxChildSpec {
     pub with_endpoint: bool,
     /// Give the session its own terminal in place of the owner's.
     pub with_terminal: bool,
+    pub install_git_refusal_shim: bool,
     pub programs: Vec<ProgramDir>,
     pub passed: PassedVariables,
     pub command: Vec<String>,
@@ -688,7 +698,7 @@ fn build_pivot_root_jail(
     mount_tmpfs_at(STAGING_TMP_ROOT, "size=67108864,mode=0755", false)?;
     create_guest_dir(STAGING_NEW_ROOT, 0o755)?;
     mount_tmpfs_at(STAGING_NEW_ROOT, "size=33554432,mode=0755", false)?;
-    create_jail_skeleton(STAGING_NEW_ROOT)?;
+    create_jail_skeleton(STAGING_NEW_ROOT, spec.install_git_refusal_shim)?;
     mount_minimal_dev(STAGING_NEW_ROOT)?;
     if spec.with_terminal {
         mount_session_terminals(STAGING_NEW_ROOT)?;
@@ -706,7 +716,7 @@ fn build_pivot_root_jail(
     Ok((fuse_fd, blocked_dev))
 }
 
-fn create_jail_skeleton(root: &str) -> Result<(), String> {
+fn create_jail_skeleton(root: &str, install_git_refusal_shim: bool) -> Result<(), String> {
     for (sub, mode) in [
         ("workspace", 0o700),
         ("tmp", 0o700),
@@ -724,6 +734,15 @@ fn create_jail_skeleton(root: &str) -> Result<(), String> {
     fs::write(&ctl_path, CONTROL_PROBE_TEXT)
         .map_err(|e| format!("write control probe fixture: {e}"))?;
     set_path_mode(&ctl_path, 0o444)?;
+    if install_git_refusal_shim {
+        let shim_dir = format!("{root}{GUEST_GIT_SHIM_DIR}");
+        create_guest_dir(&shim_dir, 0o755)?;
+        let shim_path = format!("{root}{GUEST_GIT_SHIM}");
+        fs::write(&shim_path, GUEST_GIT_SHIM_SCRIPT)
+            .map_err(|e| format!("write git refusal shim: {e}"))?;
+        set_path_mode(&shim_path, 0o555)?;
+        set_path_mode(&shim_dir, 0o555)?;
+    }
     set_path_mode(&format!("{root}/run/capgate"), 0o555)?;
     Ok(())
 }
@@ -1160,7 +1179,14 @@ fn point_clients_at_endpoint(env_pairs: &mut Vec<(&'static str, String)>, port: 
 fn exec_scrubbed_guest(spec: &LinuxChildSpec) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     let command = &spec.command;
-    let mut cmd = std::process::Command::new(&command[0]);
+    let program = if spec.install_git_refusal_shim
+        && matches!(command[0].as_str(), "git" | "/usr/bin/git" | "/bin/git")
+    {
+        GUEST_GIT_SHIM
+    } else {
+        command[0].as_str()
+    };
+    let mut cmd = std::process::Command::new(program);
     cmd.args(&command[1..]).env_clear();
     cmd.envs(spec.passed.for_exec());
     for (k, v) in &spec.env_pairs {

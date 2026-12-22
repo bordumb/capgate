@@ -146,23 +146,28 @@ pub fn lock_private_file_exclusive(path: &Path) -> Result<File, InputError> {
     Ok(file)
 }
 
-/// Flush directory entry updates (`rename` / `create_new`) to durable storage on Unix.
-pub fn sync_parent_dir(path: &Path) -> Result<(), InputError> {
+/// Flush directory entry updates (`rename` / `create_new`) in `dir` to durable storage on Unix.
+pub fn sync_dir(dir: &Path) -> Result<(), InputError> {
     #[cfg(unix)]
     {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let dir_meta = std::fs::symlink_metadata(parent)?;
+        let dir_meta = std::fs::symlink_metadata(dir)?;
         if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-            return Err(InputError::Invalid("parent path must be a real directory"));
+            return Err(InputError::Invalid("path must be a real directory"));
         }
-        File::open(parent)?.sync_all()?;
+        File::open(dir)?.sync_all()?;
     }
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = dir;
     Ok(())
+}
+
+/// Flush directory entry updates (`rename` / `create_new`) to durable storage on Unix.
+pub fn sync_parent_dir(path: &Path) -> Result<(), InputError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    sync_dir(parent)
 }
 
 /// Structured host OS containment preflight snapshot (`Spec 0005 §1–§3`, `Spec 0023 §3.1.1`).

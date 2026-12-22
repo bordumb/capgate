@@ -1129,7 +1129,44 @@ fn validate_directory_output_bytes(bytes: &[u8]) -> Result<(), ProtocolError> {
 }
 
 mod history;
+mod redacted;
 mod replay;
+mod tail;
+
+pub use crate::redaction::RedactedVerificationReport;
+pub use crate::snapshot::TailReplayReport;
+
+/// Verify a redacted audit stream paired with an [`OmissionManifest`](crate::redaction::OmissionManifest)
+/// from genesis through `#head` (`Spec 0027 §3.1`).
+pub fn verify_redacted_log_from_genesis(
+    entries: &[crate::redaction::JournalEntry],
+    manifest: &crate::redaction::OmissionManifest,
+    deployment: &Deployment,
+    history: &BTreeMap<u64, ValidatedEpoch>,
+    options: &VerifyOptions,
+) -> Result<RedactedVerificationReport, CryptoError> {
+    redacted::verify_redacted_log_inner(entries, manifest, deployment, history, options)
+}
+
+/// Verify `checkpoint_record` and replay only `tail_records` seeded from a signed
+/// [`CheckpointStateSnapshot`](crate::snapshot::CheckpointStateSnapshot) (`Spec 0027 §3.3`).
+pub fn verify_log_tail_from_snapshot(
+    checkpoint_record: &[u8],
+    tail_records: &[Vec<u8>],
+    deployment: &Deployment,
+    history: &BTreeMap<u64, ValidatedEpoch>,
+    snapshot: &crate::snapshot::CheckpointStateSnapshot,
+    options: &VerifyOptions,
+) -> Result<TailReplayReport, CryptoError> {
+    tail::verify_log_tail_inner(
+        checkpoint_record,
+        tail_records,
+        deployment,
+        history,
+        snapshot,
+        options,
+    )
+}
 
 /// Full authenticated constraint summary of a root delegation hop (`hop_index == 0`) observed
 /// during offline log replay (`Spec 0023 §3.2.1`).

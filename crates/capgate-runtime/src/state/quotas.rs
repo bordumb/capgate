@@ -186,7 +186,63 @@ pub(super) fn rebuild(conn: &Connection, deployment: &Deployment) -> Result<(), 
     for (tk, counts) in &pools {
         write_pool_row(conn, tk, counts)?;
     }
-    for (receipt_id, (entries, cost, locked)) in &active_receipts {
+    write_receipt_rows(conn, &active_receipts)?;
+    Ok(())
+}
+
+/// Initialize `temp.quota_pools` and `temp.quota_receipts` from a verified checkpoint snapshot
+/// plus only the trailing uncheckpointed records (`O(tail)`).
+pub(super) fn init_from_snapshot(
+    conn: &Connection,
+    deployment: &Deployment,
+    snapshot: &capgate_crypto::snapshot::CheckpointStateSnapshot,
+    tail_records: &[Vec<u8>],
+) -> Result<(), RuntimeError> {
+    create_tables(conn)?;
+    let mut pools: BTreeMap<Vec<u8>, QuotaPoolCounts> = BTreeMap::new();
+    for p in snapshot.quota_pools() {
+        pools.insert(
+            p.tombstone_key().to_vec(),
+            QuotaPoolCounts {
+                settled: p.settled(),
+                reserved: p.reserved(),
+                released: p.released(),
+            },
+        );
+    }
+    let mut active_receipts: BTreeMap<ObjectId, ReceiptReservation> = BTreeMap::new();
+    for r in snapshot.quota_receipts() {
+        active_receipts.insert(
+            r.auth_receipt_id(),
+            (r.entries().to_vec(), r.cost(), r.locked()),
+        );
+    }
+    for raw in tail_records {
+        let (domain, body, _) = ParsedRecord::peek_header(raw)?;
+        match domain {
+            RecordDomain::Auth => {
+                rebuild_auth_row(&body, deployment, &mut pools, &mut active_receipts)?;
+            }
+            RecordDomain::Exec => {
+                rebuild_exec_row(&body, &mut pools, &mut active_receipts)?;
+            }
+            RecordDomain::Reconcile => {
+                rebuild_reconcile_row(&body, &mut pools, &mut active_receipts)?;
+            }
+            RecordDomain::Dispatch | RecordDomain::Checkpoint => {}
+        }
+    }
+    for (tk, counts) in &pools {
+        write_pool_row(conn, tk, counts)?;
+    }
+    write_receipt_rows(conn, &active_receipts)
+}
+
+fn write_receipt_rows(
+    conn: &Connection,
+    active_receipts: &BTreeMap<ObjectId, ReceiptReservation>,
+) -> Result<(), RuntimeError> {
+    for (receipt_id, (entries, cost, locked)) in active_receipts {
         let blob = encode_entries(entries);
         let cost_blob = encode_pair(*cost);
         conn.execute(
@@ -201,6 +257,59 @@ pub(super) fn rebuild(conn: &Connection, deployment: &Deployment) -> Result<(), 
         .map_err(storage)?;
     }
     Ok(())
+}
+
+/// Export all quota pools and active reservations via indexed PK range queries (zero FullscanStep).
+pub(super) fn snapshot_all(
+    conn: &Connection,
+) -> Result<
+    (
+        Vec<capgate_crypto::snapshot::SnapshotQuotaPool>,
+        Vec<capgate_crypto::snapshot::SnapshotQuotaReceipt>,
+    ),
+    RuntimeError,
+> {
+    let mut pools = Vec::new();
+    let mut p_stmt = conn
+        .prepare(
+            "SELECT tombstone_key, settled, reserved, released FROM temp.quota_pools \
+             WHERE tombstone_key >= X'' ORDER BY tombstone_key",
+        )
+        .map_err(storage)?;
+    let mut p_rows = p_stmt.query([]).map_err(storage)?;
+    while let Some(row) = p_rows.next().map_err(storage)? {
+        let tk: Vec<u8> = row.get(0).map_err(storage)?;
+        let s: Vec<u8> = row.get(1).map_err(storage)?;
+        let r: Vec<u8> = row.get(2).map_err(storage)?;
+        let rel: Vec<u8> = row.get(3).map_err(storage)?;
+        pools.push(capgate_crypto::snapshot::SnapshotQuotaPool::new(
+            tk,
+            decode_pair(&s)?,
+            decode_pair(&r)?,
+            decode_pair(&rel)?,
+        ));
+    }
+    let mut receipts = Vec::new();
+    let mut r_stmt = conn
+        .prepare(
+            "SELECT auth_receipt_id, entries_blob, cost, locked FROM temp.quota_receipts \
+             WHERE auth_receipt_id >= X'' ORDER BY auth_receipt_id",
+        )
+        .map_err(storage)?;
+    let mut r_rows = r_stmt.query([]).map_err(storage)?;
+    while let Some(row) = r_rows.next().map_err(storage)? {
+        let rid = ObjectId::from_bytes(row.get(0).map_err(storage)?)?;
+        let entries_raw: Vec<u8> = row.get(1).map_err(storage)?;
+        let cost_raw: Vec<u8> = row.get(2).map_err(storage)?;
+        let locked: i64 = row.get(3).map_err(storage)?;
+        receipts.push(capgate_crypto::snapshot::SnapshotQuotaReceipt::new(
+            rid,
+            decode_entries(&entries_raw)?,
+            decode_pair(&cost_raw)?,
+            locked != 0,
+        )?);
+    }
+    Ok((pools, receipts))
 }
 
 fn rebuild_auth_row(

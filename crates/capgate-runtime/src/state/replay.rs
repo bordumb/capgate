@@ -13,7 +13,7 @@ use projections::Projections;
 pub(super) fn verify_log_consistency(
     conn: &Connection,
     deployment: &Deployment,
-) -> Result<(), RuntimeError> {
+) -> Result<u64, RuntimeError> {
     let history = load_all_epochs(conn, deployment)?;
     // Cross-epoch ownership and the activation schedule apply even at genesis.
     load_historical_trust_invariants(conn)?;
@@ -21,7 +21,8 @@ pub(super) fn verify_log_consistency(
     let meta = Metadata::load(conn, deployment, &history)?;
     let log = StoredLog::load(conn)?;
     if log.records.is_empty() {
-        return meta.check_genesis(conn);
+        meta.check_genesis(conn)?;
+        return Ok(0);
     }
 
     let options = VerifyOptions {
@@ -36,7 +37,8 @@ pub(super) fn verify_log_consistency(
         ));
     }
     let expected = log.project(conn, deployment, &history, &meta)?;
-    expected.reconcile(conn, deployment, &report)
+    expected.reconcile(conn, deployment, &report)?;
+    Ok(report.record_count)
 }
 
 fn storage(e: rusqlite::Error) -> RuntimeError {

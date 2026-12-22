@@ -26,7 +26,7 @@ pub(super) fn serve(rest: &[String]) -> CliResult<()> {
                 "--events-jsonl",
                 "--max-requests",
             ],
-            &[],
+            &["--verify-from-genesis"],
         )?;
         let socket_mode = match p.opt("--socket-mode") {
             None | Some("0600") | Some("600") => 0o600u32,
@@ -39,11 +39,12 @@ pub(super) fn serve(rest: &[String]) -> CliResult<()> {
             }
         };
 
-        p.gateway()?.serve_with_events(
+        p.gateway()?.serve_with_options(
             p.path("--socket")?,
             socket_mode,
             p.opt_number("--max-requests")?,
             p.opt_path("--events-jsonl"),
+            p.has("--verify-from-genesis"),
             load_secret_key,
         )?;
         Ok(())
@@ -63,12 +64,14 @@ pub(super) fn checkpoint(rest: &[String]) -> CliResult<()> {
             "--export-sidecar",
             "--out-anchor",
         ],
-        &[],
+        &["--verify-from-genesis"],
     )?;
 
-    let cp = p
-        .gateway()?
-        .checkpoint(p.opt_path("--out-anchor"), load_secret_key)?;
+    let cp = p.gateway()?.checkpoint_with_genesis_check(
+        p.has("--verify-from-genesis"),
+        p.opt_path("--out-anchor"),
+        load_secret_key,
+    )?;
     println!("{} {}", cp.index, to_hex(&cp.hash));
     Ok(())
 }

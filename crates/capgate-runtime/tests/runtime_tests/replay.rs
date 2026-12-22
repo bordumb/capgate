@@ -158,14 +158,14 @@ fn reopen_rejects_incorrect_record_hash() {
 
 #[test]
 fn reopen_rejects_incorrect_domain() {
-    // 7e. Tampered cached log.domain fails open_existing.
+    // 7e. Tampered cached log.domain on pre-checkpoint row fails full-genesis open.
     let (p_dom, deployment, _) = snapshot();
     {
         let c = rusqlite::Connection::open(&p_dom).unwrap();
         c.execute("UPDATE log SET domain = 9 WHERE log_index = 1", [])
             .unwrap();
     }
-    assert!(StateStore::open_existing(&p_dom, &deployment).is_err());
+    assert!(StateStore::open_full_genesis(&p_dom, &deployment).is_err());
 }
 
 #[test]
@@ -211,7 +211,9 @@ fn reject_projection_change(sql: &str, expected: &str) {
     let conn = rusqlite::Connection::open(&path).unwrap();
     assert_eq!(conn.execute(sql, []).unwrap(), 1);
     drop(conn);
-    let Err(error) = StateStore::open_existing(&path, &deployment) else {
+    // Pre-checkpoint historical projection tampering is detected by full-genesis verification
+    // (`open_full_genesis` / `--verify-from-genesis`, Spec 0027 §3.3).
+    let Err(error) = StateStore::open_full_genesis(&path, &deployment) else {
         panic!("reopened inconsistent projection after {sql}");
     };
     assert!(
@@ -289,7 +291,7 @@ fn pre_dispatch_recovery_cannot_acquire_execution_metadata() {
     );
     drop(conn);
     assert!(matches!(
-        StateStore::open_existing(&path, &base.deployment),
+        StateStore::open_full_genesis(&path, &base.deployment),
         Err(capgate_runtime::RuntimeError::State(reason)) if reason.contains("attempts row disagrees")
     ));
 }

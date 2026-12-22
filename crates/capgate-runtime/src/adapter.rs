@@ -299,6 +299,19 @@ pub trait StateWriteTx {
         record_hash: &[u8; 64],
         now: u64,
     ) -> Result<(), RuntimeError>;
+
+    /// Persist a `ReceiptSigner`-authenticated checkpoint state projection snapshot atomically
+    /// inside the same write transaction as `commit_checkpoint` (`Spec 0027 §3.3`).
+    fn commit_checkpoint_snapshot(
+        &mut self,
+        _gateway_key: &dyn capgate_crypto::DomainSigner,
+        _epoch: &ValidatedEpoch,
+        _checkpoint_log_index: u64,
+        _head_record_hash: &[u8; 64],
+        _now: u64,
+    ) -> Result<(), RuntimeError> {
+        Ok(())
+    }
 }
 
 /// Streaming visitor invoked by [`StateBackend::visit_log_records_after`].

@@ -586,7 +586,7 @@ fn terminal_retries_preserve_outcome_but_never_output_or_effects() {
         let mut gw = open(&dir);
         gw.store
             .conn_mut()
-            .execute("DELETE FROM temp.receipt_outcomes", [])
+            .execute_batch("DELETE FROM temp.receipt_outcomes; DELETE FROM temp.snapshot_anchor;")
             .unwrap();
         assert!(gw.submit_action(&sub).is_err());
         assert_eq!(fs::read(&output).unwrap(), b"replacement");

@@ -277,6 +277,9 @@ impl ParsedArgs {
                 return Err(format!("{flag} is forbidden with --socket").into());
             }
         }
+        if self.has("--verify-from-genesis") {
+            return Err("--verify-from-genesis is forbidden with --socket".into());
+        }
         Ok(())
     }
 }

@@ -23,14 +23,20 @@ fn storage(e: rusqlite::Error) -> RuntimeError {
     RuntimeError::State(format!("attempt row: {e}"))
 }
 
-/// SQLite maintains this partial index with each attempt transition. On
-/// upgrade, compare against the table independently reconciled during replay.
-pub(super) fn prepare_index(conn: &Connection) -> Result<(), RuntimeError> {
+/// Ensure the partial index exists without full-scanning `attempts` (used when a signed
+/// checkpoint snapshot already reconciles the active `PENDING`/`CLAIMED` set).
+pub(super) fn ensure_index_present(conn: &Connection) -> Result<(), RuntimeError> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS capgate_incomplete_attempts ON attempts(auth_receipt_id)
          WHERE status IN ('PENDING','CLAIMED')",
     )
-    .map_err(storage)?;
+    .map_err(storage)
+}
+
+/// SQLite maintains this partial index with each attempt transition. On
+/// upgrade, compare against the table independently reconciled during replay.
+pub(super) fn prepare_index(conn: &Connection) -> Result<(), RuntimeError> {
+    ensure_index_present(conn)?;
     let receipts = |sql: &str| -> Result<Vec<[u8; 16]>, RuntimeError> {
         conn.prepare(sql)
             .map_err(storage)?
@@ -146,7 +152,14 @@ pub(super) fn init_outcomes(conn: &Connection) -> Result<(), RuntimeError> {
         ) WITHOUT ROWID;
         CREATE TEMP TABLE reconciled_receipts (
             receipt BLOB PRIMARY KEY
-        ) WITHOUT ROWID;",
+        ) WITHOUT ROWID;
+        CREATE TEMP TABLE unresolved_attempts (
+            receipt BLOB PRIMARY KEY
+        ) WITHOUT ROWID;
+        CREATE TEMP TABLE snapshot_anchor (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            checkpoint_log_index INTEGER NOT NULL
+        );",
     )
     .map_err(storage)
 }
@@ -157,10 +170,17 @@ pub(super) fn record_outcome(
     outcome: ExecOutcome,
 ) -> Result<(), RuntimeError> {
     conn.execute(
-        "INSERT INTO temp.receipt_outcomes VALUES (?1,?2)",
+        "INSERT OR REPLACE INTO temp.receipt_outcomes VALUES (?1,?2)",
         rusqlite::params![id.as_bytes().as_slice(), outcome as u8],
     )
     .map_err(storage)?;
+    if matches!(outcome, ExecOutcome::Unknown | ExecOutcome::TimedOut) {
+        conn.execute(
+            "INSERT OR IGNORE INTO temp.unresolved_attempts VALUES (?1)",
+            rusqlite::params![id.as_bytes().as_slice()],
+        )
+        .map_err(storage)?;
+    }
     Ok(())
 }
 
@@ -170,13 +190,33 @@ pub(crate) fn record_reconciled(
     resolved_outcome: ExecOutcome,
 ) -> Result<(), RuntimeError> {
     conn.execute(
-        "INSERT INTO temp.reconciled_receipts VALUES (?1)",
+        "INSERT OR IGNORE INTO temp.reconciled_receipts VALUES (?1)",
         rusqlite::params![id.as_bytes().as_slice()],
     )
     .map_err(storage)?;
     conn.execute(
-        "UPDATE temp.receipt_outcomes SET outcome = ?2 WHERE receipt = ?1",
+        "INSERT OR REPLACE INTO temp.receipt_outcomes VALUES (?1,?2)",
         rusqlite::params![id.as_bytes().as_slice(), resolved_outcome as u8],
+    )
+    .map_err(storage)?;
+    conn.execute(
+        "DELETE FROM temp.unresolved_attempts WHERE receipt = ?1",
+        rusqlite::params![id.as_bytes().as_slice()],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
+pub(crate) fn record_reconciled_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    id: ObjectId,
+    resolved_outcome: ExecOutcome,
+    reconcile_log_index: u64,
+) -> Result<(), RuntimeError> {
+    record_reconciled(tx, id, resolved_outcome)?;
+    tx.execute(
+        "UPDATE attempt_log_refs SET reconcile_log_index = ?2 WHERE auth_receipt_id = ?1",
+        rusqlite::params![id.as_bytes().as_slice(), reconcile_log_index as i64],
     )
     .map_err(storage)?;
     Ok(())
@@ -225,7 +265,6 @@ fn decode_stored_state(
     started_raw: Option<i64>,
 ) -> Result<crate::adapter::StoredAttemptState, RuntimeError> {
     use crate::adapter::StoredAttemptState;
-    use rusqlite::OptionalExtension;
     let executor = executor_raw
         .as_deref()
         .map(CanonicalName::parse)
@@ -242,24 +281,7 @@ fn decode_stored_state(
             started_at,
         }),
         ("TERMINAL", executor, started_at) => {
-            let raw_out: u8 = conn
-                .query_row(
-                    "SELECT outcome FROM temp.receipt_outcomes WHERE receipt = ?1",
-                    [id.as_bytes().as_slice()],
-                    |r| r.get(0),
-                )
-                .map_err(storage)?;
-            let outcome = ExecOutcome::from_u8(raw_out)
-                .ok_or(RuntimeError::Attempt(crate::AttemptError::InvalidOutcome))?;
-            let reconciled = conn
-                .query_row(
-                    "SELECT 1 FROM temp.reconciled_receipts WHERE receipt = ?1",
-                    [id.as_bytes().as_slice()],
-                    |r| r.get::<_, i64>(0),
-                )
-                .optional()
-                .map_err(storage)?
-                .is_some();
+            let (outcome, reconciled) = authenticated_terminal_outcome(conn, id)?;
             Ok(StoredAttemptState::Terminal {
                 executor,
                 started_at,
@@ -275,6 +297,7 @@ pub(crate) fn finish(
     tx: &rusqlite::Transaction<'_>,
     id: ObjectId,
     outcome: ExecOutcome,
+    exec_log_index: u64,
 ) -> Result<(), RuntimeError> {
     let changed=tx.execute(
         "UPDATE attempts SET status = 'TERMINAL' WHERE auth_receipt_id = ?1 AND status IN ('PENDING','CLAIMED')",
@@ -285,21 +308,158 @@ pub(crate) fn finish(
             crate::AttemptError::MissingIncomplete,
         ));
     }
+    tx.execute(
+        "INSERT OR REPLACE INTO attempt_log_refs (auth_receipt_id, exec_log_index, reconcile_log_index) VALUES (?1, ?2, NULL)",
+        rusqlite::params![id.as_bytes().as_slice(), exec_log_index as i64],
+    )
+    .map_err(storage)?;
     record_outcome(tx, id, outcome)
+}
+
+fn authenticated_terminal_outcome(
+    conn: &Connection,
+    id: ObjectId,
+) -> Result<(ExecOutcome, bool), RuntimeError> {
+    use rusqlite::OptionalExtension;
+    if let Some(raw_out) = conn
+        .query_row(
+            "SELECT outcome FROM temp.receipt_outcomes WHERE receipt = ?1",
+            [id.as_bytes().as_slice()],
+            |r| r.get::<_, u8>(0),
+        )
+        .optional()
+        .map_err(storage)?
+    {
+        let outcome = ExecOutcome::from_u8(raw_out)
+            .ok_or(RuntimeError::Attempt(crate::AttemptError::InvalidOutcome))?;
+        let reconciled = conn
+            .query_row(
+                "SELECT 1 FROM temp.reconciled_receipts WHERE receipt = ?1",
+                [id.as_bytes().as_slice()],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(storage)?
+            .is_some();
+        return Ok((outcome, reconciled));
+    }
+    load_signed_outcome_from_log_ref(conn, id)
+}
+
+pub(super) fn set_snapshot_anchor(
+    conn: &Connection,
+    checkpoint_log_index: u64,
+) -> Result<(), RuntimeError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO temp.snapshot_anchor (id, checkpoint_log_index) VALUES (1, ?1)",
+        rusqlite::params![checkpoint_log_index as i64],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
+fn load_signed_outcome_from_log_ref(
+    conn: &Connection,
+    id: ObjectId,
+) -> Result<(ExecOutcome, bool), RuntimeError> {
+    use capgate_protocol::{ExecRecordBody, ParsedRecord, ReconcileRecordBody, RecordDomain};
+    let anchor_idx: i64 = conn
+        .query_row(
+            "SELECT checkpoint_log_index FROM temp.snapshot_anchor WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    let (exec_idx, rec_idx): (i64, Option<i64>) = conn
+        .query_row(
+            "SELECT exec_log_index, reconcile_log_index FROM attempt_log_refs WHERE auth_receipt_id = ?1",
+            [id.as_bytes().as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(storage)?;
+    let (target_idx, expect_reconcile) = match rec_idx {
+        Some(ri) => (ri, true),
+        None => (exec_idx, false),
+    };
+    if target_idx > anchor_idx {
+        return Err(RuntimeError::Attempt(crate::AttemptError::InvalidOutcome));
+    }
+    let raw: Vec<u8> = conn
+        .query_row(
+            "SELECT record_bytes FROM log WHERE log_index = ?1",
+            [target_idx],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    let (domain, body, _) = ParsedRecord::peek_header(&raw)?;
+    let common = ParsedRecord::peek_common(&body)?;
+    verify_log_record_signature(conn, &raw, domain, &common)?;
+    if expect_reconcile {
+        if domain != RecordDomain::Reconcile {
+            return Err(RuntimeError::Attempt(crate::AttemptError::InvalidOutcome));
+        }
+        let rec = ReconcileRecordBody::decode_exact(&body)?;
+        if rec.auth_receipt_id() != id {
+            return Err(RuntimeError::Attempt(crate::AttemptError::EvidenceMismatch));
+        }
+        Ok((rec.resolved_outcome(), true))
+    } else {
+        if domain != RecordDomain::Exec {
+            return Err(RuntimeError::Attempt(crate::AttemptError::InvalidOutcome));
+        }
+        let exec = ExecRecordBody::decode_exact(&body)?;
+        if exec.auth_receipt_id != id {
+            return Err(RuntimeError::Attempt(crate::AttemptError::EvidenceMismatch));
+        }
+        Ok((exec.outcome, false))
+    }
+}
+
+fn verify_log_record_signature(
+    conn: &Connection,
+    raw: &[u8],
+    domain: capgate_protocol::RecordDomain,
+    common: &capgate_protocol::RecordCommon,
+) -> Result<(), RuntimeError> {
+    let (p_bytes, t_bytes): (Vec<u8>, Vec<u8>) = conn
+        .query_row(
+            "SELECT policy_bytes, trust_bytes FROM epochs WHERE policy_digest = ?1",
+            [common.policy_digest.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(storage)?;
+    let epoch = capgate_crypto::ValidatedEpoch::validate(
+        capgate_protocol::PolicyRecord::decode_exact(&p_bytes)?,
+        capgate_protocol::TrustBundle::decode_exact(&t_bytes)?,
+    )?;
+    let signer = epoch.lookup_key(
+        &common.signer_kid,
+        capgate_protocol::TrustRole::ReceiptSigner,
+        common.recorded_at,
+    )?;
+    let parsed = capgate_protocol::ParsedRecord::finish_with_suite(raw, signer.key.suite)?;
+    capgate_crypto::verify_domain(
+        &signer.key,
+        domain.domain_id(),
+        &parsed.body,
+        &parsed.signature,
+    )?;
+    Ok(())
 }
 
 impl StateStore {
     pub(crate) fn terminal_outcome(&self, id: ObjectId) -> Result<ExecOutcome, RuntimeError> {
-        let value: u8 = self
+        let status: String = self
             .conn
             .query_row(
-                "SELECT outcome FROM temp.receipt_outcomes JOIN attempts ON auth_receipt_id=receipt
-             WHERE receipt=?1 AND status='TERMINAL'",
+                "SELECT status FROM attempts WHERE auth_receipt_id = ?1",
                 [id.as_bytes().as_slice()],
                 |row| row.get(0),
             )
             .map_err(storage)?;
-        ExecOutcome::from_u8(value)
-            .ok_or(RuntimeError::Attempt(crate::AttemptError::InvalidOutcome))
+        if status != "TERMINAL" {
+            return Err(RuntimeError::Attempt(crate::AttemptError::InvalidShape));
+        }
+        Ok(authenticated_terminal_outcome(&self.conn, id)?.0)
     }
 }

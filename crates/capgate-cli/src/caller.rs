@@ -66,9 +66,13 @@ pub(super) fn submit(rest: &[String], kind: RequestKind) -> CliResult<()> {
         RequestKind::Action => (
             "--submission",
             "--leaf-key",
-            &["--allow-denied-receipt", "--json"],
+            &["--allow-denied-receipt", "--json", "--verify-from-genesis"],
         ),
-        RequestKind::Revoke => ("--revocation", "--issuer-key", &["--json"]),
+        RequestKind::Revoke => (
+            "--revocation",
+            "--issuer-key",
+            &["--json", "--verify-from-genesis"],
+        ),
     };
     let p = ParsedArgs::parse(
         rest,
@@ -114,11 +118,13 @@ pub(super) fn submit(rest: &[String], kind: RequestKind) -> CliResult<()> {
             }
         }
         let mut printed = Ok(());
-        let report =
-            p.gateway()?
-                .submit_file(kind, p.path(input)?, load_secret_key, |receipt| {
-                    printed = print_receipt(kind, receipt, as_json)
-                })?;
+        let report = p.gateway()?.submit_file_with_genesis_check(
+            p.has("--verify-from-genesis"),
+            kind,
+            p.path(input)?,
+            load_secret_key,
+            |receipt| printed = print_receipt(kind, receipt, as_json),
+        )?;
         (
             PublishedSubmission {
                 receipt: report.receipt,

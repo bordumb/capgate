@@ -261,6 +261,24 @@ impl StateWriteTx for SqliteWriteTx<'_> {
         )?;
         advance_clock_hwm(&self.tx, now)
     }
+
+    fn commit_checkpoint_snapshot(
+        &mut self,
+        gateway_key: &dyn capgate_crypto::DomainSigner,
+        epoch: &ValidatedEpoch,
+        checkpoint_log_index: u64,
+        head_record_hash: &[u8; 64],
+        now: u64,
+    ) -> Result<(), RuntimeError> {
+        snapshots::persist_checkpoint_snapshot(
+            &self.tx,
+            gateway_key,
+            epoch,
+            checkpoint_log_index,
+            head_record_hash,
+            now,
+        )
+    }
 }
 
 impl StateBackend for StateStore {
@@ -732,7 +750,7 @@ fn commit_complete_exec(
     now: u64,
 ) -> Result<(), RuntimeError> {
     insert_log_row(tx, rec.0, RecordDomain::Exec, rec.1, rec.2)?;
-    attempts::finish(tx, auth_receipt_id, outcome)?;
+    attempts::finish(tx, auth_receipt_id, outcome, rec.0)?;
     match outcome {
         ExecOutcome::Succeeded => quotas::settle(tx, auth_receipt_id)?,
         ExecOutcome::NotExecuted | ExecOutcome::PreconditionFailed | ExecOutcome::Failed => {
@@ -753,7 +771,7 @@ fn commit_complete_reconcile(
     now: u64,
 ) -> Result<(), RuntimeError> {
     insert_log_row(tx, rec.0, RecordDomain::Reconcile, rec.1, rec.2)?;
-    attempts::record_reconciled(tx, auth_receipt_id, resolved_outcome)?;
+    attempts::record_reconciled_in_tx(tx, auth_receipt_id, resolved_outcome, rec.0)?;
     match resolved_outcome {
         ExecOutcome::Succeeded => quotas::settle(tx, auth_receipt_id)?,
         ExecOutcome::Failed => quotas::release(tx, auth_receipt_id)?,

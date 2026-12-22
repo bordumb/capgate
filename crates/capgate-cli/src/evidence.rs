@@ -21,12 +21,14 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
             "--release-manifest",
             "--publisher-key",
             "--unit-catalog",
+            "--omission-manifest",
         ],
         &[
             "--strict-verdict",
             "--require-anchor",
             "--require-final-anchor",
             "--check-host-claim",
+            "--redacted",
             "--json",
         ],
     )?;
@@ -35,6 +37,9 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
         "--check-host-claim is not yet supported without authenticated deployment host markers (failing closed)"
             .into(),
     );
+    }
+    if p.opt_path("--omission-manifest").is_some() && !p.has("--redacted") {
+        return Err("--omission-manifest requires --redacted".into());
     }
     let release_manifest_opt = match (
         p.opt_path("--release-manifest"),
@@ -61,20 +66,76 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
     };
 
     let units = load_unit_catalog(&p)?;
-    let report = ReceiptBundle {
-        jsonl: p.path("--jsonl")?,
+    let jsonl_path = p.path("--jsonl")?;
+    let bundle = ReceiptBundle {
+        jsonl: jsonl_path,
         sidecar: p.path("--sidecar")?,
         trusted_history: p.path("--trusted-history")?,
         effective_intervals: p.path("--effective-intervals")?,
         anchor: p.opt_path("--anchor"),
+    };
+    let reqs = VerificationRequirements {
+        strict_verdict: p.has("--strict-verdict"),
+        require_anchor: p.has("--require-anchor"),
+        require_final_anchor: p.has("--require-final-anchor"),
+    };
+    if p.has("--redacted") {
+        let default_manifest = jsonl_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("omission-manifest.json");
+        let manifest_path = p
+            .opt_path("--omission-manifest")
+            .unwrap_or(default_manifest.as_path());
+        let redacted = bundle.verify_redacted_with_external_proofs(
+            manifest_path,
+            &p.deployment()?,
+            reqs,
+            (witness_proof_opt, release_manifest_opt),
+            std::collections::BTreeMap::new(),
+        )?;
+        if p.has("--json") {
+            let mut out = format_verify_receipt_json(
+                &redacted.report,
+                &units,
+                p.has("--require-final-anchor"),
+            );
+            out["derived_redacted_report"] = json!(true);
+            out["disclosed_actions_replayed"] = json!(redacted.disclosed_actions_replayed);
+            out["withheld_actions_commitment_checked"] =
+                json!(redacted.withheld_actions_commitment_checked);
+            out["withheld_outputs"] = json!(redacted.withheld_outputs_count);
+            out["withheld_verifications"] = json!(redacted.withheld_verifications);
+            out["manifest_sha512"] = json!(to_hex(&redacted.manifest_sha512));
+            println!("{out}");
+            return Ok(());
+        }
+        let report = &redacted.report;
+        println!(
+            "DERIVED REDACTED REPORT VERIFIED records={} allowed={} denied={} revoked={} succeeded={} failed={} not_executed={} unknown={} pending={} verified_outputs={} checkpoints={} anchored={} unanchored_suffix={} disclosed_actions={} withheld_actions={} effective_intervals=verified backends={:?} head={}",
+            report.record_count,
+            report.allowed_count,
+            report.denied_count,
+            report.revoked_count,
+            report.succeeded_count,
+            report.failed_count,
+            report.not_executed_count,
+            report.unknown_count,
+            report.pending_auth_ids.len(),
+            report.verified_output_ids.len(),
+            report.checkpoints_verified,
+            report.anchored,
+            report.unanchored_suffix_records,
+            redacted.disclosed_actions_replayed,
+            redacted.withheld_actions_commitment_checked,
+            report.backends_seen,
+            to_hex(&report.head_hash)
+        );
+        return Ok(());
     }
-    .verify_with_witness_and_release_manifest(
+    let report = bundle.verify_with_witness_and_release_manifest(
         &p.deployment()?,
-        VerificationRequirements {
-            strict_verdict: p.has("--strict-verdict"),
-            require_anchor: p.has("--require-anchor"),
-            require_final_anchor: p.has("--require-final-anchor"),
-        },
+        reqs,
         witness_proof_opt,
         release_manifest_opt,
         std::collections::BTreeMap::new(),

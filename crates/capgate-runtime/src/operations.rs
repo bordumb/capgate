@@ -5,13 +5,13 @@ use crate::files::{
     parse_existing_anchor_pair, read_bounded_regular_file,
 };
 use crate::{
-    ActionResult, AnchoredClock, EvaluatorBackend, Gateway, RuntimeError, StateStore,
-    WorkspaceExecutor,
+    ActionResult, AnchoredClock, EvaluatorBackend, Gateway, ResourceAdapter, RuntimeError,
+    StateStore, WorkspaceExecutor,
 };
 use RuntimeError::Filesystem;
 use capgate_crypto::{EpochInterval, KeyPair, ValidatedEpoch};
 use capgate_protocol::{Deployment, RequestKind, to_hex};
-use std::{fmt::Display, path::Path};
+use std::{fmt::Display, path::Path, sync::Arc};
 
 /// Optional input paths protect the source public keys against output aliasing.
 /// Omit them when the keys were supplied in memory.
@@ -162,6 +162,16 @@ pub struct GatewayConfig<'a> {
     pub exports: Option<ExportPaths<'a>>,
 }
 
+/// Options for serving requests over a Unix domain socket via [`GatewayConfig::serve_with_adapters`].
+#[cfg(unix)]
+pub struct ServeOptions<'a> {
+    pub socket: &'a Path,
+    pub mode: u32,
+    pub max_requests: Option<u64>,
+    pub events_jsonl: Option<&'a Path>,
+    pub verify_from_genesis: bool,
+}
+
 pub(crate) enum Startup {
     Caller,
     #[cfg(unix)]
@@ -234,6 +244,16 @@ impl GatewayConfig<'_> {
         verify_from_genesis: bool,
         load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
     ) -> Result<Gateway, RuntimeError> {
+        self.open_with_adapters_and_genesis_check(verify_from_genesis, Vec::new(), load_key)
+    }
+
+    /// Open the gateway and register domain-blind [`ResourceAdapter`] instances before recovery.
+    pub fn open_with_adapters_and_genesis_check<E: Display>(
+        &self,
+        verify_from_genesis: bool,
+        adapters: Vec<Arc<dyn ResourceAdapter>>,
+        load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
+    ) -> Result<Gateway, RuntimeError> {
         self.check_paths(&[])?;
         let key = load_key(self.gateway_key).map_err(|e| Filesystem(e.to_string()))?;
         let store = if verify_from_genesis {
@@ -246,6 +266,9 @@ impl GatewayConfig<'_> {
         let clock = AnchoredClock::from_system_checked(store.clock_high_water()?)?;
         let mut gateway =
             Gateway::new(store, EvaluatorBackend::ReferenceRust, key, executor, clock)?;
+        for adapter in adapters {
+            gateway.register_adapter(adapter)?;
+        }
         // A bad destination must never trigger recovery that mutates the log.
         preflight(&mut gateway, self.exports)?;
         gateway.recover_incomplete()?;
@@ -259,16 +282,18 @@ impl GatewayConfig<'_> {
         load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
         startup: Startup,
     ) -> Result<Gateway, RuntimeError> {
-        self.open_for_requests_with_genesis_check(false, load_key, startup)
+        self.open_for_requests_with_adapters(false, Vec::new(), load_key, startup)
     }
 
-    pub(crate) fn open_for_requests_with_genesis_check<E: Display>(
+    pub(crate) fn open_for_requests_with_adapters<E: Display>(
         &self,
         verify_from_genesis: bool,
+        adapters: Vec<Arc<dyn ResourceAdapter>>,
         load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
         startup: Startup,
     ) -> Result<Gateway, RuntimeError> {
-        let mut gw = self.open_with_genesis_check(verify_from_genesis, load_key)?;
+        let mut gw =
+            self.open_with_adapters_and_genesis_check(verify_from_genesis, adapters, load_key)?;
         // A listener must also publish before binding an idle, clean store.
         let publish = match startup {
             Startup::Caller => gw.checkpoint_required_for_admission || gw.export_failed,
@@ -291,7 +316,7 @@ impl GatewayConfig<'_> {
         load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
         committed: impl FnOnce(&ActionResult),
     ) -> Result<SubmissionReport, RuntimeError> {
-        self.submit_file_with_genesis_check(false, kind, input, load_key, committed)
+        self.submit_file_with_adapters(false, kind, input, Vec::new(), load_key, committed)
     }
 
     pub fn submit_file_with_genesis_check<E: Display>(
@@ -302,11 +327,32 @@ impl GatewayConfig<'_> {
         load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
         committed: impl FnOnce(&ActionResult),
     ) -> Result<SubmissionReport, RuntimeError> {
+        self.submit_file_with_adapters(
+            verify_from_genesis,
+            kind,
+            input,
+            Vec::new(),
+            load_key,
+            committed,
+        )
+    }
+
+    /// Submit a signed request file with additional domain-blind [`ResourceAdapter`]s registered.
+    pub fn submit_file_with_adapters<E: Display>(
+        &self,
+        verify_from_genesis: bool,
+        kind: RequestKind,
+        input: &Path,
+        adapters: Vec<Arc<dyn ResourceAdapter>>,
+        load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
+        committed: impl FnOnce(&ActionResult),
+    ) -> Result<SubmissionReport, RuntimeError> {
         self.check_paths(&[("submission", input)])?;
         let bytes =
             read_bounded_regular_file(input, MAX_INPUT_BYTES, "submission").map_err(Filesystem)?;
-        let mut gw = self.open_for_requests_with_genesis_check(
+        let mut gw = self.open_for_requests_with_adapters(
             verify_from_genesis,
+            adapters,
             load_key,
             Startup::Caller,
         )?;
@@ -407,15 +453,37 @@ impl GatewayConfig<'_> {
         verify_from_genesis: bool,
         load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
     ) -> Result<u64, RuntimeError> {
-        let mut checks = vec![("socket", socket)];
-        if let Some(ev) = events_jsonl {
+        self.serve_with_adapters(
+            ServeOptions {
+                socket,
+                mode,
+                max_requests,
+                events_jsonl,
+                verify_from_genesis,
+            },
+            Vec::new(),
+            load_key,
+        )
+    }
+
+    /// Serve gateway IPC requests with domain-blind [`ResourceAdapter`]s registered before recovery.
+    #[cfg(unix)]
+    pub fn serve_with_adapters<E: Display>(
+        &self,
+        opts: ServeOptions<'_>,
+        adapters: Vec<Arc<dyn ResourceAdapter>>,
+        load_key: impl FnOnce(&Path) -> Result<KeyPair, E>,
+    ) -> Result<u64, RuntimeError> {
+        let mut checks = vec![("socket", opts.socket)];
+        if let Some(ev) = opts.events_jsonl {
             ensure_outside_workspace("events jsonl", ev, self.workspace).map_err(Filesystem)?;
             checks.push(("events jsonl", ev));
         }
         self.check_paths(&checks)?;
-        ensure_outside_workspace("socket", socket, self.workspace).map_err(Filesystem)?;
-        let mut gw = self.open_for_requests_with_genesis_check(
-            verify_from_genesis,
+        ensure_outside_workspace("socket", opts.socket, self.workspace).map_err(Filesystem)?;
+        let mut gw = self.open_for_requests_with_adapters(
+            opts.verify_from_genesis,
+            adapters,
             load_key,
             Startup::Listener,
         )?;
@@ -423,9 +491,14 @@ impl GatewayConfig<'_> {
             jsonl_path: p.jsonl.to_owned(),
             sidecar_path: p.sidecar.to_owned(),
         });
-        let server =
-            crate::GatewayServer::bind_with_events(&gw, socket, mode, exports, events_jsonl)?;
-        let served = server.serve(&mut gw, max_requests);
+        let server = crate::GatewayServer::bind_with_events(
+            &gw,
+            opts.socket,
+            opts.mode,
+            exports,
+            opts.events_jsonl,
+        )?;
+        let served = server.serve(&mut gw, opts.max_requests);
         match finish_session(&mut gw, self.exports, served) {
             Ok(count) => {
                 server.flush_pending_events_checked(&gw)?;

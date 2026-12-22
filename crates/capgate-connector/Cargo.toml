@@ -1,0 +1,25 @@
+[package]
+name = "capgate-connector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Domain-blind declarative HTTP and subprocess SDK connector engine for Capgate (Spec 0034)"
+
+[dependencies]
+base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
+capgate-crypto = { version = "0.2.0", path = "../capgate-crypto" }
+capgate-files = { version = "0.2.0", path = "../capgate-files" }
+capgate-protocol = { version = "0.2.0", path = "../capgate-protocol" }
+capgate-runtime = { version = "0.2.0", path = "../capgate-runtime" }
+capgate-sdk = { version = "0.2.0", path = "../capgate-sdk" }
+ed25519-dalek = { version = "3.0", features = ["rand_core"] }
+getrandom = "0.4"
+ring = "0.17.14"
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8.5"
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+zeroize = "1.8"

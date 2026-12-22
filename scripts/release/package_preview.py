@@ -121,13 +121,16 @@ def inventory(bundle, target, manifest_path=None, package_name="capgate-cli"):
             folder.mkdir()
             with tarfile.open(archive) as crate:
                 for item in crate:
-                    name = Path(item.name).name
+                    item_path = Path(item.name)
+                    name = item_path.name
                     if item.isfile() and name.upper().startswith(
                         ("LICENSE", "COPYING", "COPYRIGHT", "NOTICE")
                     ):
-                        if (folder / name).exists():
-                            raise ValueError(f"duplicate notice in {stem}")
-                        (folder / name).write_bytes(crate.extractfile(item).read())
+                        rel_parts = item_path.parts[1:] if len(item_path.parts) > 1 else (name,)
+                        dest_name = "__".join(rel_parts)
+                        if (folder / dest_name).exists():
+                            raise ValueError(f"duplicate notice in {stem}: {dest_name}")
+                        (folder / dest_name).write_bytes(crate.extractfile(item).read())
             if not any(folder.iterdir()):
                 raise ValueError(f"review missing license text for {stem}")
             if row["name"] == "libsqlite3-sys":

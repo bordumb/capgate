@@ -5,9 +5,31 @@
 //! are enforced before any allocation.
 
 use capgate_protocol::{
-    CallOperation, CanonicalName, MatchMode, ProtocolError, ResourceScope, TypedToolCall,
+    CallOperation, CanonicalName, MatchMode, ProtocolError, ResourceScope, SuiteId, TypedToolCall,
 };
 use std::collections::BTreeSet;
+
+/// Domain-blind external MCP tool provider registered on an `McpSession` or `MultiplexedMcpSession`.
+pub trait McpToolProvider: Send + Sync {
+    /// JSON tool descriptor objects (`{"name":...,"inputSchema":...}`) appended to `tools/list`.
+    /// When `multiplexed` is true, each schema requires `"principal":{"type":"string"}`.
+    fn tool_list_json_entries(&self, multiplexed: bool) -> Vec<String>;
+
+    /// Parse a dynamic tool call into a canonical `TypedToolCall` for signing under `suite`.
+    fn classify_call(
+        &self,
+        suite: SuiteId,
+        name: &str,
+        args: &[(String, JsonValue)],
+    ) -> Result<TypedToolCall, JsonError>;
+}
+
+/// Callback used internally by `McpSession` / `MultiplexedMcpSession` to classify dynamic tools.
+pub(crate) type DynamicToolClassifier<'a> = &'a dyn Fn(
+    &str,
+    &[(String, JsonValue)],
+    Option<&CanonicalName>,
+) -> Result<TypedToolCall, JsonError>;
 
 pub const MAX_MCP_MESSAGE_BYTES: usize = 524_288;
 pub const MAX_JSON_DEPTH: usize = 16;
@@ -447,7 +469,14 @@ pub fn classify_mcp_message(raw: &[u8]) -> Result<McpMessage, JsonError> {
 /// Classify a single newline-delimited MCP JSON-RPC 2.0 message, preserving any valid request
 /// `id` on error so callers can emit standards-compliant JSON-RPC `-32600` / `-32601` replies.
 pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<RpcId>, JsonError)> {
-    match classify_mcp_inner(raw, false)? {
+    classify_mcp_message_with_dynamic(raw, None)
+}
+
+pub(crate) fn classify_mcp_message_with_dynamic(
+    raw: &[u8],
+    dynamic: Option<DynamicToolClassifier<'_>>,
+) -> Result<McpMessage, (Option<RpcId>, JsonError)> {
+    match classify_mcp_inner(raw, false, dynamic)? {
         MultiplexedMcpMessage::Initialize { id } => Ok(McpMessage::Initialize { id }),
         MultiplexedMcpMessage::InitializedNotification => Ok(McpMessage::InitializedNotification),
         MultiplexedMcpMessage::Ping { id } => Ok(McpMessage::Ping { id }),
@@ -462,12 +491,20 @@ pub fn classify_mcp_message_with_id(raw: &[u8]) -> Result<McpMessage, (Option<Rp
 pub fn classify_multiplexed_mcp_message_with_id(
     raw: &[u8],
 ) -> Result<MultiplexedMcpMessage, (Option<RpcId>, JsonError)> {
-    classify_mcp_inner(raw, true)
+    classify_mcp_inner(raw, true, None)
+}
+
+pub(crate) fn classify_multiplexed_mcp_message_with_dynamic(
+    raw: &[u8],
+    dynamic: Option<DynamicToolClassifier<'_>>,
+) -> Result<MultiplexedMcpMessage, (Option<RpcId>, JsonError)> {
+    classify_mcp_inner(raw, true, dynamic)
 }
 
 fn classify_mcp_inner(
     raw: &[u8],
     multiplexed: bool,
+    dynamic: Option<DynamicToolClassifier<'_>>,
 ) -> Result<MultiplexedMcpMessage, (Option<RpcId>, JsonError)> {
     let val = parse_strict_json(raw).map_err(|e| (None, e))?;
     let obj = val.as_object().ok_or((
@@ -560,51 +597,85 @@ fn classify_mcp_inner(
                     }
                     Ok(MultiplexedMcpMessage::ToolsList { id })
                 }
-                "tools/call" => {
-                    let params = params_opt.and_then(JsonValue::as_object).ok_or((
-                        Some(id.clone()),
-                        JsonError::InvalidParams("tools/call requires params object".into()),
-                    ))?;
-                    validate_tool_metadata(params, true).map_err(|e| (Some(id.clone()), e))?;
-                    let tool_name = find_field(params, "name")
-                        .and_then(JsonValue::as_str)
-                        .ok_or((
-                            Some(id.clone()),
-                            JsonError::InvalidParams("missing string name".into()),
-                        ))?;
-                    let op = CallOperation::from_tool_name(tool_name).ok_or((
-                        Some(id.clone()),
-                        JsonError::InvalidParams(format!("unknown tool: {tool_name}")),
-                    ))?;
-                    let args = find_field(params, "arguments")
-                        .and_then(JsonValue::as_object)
-                        .ok_or((
-                            Some(id.clone()),
-                            JsonError::InvalidParams("missing arguments object".into()),
-                        ))?;
-                    let (principal, call) = if multiplexed {
-                        classify_multiplexed_tool_args(op, args).map_err(|e| {
-                            (Some(id.clone()), JsonError::InvalidParams(e.to_string()))
-                        })?
-                    } else {
-                        let call = classify_tool_args(op, args).map_err(|e| {
-                            (Some(id.clone()), JsonError::InvalidParams(e.to_string()))
-                        })?;
-                        (
-                            CanonicalName::parse("default").expect("static canonical name"),
-                            call,
-                        )
-                    };
-                    Ok(MultiplexedMcpMessage::ToolsCall {
-                        id,
-                        principal,
-                        call,
-                    })
-                }
+                "tools/call" => classify_tools_call_params(id, params_opt, multiplexed, dynamic),
                 other => Err((Some(id), JsonError::UnsupportedMethod(other.to_string()))),
             }
         }
     }
+}
+
+fn classify_tools_call_params(
+    id: RpcId,
+    params_opt: Option<&JsonValue>,
+    multiplexed: bool,
+    dynamic: Option<DynamicToolClassifier<'_>>,
+) -> Result<MultiplexedMcpMessage, (Option<RpcId>, JsonError)> {
+    let params = params_opt.and_then(JsonValue::as_object).ok_or((
+        Some(id.clone()),
+        JsonError::InvalidParams("tools/call requires params object".into()),
+    ))?;
+    validate_tool_metadata(params, true).map_err(|e| (Some(id.clone()), e))?;
+    let tool_name = find_field(params, "name")
+        .and_then(JsonValue::as_str)
+        .ok_or((
+            Some(id.clone()),
+            JsonError::InvalidParams("missing string name".into()),
+        ))?;
+    let args = find_field(params, "arguments")
+        .and_then(JsonValue::as_object)
+        .ok_or((
+            Some(id.clone()),
+            JsonError::InvalidParams("missing arguments object".into()),
+        ))?;
+    let (principal, call) = if let Some(op) = CallOperation::from_tool_name(tool_name) {
+        if multiplexed {
+            classify_multiplexed_tool_args(op, args)
+                .map_err(|e| (Some(id.clone()), JsonError::InvalidParams(e.to_string())))?
+        } else {
+            let call = classify_tool_args(op, args)
+                .map_err(|e| (Some(id.clone()), JsonError::InvalidParams(e.to_string())))?;
+            let default_name = CanonicalName::parse("default")
+                .map_err(|e| (Some(id.clone()), JsonError::Protocol(e)))?;
+            (default_name, call)
+        }
+    } else if let Some(classify_dyn) = dynamic {
+        classify_dynamic_tool_args(tool_name, args, multiplexed, classify_dyn)
+            .map_err(|e| (Some(id.clone()), e))?
+    } else {
+        return Err((
+            Some(id),
+            JsonError::InvalidParams(format!("unknown tool: {tool_name}")),
+        ));
+    };
+    Ok(MultiplexedMcpMessage::ToolsCall {
+        id,
+        principal,
+        call,
+    })
+}
+
+fn classify_dynamic_tool_args(
+    tool_name: &str,
+    args: &[(String, JsonValue)],
+    multiplexed: bool,
+    classify_dyn: DynamicToolClassifier<'_>,
+) -> Result<(CanonicalName, TypedToolCall), JsonError> {
+    if !multiplexed {
+        let call = classify_dyn(tool_name, args, None)?;
+        return Ok((CanonicalName::parse("default")?, call));
+    }
+    let pname = find_field(args, "principal")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| JsonError::InvalidParams("missing string principal".into()))?;
+    let principal = CanonicalName::parse(pname)
+        .map_err(|e| JsonError::InvalidParams(format!("invalid principal: {e}")))?;
+    let rest: Vec<(String, JsonValue)> = args
+        .iter()
+        .filter(|(k, _)| k != "principal")
+        .cloned()
+        .collect();
+    let call = classify_dyn(tool_name, &rest, Some(&principal))?;
+    Ok((principal, call))
 }
 
 fn contains_rejected_number(v: &JsonValue) -> bool {

@@ -5,6 +5,7 @@ members = [
     "crates/capgate-protocol",
     "crates/capgate-crypto",
     "crates/capgate-runtime",
+    "crates/capgate-connector",
     "crates/capgate-cli",
     "crates/capgate-sdk",
 ]

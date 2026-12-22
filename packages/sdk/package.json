@@ -1,8 +1,29 @@
 {
   "name": "@capgate/sdk",
   "version": "0.2.0",
+  "description": "Zero-dependency JavaScript SDK for Capgate subprocess connectors (capgate-connector-sdk/v1)",
   "license": "Apache-2.0",
   "type": "module",
-  "description": "Reserved Capgate sdk package. No runtime or verifier is implemented.",
-  "private": true
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bordumb/capgate.git",
+    "directory": "packages/sdk"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/sdk.test.mjs"
+  }
 }

@@ -4,6 +4,7 @@ mod audit;
 mod audit_merge;
 mod caller;
 mod catalog;
+mod connector;
 mod custody;
 mod delegate;
 mod demo;
@@ -60,6 +61,7 @@ fn dispatch_command(cmd: &str, rest: &[String]) -> CliResult<()> {
         "review" => everyday::review(rest),
         "completion" => run_completion(rest),
         "call" => caller::call(rest),
+        "connector" => connector::run(rest),
         "demo" => demo::run(rest),
         "keygen" => setup::keygen(rest),
         "threshold-key" => threshold::threshold_key(rest),

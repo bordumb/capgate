@@ -1,0 +1,26 @@
+{
+  "operations": {
+    "refund": {
+      "fields": {
+        "charge": "ch_3QxTestCharge001",
+        "amount": 2500,
+        "reason": "requested_by_customer"
+      },
+      "check_reply": {
+        "id": "ch_3QxTestCharge001",
+        "object": "charge",
+        "amount": 10000,
+        "currency": "usd",
+        "paid": true
+      },
+      "send_reply": {
+        "id": "re_3QxTestRefund001",
+        "object": "refund",
+        "amount": 2500,
+        "charge": "ch_3QxTestCharge001",
+        "currency": "usd",
+        "status": "succeeded"
+      }
+    }
+  }
+}

@@ -12,7 +12,7 @@ on:
         default: false
         type: boolean
       publish_npm:
-        description: 'Publish @capgate/cli-* and @capgate/mcp to npm via OIDC Trusted Publisher'
+        description: 'Publish @capgate/cli-*, @capgate/mcp, and @capgate/verifier-wasm to npm via OIDC Trusted Publisher'
         required: false
         default: true
         type: boolean
@@ -87,13 +87,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rust-docs
+          targets: wasm32-unknown-unknown
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: cargo fetch --locked
+      - run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path integrations/capgate-wasm/Cargo.toml
       - name: Package release artifacts and verify BOM, notices, linkage, and SBOM
         run: |
           python3 scripts/release/package_preview.py \
@@ -198,6 +201,7 @@ jobs:
             dist/release/*.tar.gz
             dist/release/*.tgz
             dist/release/*.crate
+            dist/release/*.wasm
             dist/release/SHA256SUMS
       - name: Create or upload GitHub Release
         env:
@@ -245,6 +249,9 @@ jobs:
           mcp_tgz=$(ls dist/raw/bundle-*/capgate-mcp-*.tgz | head -n 1)
           echo "Publishing $(basename "$mcp_tgz")..."
           npm publish "$mcp_tgz" --provenance --access public
+          wasm_tgz=$(ls dist/raw/bundle-*/capgate-verifier-wasm-*.tgz | head -n 1)
+          echo "Publishing $(basename "$wasm_tgz")..."
+          npm publish "$wasm_tgz" --provenance --access public
 
   publish-crates:
     if: >-

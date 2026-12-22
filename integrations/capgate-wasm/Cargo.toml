@@ -1,0 +1,24 @@
+[workspace]
+
+[package]
+name = "capgate-wasm"
+version = "0.1.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Zero-import WebAssembly offline evidence verifier and delegation chain inspector for Capgate"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+capgate-protocol = { path = "../../crates/capgate-protocol" }
+capgate-crypto = { path = "../../crates/capgate-crypto" }
+zeroize = "1.8"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

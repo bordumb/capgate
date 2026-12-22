@@ -5,6 +5,12 @@ use crate::{
 };
 type OptionalDigestPair = (Option<[u8; 64]>, Option<[u8; 64]>);
 pub use capgate_crypto::AdapterCostVerifier;
+use capgate_crypto::bundle::{
+    self, BundleError, parse_canonical_jsonl_reader, parse_effective_intervals,
+    parse_sidecar_reader, verify_anchor_bytes, verify_redacted_sidecar_against_trusted_history,
+    verify_release_manifest_bytes, verify_sidecar_against_trusted_history,
+    verify_witness_proof_bytes,
+};
 use capgate_crypto::redaction::{JournalEntry, OmissionManifest, parse_journal_entries};
 use capgate_crypto::{
     AuditVerificationReport, RedactedVerificationReport, ValidatedEpoch, VerifyOptions,
@@ -12,9 +18,24 @@ use capgate_crypto::{
 };
 use capgate_protocol::{Deployment, PolicyRecord, TrustBundle, Writer, parse_lower_hex, to_hex};
 use sha2::{Digest, Sha512};
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Read};
+use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
+
+fn map_bundle_err(err: BundleError) -> SdkError {
+    match err {
+        BundleError::Protocol(e) => SdkError::Protocol(e),
+        BundleError::Crypto(e) => SdkError::Crypto(e),
+        BundleError::Replay { record, cause } => SdkError::Replay { record, cause },
+        BundleError::Evidence(m) => SdkError::Evidence(m),
+        BundleError::Source { label, cause } => SdkError::EvidenceSource {
+            label,
+            cause: Box::new(map_bundle_err(*cause)),
+        },
+        BundleError::HistoryMismatch { epoch } => SdkError::HistoryMismatch { epoch },
+        BundleError::InvalidInput(m) => SdkError::InvalidInput(m),
+    }
+}
 
 use capgate_files::{MAX_INPUT_BYTES, open_regular, read_bounded};
 
@@ -27,167 +48,16 @@ pub fn read_input(path: &Path) -> Result<Vec<u8>, SdkError> {
 pub fn load_effective_intervals(
     path: &Path,
 ) -> Result<Vec<capgate_crypto::EpochInterval>, SdkError> {
-    parse_effective_intervals(&read_input(path)?).map_err(SdkError::Evidence)
-}
-
-fn parse_effective_intervals(
-    iv_bytes: &[u8],
-) -> Result<Vec<capgate_crypto::EpochInterval>, String> {
-    let iv_text =
-        core::str::from_utf8(iv_bytes).map_err(|_| "effective intervals must be valid UTF-8")?;
-    if iv_text.contains('\r') {
-        return Err("CRLF forbidden in effective intervals (LF only)".into());
-    }
-    if iv_text.is_empty() || !iv_text.ends_with('\n') {
-        return Err("effective intervals must be non-empty and end with a trailing LF".into());
-    }
-    let parse_strict_u64 = |s: &str, label: &str| -> Result<u64, String> {
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!(
-                "invalid {label}: expected unsigned decimal digits without sign"
-            ));
-        }
-        s.parse::<u64>()
-            .map_err(|_| format!("invalid {label}: integer overflow"))
-    };
-    let mut intervals = Vec::new();
-    for (lineno, line) in iv_text[..iv_text.len() - 1].split('\n').enumerate() {
-        if line.is_empty() {
-            return Err(format!(
-                "line {}: blank lines forbidden in effective intervals",
-                lineno + 1
-            ));
-        }
-        let fields: Vec<&str> = line.split(' ').collect();
-        if fields.len() != 4 {
-            return Err(format!(
-                "line {}: expected exactly 4 single-space-delimited fields (<epoch> <digest> <valid_from> <valid_until>)",
-                lineno + 1
-            ));
-        }
-        let epoch = parse_strict_u64(fields[0], "interval.epoch")?;
-        let digest_raw = parse_lower_hex(fields[1]).map_err(|e| e.to_string())?;
-        let policy_digest: [u8; 64] = digest_raw
-            .try_into()
-            .map_err(|_| format!("line {}: policy_digest must be 64 bytes", lineno + 1))?;
-        let valid_from = parse_strict_u64(fields[2], "interval.valid_from")?;
-        let valid_until = parse_strict_u64(fields[3], "interval.valid_until")?;
-        intervals.push(capgate_crypto::EpochInterval {
-            epoch,
-            policy_digest,
-            valid_from,
-            valid_until,
-        });
-    }
-    Ok(intervals)
-}
-
-fn read_blob(
-    reader: &mut impl Read,
-    max_len: usize,
-    label: &'static str,
-) -> Result<Vec<u8>, SdkError> {
-    let mut len = [0; 4];
-    reader
-        .read_exact(&mut len)
-        .map_err(|e| SdkError::EvidenceSource {
-            label: "blob length",
-            cause: Box::new(e.into()),
-        })?;
-    let len = u32::from_le_bytes(len) as usize;
-    if len > max_len {
-        return Err(SdkError::Evidence(format!(
-            "{label} exceeds {max_len}-byte limit"
-        )));
-    }
-    let mut buf = vec![0; len];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|e| SdkError::EvidenceSource {
-            label,
-            cause: Box::new(e.into()),
-        })?;
-    Ok(buf)
+    parse_effective_intervals(&read_input(path)?).map_err(map_bundle_err)
 }
 
 /// Bound each epoch individually so large histories can be read incrementally.
 pub(crate) fn parse_sidecar(file: impl Read) -> Result<BTreeMap<u64, ValidatedEpoch>, SdkError> {
-    let mut r = BufReader::new(file);
-    let mut history: BTreeMap<u64, ValidatedEpoch> = BTreeMap::new();
-    while !r.fill_buf()?.is_empty() {
-        let policy = PolicyRecord::decode_exact(&read_blob(&mut r, 4096, "sidecar.policy")?)?;
-        let trust = TrustBundle::decode_exact(&read_blob(&mut r, 1_048_576, "sidecar.trust")?)?;
-        let epoch = ValidatedEpoch::validate(policy, trust)?;
-        let number = epoch.policy().epoch;
-        if history
-            .last_key_value()
-            .is_some_and(|(&prev, _)| number <= prev)
-        {
-            return Err(SdkError::Evidence(
-                "sidecar epochs must be strictly increasing".into(),
-            ));
-        }
-        if history
-            .last_key_value()
-            .is_some_and(|(_, prev_ep)| epoch.policy().schema < prev_ep.policy().schema)
-        {
-            return Err(SdkError::Evidence(
-                "sidecar policy schema cannot downgrade across epochs".into(),
-            ));
-        }
-        history.insert(number, epoch);
-    }
-    if history.is_empty() {
-        return Err(SdkError::Evidence("sidecar bundle is empty".into()));
-    }
-    Ok(history)
+    parse_sidecar_reader(file).map_err(map_bundle_err)
 }
 
 fn parse_canonical_jsonl(file: impl Read) -> Result<Vec<Vec<u8>>, SdkError> {
-    const MAX_JSONL_LINE: usize = capgate_protocol::MAX_RECORD_BYTES * 2 + 32;
-
-    let mut reader = BufReader::new(file);
-    let mut records = Vec::new();
-    loop {
-        let mut raw_line = Vec::new();
-        if reader
-            .by_ref()
-            .take(MAX_JSONL_LINE as u64 + 1)
-            .read_until(b'\n', &mut raw_line)?
-            == 0
-        {
-            break;
-        }
-        if raw_line.pop() != Some(b'\n') {
-            return Err(SdkError::Evidence(
-                "oversized or unterminated audit JSONL line".into(),
-            ));
-        }
-        if raw_line.contains(&b'\r') {
-            return Err(SdkError::Evidence(
-                "CRLF forbidden in canonical JSONL (LF only)".into(),
-            ));
-        }
-        let text = core::str::from_utf8(&raw_line)
-            .map_err(|_| SdkError::Evidence("audit JSONL line not UTF-8".into()))?;
-        let hex = text
-            .strip_prefix("{\"record\":\"")
-            .and_then(|s| s.strip_suffix("\"}"))
-            .ok_or_else(|| SdkError::Evidence("invalid canonical JSONL line".into()))?;
-        let rec = parse_lower_hex(hex).map_err(|e| {
-            SdkError::Evidence(format!("audit JSONL line {}: {e}", records.len() + 1))
-        })?;
-        if rec.len() > capgate_protocol::MAX_RECORD_BYTES {
-            return Err(SdkError::Evidence(
-                "binary record exceeds MAX_RECORD_BYTES".into(),
-            ));
-        }
-        records.push(rec);
-    }
-    if records.is_empty() {
-        return Err(SdkError::Evidence("audit JSONL is empty".into()));
-    }
-    Ok(records)
+    parse_canonical_jsonl_reader(file).map_err(map_bundle_err)
 }
 
 /// Single epoch input for assembling an independent offline verification custody bundle.
@@ -224,7 +94,7 @@ pub fn pack_trusted_history(
             ep.valid_until
         ));
     }
-    parse_effective_intervals(intervals_txt.as_bytes()).map_err(SdkError::Evidence)?;
+    parse_effective_intervals(intervals_txt.as_bytes()).map_err(map_bundle_err)?;
     Ok((writer.into_bytes(), intervals_txt))
 }
 
@@ -360,29 +230,10 @@ fn load_strict_release_manifest(
             label: "publisher_key",
             cause: Box::new(cause),
         })?;
-    let publisher_key = decode_exact_public_key(&publisher_key_bytes)?;
-    let verified = capgate_crypto::verify_release_manifest(&manifest_bytes, &publisher_key)?;
-    Ok((
-        Some(verified),
-        (
-            Some(Sha512::digest(&manifest_bytes).into()),
-            Some(Sha512::digest(&publisher_key_bytes).into()),
-        ),
-    ))
-}
-
-fn decode_exact_public_key(bytes: &[u8]) -> Result<capgate_protocol::EncodedKey, SdkError> {
-    let mut r = capgate_protocol::Reader::new(bytes);
-    let key =
-        capgate_protocol::EncodedKey::decode(&mut r).map_err(|e| SdkError::EvidenceSource {
-            label: "publisher_key",
-            cause: Box::new(SdkError::Protocol(e)),
-        })?;
-    r.finish().map_err(|e| SdkError::EvidenceSource {
-        label: "publisher_key",
-        cause: Box::new(SdkError::Protocol(e)),
-    })?;
-    Ok(key)
+    let (verified, manifest_hash, key_hash) =
+        verify_release_manifest_bytes(&manifest_bytes, &publisher_key_bytes)
+            .map_err(map_bundle_err)?;
+    Ok((Some(verified), (Some(manifest_hash), Some(key_hash))))
 }
 
 /// Untrusted records and sidecar, paired with separately supplied trust inputs.
@@ -738,8 +589,9 @@ impl ReceiptBundle<'_> {
                 label: "intervals.txt",
                 cause: Box::new(cause),
             })?;
-        let intervals = parse_effective_intervals(&windows).map_err(SdkError::Evidence)?;
-        verify_redacted_sidecar_against_trusted_history(&entries, &sidecar_hist, &trusted_hist)?;
+        let intervals = parse_effective_intervals(&windows).map_err(map_bundle_err)?;
+        verify_redacted_sidecar_against_trusted_history(&entries, &sidecar_hist, &trusted_hist)
+            .map_err(map_bundle_err)?;
         Ok(RedactedCoreSources {
             entries,
             manifest,
@@ -767,8 +619,9 @@ impl ReceiptBundle<'_> {
                 label: "intervals.txt",
                 cause: Box::new(cause),
             })?;
-        let intervals = parse_effective_intervals(&windows).map_err(SdkError::Evidence)?;
-        verify_sidecar_against_trusted_history(&records, &sidecar_hist, &trusted_hist)?;
+        let intervals = parse_effective_intervals(&windows).map_err(map_bundle_err)?;
+        verify_sidecar_against_trusted_history(&records, &sidecar_hist, &trusted_hist)
+            .map_err(map_bundle_err)?;
         Ok(CoreSources {
             records,
             trusted_hist,
@@ -873,80 +726,6 @@ fn hash_supplied_map(
         .collect()
 }
 
-fn verify_redacted_sidecar_against_trusted_history(
-    entries: &[JournalEntry],
-    sidecar_hist: &BTreeMap<u64, ValidatedEpoch>,
-    trusted_hist: &BTreeMap<u64, ValidatedEpoch>,
-) -> Result<(), SdkError> {
-    let sidecar_digests: BTreeSet<[u8; 64]> = sidecar_hist
-        .values()
-        .map(|ep| *ep.policy_digest().as_bytes())
-        .collect();
-    for (i, entry) in entries.iter().enumerate() {
-        let policy_digest = match entry {
-            JournalEntry::Verbatim(raw) => capgate_protocol::ParsedRecord::peek_header(raw)
-                .and_then(|(_, body, _)| capgate_protocol::ParsedRecord::peek_common(&body))
-                .map(|c| c.policy_digest)
-                .map_err(|e| SdkError::Evidence(format!("audit.jsonl record {}: {e}", i + 1)))?,
-            JournalEntry::Redacted(stub) => *stub.policy_digest(),
-        };
-        if !sidecar_digests.contains(&policy_digest) {
-            return Err(SdkError::Evidence(format!(
-                "record {}: referenced policy digest missing from sidecar",
-                i + 1
-            )));
-        }
-    }
-    for (ep_num, sc_ep) in sidecar_hist {
-        let tr_ep = trusted_hist.get(ep_num).ok_or_else(|| {
-            SdkError::Evidence(format!(
-                "sidecar epoch {ep_num} missing from trusted history"
-            ))
-        })?;
-        if sc_ep.policy_bytes() != tr_ep.policy_bytes()
-            || sc_ep.trust_bytes() != tr_ep.trust_bytes()
-        {
-            return Err(SdkError::HistoryMismatch { epoch: *ep_num });
-        }
-    }
-    Ok(())
-}
-
-fn verify_sidecar_against_trusted_history(
-    records: &[Vec<u8>],
-    sidecar_hist: &BTreeMap<u64, ValidatedEpoch>,
-    trusted_hist: &BTreeMap<u64, ValidatedEpoch>,
-) -> Result<(), SdkError> {
-    let sidecar_digests: BTreeSet<[u8; 64]> = sidecar_hist
-        .values()
-        .map(|ep| *ep.policy_digest().as_bytes())
-        .collect();
-    for (i, raw) in records.iter().enumerate() {
-        let common = capgate_protocol::ParsedRecord::peek_header(raw)
-            .and_then(|(_, body, _)| capgate_protocol::ParsedRecord::peek_common(&body))
-            .map_err(|e| SdkError::Evidence(format!("audit.jsonl record {}: {e}", i + 1)))?;
-        if !sidecar_digests.contains(&common.policy_digest) {
-            return Err(SdkError::Evidence(format!(
-                "record {}: referenced policy digest missing from sidecar",
-                i + 1
-            )));
-        }
-    }
-    for (ep_num, sc_ep) in sidecar_hist {
-        let tr_ep = trusted_hist.get(ep_num).ok_or_else(|| {
-            SdkError::Evidence(format!(
-                "sidecar epoch {ep_num} missing from trusted history"
-            ))
-        })?;
-        if sc_ep.policy_bytes() != tr_ep.policy_bytes()
-            || sc_ep.trust_bytes() != tr_ep.trust_bytes()
-        {
-            return Err(SdkError::HistoryMismatch { epoch: *ep_num });
-        }
-    }
-    Ok(())
-}
-
 fn load_independent_anchor(
     anchor_path: Option<&Path>,
     opts: &mut VerifyOptions,
@@ -965,10 +744,7 @@ fn load_independent_anchor(
         }
     }
     let bytes = read_bounded(file, 256)?;
-    let digest = Sha512::digest(&bytes).into();
-    let (idx, hash) = capgate_protocol::parse_checkpoint_anchor(&bytes)?;
-    opts.expected_checkpoint_index = Some(idx);
-    opts.expected_checkpoint_hash = Some(hash);
+    let digest = verify_anchor_bytes(&bytes, opts).map_err(map_bundle_err)?;
     Ok(Some(digest))
 }
 
@@ -989,72 +765,19 @@ fn load_witness_anchor(
         label: "witness_key",
         cause: Box::new(cause),
     })?;
-    let witness_key = decode_exact_public_key_labeled(&key_bytes, "witness_key")?;
-    enforce_witness_suite_against_history(witness_key.suite, trusted_hist)?;
-    let verified = capgate_crypto::witness::verify_witness_inclusion_proof(
-        &proof_bytes,
-        &witness_key,
-        deployment,
-    )?;
-    if let (Some(exp_idx), Some(exp_hash)) = (
-        opts.expected_checkpoint_index,
-        opts.expected_checkpoint_hash,
-    ) && (exp_idx != verified.log_index() || &exp_hash != verified.head_record_hash())
-    {
-        return Err(SdkError::Evidence(
-            "supplied --anchor disagrees with verified --witness-proof checkpoint".into(),
-        ));
-    }
-    opts.expected_checkpoint_index = Some(verified.log_index());
-    opts.expected_checkpoint_hash = Some(*verified.head_record_hash());
-    Ok((
-        Some(Sha512::digest(&proof_bytes).into()),
-        Some(Sha512::digest(&key_bytes).into()),
-    ))
+    let (ph, kh) =
+        verify_witness_proof_bytes(&proof_bytes, &key_bytes, deployment, trusted_hist, opts)
+            .map_err(map_bundle_err)?;
+    Ok((Some(ph), Some(kh)))
 }
 
-fn enforce_witness_suite_against_history(
-    witness_suite: capgate_protocol::SuiteId,
-    trusted_hist: &BTreeMap<u64, ValidatedEpoch>,
-) -> Result<(), capgate_crypto::CryptoError> {
-    use capgate_protocol::{ProfileId, SuiteId};
-    for ep in trusted_hist.values() {
-        match ep.policy().profile {
-            ProfileId::Cnsa2 => {
-                if witness_suite != SuiteId::Cnsa2MlDsa87 {
-                    return Err(capgate_crypto::CryptoError::SuiteRejectedByProfile(
-                        witness_suite,
-                    ));
-                }
-            }
-            ProfileId::Default | ProfileId::StatelessHash => {
-                if witness_suite == SuiteId::Ed25519Compat {
-                    return Err(capgate_crypto::CryptoError::SuiteRejectedByProfile(
-                        witness_suite,
-                    ));
-                }
-            }
-            ProfileId::Ed25519Compat => {}
-        }
-    }
-    Ok(())
-}
-
-fn decode_exact_public_key_labeled(
-    bytes: &[u8],
-    label: &'static str,
-) -> Result<capgate_protocol::EncodedKey, SdkError> {
-    let mut r = capgate_protocol::Reader::new(bytes);
-    let key =
-        capgate_protocol::EncodedKey::decode(&mut r).map_err(|e| SdkError::EvidenceSource {
-            label,
-            cause: Box::new(SdkError::Protocol(e)),
-        })?;
-    r.finish().map_err(|e| SdkError::EvidenceSource {
-        label,
-        cause: Box::new(SdkError::Protocol(e)),
-    })?;
-    Ok(key)
+/// Pure in-memory bundle verification delegated directly to the single `capgate-crypto` owner
+/// (`Spec 0030 §3.1`, `Spec 0000 §5`).
+pub fn verify_bundle_bytes(
+    input: &bundle::BundleBytesInput<'_>,
+    requirements: bundle::BundleRequirements,
+) -> Result<bundle::VerifiedBundleOutcome, SdkError> {
+    bundle::verify_bundle_bytes(input, requirements).map_err(map_bundle_err)
 }
 
 // Hash exactly the bytes consumed by the parser, including framing, on the

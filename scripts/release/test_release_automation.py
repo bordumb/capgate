@@ -181,6 +181,26 @@ class ReleaseAutomationTests(unittest.TestCase):
             )
             self.assertEqual(r3.stdout.strip(), "FALLBACK:mcp-proxy --socket s.sock")
 
+    def test_wasm_binary_inspector_enforces_zero_imports_and_size_ceiling(self):
+        minimal_zero_import = b"\x00asm\x01\x00\x00\x00\x00\x02\x00\x00"
+        info = vrb.inspect_wasm_binary(minimal_zero_import, "ok.wasm")
+        self.assertEqual(info["imports"], 0)
+        self.assertEqual(info["size_bytes"], len(minimal_zero_import))
+
+        # Non-empty import section (id=2, len=2, count=1, dummy byte) must fail closed.
+        with_import = b"\x00asm\x01\x00\x00\x00\x02\x02\x01\x00"
+        with self.assertRaises(ValueError):
+            vrb.inspect_wasm_binary(with_import, "imp.wasm")
+
+        # Oversize binary (> 1.5 MiB) must fail closed.
+        oversize = b"\x00asm\x01\x00\x00\x00" + b"\x00" * vrb.MAX_WASM_BINARY_BYTES
+        with self.assertRaises(ValueError):
+            vrb.inspect_wasm_binary(oversize, "big.wasm")
+
+        # Malformed header must fail closed.
+        with self.assertRaises(ValueError):
+            vrb.inspect_wasm_binary(b"not-a-wasm", "bad.wasm")
+
 
 if __name__ == "__main__":
     unittest.main()

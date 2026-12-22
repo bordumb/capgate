@@ -94,13 +94,15 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
             (witness_proof_opt, release_manifest_opt),
             std::collections::BTreeMap::new(),
         )?;
+        let executable_verified = reqs.strict_verdict && release_manifest_opt.is_some();
         if p.has("--json") {
             let mut out = format_verify_receipt_json(
                 &redacted.report,
                 &units,
                 p.has("--require-final-anchor"),
+                executable_verified,
+                true,
             );
-            out["derived_redacted_report"] = json!(true);
             out["disclosed_actions_replayed"] = json!(redacted.disclosed_actions_replayed);
             out["withheld_actions_commitment_checked"] =
                 json!(redacted.withheld_actions_commitment_checked);
@@ -140,8 +142,15 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
         release_manifest_opt,
         std::collections::BTreeMap::new(),
     )?;
+    let executable_verified = reqs.strict_verdict && release_manifest_opt.is_some();
     if p.has("--json") {
-        let out = format_verify_receipt_json(&report, &units, p.has("--require-final-anchor"));
+        let out = format_verify_receipt_json(
+            &report,
+            &units,
+            p.has("--require-final-anchor"),
+            executable_verified,
+            false,
+        );
         println!("{out}");
         return Ok(());
     }
@@ -166,12 +175,11 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-fn format_verify_receipt_json(
+fn build_quota_pools_json(
     report: &capgate_sdk::AuditVerificationReport,
     units: &UnitCatalog,
-    require_final_anchor: bool,
-) -> serde_json::Value {
-    let quota_pools: Vec<serde_json::Value> = report
+) -> Vec<serde_json::Value> {
+    report
         .quota_meta
         .iter()
         .map(|(tk, meta)| {
@@ -188,9 +196,26 @@ fn format_verify_receipt_json(
                 "ceiling": meta.ceiling,
             })
         })
-        .collect();
+        .collect()
+}
+
+fn format_verify_receipt_json(
+    report: &capgate_sdk::AuditVerificationReport,
+    units: &UnitCatalog,
+    require_final_anchor: bool,
+    executable_verified: bool,
+    derived_redacted_report: bool,
+) -> serde_json::Value {
+    let exec_outcomes_host_asserted = report
+        .succeeded_count
+        .saturating_add(report.failed_count)
+        .saturating_add(report.not_executed_count)
+        .saturating_add(report.unknown_count)
+        .saturating_add(report.precondition_failed_count);
     json!({
         "verified": true,
+        "derived_redacted_report": derived_redacted_report,
+        "executable_verified": executable_verified,
         "records": report.record_count,
         "allowed": report.allowed_count,
         "denied": report.denied_count,
@@ -210,8 +235,15 @@ fn format_verify_receipt_json(
         "quota_completeness_certified": require_final_anchor
             && report.anchored
             && report.unanchored_suffix_records == 0,
+        "host_assertions": {
+            "exec_outcomes_host_asserted": exec_outcomes_host_asserted,
+            "reconciled_host_asserted": report.reconciled_count,
+            "outputs_verified_by_bytes": report.verified_output_ids.len(),
+            "effects_verified_by_bytes": report.verified_effect_ids.len(),
+            "host_confinement_unverified_offline": true,
+        },
         "backends": report.backends_seen,
         "head": to_hex(&report.head_hash),
-        "quota_pools": quota_pools,
+        "quota_pools": build_quota_pools_json(report, units),
     })
 }

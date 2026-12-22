@@ -1,6 +1,7 @@
 //! Key-bound PQC-hybrid (RFC 10073), pure FIPS 204 ML-DSA-87, and strict RFC 8032 Ed25519
 //! cryptography, delegation chain verification, signed evidence records, and offline log replay.
 
+pub mod bundle;
 pub mod digest;
 #[cfg(unix)]
 pub mod ipc_wire;

@@ -34,7 +34,7 @@ pub use enclave::{
 pub use evidence::{
     CustodyEpochInput, EventStreamVerificationReport, ReceiptBundle, VerificationRequirements,
     init_custody_dir, load_effective_intervals, pack_trusted_history, read_input,
-    verify_event_stream_continuity,
+    verify_bundle_bytes, verify_event_stream_continuity,
 };
 #[cfg(unix)]
 pub use ipc::{CallerActionResult, CallerClient, CallerPublicationReport, IpcClientError};

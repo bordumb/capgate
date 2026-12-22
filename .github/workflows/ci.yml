@@ -75,15 +75,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Check the standalone session and broker workspaces
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check the standalone session, broker, and zero-import WASM workspaces
         run: |
-          for project in sessions broker; do
+          for project in sessions broker capgate-wasm; do
             manifest="integrations/$project/Cargo.toml"
             cargo fetch --locked --manifest-path "$manifest"
             cargo fmt --manifest-path "$manifest" --all -- --check
             cargo clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings
             cargo test --manifest-path "$manifest" --locked
           done
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS='--cfg getrandom_backend="unsupported"' \
+            cargo build --manifest-path integrations/capgate-wasm/Cargo.toml \
+              --target wasm32-unknown-unknown --release --locked --offline
+          node --check packages/verifier-wasm/index.mjs
+          CAPGATE_REQUIRE_WASM=1 cargo test --locked -p capgate-cli --test wasm_parity_spec0030
       - run: python3 scripts/compliance/check_pilot_dependencies.py --offline --require-approved
       - run: python3 integrations/broker/check_mutations.py
 
@@ -145,13 +154,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rust-docs
+          targets: wasm32-unknown-unknown
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: cargo fetch --locked
+      - run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path integrations/capgate-wasm/Cargo.toml
       - name: Enable unprivileged Linux FUSE and user namespaces
         if: runner.os == 'Linux'
         run: |
@@ -239,6 +251,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy, rust-docs
+          targets: wasm32-unknown-unknown
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -266,6 +279,7 @@ jobs:
           git add -A && git -c user.name="ci" -c user.email="ci@example.invalid" commit --allow-empty -m "test: pure oss deletion gate"
           python3 scripts/verification/check_spec_status.py
           cargo fetch --locked
+          cargo fetch --locked --manifest-path integrations/capgate-wasm/Cargo.toml
           python3 scripts/compliance/check_licenses.py --offline
           cargo clippy --workspace --locked --all-targets -- -D warnings
           cargo test --locked -p capgate-protocol -p capgate-sdk

@@ -16,6 +16,8 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 LICENSE_SHA256 = "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+MAX_WASM_BINARY_BYTES = 1_572_864
+WASM_HEADER = b"\x00asm\x01\x00\x00\x00"
 
 FORBIDDEN_PATH_PARTS = {
     ".env",
@@ -311,6 +313,92 @@ def build_cyclonedx_sbom(
     }
 
 
+def _read_leb128_u32(data: bytes, pos: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    for _ in range(5):
+        if pos >= len(data):
+            raise ValueError("truncated LEB128 u32 in WebAssembly binary")
+        b = data[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return result, pos
+        shift += 7
+    raise ValueError("overlong LEB128 u32 in WebAssembly binary")
+
+
+def inspect_wasm_binary(wasm_bytes: bytes, label: str = "capgate_wasm.wasm") -> dict:
+    if len(wasm_bytes) < 8 or wasm_bytes[:8] != WASM_HEADER:
+        raise ValueError(f"{label}: invalid WebAssembly magic or version header")
+    if len(wasm_bytes) > MAX_WASM_BINARY_BYTES:
+        raise ValueError(
+            f"{label}: size {len(wasm_bytes)} exceeds 1.5 MiB ceiling ({MAX_WASM_BINARY_BYTES})"
+        )
+    pos = 8
+    imports = 0
+    while pos < len(wasm_bytes):
+        section_id = wasm_bytes[pos]
+        pos += 1
+        sec_len, pos = _read_leb128_u32(wasm_bytes, pos)
+        sec_end = pos + sec_len
+        if sec_end > len(wasm_bytes):
+            raise ValueError(f"{label}: truncated WebAssembly section {section_id}")
+        if section_id == 2:
+            count, inner = _read_leb128_u32(wasm_bytes, pos)
+            if inner > sec_end:
+                raise ValueError(f"{label}: truncated WebAssembly import section")
+            imports += count
+        pos = sec_end
+    if imports != 0:
+        raise ValueError(f"{label}: expected 0 WASM host imports, found {imports}")
+    return {
+        "size_bytes": len(wasm_bytes),
+        "sha256": hashlib.sha256(wasm_bytes).hexdigest(),
+        "imports": 0,
+    }
+
+
+def verify_wasm_artifacts(
+    preview_dir: Path, workspace_version: str, channel: str
+) -> dict | None:
+    standalone = preview_dir / f"capgate-verifier-{workspace_version}.wasm"
+    npm_tgz = preview_dir / f"capgate-verifier-wasm-{workspace_version}.tgz"
+    present = [p for p in (standalone, npm_tgz) if p.is_file()]
+    if not present:
+        if channel == "release":
+            raise ValueError(
+                f"release channel missing required WASM artifacts ({standalone.name} and {npm_tgz.name})"
+            )
+        return None
+    if len(present) != 2:
+        raise ValueError(
+            f"incomplete WASM artifacts in {preview_dir}: expected both {standalone.name} and {npm_tgz.name}"
+        )
+    standalone_bytes = standalone.read_bytes()
+    info = inspect_wasm_binary(standalone_bytes, standalone.name)
+    with tarfile.open(npm_tgz, "r:gz") as tf:
+        wasm_member = tf.getmember("package/capgate_wasm.wasm")
+        pkg_wasm_bytes = tf.extractfile(wasm_member).read()
+        lic = tf.extractfile(tf.getmember("package/LICENSE")).read()
+        if hashlib.sha256(lic).hexdigest() != LICENSE_SHA256:
+            raise ValueError(f"{npm_tgz.name}: Apache-2.0 LICENSE mismatch")
+        if (ROOT / "NOTICE").is_file():
+            notice = tf.extractfile(tf.getmember("package/NOTICE")).read()
+            if notice != (ROOT / "NOTICE").read_bytes():
+                raise ValueError(f"{npm_tgz.name}: Apache-2.0 NOTICE mismatch")
+    pkg_info = inspect_wasm_binary(pkg_wasm_bytes, f"{npm_tgz.name}:package/capgate_wasm.wasm")
+    if pkg_info["sha256"] != info["sha256"]:
+        raise ValueError(
+            f"standalone {standalone.name} SHA-256 differs from {npm_tgz.name} package/capgate_wasm.wasm"
+        )
+    return {
+        "standalone_name": standalone.name,
+        "npm_tarball": npm_tgz.name,
+        **info,
+    }
+
+
 def verify_bundle(
     preview_dir: Path,
     require_clean: bool = False,
@@ -351,6 +439,9 @@ def verify_bundle(
         raise ValueError(
             f"bundle version {build_info['version']} != workspace {workspace_version}"
         )
+    wasm_info = verify_wasm_artifacts(
+        preview_dir, workspace_version, build_info["channel"]
+    )
 
     artifacts = []
     for name, sha256 in sorted(recorded.items()):
@@ -379,6 +470,7 @@ def verify_bundle(
         "bundled_sqlite": sqlite_info,
         "dynamic_libraries": dyn_libs,
         "dependency_count": len(bundled_deps),
+        "wasm_verifier": wasm_info,
         "artifacts": artifacts,
     }
     sbom = build_cyclonedx_sbom(build_info, bundled_deps, sqlite_info)

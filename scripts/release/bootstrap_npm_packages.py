@@ -13,6 +13,7 @@ PACKAGES = (
     ("@capgate/cli-linux-arm64", "Prebuilt native capgate CLI binary for linux arm64."),
     ("@capgate/cli-linux-x64", "Prebuilt native capgate CLI binary for linux x64."),
     ("@capgate/mcp", "Drop-in Node wrapper launching capgate mcp-proxy over stdio."),
+    ("@capgate/verifier-wasm", "Zero-import WebAssembly offline evidence and grant verifier for Capgate."),
 )
 
 

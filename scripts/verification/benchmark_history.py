@@ -63,7 +63,7 @@ impl Gateway {
 }
 """)
 
-    test = tree / "crates/capgate-cli/tests/library_workflow.rs"
+    test = tree / "crates/capgate-cli/tests/library/sdk/mod.rs"
     fixture = test.read_text()
     scoped_start = fixture.index("fn scoped(")
     scoped_end = fixture.index("let parent =", scoped_start)
@@ -94,8 +94,8 @@ def main() -> None:
         instrument(tree)
         subprocess.run(
             ["cargo", "test", "--locked", "--release", "-p", "capgate-cli",
-             "--test", "library_workflow", "--", "--ignored", "--exact",
-             "gateway_history", "--nocapture", "--test-threads=1"],
+             "--test", "library", "--", "--ignored", "--exact",
+             "sdk::gateway_history", "--nocapture", "--test-threads=1"],
             cwd=tree, check=True,
             env={**os.environ, "CAPGATE_REQUIRE_BOUNDED": str(int(args.require_bounded))},
         )

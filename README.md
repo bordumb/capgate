@@ -106,7 +106,7 @@ See [operations](docs/operations.md) for recovery and Linux isolation.
 | [CLI](crates/capgate-cli) | Command arguments, `capgate demo`, `capgate run`/`session`, standard streams, result formatting and exit status |
 | [Node adapter](packages/mcp-proxy) | Launches `capgate mcp-proxy` over standard input and output |
 
-Rust callers can use `capgate-sdk` without the gateway or SQLite. The [Rust workflow test](crates/capgate-cli/tests/library_workflow.rs) shows how to provision a gateway, submit signed requests and verify an anchored export with independently pinned trust inputs. Check the receipt, checkpoint and export results separately. A failed export can follow a committed action.
+Rust callers can use `capgate-sdk` without the gateway or SQLite. The [Rust workflow test](crates/capgate-cli/tests/library/sdk/mod.rs) shows how to provision a gateway, submit signed requests and verify an anchored export with independently pinned trust inputs. Check the receipt, checkpoint and export results separately. A failed export can follow a committed action.
 
 `capgate serve` holds the receipt key, state and workspace. Give the caller-side `mcp-proxy` only `--socket`, `--gateway-pub`, `--chain` and `--leaf-key`. For direct submissions use `submit --socket` with the leaf key or `submit-revoke --socket` with the issuer key. Keep all keys, state and audit files outside the workspace.
 

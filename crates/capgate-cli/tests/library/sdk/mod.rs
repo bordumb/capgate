@@ -1,6 +1,5 @@
 //! An external Rust consumer of the public APIs and the CLI.
-#[path = "library_workflow/offline.rs"]
-mod offline;
+mod offline_review;
 use capgate_crypto::{KeyPair, ValidatedEpoch, random_object_id};
 use capgate_protocol::{
     CallOperation, CanonicalName, DecisionKind, Deployment, EnforcementMode, ExecOutcome,

@@ -441,7 +441,7 @@ def stage2_differential(work):
             "-p",
             "capgate-crypto",
             "--test",
-            "stage2_differential",
+            "differential",
             "--",
             "--nocapture",
         ],
@@ -468,7 +468,7 @@ def main():
     parser.add_argument(
         "--skip-stage2-cargo-test",
         action="store_true",
-        help="skip cargo test -p capgate-crypto --test stage2_differential when already run in workspace suite",
+        help="skip cargo test -p capgate-crypto --test differential when already run in workspace suite",
     )
     args = parser.parse_args()
     artifacts = [args.baseline, args.o3, args.model_runner]

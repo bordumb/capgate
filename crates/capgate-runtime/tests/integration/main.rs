@@ -1,24 +1,17 @@
-#[path = "runtime_tests/checkpoints.rs"]
+//! Tests that open a gateway and its store through the public library.
+
 mod checkpoints;
-#[path = "runtime_tests/epochs.rs"]
+mod common;
+mod concurrent_callers;
 mod epochs;
-#[path = "runtime_tests/exports.rs"]
 mod exports;
-#[path = "runtime_tests/fixtures.rs"]
 mod fixtures;
-#[path = "runtime_tests/ipc.rs"]
 mod ipc;
-#[path = "runtime_tests/mcp.rs"]
 mod mcp;
-#[path = "runtime_tests/pins.rs"]
 mod pins;
-#[path = "runtime_tests/replay.rs"]
 mod replay;
-#[path = "runtime_tests/roles.rs"]
 mod roles;
-#[path = "runtime_tests/storage.rs"]
 mod storage;
-#[path = "runtime_tests/unicode.rs"]
 mod unicode;
 
 use fixtures::*;
@@ -36,10 +29,9 @@ use capgate_runtime::{
     AnchoredClock, EvaluatorBackend, Gateway, McpMessage, StateStore, WorkspaceExecutor,
     classify_mcp_message, reconstruct_tools_call_json,
 };
+use common::{build_action_submission, build_revoke_submission, build_signed_hop};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-mod common;
-use common::{build_action_submission, build_revoke_submission, build_signed_hop};
 
 #[test]
 fn end_to_end_gateway_scenario_and_offline_replay() {

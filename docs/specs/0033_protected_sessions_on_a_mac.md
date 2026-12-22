@@ -94,7 +94,7 @@ Both were fixed on 22 December 2026.
    may be exposed in the same way if its host is listening.
    **Fixed:** the session's system call filter now refuses every socket type except
    local, IPv4, IPv6 and kernel-link sockets, on every Linux host. The test is in
-   [spec0031_outbound_channels.rs](../../crates/capgate-cli/tests/spec0031_outbound_channels.rs).
+   [e2e/outbound_connections.rs](../../crates/capgate-cli/tests/e2e/outbound_connections.rs).
 2. **`capgate run --allow` failed when enforced.** With one file outside the allowed
    folder, it stopped with "provisioned --workspace-dir tree disagrees with
    managed workspace head snapshot". Without that file, it worked.

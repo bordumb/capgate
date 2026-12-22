@@ -1,13 +1,13 @@
-#[path = "scaffold/evidence.rs"]
+//! Tests that run the finished `capgate` command.
+
+mod command_options;
+mod connection_approval;
+mod everyday_commands;
 mod evidence;
-#[path = "scaffold/fixtures.rs"]
 mod fixtures;
-#[path = "scaffold/flags.rs"]
-mod flags;
-#[path = "scaffold/paths.rs"]
-mod paths;
-#[path = "scaffold/proxy.rs"]
-mod proxy;
+mod mcp_proxy;
+mod private_files;
+mod quickstart;
 
 use fixtures::*;
 

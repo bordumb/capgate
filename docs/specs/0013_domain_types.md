@@ -3,7 +3,7 @@
 **Status** Complete for the Rust APIs, signed socket reports and MCP adapter.
 
 **Evidence** See [B2, B4 and B5 in the acceptance report](../0012_0014_acceptance.md#evidence-by-backlog-item),
-[tool-call tests](../../crates/capgate-protocol/tests/tool_calls.rs) and
+[tool-call tests](../../crates/capgate-protocol/tests/integration/tool_calls.rs) and
 [retry and failure coverage](../0015_acceptance.md).
 
 A caller must know whether it can act on a response without interpreting

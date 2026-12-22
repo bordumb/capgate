@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-exclude = ["tests/vectors.rs"]
+exclude = ["tests/integration"]
 description = "Canonical binary wire frames, 64-byte digest slots, and reference policy evaluator for capgate"
 
 [dependencies]

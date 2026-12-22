@@ -1,5 +1,5 @@
 //! Spec 0001 §7. Exercise one deployment with two sibling issuing principals.
-mod common;
+use super::common::{build_action_submission, build_revoke_submission, build_signed_hop};
 use capgate_crypto::{
     KeyPair, ValidatedEpoch, VerifyOptions, digest_slot, trust_digest, verify_log_from_genesis,
 };
@@ -12,7 +12,6 @@ use capgate_runtime::{
     AnchoredClock, EvaluatorBackend, Gateway, GatewayClient, GatewayServer, RuntimeError,
     StateStore, WorkspaceExecutor, classify_mcp_message,
 };
-use common::{build_action_submission, build_revoke_submission, build_signed_hop};
 use std::{
     fs,
     sync::Barrier,

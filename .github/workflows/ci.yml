@@ -89,7 +89,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo fetch --locked
       - run: cargo test --release -p capgate-protocol --locked
-      - run: "cargo test --release --locked -p capgate-cli --test library_workflow offline:: -- --include-ignored"
+      - run: "cargo test --release --locked -p capgate-cli --test library sdk::offline_review:: -- --include-ignored"
       - run: python3 scripts/verification/offline_mutations.py
 
   experimental-workspaces:
@@ -119,7 +119,7 @@ jobs:
             cargo build --manifest-path integrations/capgate-wasm/Cargo.toml \
               --target wasm32-unknown-unknown --release --locked --offline
           node --check packages/verifier-wasm/index.mjs
-          CAPGATE_REQUIRE_WASM=1 cargo test --locked -p capgate-cli --test wasm_parity_spec0030
+          CAPGATE_REQUIRE_WASM=1 cargo test --locked -p capgate-cli --test differential
       - run: python3 scripts/compliance/check_pilot_dependencies.py --offline --require-approved
       - run: python3 integrations/broker/check_mutations.py
 

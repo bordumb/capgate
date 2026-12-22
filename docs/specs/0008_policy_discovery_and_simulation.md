@@ -2,7 +2,7 @@
 
 **Status** In progress. Offline suggestion and held-out comparison run on verified v1 and schema-v2 records (including `ResourcePath` domains, `Include \ {Excludes}` carve-outs, 2-slot reservation quotas and unsigned `UnitCatalog` display labels per [Spec 0022](0022_schema_v2_policy_simulation_and_slh_dsa_profile.md)). The unfamiliar policy-owner trial and measured decision time remain open.
 
-**Evidence** See the [offline guide and trials](../offline-review.md), [signed v1 integration cases](../../crates/capgate-cli/tests/library_workflow/offline.rs), [schema-v2 multi-domain suggestion and quota-simulation acceptance cases](../../crates/capgate-cli/tests/policy_sim_v2_and_slh_dsa.rs) and [negative controls](../../scripts/verification/offline_mutations.py).
+**Evidence** See the [offline guide and trials](../offline-review.md), [signed v1 integration cases](../../crates/capgate-cli/tests/library/sdk/offline_review.rs), [schema-v2 multi-domain suggestion and quota-simulation acceptance cases](../../crates/capgate-cli/tests/library/policy/mod.rs) and [negative controls](../../scripts/verification/offline_mutations.py).
 
 ## 1. What would break if I narrowed this grant?
 

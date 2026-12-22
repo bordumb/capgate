@@ -2,7 +2,7 @@
 
 **Status** Complete. Intermediate delegators can fan out multiple attenuated grants to a single caller leaf key with independent sequence streams and shared ancestor cascade revocation, and `--events-jsonl` emits contiguous hash-linked cursors with signed checkpoint frames.
 
-**Evidence** [Intermediate keyring fan-out and subtree revocation tests](../../crates/capgate-cli/tests/scaffold/proxy.rs), [SDK keyring fan-out tests](../../crates/capgate-cli/tests/library_workflow.rs) and [hash-linked event cursor and checkpoint continuity tests](../../crates/capgate-cli/tests/scaffold/evidence.rs) exercise both contracts end to end.
+**Evidence** [Intermediate keyring fan-out and subtree revocation tests](../../crates/capgate-cli/tests/integration/mcp_proxy.rs), [SDK keyring fan-out tests](../../crates/capgate-cli/tests/library/sdk/mod.rs) and [hash-linked event cursor and checkpoint continuity tests](../../crates/capgate-cli/tests/integration/evidence.rs) exercise both contracts end to end.
 
 ## 1. Delegate two narrow tasks from one team grant
 

@@ -2,7 +2,7 @@
 
 **Status** Complete. Bounded `k`-of-`n` (`1 <= k <= n <= 4`) composite threshold public keys verify across root trust anchors, delegating intermediate hops, revocations and offline log replay without modifying CPGE v1 frames.
 
-**Evidence** [Threshold crypto, component-separation and anti-transplant tests](../../crates/capgate-crypto/tests/crypto_vectors.rs), [SDK detached co-signing and offline replay tests](../../crates/capgate-cli/tests/library_workflow.rs) and [CLI `threshold-key` and `cosign` break-glass workflow tests](../../crates/capgate-cli/tests/scaffold/flags.rs) verify positive quorum paths and malformed/sub-quorum rejections.
+**Evidence** [Threshold crypto, component-separation and anti-transplant tests](../../crates/capgate-crypto/tests/integration/vectors.rs), [SDK detached co-signing and offline replay tests](../../crates/capgate-cli/tests/library/sdk/mod.rs) and [CLI `threshold-key` and `cosign` break-glass workflow tests](../../crates/capgate-cli/tests/integration/command_options.rs) verify positive quorum paths and malformed/sub-quorum rejections.
 
 ## 1. Co-sign sensitive authority without sharing private keys
 

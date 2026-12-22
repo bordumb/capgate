@@ -442,7 +442,7 @@ impl WorkspaceExecutor {
         }
     }
 
-    fn execute_filesystem_call(
+    pub(crate) fn execute_filesystem_call(
         &self,
         call: &TypedToolCall,
         profile: ProfileId,

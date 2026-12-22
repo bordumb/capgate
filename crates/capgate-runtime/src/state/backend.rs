@@ -3,9 +3,9 @@
 use super::*;
 use crate::ActionResult;
 use crate::adapter::{
-    ActionTxCommit, ActionTxPrep, AttemptTxCommit, BackendAdmissionState, QuotaPoolCounts,
-    RevokePrep, RevokeStage, RevokeTxCommit, StateBackend, StateWriteTx, StoredAttempt,
-    TxCommitKind, TxHeadContext,
+    ActionTxCommit, ActionTxPrep, AttemptTxCommit, BackendAdmissionState, ObservationsTxCommit,
+    QuotaPoolCounts, RevokePrep, RevokeStage, RevokeTxCommit, StateBackend, StateWriteTx,
+    StoredAttempt, TxCommitKind, TxHeadContext,
 };
 use capgate_crypto::VerifiedAction;
 use capgate_protocol::{DelegationChain, ExecOutcome, MAX_HOPS, MAX_QUOTA_SLOTS, ParsedRecord};
@@ -278,6 +278,69 @@ impl StateWriteTx for SqliteWriteTx<'_> {
             head_record_hash,
             now,
         )
+    }
+
+    fn prepare_observation_stream(
+        &mut self,
+        deployment: &Deployment,
+        verified: &capgate_crypto::VerifiedChain,
+        hop0_bytes: &[u8],
+    ) -> Result<(u64, bool), RuntimeError> {
+        bind_or_verify_root_grant(
+            &self.tx,
+            deployment,
+            &verified.root_kid,
+            verified.chain_id,
+            hop0_bytes,
+            "conflicting root grant for observation lineage",
+        )?;
+        let sk = stream_db_key(&StreamKey {
+            deployment_bytes: deployment.to_bytes(),
+            root_kid: verified.root_kid,
+            chain_id: verified.chain_id,
+            terminal_hop_digest: verified.terminal_hop_digest,
+            leaf_kid: verified.leaf_kid,
+        });
+        load_action_stream_state(&self.tx, &sk, verified.revocation_tombstones())
+    }
+
+    fn commit_observations(
+        &mut self,
+        commit: ObservationsTxCommit<'_>,
+    ) -> Result<(), RuntimeError> {
+        let sk = stream_db_key(commit.stream_key);
+        insert_log_row(
+            &self.tx,
+            commit.log_index,
+            RecordDomain::Observations,
+            commit.record_bytes,
+            commit.record_hash,
+        )?;
+        ownership::record_hops(&self.tx, commit.hops)?;
+        if let Some(final_seq) = commit.final_seq {
+            self.tx
+                .execute(
+                    "INSERT INTO streams (stream_key, seq) VALUES (?1, ?2) \
+                     ON CONFLICT(stream_key) DO UPDATE SET seq = excluded.seq",
+                    params![sk, final_seq as i64],
+                )
+                .map_err(sql_err)?;
+        }
+        for action_id in commit.action_ids {
+            self.tx
+                .execute(
+                    "INSERT INTO action_ids (stream_key, action_id, submission_bytes, auth_record) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        sk,
+                        action_id.as_bytes().as_slice(),
+                        &[][..],
+                        commit.record_bytes,
+                    ],
+                )
+                .map_err(sql_err)?;
+        }
+        advance_clock_hwm(&self.tx, commit.now)
     }
 }
 

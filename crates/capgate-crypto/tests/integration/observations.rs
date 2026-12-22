@@ -405,81 +405,99 @@ fn strict_mode_and_require_strict_read_log_rejects_strict_to_fast_rotation() {
     assert!(verify_log_from_genesis(&[r1], &fx.dep, &rot_hist, &rot_opts).is_err());
 }
 
+impl ObsFixture {
+    fn open_fast(
+        &self,
+        ep: &ValidatedEpoch,
+        chain: &DelegationChain,
+        bid: u8,
+    ) -> (Vec<u8>, [u8; 64]) {
+        self.sign_batch_record(
+            ep,
+            chain,
+            (1, [0; 64], self.now),
+            (1, OBSERVATION_FLAG_OPENED, bid),
+            &[],
+        )
+    }
+
+    fn close_fast(
+        &self,
+        ep: &ValidatedEpoch,
+        chain: &DelegationChain,
+        h1: [u8; 64],
+        first_seq: u64,
+        bid: u8,
+        openings: &[ObservationOpening],
+    ) -> (Vec<u8>, [u8; 64]) {
+        self.sign_batch_record(
+            ep,
+            chain,
+            (2, h1, self.now),
+            (first_seq, OBSERVATION_FLAG_CLOSED, bid),
+            openings,
+        )
+    }
+}
+
 #[test]
-fn fast_sessions_unclosed_tracking_and_recovered_revocation_cutoff() {
+fn fast_sessions_clean_and_unclosed_tracking() {
     let fx = ObsFixture::new(1_760_000_000);
     let chain = fx.mint_fs_chain("src", 0x03, Vec::new());
-    let ep_fast = fx.epoch(
+    let ep = fx.epoch(
         1,
         ObservationPolicy::default_filesystem(ObservationRelease::Fast),
     );
-    let (f1, h1) = fx.sign_batch_record(
-        &ep_fast,
-        &chain,
-        (1, [0; 64], fx.now),
-        (1, OBSERVATION_FLAG_OPENED, 10),
-        &[],
-    );
-    let op_a = fx.make_opening(2, read_call("src/a.rs"), fx.now, b"aaa");
-    let op_b = fx.make_opening(3, read_call("src/b.rs"), fx.now, b"bbb");
-    let (f2, _) = fx.sign_batch_record(
-        &ep_fast,
-        &chain,
-        (2, h1, fx.now + 1),
-        (1, OBSERVATION_FLAG_CLOSED, 11),
-        &[op_a, op_b],
-    );
-    let (f_hist, f_opts) = single_epoch_opts(&ep_fast, fx.now);
-    let rep = verify_log_from_genesis(&[f1.clone(), f2], &fx.dep, &f_hist, &f_opts).unwrap();
+    let (f1, h1) = fx.open_fast(&ep, &chain, 10);
+    let ops = [
+        fx.make_opening(2, read_call("src/a.rs"), fx.now, b"aaa"),
+        fx.make_opening(3, read_call("src/b.rs"), fx.now, b"bbb"),
+    ];
+    let (f2, _) = fx.close_fast(&ep, &chain, h1, 1, 11, &ops);
+    let (hist, opts) = single_epoch_opts(&ep, fx.now);
+    let rep = verify_log_from_genesis(&[f1.clone(), f2], &fx.dep, &hist, &opts).unwrap();
     assert_eq!(
         (rep.fast_observations, rep.unclosed_observation_sessions),
         (2, 0)
     );
-
-    let rep_open =
-        verify_log_from_genesis(std::slice::from_ref(&f1), &fx.dep, &f_hist, &f_opts).unwrap();
+    let rep_open = verify_log_from_genesis(&[f1], &fx.dep, &hist, &opts).unwrap();
     assert_eq!(rep_open.unclosed_observation_sessions, 1);
+}
 
-    let (rev_rec, rev_h) = fx.sign_revoke_record(&ep_fast, &chain, 2, h1, fx.now + 5);
-    let pre_rev_op = fx.make_opening(4, read_call("src/a.rs"), fx.now + 4, b"pre");
-    let (rec_ok, _) = fx.sign_batch_record(
-        &ep_fast,
-        &chain,
-        (3, rev_h, fx.now + 6),
-        (1, OBSERVATION_FLAG_RECOVERED | OBSERVATION_FLAG_CLOSED, 12),
-        &[pre_rev_op],
+#[test]
+fn recovered_batch_honors_revocation_timestamp_cutoff() {
+    let fx = ObsFixture::new(1_760_000_000);
+    let chain = fx.mint_fs_chain("src", 0x03, Vec::new());
+    let ep = fx.epoch(
+        1,
+        ObservationPolicy::default_filesystem(ObservationRelease::Fast),
     );
-    let rep_rec = verify_log_from_genesis(
-        &[f1.clone(), rev_rec.clone(), rec_ok],
+    let (f1, h1) = fx.open_fast(&ep, &chain, 10);
+    let (hist, opts) = single_epoch_opts(&ep, fx.now);
+    let (rev_rec, rev_h) = fx.sign_revoke_record(&ep, &chain, 2, h1, fx.now + 5);
+    let flags = OBSERVATION_FLAG_RECOVERED | OBSERVATION_FLAG_CLOSED;
+
+    let pre = fx.make_opening(4, read_call("src/a.rs"), fx.now + 4, b"pre");
+    let (ok_rec, _) =
+        fx.sign_batch_record(&ep, &chain, (3, rev_h, fx.now + 6), (1, flags, 12), &[pre]);
+    let rep = verify_log_from_genesis(
+        &[f1.clone(), rev_rec.clone(), ok_rec],
         &fx.dep,
-        &f_hist,
-        &f_opts,
+        &hist,
+        &opts,
     )
     .unwrap();
-    assert_eq!(
-        (
-            rep_rec.recovered_observations,
-            rep_rec.recovered_after_revocation_observations,
-            rep_rec.unclosed_observation_sessions
-        ),
-        (1, 1, 1)
-    );
+    assert_eq!(rep.recovered_observations, 1);
+    assert_eq!(rep.recovered_after_revocation_observations, 1);
+    assert_eq!(rep.unclosed_observation_sessions, 1);
 
-    let post_rev_op = fx.make_opening(5, read_call("src/a.rs"), fx.now + 6, b"post");
-    let (rec_late, _) = fx.sign_batch_record(
-        &ep_fast,
-        &chain,
-        (3, rev_h, fx.now + 7),
-        (1, OBSERVATION_FLAG_RECOVERED | OBSERVATION_FLAG_CLOSED, 13),
-        &[post_rev_op],
-    );
-    let err = verify_log_from_genesis(&[f1, rev_rec, rec_late], &fx.dep, &f_hist, &f_opts)
+    let post = fx.make_opening(5, read_call("src/a.rs"), fx.now + 6, b"post");
+    let (bad_rec, _) =
+        fx.sign_batch_record(&ep, &chain, (3, rev_h, fx.now + 7), (1, flags, 13), &[post]);
+    let err = verify_log_from_genesis(&[f1, rev_rec, bad_rec], &fx.dep, &hist, &opts)
         .unwrap_err()
         .to_string();
-    assert!(
-        err.contains("entry 0"),
-        "expected entry index in error: {err}"
-    );
+    assert!(err.contains("entry 0"), "expected entry 0 in error: {err}");
 }
 
 #[test]
@@ -490,74 +508,50 @@ fn bad_batch_semantics_tampering_names_bad_entry() {
         ObservationPolicy::default_filesystem(ObservationRelease::Fast),
     );
     let chain = fx.mint_fs_chain("src", 0x07, Vec::new());
-    let (history, opts) = single_epoch_opts(&ep, fx.now);
-    let (open_rec, h1) = fx.sign_batch_record(
-        &ep,
-        &chain,
-        (1, [0; 64], fx.now),
-        (1, OBSERVATION_FLAG_OPENED, 20),
-        &[],
-    );
+    let (hist, opts) = single_epoch_opts(&ep, fx.now);
+    let (open_rec, h1) = fx.open_fast(&ep, &chain, 20);
     let ok0 = fx.make_opening(1, read_call("src/a.rs"), fx.now, b"ok");
     let denied1 = fx.make_opening(2, read_call("secrets/key.txt"), fx.now, b"nope");
-    let (r_denied, _) = fx.sign_batch_record(
-        &ep,
-        &chain,
-        (2, h1, fx.now),
-        (1, OBSERVATION_FLAG_CLOSED, 21),
-        &[ok0.clone(), denied1],
-    );
-    assert!(
-        verify_log_from_genesis(&[open_rec.clone(), r_denied], &fx.dep, &history, &opts)
-            .unwrap_err()
-            .to_string()
-            .contains("entry 1")
-    );
+    let (r1, _) = fx.close_fast(&ep, &chain, h1, 1, 21, &[ok0.clone(), denied1]);
+    let e1 = verify_log_from_genesis(&[open_rec.clone(), r1], &fx.dep, &hist, &opts)
+        .unwrap_err()
+        .to_string();
+    assert!(e1.contains("entry 1"));
 
-    let write_call = TypedToolCall::new_with_schema(
+    let scope = ResourceScope::parse_fs(MatchMode::Exact, "src/a.rs").unwrap();
+    let w = TypedToolCall::new_with_schema(
         SCHEMA_VERSION_V2,
         CallOperation::WriteFile,
-        ResourceScope::parse_fs(MatchMode::Exact, "src/a.rs").unwrap(),
-        Some("mut".into()),
+        scope,
+        Some("m".into()),
     )
     .unwrap();
-    let (r_write, _) = fx.sign_batch_record(
+    let (r2, _) = fx.close_fast(
         &ep,
         &chain,
-        (2, h1, fx.now),
-        (1, OBSERVATION_FLAG_CLOSED, 22),
-        &[fx.make_opening(3, write_call, fx.now, b"")],
+        h1,
+        1,
+        22,
+        &[fx.make_opening(3, w, fx.now, b"")],
     );
     assert!(
-        verify_log_from_genesis(&[open_rec.clone(), r_write], &fx.dep, &history, &opts)
+        verify_log_from_genesis(&[open_rec.clone(), r2], &fx.dep, &hist, &opts)
             .unwrap_err()
             .to_string()
             .contains("entry 0")
     );
 
-    let (r_dup, _) = fx.sign_batch_record(
-        &ep,
-        &chain,
-        (2, h1, fx.now),
-        (1, OBSERVATION_FLAG_CLOSED, 23),
-        &[ok0.clone(), ok0.clone()],
-    );
+    let (r3, _) = fx.close_fast(&ep, &chain, h1, 1, 23, &[ok0.clone(), ok0.clone()]);
     assert!(
-        verify_log_from_genesis(&[open_rec.clone(), r_dup], &fx.dep, &history, &opts)
+        verify_log_from_genesis(&[open_rec.clone(), r3], &fx.dep, &hist, &opts)
             .unwrap_err()
             .to_string()
             .contains("entry 1")
     );
 
-    let (r_seq, _) = fx.sign_batch_record(
-        &ep,
-        &chain,
-        (2, h1, fx.now),
-        (2, OBSERVATION_FLAG_CLOSED, 24),
-        std::slice::from_ref(&ok0),
-    );
+    let (r4, _) = fx.close_fast(&ep, &chain, h1, 2, 24, &[ok0]);
     assert!(
-        verify_log_from_genesis(&[open_rec, r_seq], &fx.dep, &history, &opts)
+        verify_log_from_genesis(&[open_rec, r4], &fx.dep, &hist, &opts)
             .unwrap_err()
             .to_string()
             .contains("entry 0")
@@ -572,59 +566,34 @@ fn bad_batch_wire_openings_signature_and_quota_grant_rejected() {
         ObservationPolicy::default_filesystem(ObservationRelease::Fast),
     );
     let chain = fx.mint_fs_chain("src", 0x07, Vec::new());
-    let (history, opts) = single_epoch_opts(&ep, fx.now);
-    let (open_rec, h1) = fx.sign_batch_record(
-        &ep,
-        &chain,
-        (1, [0; 64], fx.now),
-        (1, OBSERVATION_FLAG_OPENED, 20),
-        &[],
-    );
+    let (hist, opts) = single_epoch_opts(&ep, fx.now);
+    let (open_rec, h1) = fx.open_fast(&ep, &chain, 20);
     let ok0 = fx.make_opening(1, read_call("src/a.rs"), fx.now, b"ok");
     let ok1 = fx.make_opening(4, read_call("src/b.rs"), fx.now, b"b");
-    let (r_good, _) = fx.sign_batch_record(
-        &ep,
-        &chain,
-        (2, h1, fx.now),
-        (1, OBSERVATION_FLAG_CLOSED, 25),
-        &[ok0.clone(), ok1.clone()],
-    );
-    let parsed = ParsedRecord::finish_with_suite(&r_good, fx.gw.suite()).unwrap();
+    let (r_good, _) = fx.close_fast(&ep, &chain, h1, 1, 25, &[ok0.clone(), ok1.clone()]);
+    let p = ParsedRecord::finish_with_suite(&r_good, fx.gw.suite()).unwrap();
 
-    let (r_swap, _) = ParsedRecord::encode_observations_raw(
-        &parsed.body,
-        &parsed.signature,
-        &encode_observation_openings(&[ok1, ok0.clone()]),
-    )
-    .unwrap();
+    let swapped = encode_observation_openings(&[ok1, ok0.clone()]);
+    let (r_swap, _) =
+        ParsedRecord::encode_observations_raw(&p.body, &p.signature, &swapped).unwrap();
     assert!(
-        verify_log_from_genesis(&[open_rec.clone(), r_swap], &fx.dep, &history, &opts)
+        verify_log_from_genesis(&[open_rec.clone(), r_swap], &fx.dep, &hist, &opts)
             .unwrap_err()
             .to_string()
             .contains("entry 0")
     );
 
-    let (r_rem, _) = ParsedRecord::encode_observations_raw(
-        &parsed.body,
-        &parsed.signature,
-        &encode_observation_openings(std::slice::from_ref(&ok0)),
-    )
-    .unwrap();
-    assert!(verify_log_from_genesis(&[open_rec.clone(), r_rem], &fx.dep, &history, &opts).is_err());
+    let trunc = encode_observation_openings(&[ok0]);
+    let (r_rem, _) = ParsedRecord::encode_observations_raw(&p.body, &p.signature, &trunc).unwrap();
+    assert!(verify_log_from_genesis(&[open_rec.clone(), r_rem], &fx.dep, &hist, &opts).is_err());
 
     let mut bad_gw = r_good;
-    bad_gw[parsed.signed_prefix_len - 1] ^= 0x01;
-    assert!(verify_log_from_genesis(&[open_rec, bad_gw], &fx.dep, &history, &opts).is_err());
+    bad_gw[p.signed_prefix_len - 1] ^= 0x01;
+    assert!(verify_log_from_genesis(&[open_rec, bad_gw], &fx.dep, &hist, &opts).is_err());
 
     let q_chain = fx.mint_fs_chain("src", 0x03, vec![QuotaLimit::new(0, 1, 10).unwrap()]);
-    let (r_q_open, _) = fx.sign_batch_record(
-        &ep,
-        &q_chain,
-        (1, [0; 64], fx.now),
-        (1, OBSERVATION_FLAG_OPENED, 26),
-        &[],
-    );
-    assert!(verify_log_from_genesis(&[r_q_open], &fx.dep, &history, &opts).is_err());
+    let (r_q, _) = fx.open_fast(&ep, &q_chain, 26);
+    assert!(verify_log_from_genesis(&[r_q], &fx.dep, &hist, &opts).is_err());
 }
 
 fn build_observation_omission_manifest(
@@ -655,6 +624,24 @@ fn build_observation_omission_manifest(
     OmissionManifest::new(dep.clone(), 2, batch_hash, "0.2.0".into(), vec![entry]).unwrap()
 }
 
+fn redact_middle_opening(
+    fx: &ObsFixture,
+    batch_rec: &[u8],
+    op0: ObservationOpening,
+    op2: ObservationOpening,
+) -> (Vec<u8>, usize, ObservationsRecordBody) {
+    let p = ParsedRecord::finish_with_suite(batch_rec, fx.gw.suite()).unwrap();
+    let obs_body = ObservationsRecordBody::decode_exact(&p.body).unwrap();
+    let red_openings = encode_redacted_observation_openings(&[
+        RedactedObservationSlot::Disclosed(Box::new(op0)),
+        RedactedObservationSlot::Withheld,
+        RedactedObservationSlot::Disclosed(Box::new(op2)),
+    ]);
+    let (red_rec, plen) =
+        ParsedRecord::encode_observations_raw(&p.body, &p.signature, &red_openings).unwrap();
+    (red_rec, plen, obs_body)
+}
+
 #[test]
 fn single_entry_batch_redaction_preserves_signatures_and_hides_withheld_path() {
     let fx = ObsFixture::new(1_760_000_000);
@@ -663,133 +650,77 @@ fn single_entry_batch_redaction_preserves_signatures_and_hides_withheld_path() {
         ObservationPolicy::default_filesystem(ObservationRelease::Fast),
     );
     let chain = fx.mint_fs_chain("src", 0x03, Vec::new());
-    let (history, opts) = single_epoch_opts(&ep, fx.now);
-    let (open_rec, h1) = fx.sign_batch_record(
-        &ep,
-        &chain,
-        (1, [0; 64], fx.now),
-        (1, OBSERVATION_FLAG_OPENED, 30),
-        &[],
-    );
+    let (hist, opts) = single_epoch_opts(&ep, fx.now);
+    let (open_rec, h1) = fx.open_fast(&ep, &chain, 30);
+    let secret = "src/ultra_secret_payroll.rs";
     let op0 = fx.make_opening(1, read_call("src/public.rs"), fx.now, b"pub");
-    let secret_path = "src/ultra_secret_payroll.rs";
-    let op1 = fx.make_opening(2, read_call(secret_path), fx.now, b"secret");
+    let op1 = fx.make_opening(2, read_call(secret), fx.now, b"secret");
     let op2 = fx.make_opening(3, read_call("src/readme.md"), fx.now, b"doc");
-    let (batch_rec, batch_hash) = fx.sign_batch_record(
-        &ep,
-        &chain,
-        (2, h1, fx.now),
-        (1, OBSERVATION_FLAG_CLOSED, 31),
-        &[op0.clone(), op1, op2.clone()],
-    );
+    let (batch_rec, batch_hash) =
+        fx.close_fast(&ep, &chain, h1, 1, 31, &[op0.clone(), op1, op2.clone()]);
+    let (red_rec, plen, obs_body) = redact_middle_opening(&fx, &batch_rec, op0, op2);
 
-    let parsed = ParsedRecord::finish_with_suite(&batch_rec, fx.gw.suite()).unwrap();
-    let obs_body = ObservationsRecordBody::decode_exact(&parsed.body).unwrap();
-    let redacted_openings = encode_redacted_observation_openings(&[
-        RedactedObservationSlot::Disclosed(Box::new(op0)),
-        RedactedObservationSlot::Withheld,
-        RedactedObservationSlot::Disclosed(Box::new(op2)),
-    ]);
-    let (redacted_rec, prefix_len) =
-        ParsedRecord::encode_observations_raw(&parsed.body, &parsed.signature, &redacted_openings)
-            .unwrap();
-    assert_eq!(
-        digest_slot(
-            fx.gw.suite(),
-            DomainId::RecordDigest,
-            &redacted_rec[..prefix_len]
-        )
-        .into_bytes(),
-        batch_hash
+    let red_hash =
+        digest_slot(fx.gw.suite(), DomainId::RecordDigest, &red_rec[..plen]).into_bytes();
+    assert_eq!(red_hash, batch_hash);
+    assert!(
+        !red_rec
+            .windows(secret.len())
+            .any(|w| w == secret.as_bytes())
     );
     assert!(
-        !redacted_rec
-            .windows(secret_path.len())
-            .any(|w| w == secret_path.as_bytes())
-    );
-    assert!(
-        verify_log_from_genesis(
-            &[open_rec.clone(), redacted_rec.clone()],
-            &fx.dep,
-            &history,
-            &opts
-        )
-        .is_err()
+        verify_log_from_genesis(&[open_rec.clone(), red_rec.clone()], &fx.dep, &hist, &opts)
+            .is_err()
     );
 
     let manifest = build_observation_omission_manifest(&fx.dep, batch_hash, &obs_body, vec![1]);
-    assert!(!manifest.to_canonical_json().contains(secret_path));
+    assert!(!manifest.to_canonical_json().contains(secret));
     let entries = vec![
         JournalEntry::Verbatim(open_rec),
-        JournalEntry::Verbatim(redacted_rec),
+        JournalEntry::Verbatim(red_rec),
     ];
-    let rep =
-        verify_redacted_log_from_genesis(&entries, &manifest, &fx.dep, &history, &opts).unwrap();
-    assert_eq!(
-        (
-            rep.disclosed_actions_replayed,
-            rep.withheld_actions_commitment_checked,
-            rep.report.fast_observations
-        ),
-        (2, 1, 3)
-    );
+    let rep = verify_redacted_log_from_genesis(&entries, &manifest, &fx.dep, &hist, &opts).unwrap();
+    assert_eq!(rep.disclosed_actions_replayed, 2);
+    assert_eq!(rep.withheld_actions_commitment_checked, 1);
+    assert_eq!(rep.report.fast_observations, 3);
 }
 
 #[test]
 fn second_domain_local_catalogue_adapter_composes_without_core_changes() {
-    const NS_CATALOGUE: u16 = 200;
+    const NS_CAT: u16 = 200;
     let fx = ObsFixture::new(1_760_000_000);
-    let obs_pol = ObservationPolicy::new(
-        ObservationRelease::Fast,
-        vec![ObservableEntry::new(NS_CATALOGUE, 0x01).unwrap()],
-    )
-    .unwrap();
-    let ep = fx.epoch(1, obs_pol);
-    let chain = fx.mint_adapter_chain(NS_CATALOGUE, "parts/bolts", 0x03);
-    let (history, mut opts) = single_epoch_opts(&ep, fx.now);
-    opts.observable_adapters.insert(NS_CATALOGUE, 0x01);
-
-    let (open_rec, h1) = fx.sign_batch_record(
-        &ep,
-        &chain,
-        (1, [0; 64], fx.now),
-        (1, OBSERVATION_FLAG_OPENED, 40),
-        &[],
-    );
-    let lookup_op = fx.make_opening(
+    let entry = ObservableEntry::new(NS_CAT, 0x01).unwrap();
+    let ep = fx.epoch(
         1,
-        catalogue_call(&fx.leaf, NS_CATALOGUE, 0, "parts/bolts/m6", b"sku=m6"),
+        ObservationPolicy::new(ObservationRelease::Fast, vec![entry]).unwrap(),
+    );
+    let chain = fx.mint_adapter_chain(NS_CAT, "parts/bolts", 0x03);
+    let (hist, mut opts) = single_epoch_opts(&ep, fx.now);
+    opts.observable_adapters.insert(NS_CAT, 0x01);
+
+    let (open_rec, h1) = fx.open_fast(&ep, &chain, 40);
+    let ok = fx.make_opening(
+        1,
+        catalogue_call(&fx.leaf, NS_CAT, 0, "parts/bolts/m6", b"sku=m6"),
         fx.now,
-        b"in-stock",
+        b"in",
     );
-    let (batch_ok, _) = fx.sign_batch_record(
-        &ep,
-        &chain,
-        (2, h1, fx.now),
-        (1, OBSERVATION_FLAG_CLOSED, 41),
-        &[lookup_op],
-    );
+    let (batch_ok, _) = fx.close_fast(&ep, &chain, h1, 1, 41, &[ok]);
     let rep =
-        verify_log_from_genesis(&[open_rec.clone(), batch_ok], &fx.dep, &history, &opts).unwrap();
+        verify_log_from_genesis(&[open_rec.clone(), batch_ok], &fx.dep, &hist, &opts).unwrap();
     assert_eq!(
         (rep.fast_observations, rep.unclosed_observation_sessions),
         (1, 0)
     );
 
-    let order_op = fx.make_opening(
+    let bad = fx.make_opening(
         2,
-        catalogue_call(&fx.leaf, NS_CATALOGUE, 1, "parts/bolts/m6", b"qty=5"),
+        catalogue_call(&fx.leaf, NS_CAT, 1, "parts/bolts/m6", b"qty=5"),
         fx.now,
-        b"ordered",
+        b"ord",
     );
-    let (batch_bad, _) = fx.sign_batch_record(
-        &ep,
-        &chain,
-        (2, h1, fx.now),
-        (1, OBSERVATION_FLAG_CLOSED, 42),
-        &[order_op],
-    );
-    let err = verify_log_from_genesis(&[open_rec, batch_bad], &fx.dep, &history, &opts)
+    let (batch_bad, _) = fx.close_fast(&ep, &chain, h1, 1, 42, &[bad]);
+    let err = verify_log_from_genesis(&[open_rec, batch_bad], &fx.dep, &hist, &opts)
         .unwrap_err()
         .to_string();
     assert!(

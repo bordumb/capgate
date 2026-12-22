@@ -9,6 +9,7 @@ mod fixtures;
 mod gateway_workflow;
 mod ipc;
 mod mcp;
+mod observations;
 mod pins;
 mod replay;
 mod roles;

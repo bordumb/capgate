@@ -6,10 +6,13 @@ use super::revocation::SessionRevocationTracker;
 use super::types::{MAX_VFS_READ_FILE_BYTES, VfsFault};
 use capgate_protocol::{
     CallOperation, DecisionKind, DelegationChain, EncodedKey, ExecOutcome, MAX_READ_SLICE_BYTES,
-    MatchMode, NAMESPACE_FILESYSTEM, PolicyRecord, ReadSlice, Reader, ReasonCode, ResourceScope,
-    SCHEMA_VERSION_V2, TombstoneDependency, TypedToolCall, decode_read_slice_output,
+    MatchMode, NAMESPACE_FILESYSTEM, ObservationRelease, PolicyRecord, ReadSlice, Reader,
+    ReasonCode, ResourceScope, SCHEMA_VERSION_V2, SCHEMA_VERSION_V3, TombstoneDependency,
+    TypedToolCall, decode_read_slice_output,
 };
-use capgate_runtime::{GatewayClient, InProcessPort, PublishedSubmission, RuntimeError};
+use capgate_runtime::{
+    GatewayClient, InProcessPort, ObservationOutcome, PublishedSubmission, RuntimeError,
+};
 use capgate_sdk::{
     KeyPair, MAX_KEYRING_CHAINS, ValidatedEpoch, extract_chain_dependencies,
     select_unambiguous_chain_at, sign_typed_action, terminal_hop_digest, verify_chain,
@@ -647,6 +650,9 @@ impl KeyringGatewaySource {
         call: TypedToolCall,
         now: u64,
     ) -> (Result<Vec<u8>, VfsFault>, bool) {
+        if let Some(obs_res) = self.try_strict_observation(route_idx, &call) {
+            return (obs_res, false);
+        }
         let mut evicted_supplemental = false;
         let next_hint = match self.routes[route_idx].sequence.begin() {
             Ok(h) => h,
@@ -683,6 +689,50 @@ impl KeyringGatewaySource {
         }
         self.routes[route_idx].sequence = SequenceHint::after(seq, &outcome);
         (outcome, evicted_supplemental)
+    }
+
+    fn try_strict_observation(
+        &mut self,
+        route_idx: usize,
+        call: &TypedToolCall,
+    ) -> Option<Result<Vec<u8>, VfsFault>> {
+        let GatewayTransport::InProcess(port) = &self.transport else {
+            return None;
+        };
+        let policy = self.epoch.policy();
+        let obs = policy.observation.as_ref()?;
+        if policy.schema < SCHEMA_VERSION_V3
+            || obs.release() != ObservationRelease::Strict
+            || self.routes[route_idx].has_quotas
+            || !policy.is_observable(call.namespace_id(), call.requested_caps())
+        {
+            return None;
+        }
+        match port.submit_strict_observation(
+            &self.leaf_key,
+            &self.routes[route_idx].chain,
+            call.clone(),
+        ) {
+            Ok(ObservationOutcome::Recorded {
+                seq,
+                outcome,
+                output,
+                ..
+            }) => {
+                self.routes[route_idx].sequence = seq
+                    .checked_add(1)
+                    .map_or(SequenceHint::Stopped, SequenceHint::Ready);
+                match outcome {
+                    ExecOutcome::Succeeded => Some(output.ok_or(VfsFault::ExecutionFailed)),
+                    _ => Some(Err(VfsFault::ExecutionFailed)),
+                }
+            }
+            Ok(ObservationOutcome::FallbackIndividual) => None,
+            Err(err) => {
+                self.routes[route_idx].sequence = SequenceHint::Refresh;
+                Some(Err(fault_from_gateway_error(&err)))
+            }
+        }
     }
 }
 

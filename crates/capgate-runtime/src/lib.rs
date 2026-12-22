@@ -12,6 +12,7 @@ mod checkpoint;
 pub mod cursor_line;
 mod dispatch;
 mod error;
+pub(crate) mod observations;
 mod publication;
 mod recovery;
 mod revocation;
@@ -39,9 +40,10 @@ pub mod transport;
 
 pub use adapter::{
     ActionTxCommit, ActionTxPrep, AdapterExecOutcome, AdapterReconcileOutcome, AttemptTxCommit,
-    BackendAdmissionState, LogRecordVisitor, QuotaPoolCounts, ResourceAdapter, RevokePrep,
-    RevokeStage, RevokeTxCommit, StateBackend, StateWriteTx, StoredAttempt, StoredAttemptState,
-    TrustSnapshot, TxCommitKind, TxHeadContext, derive_idempotency_key,
+    BackendAdmissionState, LogRecordVisitor, ObservationsTxCommit, QuotaPoolCounts,
+    ResourceAdapter, RevokePrep, RevokeStage, RevokeTxCommit, StateBackend, StateWriteTx,
+    StoredAttempt, StoredAttemptState, TrustSnapshot, TxCommitKind, TxHeadContext,
+    derive_idempotency_key,
 };
 pub use capgate_files::HostContainmentCapabilities;
 pub use classifier::*;
@@ -52,6 +54,7 @@ pub use ipc::*;
 pub use mcp::{
     MAX_MULTIPLEXED_PRINCIPALS, McpSession, MultiplexedMcpSession, MultiplexedPrincipal,
 };
+pub use observations::ObservationOutcome;
 pub use operations::*;
 pub use state::*;
 #[cfg(unix)]

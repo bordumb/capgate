@@ -8,11 +8,11 @@
 //! clock, grant, policy, and export checks as an authenticated Unix-socket submission.
 
 use crate::{
-    Gateway, PublishedSubmission, RuntimeError, ServerExportConfig,
-    operations::{ExportPaths, submit_and_publish},
+    Gateway, ObservationOutcome, PublishedSubmission, RuntimeError, ServerExportConfig,
+    operations::{ExportPaths, export, preflight, submit_and_publish},
 };
-use capgate_crypto::{KeyPair, verify_chain};
-use capgate_protocol::{DelegationChain, PolicyRecord};
+use capgate_crypto::{DomainSigner, KeyPair, verify_chain};
+use capgate_protocol::{DelegationChain, PolicyRecord, TypedToolCall};
 use std::sync::{Arc, Mutex};
 
 /// Observer callback invoked synchronously under the gateway lock after a committed call.
@@ -106,6 +106,40 @@ impl InProcessPort {
             observer(&gw);
         }
         result
+    }
+
+    /// Execute and durably save a single strict-mode schema 3 observation (`Spec 0038 §3.4`).
+    ///
+    /// Never releases output bytes unless BOTH the SQLite transaction AND any configured audit
+    /// export succeed. Returns [`ObservationOutcome::FallbackIndividual`] when the call is denied
+    /// or ineligible so callers fall back to a normal individual signed submission.
+    pub fn submit_strict_observation(
+        &self,
+        leaf_signer: &dyn DomainSigner,
+        chain: &DelegationChain,
+        call: TypedToolCall,
+    ) -> Result<ObservationOutcome, RuntimeError> {
+        if leaf_signer.kid() != self.leaf_kid {
+            return Err(RuntimeError::WrongPrincipal);
+        }
+        let paths = self.export.as_ref().map(|exp| ExportPaths {
+            jsonl: &exp.jsonl_path,
+            sidecar: &exp.sidecar_path,
+        });
+        let mut gw = self
+            .gateway
+            .lock()
+            .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+        preflight(&mut gw, paths)?;
+        let outcome = gw.submit_strict_observation(&self.leaf_kid, leaf_signer, chain, call)?;
+        if matches!(outcome, ObservationOutcome::Recorded { .. }) {
+            // Strict mode: never release bytes if audit export fails.
+            let _ = export(&mut gw, paths)?;
+            if let Some(observer) = &self.observer {
+                observer(&gw);
+            }
+        }
+        Ok(outcome)
     }
 }
 

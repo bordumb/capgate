@@ -106,6 +106,13 @@ pub trait ResourceAdapter: Send + Sync {
         let _ = (idempotency_key, call, profile);
         Ok(AdapterReconcileOutcome::StillUncertain)
     }
+
+    /// Bitmask of local read-only operations on this adapter that may use schema 3 observation
+    /// records when also listed in the active policy's `observable` table (`Spec 0038 §5`).
+    /// Defaults to `0` (no operations observable).
+    fn observable_op_mask(&self) -> u64 {
+        0
+    }
 }
 
 /// Admission health snapshot reported by a [`StateBackend`].
@@ -247,6 +254,18 @@ pub struct RevokeTxCommit<'a> {
     pub now: u64,
 }
 
+/// Inputs committed atomically for one `RecordDomain::Observations` record (`Spec 0038 §3.3`).
+pub struct ObservationsTxCommit<'a> {
+    pub stream_key: &'a capgate_crypto::StreamKey,
+    pub hops: &'a [capgate_protocol::ParsedSignedHop],
+    pub action_ids: &'a [ObjectId],
+    pub final_seq: Option<u64>,
+    pub log_index: u64,
+    pub record_bytes: &'a [u8],
+    pub record_hash: &'a [u8; 64],
+    pub now: u64,
+}
+
 /// Result returned by [`StateWriteTx::prepare_revoke`].
 pub enum RevokePrep {
     Replayed(Option<crate::ActionResult>),
@@ -311,6 +330,30 @@ pub trait StateWriteTx {
         _now: u64,
     ) -> Result<(), RuntimeError> {
         Ok(())
+    }
+
+    /// Bind root lineage and read `(state_seq, state_revoked)` for an observation stream inside
+    /// the serialized write transaction (`Spec 0038 §3.3`).
+    fn prepare_observation_stream(
+        &mut self,
+        _deployment: &Deployment,
+        _verified: &capgate_crypto::VerifiedChain,
+        _hop0_bytes: &[u8],
+    ) -> Result<(u64, bool), RuntimeError> {
+        Err(RuntimeError::State(
+            "observation records are not supported by this state backend".into(),
+        ))
+    }
+
+    /// Atomically persist one signed `RecordDomain::Observations` record, advancing stream
+    /// sequence, action IDs, component ownership, and clock high-water mark (`Spec 0038 §3.3`).
+    fn commit_observations(
+        &mut self,
+        _commit: ObservationsTxCommit<'_>,
+    ) -> Result<(), RuntimeError> {
+        Err(RuntimeError::State(
+            "observation records are not supported by this state backend".into(),
+        ))
     }
 }
 

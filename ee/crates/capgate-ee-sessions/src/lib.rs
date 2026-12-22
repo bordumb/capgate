@@ -2,6 +2,7 @@
 //! and `ThresholdV1` multi-reviewer change governance (`EE Spec 0002`).
 
 mod gc;
+mod git_forge;
 mod governance;
 mod manifest;
 mod oidc;
@@ -9,6 +10,10 @@ mod supervisor;
 mod workspace;
 
 pub use gc::SessionPurgeReport;
+pub use git_forge::{
+    GIT_FORGE_OPEN_DRAFT_PR_OP_BIT, GitForgeDraftAdapter, GitForgeDraftCall, GitForgeDraftParams,
+    NAMESPACE_GIT_FORGE_DRAFT,
+};
 pub use governance::{
     AcceptedHeadGuardAdapter, AcceptedHeadHttpGuardAdapter, NAMESPACE_REVIEWED_WORKSPACE,
     ReviewPublicationOp, ReviewedWorkspaceAdapter, ReviewedWorkspaceCall, ThresholdChangeGovernor,

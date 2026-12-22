@@ -33,6 +33,7 @@ allowed = [
     "capgate-sdk",
     "chacha20poly1305",
     "postgres",
+    "ring",
     "rustls",
     "rustls-pki-types",
     "serde_json",
@@ -62,6 +63,7 @@ allowed = [
 name = "capgate-ee-cli enterprise daemon binary allowlist"
 packages = ["capgate-ee-cli"]
 allowed = [
+    "base64",
     "capgate-crypto",
     "capgate-ee-broker",
     "capgate-ee-postgres",
@@ -72,8 +74,10 @@ allowed = [
     "capgate-sdk",
     "postgres",
     "rcgen",
+    "ring",
     "rustls",
     "rustls-pki-types",
     "serde_json",
+    "sha2",
     "zeroize",
 ]

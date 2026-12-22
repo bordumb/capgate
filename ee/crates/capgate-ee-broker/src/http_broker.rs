@@ -123,31 +123,15 @@ impl ResourceAdapter for SecretlessHttpBrokerAdapter {
             Ok(v) => v,
             Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e),
         };
-        let resolved = match self
-            .vault
-            .resolve_target(NAMESPACE_HTTP_BROKER, call.resource())
-        {
-            Ok(r) => r,
-            Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e),
-        };
-        let call_sha = to_hex(&Sha512::digest(call.to_bytes()));
-        let pre_hdr = format_pre_state_header(call.expected_pre_state());
-        let wire = build_http_wire(
+        execute_loopback_http_call(
+            &self.vault,
+            NAMESPACE_HTTP_BROKER,
             method,
-            &resolved,
-            Some(&to_hex(idempotency_key)),
-            &call_sha,
-            pre_hdr.as_deref(),
+            idempotency_key,
+            call,
             &req.body,
-        );
-        let resp = match send_http_exchange(resolved.host_port, &wire, self.timeout) {
-            Ok(r) => r,
-            Err(HttpTransportFault::BeforeWrite(e)) => {
-                return AdapterExecOutcome::ConfirmedNoEffect(e);
-            }
-            Err(HttpTransportFault::AfterWrite(e)) => return AdapterExecOutcome::Uncertain(e),
-        };
-        classify_http_response(&self.vault, method, resp, profile)
+            (self.timeout, profile),
+        )
     }
 
     fn reconcile(
@@ -157,31 +141,101 @@ impl ResourceAdapter for SecretlessHttpBrokerAdapter {
         profile: ProfileId,
     ) -> Result<AdapterReconcileOutcome, RuntimeError> {
         let (method, _) = parse_http_call(call)?;
-        let idk_hex = to_hex(idempotency_key);
-        let resolved = self.vault.resolve_reconcile_endpoint(
+        reconcile_loopback_by_idempotency(
+            &self.vault,
             NAMESPACE_HTTP_BROKER,
-            call.resource(),
-            &idk_hex,
-        )?;
-        let call_sha = to_hex(&Sha512::digest(call.to_bytes()));
-        let wire = build_http_wire("GET", &resolved, None, &call_sha, None, &[]);
-        let Ok(resp) = send_http_exchange(resolved.host_port, &wire, self.timeout) else {
-            return Ok(AdapterReconcileOutcome::StillUncertain);
-        };
-        match resp.status {
-            200 => {
-                let scrubbed = self.vault.redact_output(&resp.body);
-                let eff_dig = (method != "GET")
-                    .then(|| compute_effect_digest(profile, &scrubbed).into_bytes());
-                Ok(AdapterReconcileOutcome::Succeeded {
-                    output: Some(scrubbed),
-                    effect_digest: eff_dig,
-                })
-            }
-            404 => Ok(AdapterReconcileOutcome::ConfirmedNoEffect),
-            409 => Ok(AdapterReconcileOutcome::ProviderConflict),
-            _ => Ok(AdapterReconcileOutcome::StillUncertain),
+            idempotency_key,
+            call,
+            method != "GET",
+            (self.timeout, profile),
+        )
+    }
+}
+
+/// Shared loopback-pinned secretless HTTP POST execution helper for enterprise connectors
+/// (`EE Spec 0004 §3.2`).
+pub fn execute_loopback_json_post(
+    vault: &SecretlessVault,
+    namespace_id: u16,
+    idempotency_key: &[u8; 32],
+    call: &TypedToolCall,
+    json_body: &[u8],
+    (timeout, profile): (Duration, ProfileId),
+) -> AdapterExecOutcome {
+    execute_loopback_http_call(
+        vault,
+        namespace_id,
+        "POST",
+        idempotency_key,
+        call,
+        json_body,
+        (timeout, profile),
+    )
+}
+
+fn execute_loopback_http_call(
+    vault: &SecretlessVault,
+    namespace_id: u16,
+    method: &str,
+    idempotency_key: &[u8; 32],
+    call: &TypedToolCall,
+    body: &[u8],
+    (timeout, profile): (Duration, ProfileId),
+) -> AdapterExecOutcome {
+    let resolved = match vault.resolve_target(namespace_id, call.resource()) {
+        Ok(r) => r,
+        Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e),
+    };
+    let call_sha = to_hex(&Sha512::digest(call.to_bytes()));
+    let pre_hdr = format_pre_state_header(call.expected_pre_state());
+    let wire = build_http_wire(
+        method,
+        &resolved,
+        Some(&to_hex(idempotency_key)),
+        &call_sha,
+        pre_hdr.as_deref(),
+        body,
+    );
+    let resp = match send_http_exchange(resolved.host_port, &wire, timeout) {
+        Ok(r) => r,
+        Err(HttpTransportFault::BeforeWrite(e)) => {
+            return AdapterExecOutcome::ConfirmedNoEffect(e);
         }
+        Err(HttpTransportFault::AfterWrite(e)) => return AdapterExecOutcome::Uncertain(e),
+    };
+    classify_http_response(vault, method, resp, profile)
+}
+
+/// Shared loopback-pinned `GET /_idempotency/<idk_hex>` reconciliation helper for enterprise
+/// connectors (`EE Spec 0004 §3.2`).
+pub fn reconcile_loopback_by_idempotency(
+    vault: &SecretlessVault,
+    namespace_id: u16,
+    idempotency_key: &[u8; 32],
+    call: &TypedToolCall,
+    is_mutation: bool,
+    (timeout, profile): (Duration, ProfileId),
+) -> Result<AdapterReconcileOutcome, RuntimeError> {
+    let idk_hex = to_hex(idempotency_key);
+    let resolved = vault.resolve_reconcile_endpoint(namespace_id, call.resource(), &idk_hex)?;
+    let call_sha = to_hex(&Sha512::digest(call.to_bytes()));
+    let wire = build_http_wire("GET", &resolved, None, &call_sha, None, &[]);
+    let Ok(resp) = send_http_exchange(resolved.host_port, &wire, timeout) else {
+        return Ok(AdapterReconcileOutcome::StillUncertain);
+    };
+    match resp.status {
+        200 => {
+            let scrubbed = vault.redact_output(&resp.body);
+            let eff_dig =
+                is_mutation.then(|| compute_effect_digest(profile, &scrubbed).into_bytes());
+            Ok(AdapterReconcileOutcome::Succeeded {
+                output: Some(scrubbed),
+                effect_digest: eff_dig,
+            })
+        }
+        404 => Ok(AdapterReconcileOutcome::ConfirmedNoEffect),
+        409 => Ok(AdapterReconcileOutcome::ProviderConflict),
+        _ => Ok(AdapterReconcileOutcome::StillUncertain),
     }
 }
 

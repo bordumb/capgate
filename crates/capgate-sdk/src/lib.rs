@@ -45,6 +45,7 @@ pub use threshold::{
     prepare_threshold_attenuation_v2, prepare_threshold_attenuation_v3,
     prepare_threshold_revocation, prepare_threshold_root_grant, prepare_threshold_root_grant_v2,
     prepare_threshold_root_grant_v3, public_key_id, sign_threshold_intent_share,
+    verify_threshold_intent_share,
 };
 
 use capgate_crypto::{CryptoError, digest_slot, random_object_id};

@@ -4,7 +4,7 @@ use crate::{ChildHopSpec, GrantParams, GrantV2Params, SdkError, check_parent_to_
 use capgate_crypto::{
     DomainSigner, assemble_threshold_public_key, assemble_threshold_signature,
     decode_canonical_threshold_key, digest_slot, key_id, policy_digest, random_object_id,
-    raw_sha512, sign_threshold_member_share,
+    raw_sha512, sign_threshold_member_share, verify_threshold_member_share,
 };
 use capgate_protocol::{
     DelegationChain, Deployment, DomainId, EncodedKey, HopBody, HopV2Ext, HopV3Ext,
@@ -479,6 +479,39 @@ pub fn sign_threshold_intent_share<S: DomainSigner + ?Sized>(
     w.write_u8(slot);
     w.write_blob(&sig);
     Ok(w.into_bytes())
+}
+
+/// Verify a single detached member `share_blob` against `intent_bytes` and return the
+/// authenticated quorum member [`EncodedKey`] (`Spec 0018 §2`).
+pub fn verify_threshold_intent_share(
+    intent_bytes: &[u8],
+    share_blob: &[u8],
+) -> Result<EncodedKey, SdkError> {
+    let intent = ParsedThresholdIntent::decode_exact(intent_bytes)?;
+    let expected_hash = raw_sha512(intent_bytes);
+    let mut r = Reader::new(share_blob);
+    if r.read_array::<4>()? != *SHARE_MAGIC {
+        return Err(SdkError::Protocol(ProtocolError::InvalidMagic));
+    }
+    let v = r.read_u16()?;
+    if v != WIRE_VERSION {
+        return Err(SdkError::Protocol(ProtocolError::UnsupportedVersion(v)));
+    }
+    if r.read_array::<64>()? != expected_hash {
+        return Err(SdkError::InvalidInput(
+            "threshold signature share belongs to a different intent",
+        ));
+    }
+    let slot = r.read_u8()?;
+    let sig = r.read_blob(16 * 1024, "threshold_share.sig")?;
+    r.finish()?;
+    Ok(verify_threshold_member_share(
+        &intent.threshold_key,
+        intent.kind.domain_id(),
+        &intent.body_bytes,
+        slot,
+        sig,
+    )?)
 }
 
 /// Assemble `k` detached member share blobs for `intent_bytes` into a canonical `.cap`

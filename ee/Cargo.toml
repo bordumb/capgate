@@ -23,6 +23,7 @@ chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["
 libc = "0.2"
 postgres = { version = "0.19.14", default-features = false }
 rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "pem", "ring"] }
+ring = "0.17.14"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
 rustls-pki-types = { version = "1.16.0", features = ["std"] }

@@ -48,6 +48,8 @@ struct OptionalGcTables {
     review_escalations: bool,
     approval_votes: bool,
     approval_requests: bool,
+    routed_approvals: bool,
+    approval_outbox: bool,
 }
 
 impl FleetSessionSupervisor {
@@ -152,6 +154,8 @@ fn detect_optional_gc_tables(tx: &mut Transaction<'_>) -> Result<OptionalGcTable
         review_escalations: table_exists_in_tx(tx, "ee_review_escalations")?,
         approval_votes: table_exists_in_tx(tx, "ee_approval_votes")?,
         approval_requests: table_exists_in_tx(tx, "ee_approval_requests")?,
+        routed_approvals: table_exists_in_tx(tx, "ee_routed_approvals")?,
+        approval_outbox: table_exists_in_tx(tx, "ee_approval_outbox")?,
     })
 }
 
@@ -292,6 +296,22 @@ fn purge_escalation_and_approval_rows(
             &[&sid],
         )
         .map_err(|e| RuntimeError::State(format!("purge ee_approval_votes: {e}")))?;
+    }
+    if tables.routed_approvals {
+        tx.execute(
+            "DELETE FROM ee_routed_approvals \
+             WHERE request_id IN (SELECT request_id FROM ee_review_escalations WHERE session_id = $1)",
+            &[&sid],
+        )
+        .map_err(|e| RuntimeError::State(format!("purge ee_routed_approvals: {e}")))?;
+    }
+    if tables.approval_outbox {
+        tx.execute(
+            "DELETE FROM ee_approval_outbox \
+             WHERE request_id IN (SELECT request_id FROM ee_review_escalations WHERE session_id = $1)",
+            &[&sid],
+        )
+        .map_err(|e| RuntimeError::State(format!("purge ee_approval_outbox: {e}")))?;
     }
     if tables.approval_requests {
         tx.execute(

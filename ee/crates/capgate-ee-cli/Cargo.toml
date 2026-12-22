@@ -10,6 +10,7 @@ name = "capgate-ee"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 capgate-crypto.workspace = true
 capgate-ee-broker = { path = "../capgate-ee-broker" }
 capgate-ee-postgres = { path = "../capgate-ee-postgres" }
@@ -22,7 +23,9 @@ postgres.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
+ring.workspace = true

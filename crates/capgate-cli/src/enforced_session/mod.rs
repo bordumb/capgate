@@ -594,14 +594,15 @@ fn prepare_gateway_endpoint(
             export_paths,
             ..
         } => {
-            let ws_root = verify_backing_tree(*backing_tree, prepared)?;
+            let (bound_root, view_root) = verify_backing_tree(*backing_tree, prepared)?;
             let pub_key = gateway_key.public_key().clone();
             let gw_kp = KeyPair::from_secret_bytes(&gateway_key.to_secret_bytes())
                 .map_err(|e| e.to_string())?;
             let prep = PreparedEmbeddedGateway::bind(
                 state_path,
                 &req.epoch.policy().deployment,
-                ws_root,
+                bound_root,
+                view_root,
                 gw_kp,
                 export_paths.map(|(j, s)| ServerExportConfig {
                     jsonl_path: j.to_path_buf(),
@@ -614,20 +615,20 @@ fn prepare_gateway_endpoint(
     }
 }
 
-/// Resolve the served root and require it to equal the session snapshot over the bound extent.
+/// Resolve `(bound_root, materialized_view_root)` and require the live tree to equal the session
+/// snapshot over the bound extent. Keeps `bound_root` pinned for `WorkspaceChanged` detection
+/// while serving symlink-free regular files from `prepared.head.tree_path()`.
 #[cfg(target_os = "linux")]
 fn verify_backing_tree<'a>(
     tree: BackingTree<'a>,
     prepared: &'a PreparedEnforcedSession,
-) -> Result<&'a Path, String> {
-    let (root, live) = match tree {
-        BackingTree::ManagedHead => {
-            let root = prepared.head.tree_path();
-            (root, WorkspaceTreeSnapshot::scan_dir(root, false))
-        }
+) -> Result<(&'a Path, &'a Path), String> {
+    let head_root = prepared.head.tree_path();
+    let (bound_root, live) = match tree {
+        BackingTree::ManagedHead => (head_root, WorkspaceTreeSnapshot::scan_dir(head_root, false)),
         BackingTree::WholeDirectory(root) => (root, WorkspaceTreeSnapshot::scan_dir(root, false)),
         BackingTree::GrantedSubset(root) => (
-            prepared.head.tree_path(),
+            root,
             WorkspaceTreeSnapshot::scan_subset_dir(
                 root,
                 &prepared.primary_include,
@@ -640,7 +641,7 @@ fn verify_backing_tree<'a>(
             "provisioned workspace files disagree with the managed workspace head snapshot".into(),
         );
     }
-    Ok(root)
+    Ok((bound_root, head_root))
 }
 
 #[cfg(target_os = "linux")]
@@ -726,6 +727,7 @@ impl PreparedEmbeddedGateway {
         state_path: &Path,
         expected_deployment: &capgate_protocol::Deployment,
         workspace_root: &Path,
+        materialized_view_root: &Path,
         gateway_key: KeyPair,
         exports: Option<ServerExportConfig>,
     ) -> Result<Self, String> {
@@ -734,8 +736,9 @@ impl PreparedEmbeddedGateway {
             .map_err(|e| e.to_string())?;
         let hwm = store.clock_high_water().map_err(|e| e.to_string())?;
         let clock = AnchoredClock::from_system_checked(hwm).map_err(|e| e.to_string())?;
-        let exec = WorkspaceExecutor::open(
+        let exec = WorkspaceExecutor::open_with_materialized_view(
             workspace_root,
+            materialized_view_root,
             EnforcementMode::Enforced,
             "enforced-session-exec",
         )

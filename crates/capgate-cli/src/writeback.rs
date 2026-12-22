@@ -496,3 +496,66 @@ fn verify_all_written_readback(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capgate_protocol::{MatchMode, ResourceScope};
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn writeback_preflight_rejects_modifying_materialized_symlink_target() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cg-wb-symlink-{}-{}",
+            std::process::id(),
+            capgate_protocol::to_hex(capgate_runtime::random_object_id().unwrap().as_bytes())
+        ));
+        let proj = tmp.join("project");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("src/lib.txt"), b"original lib\n").unwrap();
+        symlink("lib.txt", proj.join("src/alias.txt")).unwrap();
+
+        let inc = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src").unwrap();
+        let base_snap = WorkspaceTreeSnapshot::scan_subset_dir(&proj, &inc, &[]).unwrap();
+        assert_eq!(
+            base_snap.entries().get("src/alias.txt").unwrap().content(),
+            b"original lib\n"
+        );
+
+        let staged_dir = tmp.join("staged");
+        base_snap.materialize_to(&staged_dir, false).unwrap();
+        std::fs::write(staged_dir.join("src/alias.txt"), b"mutated alias\n").unwrap();
+        let cand_snap = WorkspaceTreeSnapshot::scan_dir(&staged_dir, true).unwrap();
+        let base_raw = base_snap.encode_canonical();
+        let cand_raw = cand_snap.encode_canonical();
+
+        let manifest = FrozenCandidateManifest::build(
+            capgate_runtime::random_object_id().unwrap(),
+            capgate_runtime::random_object_id().unwrap(),
+            1,
+            &base_snap,
+            &base_raw,
+            &cand_snap,
+            &cand_raw,
+        )
+        .unwrap();
+
+        let err = preflight_project_writeback(&proj, &manifest, &base_snap)
+            .expect_err("modifying a symlink path must fail closed");
+        assert!(
+            err.to_string().contains("target path is a symlink"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            std::fs::symlink_metadata(proj.join("src/alias.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read(proj.join("src/lib.txt")).unwrap(),
+            b"original lib\n"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

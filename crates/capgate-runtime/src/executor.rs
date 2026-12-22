@@ -253,10 +253,33 @@ impl From<capgate_protocol::ProtocolError> for FilesystemError {
 /// Pinned workspace root executor.
 pub struct WorkspaceExecutor {
     root: std::path::PathBuf,
+    exec_root: std::path::PathBuf,
     mode: EnforcementMode,
     executor_id: String,
     #[cfg(target_os = "linux")]
     root_fd: std::os::fd::OwnedFd,
+    #[cfg(target_os = "linux")]
+    exec_root_fd: std::os::fd::OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+fn open_linux_dir_fd(path: &Path) -> Result<std::os::fd::OwnedFd, RuntimeError> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| RuntimeError::Executor("root path contains NUL".into()))?;
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(RuntimeError::Executor(format!(
+            "open root dir failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw_fd) })
 }
 
 impl WorkspaceExecutor {
@@ -265,13 +288,26 @@ impl WorkspaceExecutor {
         mode: EnforcementMode,
         executor_id: &str,
     ) -> Result<Self, RuntimeError> {
-        if !root.is_dir() {
+        Self::open_with_materialized_view(root, root, mode, executor_id)
+    }
+
+    /// Open an executor whose live identity binding stays pinned to `bound_root` while read-only
+    /// session reads and listings execute against `materialized_view_root` (`Spec 0036 §3.2`).
+    pub fn open_with_materialized_view(
+        bound_root: &Path,
+        materialized_view_root: &Path,
+        mode: EnforcementMode,
+        executor_id: &str,
+    ) -> Result<Self, RuntimeError> {
+        if !bound_root.is_dir() || !materialized_view_root.is_dir() {
             return Err(RuntimeError::Executor(
                 "workspace root is not a directory".into(),
             ));
         }
-        let canon = std::fs::canonicalize(root)
+        let canon = std::fs::canonicalize(bound_root)
             .map_err(|e| RuntimeError::Executor(format!("canonicalize root: {e}")))?;
+        let exec_canon = std::fs::canonicalize(materialized_view_root)
+            .map_err(|e| RuntimeError::Executor(format!("canonicalize view root: {e}")))?;
         #[cfg(not(target_os = "linux"))]
         {
             if mode == EnforcementMode::Enforced {
@@ -283,34 +319,22 @@ impl WorkspaceExecutor {
             }
             Ok(Self {
                 root: canon,
+                exec_root: exec_canon,
                 mode,
                 executor_id: executor_id.to_string(),
             })
         }
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::ffi::OsStrExt;
-            let c_path = std::ffi::CString::new(root.as_os_str().as_bytes())
-                .map_err(|_| RuntimeError::Executor("root path contains NUL".into()))?;
-            let raw_fd = unsafe {
-                libc::open(
-                    c_path.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                )
-            };
-            if raw_fd < 0 {
-                return Err(RuntimeError::Executor(format!(
-                    "open root dir failed: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-            let root_fd =
-                unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw_fd) };
+            let root_fd = open_linux_dir_fd(bound_root)?;
+            let exec_root_fd = open_linux_dir_fd(materialized_view_root)?;
             Ok(Self {
                 root: canon,
+                exec_root: exec_canon,
                 mode,
                 executor_id: executor_id.to_string(),
                 root_fd,
+                exec_root_fd,
             })
         }
     }
@@ -380,6 +404,7 @@ impl WorkspaceExecutor {
         {
             Ok(Self {
                 root: self.root.clone(),
+                exec_root: self.exec_root.clone(),
                 mode: self.mode,
                 executor_id: self.executor_id.clone(),
             })
@@ -390,11 +415,17 @@ impl WorkspaceExecutor {
                 .root_fd
                 .try_clone()
                 .map_err(|e| RuntimeError::Executor(format!("clone root fd: {e}")))?;
+            let exec_cloned = self
+                .exec_root_fd
+                .try_clone()
+                .map_err(|e| RuntimeError::Executor(format!("clone view root fd: {e}")))?;
             Ok(Self {
                 root: self.root.clone(),
+                exec_root: self.exec_root.clone(),
                 mode: self.mode,
                 executor_id: self.executor_id.clone(),
                 root_fd: cloned,
+                exec_root_fd: exec_cloned,
             })
         }
     }
@@ -468,7 +499,11 @@ impl WorkspaceExecutor {
                 "WorkspaceExecutor requires a filesystem operation".into(),
             ))
         })?;
-        let current = resolve_cooperative_target(&self.root, call.resource().path_str(), op)?;
+        let base_root = match op {
+            CallOperation::ReadFile | CallOperation::ListDirectory => &self.exec_root,
+            CallOperation::WriteFile => &self.root,
+        };
+        let current = resolve_cooperative_target(base_root, call.resource().path_str(), op)?;
         match op {
             CallOperation::ReadFile => read_cooperative_file(&current, call.read_slice()),
             CallOperation::ListDirectory => list_cooperative_dir(&current),
@@ -494,8 +529,10 @@ impl WorkspaceExecutor {
             FilesystemError::PreMutation(RuntimeError::Executor("path contains NUL".into()))
         })?;
         match op {
-            CallOperation::ReadFile => linux_read_file(&self.root_fd, &c_rel, call.read_slice()),
-            CallOperation::ListDirectory => linux_list_dir(&self.root_fd, &c_rel),
+            CallOperation::ReadFile => {
+                linux_read_file(&self.exec_root_fd, &c_rel, call.read_slice())
+            }
+            CallOperation::ListDirectory => linux_list_dir(&self.exec_root_fd, &c_rel),
             CallOperation::WriteFile => {
                 linux_write_file(&self.root_fd, &c_rel, call, profile, emit_effect_digest)
             }

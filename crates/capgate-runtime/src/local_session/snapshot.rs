@@ -293,6 +293,12 @@ impl WorkspaceTreeSnapshot {
         include: &ResourceScope,
         excludes: &[ResourceScope],
     ) -> Result<Self, RuntimeError> {
+        let root_meta = std::fs::symlink_metadata(root).map_err(io_err)?;
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Err(RuntimeError::Filesystem(
+                "workspace source root must be a non-symlink directory".into(),
+            ));
+        }
         let inc_rel = include.path_str();
         if inc_rel.is_empty() {
             return Err(RuntimeError::Filesystem(
@@ -517,9 +523,40 @@ fn scan_single_entry(
     Ok(())
 }
 
+fn check_intermediate_boundary(
+    link_rel: &str,
+    comps: &[&str],
+    boundary: Option<(&ResourceScope, &[ResourceScope])>,
+) -> Result<(), RuntimeError> {
+    let Some((include, excludes)) = boundary else {
+        return Ok(());
+    };
+    let min_prefix: Vec<&str> = include
+        .path_str()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if comps.len() < min_prefix.len() || comps[..min_prefix.len()] != min_prefix[..] {
+        return Err(RuntimeError::Filesystem(format!(
+            "symlink escapes allowed subtree: {link_rel}"
+        )));
+    }
+    if !comps.is_empty() {
+        let cur_path = comps.join("/");
+        let cur_scope = parse_fs_exact_err(&cur_path)?;
+        if excludes.iter().any(|ex| ex.contains(&cur_scope)) {
+            return Err(RuntimeError::Filesystem(format!(
+                "symlink traverses excluded path: {link_rel} -> {cur_path}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_relative_symlink_path(
     link_rel: &str,
     raw_target: &Path,
+    boundary: Option<(&ResourceScope, &[ResourceScope])>,
 ) -> Result<String, RuntimeError> {
     let target_str = raw_target
         .to_str()
@@ -542,8 +579,12 @@ fn resolve_relative_symlink_path(
                         "symlink escapes workspace boundary: {link_rel}"
                     )));
                 }
+                check_intermediate_boundary(link_rel, &comps, boundary)?;
             }
-            other => comps.push(other),
+            other => {
+                comps.push(other);
+                check_intermediate_boundary(link_rel, &comps, boundary)?;
+            }
         }
     }
     let resolved = comps.join("/");
@@ -559,7 +600,7 @@ fn resolve_contained_symlink_target(
     let mut cur_rel = start_rel.to_owned();
     for _ in 0..MAX_SYMLINK_HOPS {
         let raw_target = std::fs::read_link(root.join(&cur_rel)).map_err(io_err)?;
-        let next_rel = resolve_relative_symlink_path(&cur_rel, &raw_target)?;
+        let next_rel = resolve_relative_symlink_path(&cur_rel, &raw_target, boundary)?;
         if let Some((include, excludes)) = boundary {
             let next_scope = parse_fs_exact_err(&next_rel)?;
             if !carve_out_rule_matches(include, excludes, &next_scope) {
@@ -966,6 +1007,11 @@ mod tests {
         assert!(WorkspaceTreeSnapshot::scan_subset_dir(&dir, &inc, &[]).is_err());
         assert!(WorkspaceTreeSnapshot::scan_dir(&dir, false).is_err());
         std::fs::remove_file(dir.join("src/abs.txt")).unwrap();
+
+        // Intermediate `..` bounce outside `--allow src` (`../secrets/../src/lib.txt`) must fail closed.
+        symlink("../secrets/../src/lib.txt", dir.join("src/bounce.txt")).unwrap();
+        assert!(WorkspaceTreeSnapshot::scan_subset_dir(&dir, &inc, &[]).is_err());
+        std::fs::remove_file(dir.join("src/bounce.txt")).unwrap();
 
         // Symlink loop fails closed cleanly.
         symlink("loop_b.txt", dir.join("src/loop_a.txt")).unwrap();

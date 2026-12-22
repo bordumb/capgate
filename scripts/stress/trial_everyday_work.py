@@ -24,6 +24,7 @@ from common import (
     detect_host_mode,
     disposable_dir,
     render_table,
+    resolve_session_command,
     resolve_session_python,
     run_capgate,
     run_cmd,
@@ -358,10 +359,20 @@ def _run_capgate_steps(
     session_py, py_program_flags = resolve_session_python(host_mode)
 
     def run_in_session(cmd: list[str], read_only: bool = True) -> Any:
-        args = ["run", "--allow", allow, *py_program_flags]
+        resolved_cmd, cmd_prog_flags = resolve_session_command(cmd, host_mode)
+        seen_progs: set[str] = set()
+        merged_prog_flags: list[str] = []
+        for flag_list in (py_program_flags, cmd_prog_flags):
+            for idx in range(0, len(flag_list), 2):
+                if idx + 1 < len(flag_list) and flag_list[idx] == "--program":
+                    pdir = flag_list[idx + 1]
+                    if pdir not in seen_progs:
+                        seen_progs.add(pdir)
+                        merged_prog_flags.extend(["--program", pdir])
+        args = ["run", "--allow", allow, *merged_prog_flags]
         if read_only:
             args.append("--read-only")
-        args.extend(["--", *cmd])
+        args.extend(["--", *resolved_cmd])
         return rec(run_capgate(bin_path, args, cwd=proj_dir, timeout=90.0))
 
     # 2. List

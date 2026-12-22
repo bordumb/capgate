@@ -143,6 +143,29 @@ def resolve_session_python(host_mode: str) -> tuple[str, list[str]]:
     return str(resolved), ["--program", str(resolved.parent)]
 
 
+def resolve_session_command(cmd: list[str], host_mode: str) -> tuple[list[str], list[str]]:
+    """Resolve `cmd[0]` on Linux Enforced hosts and return `(resolved_cmd, --program flags)`.
+
+    Tools installed under non-system paths (such as `/mnt/hostedtoolcache` on GitHub Actions)
+    require explicit `--program <dir>` mounting in enforced sessions.
+    """
+    if host_mode != "Enforced" or not cmd:
+        return list(cmd), []
+    prog = cmd[0]
+    found = prog if prog.startswith("/") else shutil.which(prog)
+    if not found:
+        return list(cmd), []
+    real = Path(found).resolve()
+    if str(real).startswith(("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/")):
+        return [str(real), *cmd[1:]], []
+    prog_dir = (
+        real.parent.parent
+        if real.parent.name == "bin" and len(real.parent.parent.parts) > 2
+        else real.parent
+    )
+    return [str(real), *cmd[1:]], ["--program", str(prog_dir)]
+
+
 def detect_host_mode(bin_path: Path) -> str:
     """Query `capgate session check --json` to determine Enforced vs Cooperative support."""
     res = run_capgate(bin_path, ["session", "check", "--json"], timeout=15.0)

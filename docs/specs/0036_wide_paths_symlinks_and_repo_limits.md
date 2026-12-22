@@ -44,9 +44,10 @@ No wire frame sizes, domain numbers, reason precedence, or stored audit record s
 
 > I run `capgate run --allow src` on a repo with a 5 MiB binary fixture inside `src/`
 > or a relative symlink `src/alias.txt -> lib.txt`, and `capgate session init-workspace`
-> on a repo with 4,500 files. Safe relative symlinks that resolve strictly inside the
-> authorized boundary are readable; absolute symlinks, escaping `..` symlinks, loops,
-> staged-view symlinks, and writeback through symlinks remain strictly forbidden.
+> on a repo with 4,500 files. Safe relative symlinks resolving to **regular files**
+> strictly inside the authorized boundary are materialized and readable; symlinks to
+> directories, absolute symlinks, escaping or intermediate `..`-bouncing symlinks,
+> loops, staged-view symlinks, and writeback through symlinks remain strictly forbidden.
 
 ### Scene C — Honest subfolder Git refusal without weakening isolation
 
@@ -130,13 +131,18 @@ to the independent `Model.antt` `path` predicate in `core/evaluator/proofs/Invar
   - Resolve the symlink iteratively up to `MAX_SYMLINK_HOPS = 8`:
     - Reject absolute targets (`starts_with('/')`), NUL/non-UTF-8 targets, or any `..` escaping
       above the boundary root.
-    - Verify the resolved logical path is a valid canonical relative path and satisfies the
-      boundary (`carve_out_rule_matches(include, excludes, &target_scope)` for `scan_subset_dir`).
+    - Verify every intermediate step of the relative target never leaves the authorized boundary
+      (rejecting `..` excursions such as `../secrets/../src/lib.txt` or traversing excluded
+      subtrees) and verify the resolved logical path is a valid canonical relative path satisfying
+      `carve_out_rule_matches(include, excludes, &target_scope)` for `scan_subset_dir`.
     - Verify the resolved target on disk via `symlink_metadata` / `open_regular` without escaping
-      ancestors, rejecting loops, dangling links, directories that create cycles, and special files.
-    - Materialize the resolved regular file bytes into the private managed snapshot so
-      `WorkspaceExecutor` preserves `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV)`
-      unchanged and `writeback.rs` never follows or overwrites symlinks on disk.
+      ancestors, rejecting loops, dangling links, symlinks to directories (preventing exponential
+      directory-symlink expansion), and special files.
+    - Materialize the resolved regular file bytes into the private managed snapshot and serve
+      enforced read-only session reads from that materialized view while keeping the gateway's
+      pinned workspace identity bound to the live workspace root and preserving
+      `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV)` unchanged;
+      `writeback.rs` never follows or overwrites symlinks on disk.
 
 ### 3.3 Actionable subfolder Git refusal in Linux enforced sessions
 

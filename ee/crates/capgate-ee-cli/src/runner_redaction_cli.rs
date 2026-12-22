@@ -62,6 +62,7 @@ pub(crate) fn cmd_runner_serve(rest: &[String]) -> EeCliResult<()> {
                 "checked_to_index": rep.checked_to_index,
                 "last_record_hash": to_hex(&rep.last_record_hash),
                 "revoked_count": rep.revoked_sessions.len(),
+                "reaped_count": rep.reaped_sessions.len(),
             })
         );
         polls += 1;
@@ -250,10 +251,8 @@ fn build_export_source(
     let dep: Deployment = f.deployment()?;
     let jsonl = resolve_jsonl_path(bdir);
     let sidecar = bdir.join("sidecar.bin");
-    let trusted_history = f
-        .opt("--trusted-history")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| sidecar.clone());
+    let trusted_history = PathBuf::from(f.req("--trusted-history")?);
+    ensure_custody_disjoint_from_sidecar(&trusted_history, &sidecar)?;
     let effective_intervals = PathBuf::from(f.req("--effective-intervals")?);
     let input = DeploymentBundleInput {
         deployment: dep,
@@ -266,6 +265,41 @@ fn build_export_source(
         require_final_anchor,
     };
     Ok(ComplianceExportSource::BundleDirs(vec![input]))
+}
+
+fn ensure_custody_disjoint_from_sidecar(trusted_history: &Path, sidecar: &Path) -> EeCliResult<()> {
+    if trusted_history == sidecar {
+        return Err(
+            "--trusted-history must be an independent custody file, not the bundle's sidecar.bin"
+                .into(),
+        );
+    }
+    if let (Ok(c_th), Ok(c_sc)) = (
+        std::fs::canonicalize(trusted_history),
+        std::fs::canonicalize(sidecar),
+    ) && c_th == c_sc
+    {
+        return Err(
+            "--trusted-history resolves to the same file as bundle sidecar.bin (self-authenticating custody forbidden)"
+                .into(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(m_th), Ok(m_sc)) = (
+            std::fs::metadata(trusted_history),
+            std::fs::metadata(sidecar),
+        ) && m_th.dev() == m_sc.dev()
+            && m_th.ino() == m_sc.ino()
+        {
+            return Err(
+                "--trusted-history aliases bundle sidecar.bin inode (self-authenticating custody forbidden)"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn resolve_jsonl_path(bdir: &Path) -> PathBuf {

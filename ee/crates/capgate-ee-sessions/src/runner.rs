@@ -166,6 +166,7 @@ pub struct FleetRevocationPollReport {
     pub checked_to_index: u64,
     pub last_record_hash: [u8; 64],
     pub revoked_sessions: Vec<RunnerTeardownOutcome>,
+    pub reaped_sessions: Vec<RunnerTeardownOutcome>,
 }
 
 struct ActiveRunnerEntry {
@@ -222,7 +223,7 @@ impl MultiUidRunnerSupervisor {
         init_runner_schema_and_seed_slots(&mut client, runner_host.as_str(), uid_pool)?;
         let hwm = query_runner_clock_hwm(&mut client, runner_host.as_str())?;
         let clock = AnchoredClock::from_system_checked(hwm)?;
-        Ok(Self {
+        let sup = Self {
             conn_str: conn_str.to_owned(),
             tls_mode,
             runner_host,
@@ -232,7 +233,9 @@ impl MultiUidRunnerSupervisor {
             ops,
             clock,
             active: Mutex::new(BTreeMap::new()),
-        })
+        };
+        sup.rehydrate_active_slots_on_startup()?;
+        Ok(sup)
     }
 
     pub fn runner_host(&self) -> &CanonicalName {
@@ -564,11 +567,12 @@ impl MultiUidRunnerSupervisor {
             &dep_bytes,
             now,
         )?;
+        let reaped_sessions = self.sync_active_slots_for_poll(deployment, now, snap.clock_hwm)?;
         let affected = self.find_and_cutoff_revoked_sessions(deployment, &snap)?;
-        let mut outcomes = Vec::with_capacity(affected.len());
+        let mut revoked_sessions = Vec::with_capacity(affected.len());
         for (sid, uid) in affected {
             let outcome = self.teardown_session(deployment, sid, Some(uid), now, true)?;
-            outcomes.push(outcome);
+            revoked_sessions.push(outcome);
         }
         advance_kill_cursor_cas(
             &mut client,
@@ -583,8 +587,202 @@ impl MultiUidRunnerSupervisor {
             checked_from_index: snap.from_index,
             checked_to_index: snap.to_index,
             last_record_hash: snap.final_hash,
-            revoked_sessions: outcomes,
+            revoked_sessions,
+            reaped_sessions,
         })
+    }
+
+    fn rehydrate_active_slots_on_startup(&self) -> Result<(), RuntimeError> {
+        let mut client = self.connect()?;
+        let rows = query_active_runner_slots_joined(&mut client, self.runner_host.as_str())?;
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| RuntimeError::State("runner active session lock poisoned".into()))?;
+        for row in rows {
+            if let Some(meta) = row.session
+                && meta.status == "ACTIVE"
+                && !guard.contains_key(&meta.session_id)
+            {
+                let entry = build_active_entry_from_db(
+                    &self.runtime_root,
+                    row.uid,
+                    meta.session_id,
+                    meta.deployment,
+                    &meta.chain_bytes,
+                )?;
+                guard.insert(meta.session_id, entry);
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_active_slots_for_poll(
+        &self,
+        deployment: &Deployment,
+        now: u64,
+        clock_hwm: u64,
+    ) -> Result<Vec<RunnerTeardownOutcome>, RuntimeError> {
+        let mut client = self.connect()?;
+        let rows = query_active_runner_slots_joined(&mut client, self.runner_host.as_str())?;
+        let mut reaped = Vec::new();
+        for row in rows {
+            match row.session {
+                None => {
+                    let out = self.drain_orphan_uid_slot(row.uid, row.slot_session_id, now)?;
+                    reaped.push(out);
+                }
+                Some(meta) if &meta.deployment == deployment => {
+                    if let Some(out) =
+                        self.reconcile_deployment_slot(row.uid, meta, now, clock_hwm)?
+                    {
+                        reaped.push(out);
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(reaped)
+    }
+
+    fn reconcile_deployment_slot(
+        &self,
+        uid: u32,
+        meta: JoinedActiveSession,
+        now: u64,
+        clock_hwm: u64,
+    ) -> Result<Option<RunnerTeardownOutcome>, RuntimeError> {
+        if meta.status != "ACTIVE" {
+            let out =
+                self.teardown_session(&meta.deployment, meta.session_id, Some(uid), now, false)?;
+            return Ok(Some(out));
+        }
+        if now >= meta.lease_expires_at {
+            if clock_hwm >= meta.lease_expires_at {
+                self.mark_session_expired_in_db(meta.session_id, meta.lease_expires_at)?;
+            }
+            let out =
+                self.teardown_session(&meta.deployment, meta.session_id, Some(uid), now, false)?;
+            return Ok(Some(out));
+        }
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| RuntimeError::State("runner active session lock poisoned".into()))?;
+        if let std::collections::btree_map::Entry::Vacant(slot) = guard.entry(meta.session_id) {
+            let entry = build_active_entry_from_db(
+                &self.runtime_root,
+                uid,
+                meta.session_id,
+                meta.deployment,
+                &meta.chain_bytes,
+            )?;
+            slot.insert(entry);
+        }
+        Ok(None)
+    }
+
+    fn mark_session_expired_in_db(
+        &self,
+        session_id: ObjectId,
+        lease_expires_at: u64,
+    ) -> Result<(), RuntimeError> {
+        let mut client = self.connect()?;
+        let exp_i64 = i64::try_from(lease_expires_at)
+            .map_err(|_| RuntimeError::Conflict("lease_expires_at overflow"))?;
+        client
+            .execute(
+                "UPDATE ee_fleet_sessions \
+                 SET status = 'EXPIRED', terminal_at = COALESCE(terminal_at, $2) \
+                 WHERE session_id = $1 AND status = 'ACTIVE'",
+                &[&session_id.as_bytes().as_slice(), &exp_i64],
+            )
+            .map_err(|e| RuntimeError::State(format!("mark runner session expired: {e}")))?;
+        Ok(())
+    }
+
+    fn drain_orphan_uid_slot(
+        &self,
+        uid: u32,
+        slot_sid: Option<ObjectId>,
+        now: u64,
+    ) -> Result<RunnerTeardownOutcome, RuntimeError> {
+        let sid = match slot_sid {
+            Some(id) => id,
+            None => random_object_id()?,
+        };
+        if let Some(entry) = self
+            .active
+            .lock()
+            .map_err(|_| RuntimeError::State("runner active session lock poisoned".into()))?
+            .remove(&sid)
+        {
+            entry.handle_gate.revoke_now();
+        }
+        let now_i64 =
+            i64::try_from(now).map_err(|_| RuntimeError::Conflict("timestamp overflow"))?;
+        self.mark_slot_draining(uid, sid, now_i64)?;
+        let dirs = default_session_dirs(&self.runtime_root, sid, uid);
+        let faults = run_teardown_verification_checks(self.ops.as_ref(), &dirs, uid);
+        let final_state = if faults.is_empty() {
+            UidSlotState::Available
+        } else {
+            UidSlotState::Quarantined {
+                reason: faults.join("; "),
+                last_session_id: slot_sid,
+            }
+        };
+        self.update_orphan_slot_state(uid, slot_sid, &final_state, now_i64)?;
+        Ok(RunnerTeardownOutcome {
+            session_id: sid,
+            leased_uid: uid,
+            slot_state: final_state,
+            terminated_by_revocation: false,
+        })
+    }
+
+    fn update_orphan_slot_state(
+        &self,
+        uid: u32,
+        slot_sid: Option<ObjectId>,
+        final_state: &UidSlotState,
+        now_i64: i64,
+    ) -> Result<(), RuntimeError> {
+        let mut client = self.connect()?;
+        let mut tx = client
+            .transaction()
+            .map_err(|e| RuntimeError::State(format!("finalize orphan slot tx: {e}")))?;
+        lock_runner_host_xact(&mut tx, self.runner_host.as_str())?;
+        match final_state {
+            UidSlotState::Available => {
+                tx.execute(
+                    "UPDATE ee_runner_uid_slots \
+                     SET state = 'AVAILABLE', session_id = NULL, quarantine_reason = NULL, updated_at = $3 \
+                     WHERE runner_host = $1 AND uid = $2",
+                    &[&self.runner_host.as_str(), &i64::from(uid), &now_i64],
+                )
+                .map_err(|e| RuntimeError::State(format!("release orphan UID slot: {e}")))?;
+            }
+            UidSlotState::Quarantined { reason, .. } => {
+                let sid_bytes = slot_sid.map(|s| s.as_bytes().to_vec());
+                tx.execute(
+                    "UPDATE ee_runner_uid_slots \
+                     SET state = 'QUARANTINED', session_id = $3, quarantine_reason = $4, updated_at = $5 \
+                     WHERE runner_host = $1 AND uid = $2",
+                    &[
+                        &self.runner_host.as_str(),
+                        &i64::from(uid),
+                        &sid_bytes,
+                        &reason.as_str(),
+                        &now_i64,
+                    ],
+                )
+                .map_err(|e| RuntimeError::State(format!("quarantine orphan UID slot: {e}")))?;
+            }
+            _ => {}
+        }
+        tx.commit()
+            .map_err(|e| RuntimeError::State(format!("commit orphan slot update: {e}")))
     }
 
     fn find_and_cutoff_revoked_sessions(
@@ -750,9 +948,91 @@ struct RevocationPollSnapshot {
     from_index: u64,
     to_index: u64,
     final_hash: [u8; 64],
+    clock_hwm: u64,
     effective_now: u64,
     tombstones: BTreeSet<Vec<u8>>,
     cutoffs: BTreeMap<[u8; 32], u64>,
+}
+
+struct JoinedActiveSession {
+    session_id: ObjectId,
+    deployment: Deployment,
+    chain_bytes: Vec<u8>,
+    status: String,
+    lease_expires_at: u64,
+}
+
+struct JoinedActiveSlotRow {
+    uid: u32,
+    slot_session_id: Option<ObjectId>,
+    session: Option<JoinedActiveSession>,
+}
+
+fn query_active_runner_slots_joined(
+    client: &mut Client,
+    runner_host: &str,
+) -> Result<Vec<JoinedActiveSlotRow>, RuntimeError> {
+    let rows = client
+        .query(
+            "SELECT s.uid, s.session_id, f.deployment_bytes, f.chain_bytes, \
+                    f.status, f.lease_expires_at \
+             FROM ee_runner_uid_slots s \
+             LEFT JOIN ee_fleet_sessions f ON f.session_id = s.session_id \
+             WHERE s.runner_host = $1 AND s.state = 'ACTIVE' \
+             ORDER BY s.uid ASC",
+            &[&runner_host],
+        )
+        .map_err(|e| RuntimeError::State(format!("query active runner slots: {e}")))?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let uid = u32::try_from(r.get::<_, i64>(0))
+            .map_err(|_| RuntimeError::State("corrupt active runner uid".into()))?;
+        let slot_session_id = decode_opt_object_id(r.get::<_, Option<Vec<u8>>>(1))?;
+        let dep_opt: Option<Vec<u8>> = r.get(2);
+        let session = match (slot_session_id, dep_opt) {
+            (Some(sid), Some(dep_raw)) => {
+                let mut rd = Reader::new(&dep_raw);
+                let deployment = Deployment::decode(&mut rd)?;
+                rd.finish()?;
+                let chain_bytes: Vec<u8> = r.get(3);
+                let status: String = r.get(4);
+                let lease_expires_at = u64::try_from(r.get::<_, i64>(5))
+                    .map_err(|_| RuntimeError::State("negative lease_expires_at".into()))?;
+                Some(JoinedActiveSession {
+                    session_id: sid,
+                    deployment,
+                    chain_bytes,
+                    status,
+                    lease_expires_at,
+                })
+            }
+            _ => None,
+        };
+        out.push(JoinedActiveSlotRow {
+            uid,
+            slot_session_id,
+            session,
+        });
+    }
+    Ok(out)
+}
+
+fn build_active_entry_from_db(
+    runtime_root: &Path,
+    leased_uid: u32,
+    session_id: ObjectId,
+    deployment: Deployment,
+    chain_bytes: &[u8],
+) -> Result<ActiveRunnerEntry, RuntimeError> {
+    let chain = DelegationChain::decode_exact(chain_bytes)?;
+    Ok(ActiveRunnerEntry {
+        watched_tombstones: collect_watched_tombstones(&deployment, &chain),
+        watched_kids: collect_watched_kids(&chain),
+        deployment,
+        leased_uid,
+        handle_gate: RunnerHandleGate::new(session_id, leased_uid),
+        dirs: default_session_dirs(runtime_root, session_id, leased_uid),
+    })
 }
 
 fn init_runner_schema_and_seed_slots(
@@ -924,20 +1204,79 @@ fn read_revocation_poll_snapshot(
         .map_err(|e| RuntimeError::State(format!("runner poll snapshot tx: {e}")))?;
     let hwm = verify_clock_and_epoch_bounds(&mut tx, deployment, now)?;
     let (from_idx, start_hash) = load_kill_cursor_in_tx(&mut tx, runner_host, dep_bytes)?;
-    let (to_idx, final_hash, mut tombstones) =
-        tail_and_verify_log_rows(&mut tx, deployment, dep_bytes, from_idx, start_hash)?;
+    let epochs = load_runner_epochs_by_digest(&mut tx, deployment, dep_bytes)?;
+    let cutoffs = load_merged_runner_cutoffs(&mut tx, dep_bytes, &epochs)?;
+    let prior_recorded_at = load_prior_row_recorded_at(&mut tx, dep_bytes, from_idx)?;
+    let (to_idx, final_hash, mut tombstones) = tail_and_verify_log_rows(
+        &mut tx,
+        deployment,
+        dep_bytes,
+        &epochs,
+        &cutoffs,
+        (from_idx, start_hash, prior_recorded_at),
+    )?;
     load_tombstone_table_into(&mut tx, dep_bytes, &mut tombstones)?;
-    let cutoffs = load_historical_cutoffs_in_tx(&mut tx, dep_bytes)?;
     tx.commit()
         .map_err(|e| RuntimeError::State(format!("commit runner poll snapshot: {e}")))?;
     Ok(RevocationPollSnapshot {
         from_index: from_idx,
         to_index: to_idx,
         final_hash,
+        clock_hwm: hwm,
         effective_now: now.max(hwm),
         tombstones,
         cutoffs,
     })
+}
+
+fn load_merged_runner_cutoffs(
+    tx: &mut Transaction<'_>,
+    dep_bytes: &[u8],
+    epochs: &BTreeMap<[u8; 64], ValidatedEpoch>,
+) -> Result<BTreeMap<[u8; 32], u64>, RuntimeError> {
+    let mut cutoffs = load_historical_cutoffs_in_tx(tx, dep_bytes)?;
+    for ep in epochs.values() {
+        merge_single_epoch_cutoffs(ep, &mut cutoffs);
+    }
+    Ok(cutoffs)
+}
+
+fn merge_single_epoch_cutoffs(ep: &ValidatedEpoch, cutoffs: &mut BTreeMap<[u8; 32], u64>) {
+    for entry in &ep.trust().entries {
+        if entry.revoked_at == 0 {
+            continue;
+        }
+        for kid in expand_key_kids(&entry.key) {
+            cutoffs
+                .entry(kid)
+                .and_modify(|cur| *cur = (*cur).min(entry.revoked_at))
+                .or_insert(entry.revoked_at);
+        }
+    }
+}
+
+fn load_prior_row_recorded_at(
+    tx: &mut Transaction<'_>,
+    dep_bytes: &[u8],
+    prior_idx: u64,
+) -> Result<u64, RuntimeError> {
+    if prior_idx == 0 {
+        return Ok(0);
+    }
+    let idx_i64 =
+        i64::try_from(prior_idx).map_err(|_| RuntimeError::State("prior_idx overflow".into()))?;
+    let row = tx
+        .query_opt(
+            "SELECT record_bytes FROM log WHERE deployment_bytes = $1 AND log_index = $2",
+            &[&dep_bytes, &idx_i64],
+        )
+        .map_err(|e| RuntimeError::State(format!("query prior log row: {e}")))?
+        .ok_or_else(|| {
+            RuntimeError::State("runner kill cursor references missing prior log row".into())
+        })?;
+    let (_, body, _) = ParsedRecord::peek_header(row.get(0))?;
+    let common = ParsedRecord::peek_common(&body)?;
+    Ok(common.recorded_at)
 }
 
 type TailedRevocations = (u64, [u8; 64], BTreeSet<Vec<u8>>);
@@ -946,12 +1285,13 @@ fn tail_and_verify_log_rows(
     tx: &mut Transaction<'_>,
     deployment: &Deployment,
     dep_bytes: &[u8],
-    start_idx: u64,
-    start_hash: [u8; 64],
+    epochs: &BTreeMap<[u8; 64], ValidatedEpoch>,
+    cutoffs: &BTreeMap<[u8; 32], u64>,
+    (start_idx, start_hash, start_recorded_at): (u64, [u8; 64], u64),
 ) -> Result<TailedRevocations, RuntimeError> {
-    let epochs = load_runner_epochs_by_digest(tx, deployment, dep_bytes)?;
     let mut cur_idx = start_idx;
     let mut cur_hash = start_hash;
+    let mut prev_recorded_at = start_recorded_at;
     let mut rev_tombstones = BTreeSet::new();
     loop {
         let cur_i64 =
@@ -969,14 +1309,20 @@ fn tail_and_verify_log_rows(
         }
         let mut segments: Vec<(EncodedKey, String)> = Vec::new();
         for row in &rows {
-            let (idx, rec_hash, signer, line, rev_tk) =
-                verify_single_log_row(deployment, &epochs, row, cur_idx, cur_hash)?;
-            if let Some(tk) = rev_tk {
+            let verified = verify_single_log_row(
+                deployment,
+                epochs,
+                cutoffs,
+                row,
+                (cur_idx, cur_hash, prev_recorded_at),
+            )?;
+            if let Some(tk) = verified.rev_tombstone {
                 rev_tombstones.insert(tk);
             }
-            append_runner_signer_segment(&mut segments, signer, &line);
-            cur_idx = idx;
-            cur_hash = rec_hash;
+            append_runner_signer_segment(&mut segments, verified.signer, &verified.cursor_line);
+            cur_idx = verified.log_index;
+            cur_hash = verified.record_hash;
+            prev_recorded_at = verified.recorded_at;
         }
         for (signer_pub, seg_ndjson) in &segments {
             verify_event_stream_continuity(seg_ndjson, deployment, signer_pub).map_err(|e| {
@@ -1044,14 +1390,21 @@ fn append_runner_signer_segment(
     segments.push((signer.clone(), buf));
 }
 
-type VerifiedRunnerLogRow<'a> = (u64, [u8; 64], &'a EncodedKey, String, Option<Vec<u8>>);
+struct VerifiedRunnerLogRow<'a> {
+    log_index: u64,
+    record_hash: [u8; 64],
+    recorded_at: u64,
+    signer: &'a EncodedKey,
+    cursor_line: String,
+    rev_tombstone: Option<Vec<u8>>,
+}
 
 fn verify_single_log_row<'a>(
     deployment: &Deployment,
     epochs: &'a BTreeMap<[u8; 64], ValidatedEpoch>,
+    cutoffs: &BTreeMap<[u8; 32], u64>,
     row: &postgres::Row,
-    prev_idx: u64,
-    prev_hash: [u8; 64],
+    (prev_idx, prev_hash, prev_recorded_at): (u64, [u8; 64], u64),
 ) -> Result<VerifiedRunnerLogRow<'a>, RuntimeError> {
     let idx = u64::try_from(row.get::<_, i64>(0))
         .map_err(|_| RuntimeError::State("negative log_index in postgres".into()))?;
@@ -1078,6 +1431,34 @@ fn verify_single_log_row<'a>(
             "hash-chain discontinuity detected by runner kill-switch".into(),
         ));
     }
+    if common.recorded_at < prev_recorded_at {
+        return Err(RuntimeError::State(
+            "non-monotone recorded_at detected by runner kill-switch".into(),
+        ));
+    }
+    let (signer, parsed) =
+        verify_row_signer_and_sig(epochs, cutoffs, &common, domain, rec_bytes, &rec_hash)?;
+    let rev_tombstone = extract_allowed_revoke_tombstone(deployment, domain, &parsed.body)?
+        .map(|tk| encode_tombstone_db_key(&tk));
+    let cursor_line = render_committed_log_cursor_line(idx, rec_bytes, &rec_hash)?;
+    Ok(VerifiedRunnerLogRow {
+        log_index: idx,
+        record_hash: rec_hash,
+        recorded_at: common.recorded_at,
+        signer,
+        cursor_line,
+        rev_tombstone,
+    })
+}
+
+fn verify_row_signer_and_sig<'a>(
+    epochs: &'a BTreeMap<[u8; 64], ValidatedEpoch>,
+    cutoffs: &BTreeMap<[u8; 32], u64>,
+    common: &capgate_protocol::RecordCommon,
+    domain: RecordDomain,
+    rec_bytes: &[u8],
+    rec_hash: &[u8; 64],
+) -> Result<(&'a EncodedKey, ParsedRecord), RuntimeError> {
     let epoch = epochs
         .get(&common.policy_digest)
         .ok_or_else(|| RuntimeError::State("unknown policy_digest in runner kill-switch".into()))?;
@@ -1088,19 +1469,23 @@ fn verify_single_log_row<'a>(
             common.recorded_at,
         )?
         .key;
+    for kid in expand_key_kids(signer) {
+        if cutoffs.get(&kid).is_some_and(|&c| common.recorded_at >= c) {
+            return Err(RuntimeError::State(
+                "runner log row signed by retroactively revoked ReceiptSigner".into(),
+            ));
+        }
+    }
     let parsed = ParsedRecord::finish_with_suite(rec_bytes, signer.suite)?;
     verify_domain(signer, domain.domain_id(), &parsed.body, &parsed.signature)
         .map_err(|e| RuntimeError::State(format!("runner log signature failed: {e}")))?;
     let computed = digest_slot(signer.suite, DomainId::RecordDigest, rec_bytes);
-    if computed.as_bytes() != &rec_hash {
+    if computed.as_bytes() != rec_hash {
         return Err(RuntimeError::State(
             "runner log record_hash mismatch".into(),
         ));
     }
-    let rev_tk = extract_allowed_revoke_tombstone(deployment, domain, &parsed.body)?
-        .map(|tk| encode_tombstone_db_key(&tk));
-    let line = render_committed_log_cursor_line(idx, rec_bytes, &rec_hash)?;
-    Ok((idx, rec_hash, signer, line, rev_tk))
+    Ok((signer, parsed))
 }
 
 fn extract_allowed_revoke_tombstone(

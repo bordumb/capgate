@@ -528,20 +528,59 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+/// Decode `/proc/self/mountinfo` octal escapes (`\040`, `\011`, `\012`, `\134`, etc.).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn decode_mountinfo_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let val = ((bytes[i + 1] - b'0') as u16) * 64
+                + ((bytes[i + 2] - b'0') as u16) * 8
+                + ((bytes[i + 3] - b'0') as u16);
+            if val <= 255 {
+                out.push(val as u8);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn mountinfo_contains_target(mountinfo: &str, mount_dir: &Path) -> bool {
+    let lexical = mount_dir.to_string_lossy();
+    let canonical = std::fs::canonicalize(mount_dir).ok();
+    for line in mountinfo.lines() {
+        let mut cols = line.split_whitespace();
+        if let Some(raw_mp) = cols.nth(4) {
+            let decoded = decode_mountinfo_path(raw_mp);
+            if decoded == lexical.as_ref()
+                || canonical
+                    .as_ref()
+                    .is_some_and(|c| decoded == c.to_string_lossy().as_ref())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(target_os = "linux")]
 fn is_linux_mount_active(mount_dir: &Path) -> Result<bool, String> {
     let raw = std::fs::read_to_string("/proc/self/mountinfo")
         .map_err(|e| format!("read /proc/self/mountinfo: {e}"))?;
-    let target = mount_dir.to_string_lossy();
-    for line in raw.lines() {
-        let mut cols = line.split_whitespace();
-        if let Some(mp) = cols.nth(4)
-            && mp == target.as_ref()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(mountinfo_contains_target(&raw, mount_dir))
 }
 
 #[cfg(target_os = "linux")]
@@ -562,4 +601,27 @@ fn list_linux_uid_pids(uid: u32) -> Result<Vec<u32>, String> {
         }
     }
     Ok(pids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mountinfo_decoder_handles_octal_escapes_and_canonical_matching() {
+        assert_eq!(
+            decode_mountinfo_path(r"/var/run/capgate/my\040mount\134dir\011x"),
+            "/var/run/capgate/my mount\\dir\tx"
+        );
+        let sample =
+            "42 29 0:37 / /run/capgate/uid\\04061001/mnt rw,nosuid - fuse.capgate capgate rw\n";
+        assert!(mountinfo_contains_target(
+            sample,
+            Path::new("/run/capgate/uid 61001/mnt")
+        ));
+        assert!(!mountinfo_contains_target(
+            sample,
+            Path::new("/run/capgate/uid 61002/mnt")
+        ));
+    }
 }

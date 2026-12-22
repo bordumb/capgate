@@ -6,18 +6,21 @@
 
 use crate::redaction_policy::{RedactionPolicy, ScrubDetectorConfig};
 use capgate_crypto::redaction::{JournalEntry, parse_journal_entries};
+use capgate_crypto::{ValidatedEpoch, expand_key_kids};
 use capgate_ee_broker::SecretlessVault;
-use capgate_ee_postgres::{PostgresStateBackend, PostgresTlsMode};
+use capgate_ee_postgres::{PostgresStateBackend, PostgresTlsMode, connect_postgres_checked};
 use capgate_protocol::{
-    ActionSubmission, AuthRecordBody, Deployment, DomainId, ParsedRecord, RecordDomain,
-    RequestKind, TrustRole, parse_lower_hex, to_hex,
+    ActionSubmission, AuthRecordBody, Deployment, DomainId, ParsedRecord, PolicyRecord,
+    RecordDomain, RequestKind, TrustBundle, TrustRole, parse_lower_hex, to_hex,
 };
-use capgate_runtime::{RuntimeError, StateBackend, random_object_id};
+use capgate_runtime::{RuntimeError, random_object_id};
 use capgate_sdk::{
     ActionRedactionContext, RedactSourcePaths, RedactionDecision, RedactionSummary, read_input,
     redact_bundle_with_policy,
 };
+use postgres::IsolationLevel;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -366,11 +369,12 @@ fn export_single_pg_deployment(
     let _ = backend.export_bundle(&jsonl, &sidecar)?;
     let iv_path = stage.path().join("effective-intervals.txt");
     write_intervals_file(&iv_path, &backend.epoch_intervals()?)?;
-    let current_epoch = backend.current_epoch()?;
+    let (epochs_by_digest, cutoffs) = load_pg_epochs_and_cutoffs(ctx.conn_str, ctx.tls_mode, dep)?;
     let anchor_path = write_optional_final_anchor(
         stage.path(),
         &jsonl,
-        &current_epoch,
+        &epochs_by_digest,
+        &cutoffs,
         ctx.require_final_anchor,
     )?;
     let dir_name = deployment_dir_name(dep);
@@ -462,10 +466,101 @@ fn write_intervals_file(
     write_private_file(path, text.as_bytes())
 }
 
+type PgEpochsAndCutoffs = (BTreeMap<[u8; 64], ValidatedEpoch>, BTreeMap<[u8; 32], u64>);
+
+fn load_pg_epochs_and_cutoffs(
+    conn_str: &str,
+    tls_mode: &PostgresTlsMode,
+    dep: &Deployment,
+) -> Result<PgEpochsAndCutoffs, RuntimeError> {
+    let mut client = connect_postgres_checked(conn_str, tls_mode)?;
+    let mut tx = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .map_err(|e| RuntimeError::State(format!("redaction epoch snapshot tx: {e}")))?;
+    let dep_bytes = dep.to_bytes();
+    let ep_rows = tx
+        .query(
+            "SELECT policy_bytes, trust_bytes, policy_digest \
+             FROM epochs WHERE deployment_bytes = $1 ORDER BY epoch ASC",
+            &[&dep_bytes.as_slice()],
+        )
+        .map_err(|e| RuntimeError::State(format!("load epochs for redaction: {e}")))?;
+    let mut epochs = BTreeMap::new();
+    let mut cutoffs = BTreeMap::new();
+    for r in ep_rows {
+        let validated = ValidatedEpoch::validate(
+            PolicyRecord::decode_exact(r.get(0))?,
+            TrustBundle::decode_exact(r.get(1))?,
+        )?;
+        let digest: [u8; 64] = r
+            .get::<_, &[u8]>(2)
+            .try_into()
+            .map_err(|_| RuntimeError::State("corrupt policy_digest in epochs".into()))?;
+        if &validated.policy().deployment != dep || validated.policy_digest().as_bytes() != &digest
+        {
+            return Err(RuntimeError::State("corrupt epoch row in postgres".into()));
+        }
+        merge_epoch_cutoffs(&validated, &mut cutoffs);
+        epochs.insert(digest, validated);
+    }
+    load_pg_historical_cutoffs(&mut tx, &dep_bytes, &mut cutoffs)?;
+    tx.commit()
+        .map_err(|e| RuntimeError::State(format!("commit redaction epoch snapshot: {e}")))?;
+    Ok((epochs, cutoffs))
+}
+
+fn merge_epoch_cutoffs(epoch: &ValidatedEpoch, cutoffs: &mut BTreeMap<[u8; 32], u64>) {
+    for entry in &epoch.trust().entries {
+        if entry.revoked_at != 0 {
+            for kid in expand_key_kids(&entry.key) {
+                cutoffs
+                    .entry(kid)
+                    .and_modify(|c| *c = (*c).min(entry.revoked_at))
+                    .or_insert(entry.revoked_at);
+            }
+        }
+    }
+}
+
+fn load_pg_historical_cutoffs(
+    tx: &mut postgres::Transaction<'_>,
+    dep_bytes: &[u8],
+    cutoffs: &mut BTreeMap<[u8; 32], u64>,
+) -> Result<(), RuntimeError> {
+    let rows = tx
+        .query(
+            "SELECT kid, cutoff FROM historical_trust WHERE deployment_bytes = $1",
+            &[&dep_bytes],
+        )
+        .map_err(|e| RuntimeError::State(format!("load historical_trust for redaction: {e}")))?;
+    for r in rows {
+        let kid: [u8; 32] = r
+            .get::<_, &[u8]>(0)
+            .try_into()
+            .map_err(|_| RuntimeError::State("corrupt historical_trust.kid".into()))?;
+        let raw_c: [u8; 8] = r
+            .get::<_, &[u8]>(1)
+            .try_into()
+            .map_err(|_| RuntimeError::State("corrupt historical_trust.cutoff".into()))?;
+        let c = u64::from_le_bytes(raw_c);
+        if c != 0 {
+            cutoffs
+                .entry(kid)
+                .and_modify(|cur| *cur = (*cur).min(c))
+                .or_insert(c);
+        }
+    }
+    Ok(())
+}
+
 fn write_optional_final_anchor(
     stage_dir: &Path,
     jsonl_path: &Path,
-    current_epoch: &capgate_crypto::ValidatedEpoch,
+    epochs_by_digest: &BTreeMap<[u8; 64], ValidatedEpoch>,
+    cutoffs: &BTreeMap<[u8; 32], u64>,
     require_final_anchor: bool,
 ) -> Result<Option<PathBuf>, RuntimeError> {
     let raw = read_input(jsonl_path)
@@ -490,13 +585,23 @@ fn write_optional_final_anchor(
         return Ok(None);
     }
     let common = ParsedRecord::peek_common(&body)?;
-    let signer = &current_epoch
+    let epoch = epochs_by_digest.get(&common.policy_digest).ok_or_else(|| {
+        RuntimeError::State("final checkpoint references unknown policy_digest".into())
+    })?;
+    let signer = &epoch
         .lookup_key(
             &common.signer_kid,
             TrustRole::ReceiptSigner,
             common.recorded_at,
         )?
         .key;
+    for kid in expand_key_kids(signer) {
+        if cutoffs.get(&kid).is_some_and(|&c| common.recorded_at >= c) {
+            return Err(RuntimeError::Conflict(
+                "final checkpoint receipt signer was retroactively revoked at recorded_at",
+            ));
+        }
+    }
     let hash = capgate_crypto::digest_slot(signer.suite, DomainId::RecordDigest, last_bytes);
     let anchor_path = stage_dir.join("checkpoint.anchor");
     let line = format!("{} {}\n", common.log_index, to_hex(hash.as_bytes()));

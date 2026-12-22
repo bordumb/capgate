@@ -627,7 +627,7 @@ fn verify_backing_tree<'a>(
         }
         BackingTree::WholeDirectory(root) => (root, WorkspaceTreeSnapshot::scan_dir(root, false)),
         BackingTree::GrantedSubset(root) => (
-            root,
+            prepared.head.tree_path(),
             WorkspaceTreeSnapshot::scan_subset_dir(
                 root,
                 &prepared.primary_include,

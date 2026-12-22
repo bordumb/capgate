@@ -32,14 +32,25 @@ from common import (
 MANIFEST_PATH = Path(__file__).resolve().parent / "projects_manifest.json"
 
 
+def _git_ceiling_for(cwd: Path) -> str:
+    parents = {str(cwd.parent), str(cwd.parent.resolve())}
+    return ":".join(sorted(parents))
+
+
 def _git(cwd: Path, args: list[str]) -> None:
     env = {
         "GIT_AUTHOR_NAME": "Capgate Stress",
         "GIT_AUTHOR_EMAIL": "stress@example.invalid",
         "GIT_COMMITTER_NAME": "Capgate Stress",
         "GIT_COMMITTER_EMAIL": "stress@example.invalid",
+        "GIT_CEILING_DIRECTORIES": _git_ceiling_for(cwd),
     }
-    res = run_cmd(["git", *args], cwd=cwd, env=env, timeout=30.0)
+    res = run_cmd(
+        ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
+        cwd=cwd,
+        env=env,
+        timeout=30.0,
+    )
     if res.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {res.stderr or res.stdout}")
 
@@ -245,13 +256,20 @@ def _run_baseline_steps(proj_dir: Path, spec: dict[str, Any], target_rel: str) -
 
     git_script = (
         "import subprocess; "
-        "subprocess.run(['git', 'status', '--short'], check=True); "
-        "subprocess.run(['git', 'diff', '--stat'], check=True); "
-        "subprocess.run(['git', 'add', '-A'], check=True); "
-        "subprocess.run(['git', '-c', 'user.name=Stress', '-c', 'user.email=s@e.invalid', "
+        "base = ['git', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0']; "
+        "subprocess.run([*base, 'status', '--short'], check=True); "
+        "subprocess.run([*base, 'diff', '--stat'], check=True); "
+        "subprocess.run([*base, 'add', '-A'], check=True); "
+        "subprocess.run([*base, '-c', 'user.name=Stress', '-c', 'user.email=s@e.invalid', "
         "'commit', '-q', '-m', 'stress edit'], check=True)"
     )
-    git_res = record(run_cmd([sys.executable, "-c", git_script], cwd=proj_dir))
+    git_res = record(
+        run_cmd(
+            [sys.executable, "-c", git_script],
+            cwd=proj_dir,
+            env={"GIT_CEILING_DIRECTORIES": _git_ceiling_for(proj_dir)},
+        )
+    )
     build_res = record(run_cmd(spec["build_cmd"], cwd=proj_dir))
     test_res = record(run_cmd(spec["test_cmd"], cwd=proj_dir))
 
@@ -432,11 +450,14 @@ def _run_capgate_steps(
 
     # 5. Git (`git status`, `git diff`, local commit inside session)
     git_script = (
-        "import subprocess; "
-        "subprocess.run(['git', 'status', '--short'], check=True); "
-        "subprocess.run(['git', 'diff', '--stat'], check=True); "
-        "subprocess.run(['git', '-c', 'user.name=Stress', '-c', 'user.email=s@e.invalid', "
-        "'commit', '--allow-empty', '-q', '-m', 'stress session commit'], check=True)"
+        "import os, subprocess; "
+        "env = dict(os.environ); "
+        "env.setdefault('GIT_CEILING_DIRECTORIES', os.path.dirname(os.path.realpath(os.getcwd()))); "
+        "base = ['git', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0']; "
+        "subprocess.run([*base, 'status', '--short'], check=True, env=env); "
+        "subprocess.run([*base, 'diff', '--stat'], check=True, env=env); "
+        "subprocess.run([*base, '-c', 'user.name=Stress', '-c', 'user.email=s@e.invalid', "
+        "'commit', '--allow-empty', '-q', '-m', 'stress session commit'], check=True, env=env)"
     )
     git_res = run_in_session([session_py, "-c", git_script], read_only=False)
     if git_res.returncode == 0:
@@ -586,6 +607,15 @@ def run_trial(
         ],
         rows,
     )
+    failure_notes: list[str] = []
+    for pr in project_results:
+        st_map = pr["capgate"]["steps"]
+        why_map = pr["capgate"]["reasons"]
+        for step_name, outcome in st_map.items():
+            if outcome in ("fails", "wrong") and step_name in why_map:
+                failure_notes.append(f"  [{pr['id']}:{step_name}={outcome}] {why_map[step_name]}")
+    if failure_notes:
+        table = table + "\n" + "\n".join(failure_notes)
 
     neg_controls: list[dict[str, Any]] = []
     if verify_negative_controls:

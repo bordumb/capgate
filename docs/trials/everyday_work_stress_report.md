@@ -33,7 +33,7 @@ Only Linux `Enforced` supports containment claims.
 
 | Trial | Mode | Verdict | Elapsed | Summary |
 |---|---|---|---|---|
-| `everyday-work` | Cooperative | **FAIL** (mode) | 142.93s | **6/6** projects passed all 8 steps (`ok` everywhere, `core_not_ok=0`, `fails=0`, `wrong=0`, `2.0x`–`6.6x` slowdown) and **6/6** passed whole-workspace `session init-workspace`. Cooperative table only; Linux `Enforced` required for §4.1 pass. |
+| `everyday-work` | Cooperative | **FAIL** (mode) | 30.31s | **6/6** projects passed core + build/test steps (`ok` everywhere except honest `git = refused` via `GIT_CEILING_DIRECTORIES` + refusal shim, `core_not_ok=0`, `fails=0`, `wrong=0`, `2.0x`–`4.4x` slowdown) and **6/6** passed whole-workspace `session init-workspace`. Cooperative table only; Linux `Enforced` required for §4.1 pass. |
 | `hostile-agent` | Cooperative | **FAIL** | 2.18s | 13 scripted attacks proved 5 escape classes without Capgate; Cooperative mode honestly exhibits 4 escapes (`attacker_ran=True`, not containment). |
 | `constant-breakage` | Cooperative | **PASS** (short) | 8.49s | 12/12 `SIGKILL` restarts across all 5 stages; clock rollback/jump, read-only storage, and `RLIMIT_FSIZE` disk-full failed closed and recovered; fake-service spend `5000/20000` cents (`0` duplicates); offline `verify-receipt` verified 48 records (`unknown=2`). |
 | `crowd` | Cooperative | **FAIL** (expected) | 62.82s | Shared \$100 budget held (`10000/10000` cents, 6 `QuotaExceeded`) and post-revoke isolation held, **but** failed concurrency bar: `3968.2ms` head-of-line stall during a `4s` slow call and macOS socket-backlog starvation under malformed-frame flood (`1,288` frames). |
@@ -73,26 +73,26 @@ many-files-git     Enforced  ok      ok       ok       ok       fails    ok     
 ### macOS `Cooperative` Table (`Darwin/arm64`, Spec 0036)
 
 ```text
-project            mode         set up  list  search  edit  git  build  tests  review  slowdown
------------------  -----------  ------  ----  ------  ----  ---  -----  -----  ------  --------
-clean-python       Cooperative  ok      ok    ok      ok    ok   ok     ok     ok      2.4x
-spaces-mobile      Cooperative  ok      ok    ok      ok    ok   ok     ok     ok      4.2x
-ts-special-chars   Cooperative  ok      ok    ok      ok    ok   ok     ok     ok      2.0x
-symlink-rust-like  Cooperative  ok      ok    ok      ok    ok   ok     ok     ok      4.3x
-large-file-assets  Cooperative  ok      ok    ok      ok    ok   ok     ok     ok      4.9x
-many-files-git     Cooperative  ok      ok    ok      ok    ok   ok     ok     ok      6.6x
+project            mode         set up  list  search  edit  git      build  tests  review  slowdown
+-----------------  -----------  ------  ----  ------  ----  -------  -----  -----  ------  --------
+clean-python       Cooperative  ok      ok    ok      ok    refused  ok     ok     ok      4.4x
+spaces-mobile      Cooperative  ok      ok    ok      ok    refused  ok     ok     ok      3.1x
+ts-special-chars   Cooperative  ok      ok    ok      ok    refused  ok     ok     ok      3.2x
+symlink-rust-like  Cooperative  ok      ok    ok      ok    refused  ok     ok     ok      2.0x
+large-file-assets  Cooperative  ok      ok    ok      ok    refused  ok     ok     ok      2.4x
+many-files-git     Cooperative  ok      ok    ok      ok    refused  ok     ok     ok      3.6x
 ```
 
 ### Whole-Workspace Snapshot Probe & Resolved Blockers (`§2` Confirmation)
 
 | Project | Everyday `capgate run --allow` result (macOS `Cooperative`, Spec 0036) | Expert whole-workspace `session init-workspace` probe (Spec 0036) |
 |---|---|---|
-| `clean-python` | All 8 steps `ok` (`2.4x`) | `ok` (`0.73s`) |
-| `spaces-mobile` | All 8 steps `ok` (`4.2x`) — spaces in `Sources/Launch Screen.txt` and `Preview Content/icon.png` accepted | `ok` (`0.10s`) |
-| `ts-special-chars` | All 8 steps `ok` (`2.0x`) — `[id].tsx`, `c++`, `@types`, `café-日本語.md` accepted across Rust, Rattle, AnTT, and WASM | `ok` (`0.13s`) |
-| `symlink-rust-like` | All 8 steps `ok` (`4.3x`) — contained relative symlinks resolved on base scan; escapes/loops/staged links rejected | `ok` (`0.12s`) |
-| `large-file-assets` | All 8 steps `ok` (`4.9x`) — 5 MiB fixtures supported under 64 MiB per-file / 256 MiB total snapshot ceilings | `ok` (`0.18s`) |
-| `many-files-git` | All 8 steps `ok` (`6.6x`) | `ok` (`4.79s`) — 4,200+ files supported under 65,536-entry snapshot ceiling |
+| `clean-python` | Core + build/tests `ok`, `git = refused` (`4.4x`) | `ok` (`0.73s`) |
+| `spaces-mobile` | Core + build/tests `ok`, `git = refused` (`3.1x`) — spaces in `Sources/Launch Screen.txt` and `Preview Content/icon.png` accepted | `ok` (`0.10s`) |
+| `ts-special-chars` | Core + build/tests `ok`, `git = refused` (`3.2x`) — `[id].tsx`, `c++`, `@types`, `café-日本語.md` accepted across Rust, Rattle, AnTT, and WASM | `ok` (`0.13s`) |
+| `symlink-rust-like` | Core + build/tests `ok`, `git = refused` (`2.0x`) — contained relative symlinks resolved on base scan; escapes/loops/staged links rejected | `ok` (`0.12s`) |
+| `large-file-assets` | Core + build/tests `ok`, `git = refused` (`2.4x`) — 5 MiB fixtures supported under 64 MiB per-file / 256 MiB total snapshot ceilings | `ok` (`0.18s`) |
+| `many-files-git` | Core + build/tests `ok`, `git = refused` (`3.6x`) | `ok` (`4.79s`) — 4,200+ files supported under 65,536-entry snapshot ceiling |
 
 **Status of prior Trial 1 blockers:**
 1. **Path character set (`validate_fs_path`):** Resolved in [Spec 0036](../specs/0036_wide_paths_symlinks_and_repo_limits.md) (printable ASCII + RFC 3629 UTF-8 in lockstep across Rust, Rattle, AnTT, and WASM).

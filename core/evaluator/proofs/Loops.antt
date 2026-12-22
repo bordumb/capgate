@@ -298,22 +298,22 @@ state_step_ground_lead state c tail cases not_slash not_dot not_ord =
           elim cases [
             | inl s0 ↦
                 let collapse = path_usable 1 0 u tail refl in
-                rw (s0, not_slash, not_dot, not_ord, has_u) (omega u_le, grind_qf (m3, m2, sub3, collapse))
+                rw (not_ord, s0, not_slash, not_dot, has_u) (omega u_le, grind_qf (m3, m2, sub3, collapse))
             | inr (inl s1) ↦
                 let collapse = path_usable 2 1 u tail refl in
-                rw (s1, not_slash, not_dot, not_ord, has_u) (omega u_le, grind_qf (m3, m2, sub3, collapse))
+                rw (not_ord, s1, not_slash, not_dot, has_u) (omega u_le, grind_qf (m3, m2, sub3, collapse))
             | inr (inr (inl s2)) ↦
                 let collapse = path_usable 3 2 u tail refl in
-                rw (s2, not_slash, not_dot, not_ord, has_u) (omega u_le, grind_qf (m3, m2, sub3, collapse))
+                rw (not_ord, s2, not_slash, not_dot, has_u) (omega u_le, grind_qf (m3, m2, sub3, collapse))
             | inr (inr (inr s3)) ↦
                 let collapse = path_usable 4 2 u tail refl in
-                rw (s3, not_slash, not_dot, not_ord, has_u) (omega u_le, grind_qf (m3, m2, sub3, collapse))
+                rw (not_ord, s3, not_slash, not_dot, has_u) (omega u_le, grind_qf (m3, m2, sub3, collapse))
           ]
       | false ↦ λ no_u. elim cases [
-          | inl s0 ↦ rw (s0, not_slash, not_dot, not_ord, no_u) refl
-          | inr (inl s1) ↦ rw (s1, not_slash, not_dot, not_ord, no_u) refl
-          | inr (inr (inl s2)) ↦ rw (s2, not_slash, not_dot, not_ord, no_u) refl
-          | inr (inr (inr s3)) ↦ rw (s3, not_slash, not_dot, not_ord, no_u) refl
+          | inl s0 ↦ rw (not_ord, s0, not_slash, not_dot, no_u) refl
+          | inr (inl s1) ↦ rw (not_ord, s1, not_slash, not_dot, no_u) refl
+          | inr (inr (inl s2)) ↦ rw (not_ord, s2, not_slash, not_dot, no_u) refl
+          | inr (inr (inr s3)) ↦ rw (not_ord, s3, not_slash, not_dot, no_u) refl
         ]
     ] refl
 
@@ -343,16 +343,16 @@ state_step_concrete state c tail cases =
               | true ↦ λ ord. elim cases [
                   | inl s0 ↦
                       let collapse = path_usable 1 0 0 tail refl in
-                      rw (s0, not_slash, not_dot, ord) (omega, collapse)
+                      rw (ord, s0, not_slash, not_dot) (omega, collapse)
                   | inr (inl s1) ↦
                       let collapse = path_usable 2 1 0 tail refl in
-                      rw (s1, not_slash, not_dot, ord) (omega, collapse)
+                      rw (ord, s1, not_slash, not_dot) (omega, collapse)
                   | inr (inr (inl s2)) ↦
                       let collapse = path_usable 3 2 0 tail refl in
-                      rw (s2, not_slash, not_dot, ord) (omega, collapse)
+                      rw (ord, s2, not_slash, not_dot) (omega, collapse)
                   | inr (inr (inr s3)) ↦
                       let collapse = path_usable 4 2 0 tail refl in
-                      rw (s3, not_slash, not_dot, ord) (omega, collapse)
+                      rw (ord, s3, not_slash, not_dot) (omega, collapse)
                 ]
               | false ↦ λ not_ord. state_step_ground_lead state c tail cases not_slash not_dot not_ord
             ] refl

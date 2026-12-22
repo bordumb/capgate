@@ -173,7 +173,8 @@ fn in_process_source_skips_socket_handshakes_and_honors_socket_revocation() {
     let leaf = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
     let chain = read_grant(&fx, &leaf);
     let tracker_obs = Arc::clone(&tracker);
-    let obs: GatewayObserver = Arc::new(move |gw: &Gateway| tracker_obs.sync_from_store(gw.store()));
+    let obs: GatewayObserver =
+        Arc::new(move |gw: &Gateway| tracker_obs.sync_from_store(gw.store()));
     let port = InProcessPort::open(
         Arc::clone(&fx.shared_gateway),
         None,
@@ -201,14 +202,8 @@ fn in_process_source_skips_socket_handshakes_and_honors_socket_revocation() {
     assert_eq!(connections.load(Ordering::SeqCst), 0);
 
     // Revoke over the authenticated Unix socket and verify the in-process source fails closed.
-    let revoke_bytes = sign_revoke_submission(
-        chain.raw(),
-        0,
-        &fx.root_kp,
-        fx.epoch.policy(),
-        fx.now,
-    )
-    .unwrap();
+    let revoke_bytes =
+        sign_revoke_submission(chain.raw(), 0, &fx.root_kp, fx.epoch.policy(), fx.now).unwrap();
     let mut rev_client = GatewayClient::connect(&fx.sock_path, &fx.gw_pub, &fx.root_kp).unwrap();
     let rev_res = rev_client.submit_revoke(&revoke_bytes).unwrap();
     assert_eq!(

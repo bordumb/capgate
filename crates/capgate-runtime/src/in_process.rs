@@ -184,7 +184,9 @@ mod tests {
         )
         .unwrap();
         let action_bytes = action.to_bytes();
-        let sig = leaf.sign_domain(DomainId::ActionPoP, &action_bytes).unwrap();
+        let sig = leaf
+            .sign_domain(DomainId::ActionPoP, &action_bytes)
+            .unwrap();
         let mut w = Writer::new();
         w.write_blob(chain.raw());
         w.write_blob(&action_bytes);
@@ -263,6 +265,7 @@ mod tests {
             skew: 30,
             schema: SCHEMA_VERSION_V2,
             trust_digest: trust_digest(profile.commitment_suite(), &trust),
+            observation: None,
         };
         let epoch = ValidatedEpoch::validate(policy.clone(), trust).unwrap();
         let state_path = dir.path().join("gw.sqlite");
@@ -305,13 +308,9 @@ mod tests {
         });
 
         let scope = ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap();
-        let call = TypedToolCall::new_with_schema(
-            SCHEMA_VERSION_V2,
-            CallOperation::ReadFile,
-            scope,
-            None,
-        )
-        .unwrap();
+        let call =
+            TypedToolCall::new_with_schema(SCHEMA_VERSION_V2, CallOperation::ReadFile, scope, None)
+                .unwrap();
 
         // Measure 5 socket calls vs 5 in-process calls.
         let t_sock = Instant::now();
@@ -335,7 +334,9 @@ mod tests {
             seq += 1;
         }
         let inproc_ms = t_inproc.elapsed().as_secs_f64() * 1000.0 / 5.0;
-        eprintln!("Step 1 measurement (5x 8KB read, Hybrid PQ): socket={sock_ms:.2}ms/call, in_process={inproc_ms:.2}ms/call");
+        eprintln!(
+            "Step 1 measurement (5x 8KB read, Hybrid PQ): socket={sock_ms:.2}ms/call, in_process={inproc_ms:.2}ms/call"
+        );
         assert_eq!(port.next_seq(chain.raw()).unwrap(), seq);
 
         // Wrong-principal action submitted through port is rejected fail-closed.

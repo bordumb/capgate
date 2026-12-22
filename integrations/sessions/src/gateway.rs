@@ -154,8 +154,9 @@ impl Source for Adapter {
         operation: CallOperation,
         resource: ResourceScope,
     ) -> Result<Vec<u8>, Fault> {
-        let call = TypedToolCall::new_with_schema(self.policy.schema, operation, resource, None)
-            .map_err(|_| Fault::Invalid)?;
+        let call =
+            TypedToolCall::new_with_schema(self.policy.call_schema(), operation, resource, None)
+                .map_err(|_| Fault::Invalid)?;
         self.submit_call(call)
     }
 
@@ -164,7 +165,7 @@ impl Source for Adapter {
         resource: ResourceScope,
         slice: ReadSlice,
     ) -> Result<(u64, Vec<u8>), Fault> {
-        if self.policy.schema == SCHEMA_VERSION_V2 {
+        if self.policy.schema >= SCHEMA_VERSION_V2 {
             let call =
                 TypedToolCall::new_read_slice(resource, slice).map_err(|_| Fault::Invalid)?;
             let raw = self.submit_call(call)?;

@@ -66,6 +66,7 @@ fn direct_gateway_submit_sockpuppet_retroactive_root_cutoff_and_mission_grant_na
                 skew: 30,
                 schema: SCHEMA_VERSION_V2,
                 trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &trust),
+                observation: None,
             };
             ValidatedEpoch::validate(policy, trust).unwrap()
         };
@@ -510,6 +511,7 @@ fn direct_gateway_submit_sockpuppet_retroactive_root_cutoff_and_mission_grant_na
                 strict_verdict: false,
                 require_anchor: true,
                 require_final_anchor: true,
+                require_strict_read_log: false,
             },
             Default::default(),
         )

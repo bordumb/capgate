@@ -27,13 +27,13 @@ pub mod adapter;
 pub mod classifier;
 pub mod executor;
 mod files;
+#[cfg(unix)]
+pub mod in_process;
 pub mod ipc;
 pub mod local_session;
 pub mod mcp;
 pub mod operations;
 pub mod state;
-#[cfg(unix)]
-pub mod in_process;
 #[cfg(unix)]
 pub mod transport;
 
@@ -46,14 +46,14 @@ pub use adapter::{
 pub use capgate_files::HostContainmentCapabilities;
 pub use classifier::*;
 pub use executor::*;
+#[cfg(unix)]
+pub use in_process::{GatewayObserver, InProcessPort};
 pub use ipc::*;
 pub use mcp::{
     MAX_MULTIPLEXED_PRINCIPALS, McpSession, MultiplexedMcpSession, MultiplexedPrincipal,
 };
 pub use operations::*;
 pub use state::*;
-#[cfg(unix)]
-pub use in_process::{GatewayObserver, InProcessPort};
 #[cfg(unix)]
 pub use transport::*;
 

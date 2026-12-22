@@ -7,7 +7,8 @@ use crate::{
     MAX_READ_SLICE_BYTES, MAX_RECORD_BYTES, MAX_SCOPE_LEN, MAX_SKEW_S, MAX_THRESHOLD_MEMBERS,
     MAX_TRUST_ENTRIES, MAX_TTL_LIMIT_S, MIN_TTL_LIMIT_S, NAMESPACE_FILESYSTEM, PROTOCOL_VERSION,
     ProfileId, ProtocolError, RecordDomain, RequestKind, SCHEMA_VERSION, SCHEMA_VERSION_V2,
-    SCOPE_BYTES, SuiteId, TOMBSTONE_DEPENDENCY_BYTES, TrustRole,
+    SCHEMA_VERSION_V3, SCOPE_BYTES, SuiteId, TOMBSTONE_DEPENDENCY_BYTES, TrustRole,
+    observation::ObservationPolicy,
 };
 
 /// Checked little-endian byte reader that enforces exact lengths without overflow or panic.
@@ -111,6 +112,14 @@ impl<'a> Reader<'a> {
     pub fn read_schema(&mut self) -> Result<u16, ProtocolError> {
         let s = self.read_u16()?;
         if s != SCHEMA_VERSION && s != SCHEMA_VERSION_V2 {
+            return Err(ProtocolError::UnsupportedSchema(s));
+        }
+        Ok(s)
+    }
+
+    pub fn read_policy_schema(&mut self) -> Result<u16, ProtocolError> {
+        let s = self.read_u16()?;
+        if s != SCHEMA_VERSION && s != SCHEMA_VERSION_V2 && s != SCHEMA_VERSION_V3 {
             return Err(ProtocolError::UnsupportedSchema(s));
         }
         Ok(s)
@@ -851,7 +860,7 @@ impl TrustBundle {
     }
 }
 
-/// `Policy = version:u16 | deployment | profile:u8 | mode:u8 | epoch:u64 | ttl_limit:u64 | skew:u64 | schema:u16 | trust_digest:b64`.
+/// `Policy = version:u16 | deployment | profile:u8 | mode:u8 | epoch:u64 | ttl_limit:u64 | skew:u64 | schema:u16 | trust_digest:b64 [| observation_release:u8 | observable]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyRecord {
     pub deployment: Deployment,
@@ -862,9 +871,28 @@ pub struct PolicyRecord {
     pub skew: u64,
     pub schema: u16,
     pub trust_digest: CanonicalDigest64,
+    pub observation: Option<ObservationPolicy>,
 }
 
 impl PolicyRecord {
+    /// Canonical `Call.schema` value bound to this policy (`1` for schema 1; `2` for schemas 2+).
+    pub const fn call_schema(&self) -> u16 {
+        if self.schema == SCHEMA_VERSION {
+            SCHEMA_VERSION
+        } else {
+            SCHEMA_VERSION_V2
+        }
+    }
+
+    /// Returns `true` iff this policy permits observation logging for `(namespace_id, requested_caps)`.
+    pub fn is_observable(&self, namespace_id: u16, requested_caps: u64) -> bool {
+        self.schema >= SCHEMA_VERSION_V3
+            && self
+                .observation
+                .as_ref()
+                .is_some_and(|obs| obs.covers(namespace_id, requested_caps))
+    }
+
     pub fn decode_exact(bytes: &[u8]) -> Result<Self, ProtocolError> {
         let mut r = Reader::new(bytes);
         let p = Self::decode(&mut r)?;
@@ -894,11 +922,16 @@ impl PolicyRecord {
         if skew > MAX_SKEW_S {
             return Err(ProtocolError::InvalidPolicy("skew must be 0..=30"));
         }
-        let schema = r.read_schema()?;
+        let schema = r.read_policy_schema()?;
         let alg = profile.commitment_suite().hash_alg();
         let trust_raw = r.read_array::<64>()?;
         let trust_digest =
             CanonicalDigest64::from_slot(alg, trust_raw).ok_or(ProtocolError::InvalidPadding)?;
+        let observation = if schema >= SCHEMA_VERSION_V3 {
+            Some(ObservationPolicy::decode(r)?)
+        } else {
+            None
+        };
         Ok(Self {
             deployment,
             profile,
@@ -908,6 +941,7 @@ impl PolicyRecord {
             skew,
             schema,
             trust_digest,
+            observation,
         })
     }
 
@@ -921,6 +955,11 @@ impl PolicyRecord {
         w.write_u64(self.skew);
         w.write_u16(self.schema);
         w.write_bytes(self.trust_digest.as_bytes());
+        if self.schema >= SCHEMA_VERSION_V3
+            && let Some(obs) = &self.observation
+        {
+            obs.encode(w);
+        }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -3178,18 +3217,29 @@ impl ReconcileRecordBody {
     }
 }
 
-/// Parsed outer signed log record envelope (`Record = domain:u8 | Signed(gw_suite, domain, body)`).
+/// Parsed outer signed log record envelope:
+/// - Domains `6, 7, 8, 14, 20`: `domain:u8 | Signed(gw_suite, domain, body)`
+/// - Domain `21` (`Observations`): `21:u8 | Signed(gw_suite, 21, body) | openings:blob`, where
+///   the record hash covers everything before `openings` (`Spec 0038 §3.3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedRecord {
     pub domain: RecordDomain,
     pub body: Vec<u8>,
     pub signature: Vec<u8>,
+    pub openings: Option<Vec<u8>>,
+    pub signed_prefix_len: usize,
     pub raw: Vec<u8>,
 }
 
 impl ParsedRecord {
+    /// Byte slice hashed under `DomainId::RecordDigest` (entire record for domains `6..=20`,
+    /// everything preceding `openings:blob` for `RecordDomain::Observations`).
+    pub fn hash_input(&self) -> &[u8] {
+        &self.raw[..self.signed_prefix_len]
+    }
+
     /// Parse header and body blob without yet knowing signer suite; validates exact trailing
-    /// signature length once the caller looks up the trusted receipt signer key.
+    /// signature length (and optional `openings` blob) once the caller resolves the signer key.
     pub fn peek_header(bytes: &[u8]) -> Result<(RecordDomain, Vec<u8>, &[u8]), ProtocolError> {
         if bytes.len() > MAX_RECORD_BYTES {
             return Err(ProtocolError::LengthOutOfBounds {
@@ -3208,7 +3258,7 @@ impl ParsedRecord {
         Ok((domain, body, sig))
     }
 
-    /// Extract `signer_kid` and `common` from the body (all four record kinds begin with `RecordCommon`).
+    /// Extract `signer_kid` and `common` from the body (all record kinds begin with `RecordCommon`).
     pub fn peek_common(body: &[u8]) -> Result<RecordCommon, ProtocolError> {
         let mut r = Reader::new(body);
         RecordCommon::decode(&mut r)
@@ -3219,6 +3269,11 @@ impl ParsedRecord {
         body: &[u8],
         signature: &[u8],
     ) -> Result<Vec<u8>, ProtocolError> {
+        if domain == RecordDomain::Observations {
+            return Err(ProtocolError::InvalidEnvelope(
+                "Observations records must use encode_observations_raw with openings",
+            ));
+        }
         let mut w = Writer::with_capacity(1 + 4 + body.len() + signature.len());
         w.write_u8(domain as u8);
         w.write_blob(body);
@@ -3233,24 +3288,64 @@ impl ParsedRecord {
         Ok(out)
     }
 
-    /// Verify exact signature length for the resolved signer suite.
+    /// Encode a `RecordDomain::Observations` record (`21:u8 | blob(body) | sig | blob(openings)`),
+    /// returning `(raw_record, signed_prefix_len)` and enforcing `<= MAX_RECORD_BYTES`.
+    pub fn encode_observations_raw(
+        body: &[u8],
+        signature: &[u8],
+        openings: &[u8],
+    ) -> Result<(Vec<u8>, usize), ProtocolError> {
+        let prefix_len = 1usize
+            .checked_add(4)
+            .and_then(|n| n.checked_add(body.len()))
+            .and_then(|n| n.checked_add(signature.len()))
+            .ok_or(ProtocolError::LengthOverflow)?;
+        let total_len = prefix_len
+            .checked_add(4)
+            .and_then(|n| n.checked_add(openings.len()))
+            .ok_or(ProtocolError::LengthOverflow)?;
+        if total_len > MAX_RECORD_BYTES {
+            return Err(ProtocolError::LengthOutOfBounds {
+                field: "record",
+                len: total_len,
+            });
+        }
+        let mut w = Writer::with_capacity(total_len);
+        w.write_u8(RecordDomain::Observations as u8);
+        w.write_blob(body);
+        w.write_bytes(signature);
+        debug_assert_eq!(w.as_bytes().len(), prefix_len);
+        w.write_blob(openings);
+        Ok((w.into_bytes(), prefix_len))
+    }
+
+    /// Verify exact signature length (and `openings` blob for `Observations`) for `suite`.
     pub fn finish_with_suite(bytes: &[u8], suite: SuiteId) -> Result<Self, ProtocolError> {
-        let (domain, body, sig) = Self::peek_header(bytes)?;
-        let mut sr = Reader::new(sig);
+        let (domain, body, tail) = Self::peek_header(bytes)?;
+        let tail_offset = bytes.len() - tail.len();
+        let mut sr = Reader::new(tail);
         let parsed_sig =
             sr.read_signature_for_suite(suite)
                 .map_err(|_| ProtocolError::LengthOutOfBounds {
                     field: "record.signature",
-                    len: sig.len(),
+                    len: tail.len(),
                 })?;
+        let signed_prefix_len = tail_offset + sr.position();
+        let openings = if domain == RecordDomain::Observations {
+            Some(sr.read_blob(MAX_RECORD_BYTES, "record.openings")?.to_vec())
+        } else {
+            None
+        };
         sr.finish().map_err(|_| ProtocolError::LengthOutOfBounds {
             field: "record.signature",
-            len: sig.len(),
+            len: tail.len(),
         })?;
         Ok(Self {
             domain,
             body,
             signature: parsed_sig,
+            openings,
+            signed_prefix_len,
             raw: bytes.to_vec(),
         })
     }

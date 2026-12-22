@@ -287,6 +287,7 @@ fn pure_fips_205_slh_dsa_shake_256f_pinned_vector_and_profile_stateless_hash_agi
             strict_verdict: false,
             require_anchor: true,
             require_final_anchor: true,
+            require_strict_read_log: false,
         },
     )
     .unwrap();
@@ -327,6 +328,7 @@ fn pure_fips_205_slh_dsa_shake_256f_pinned_vector_and_profile_stateless_hash_agi
             skew: 30,
             schema: SCHEMA_VERSION_V2,
             trust_digest: trust_digest(rejected_profile.commitment_suite(), &tb),
+            observation: None,
         };
         assert!(matches!(
             ValidatedEpoch::validate(pol, tb),
@@ -401,6 +403,7 @@ fn pure_fips_205_slh_dsa_shake_256f_pinned_vector_and_profile_stateless_hash_agi
             skew: 30,
             schema: SCHEMA_VERSION_V2,
             trust_digest: trust_digest(ProfileId::StatelessHash.commitment_suite(), &tb),
+            observation: None,
         };
         let up_epoch = ValidatedEpoch::validate(pol, tb).unwrap();
         let up_chain_raw = mint_root_grant(
@@ -457,6 +460,7 @@ fn pure_fips_205_slh_dsa_shake_256f_pinned_vector_and_profile_stateless_hash_agi
         skew: 30,
         schema: SCHEMA_VERSION_V2,
         trust_digest: trust_digest(ProfileId::StatelessHash.commitment_suite(), &q_tb),
+        observation: None,
     };
     let q_epoch = ValidatedEpoch::validate(q_pol, q_tb).unwrap();
     let up_5_to_4_intent = prepare_threshold_root_grant(

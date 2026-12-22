@@ -207,6 +207,7 @@ fn post_quantum_profiles_reject_classical_or_weaker_witness_keys_and_preserve_fi
         strict_verdict: false,
         require_anchor: true,
         require_final_anchor: true,
+        require_strict_read_log: false,
     };
     assert!(matches!(
         bundle_no_anchor.verify_with_witness_and_release_manifest(

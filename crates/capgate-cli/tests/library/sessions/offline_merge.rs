@@ -517,6 +517,7 @@ fn three_enclave_disconnected_merge_across_two_domains_and_fault_injected_negati
         strict_verdict: false,
         require_anchor: true,
         require_final_anchor: true,
+        require_strict_read_log: false,
     };
     assert!(matches!(
         verify_and_merge_enclaves(&ns2_mission, &ns2_inputs, ns2_reqs, Default::default()),
@@ -620,6 +621,7 @@ fn three_enclave_disconnected_merge_across_two_domains_and_fault_injected_negati
             strict_verdict: false,
             require_anchor: true,
             require_final_anchor: true,
+            require_strict_read_log: false,
         },
         Default::default(),
     );

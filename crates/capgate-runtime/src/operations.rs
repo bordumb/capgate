@@ -742,6 +742,7 @@ mod tests {
             skew: 30,
             schema: SCHEMA_VERSION,
             trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust),
+            observation: None,
         };
         let epoch1 = ValidatedEpoch::validate(policy, trust).unwrap();
         let store = StateStore::provision_with_root(&db, &epoch1, &ws).unwrap();

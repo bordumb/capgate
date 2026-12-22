@@ -446,19 +446,19 @@ impl KeyringGatewaySource {
         if let Some(ref tracker) = self.revocation {
             tracker.watch_route(route_idx, supp_tombstones);
         }
-        let start_seq = match self.transport.query_initial_seq(
-            &self.leaf_key,
-            self.epoch.policy(),
-            chain.raw(),
-        ) {
-            Ok(seq) => seq,
-            Err(err) => {
-                if let Some(ref tracker) = self.revocation {
-                    tracker.unwatch_route(route_idx);
+        let start_seq =
+            match self
+                .transport
+                .query_initial_seq(&self.leaf_key, self.epoch.policy(), chain.raw())
+            {
+                Ok(seq) => seq,
+                Err(err) => {
+                    if let Some(ref tracker) = self.revocation {
+                        tracker.unwatch_route(route_idx);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
-        };
+            };
         let min_exp = chain_min_exp(&chain);
         let has_quotas = chain_has_quotas(&chain);
         self.routes.push(KeyringRoute {
@@ -481,7 +481,7 @@ impl KeyringGatewaySource {
         let route_idx =
             self.select_route_or_primary(CallOperation::ListDirectory, &dir_scope, now)?;
         let call = TypedToolCall::new_with_schema(
-            self.epoch.policy().schema,
+            self.epoch.policy().call_schema(),
             CallOperation::ListDirectory,
             dir_scope,
             None,
@@ -545,7 +545,7 @@ impl KeyringGatewaySource {
         slice: ReadSlice,
         now: u64,
     ) -> Result<(u64, Vec<u8>, bool), VfsFault> {
-        if self.epoch.policy().schema == SCHEMA_VERSION_V2 {
+        if self.epoch.policy().schema >= SCHEMA_VERSION_V2 {
             let call =
                 TypedToolCall::new_read_slice(file_scope, slice).map_err(|_| VfsFault::Invalid)?;
             let (res, evicted_now) = self.submit_on_route(route_idx, call, now);
@@ -556,7 +556,7 @@ impl KeyringGatewaySource {
             return Ok((total_size, bytes.to_vec(), evicted_now));
         }
         let call = TypedToolCall::new_with_schema(
-            self.epoch.policy().schema,
+            self.epoch.policy().call_schema(),
             CallOperation::ReadFile,
             file_scope,
             None,
@@ -590,12 +590,17 @@ impl KeyringGatewaySource {
         now: u64,
     ) -> Result<(), VfsFault> {
         let call = match op {
-            CallOperation::ReadFile if self.epoch.policy().schema == SCHEMA_VERSION_V2 => {
+            CallOperation::ReadFile if self.epoch.policy().schema >= SCHEMA_VERSION_V2 => {
                 let probe = ReadSlice::new(0, 0).map_err(|_| VfsFault::Invalid)?;
                 TypedToolCall::new_read_slice(scope, probe).map_err(|_| VfsFault::Invalid)?
             }
-            other => TypedToolCall::new_with_schema(self.epoch.policy().schema, other, scope, None)
-                .map_err(|_| VfsFault::Invalid)?,
+            other => TypedToolCall::new_with_schema(
+                self.epoch.policy().call_schema(),
+                other,
+                scope,
+                None,
+            )
+            .map_err(|_| VfsFault::Invalid)?,
         };
         let (res, _) = self.submit_on_route(0, call, now);
         match res {

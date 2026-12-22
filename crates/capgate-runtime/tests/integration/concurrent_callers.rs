@@ -104,6 +104,7 @@ fn concurrent_siblings_isolate_ids_denials_and_revocation_across_restart() {
             skew: 30,
             schema: SCHEMA_VERSION,
             trust_digest: trust_digest(root.suite(), &trust),
+            observation: None,
         },
         trust,
     )

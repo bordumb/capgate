@@ -16,8 +16,10 @@ use capgate_crypto::{
 };
 use capgate_protocol::{
     ActionSubmission, AuthRecordBody, DecisionFrameV1, DecisionKind, Deployment, DomainId,
-    EnvelopeKind, EvaluateActionRequestV1, EvaluateActionRequestV2, ObjectId, ParsedRecord,
-    RecordDomain, RequestKind, ResourceScope, TrustRole, decode_envelope, to_hex,
+    EnvelopeKind, EvaluateActionRequestV1, EvaluateActionRequestV2, ObjectId,
+    ObservationsRecordBody, ParsedRecord, ReasonCode, RecordDomain, RedactedObservationSlot,
+    RequestKind, ResourceScope, TrustRole, decode_envelope, decode_observation_openings,
+    encode_redacted_observation_openings, to_hex,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -83,6 +85,29 @@ impl RedactionFilter {
         }
         RedactionDecision::Disclose
     }
+
+    /// Redact a single observation entry using the same path/payload filter as `Auth` records.
+    pub fn decide_observation(&self, call: &capgate_protocol::TypedToolCall) -> RedactionDecision {
+        let has_payload = call.write_bytes().is_some()
+            || call
+                .adapter_v2()
+                .is_some_and(|a| !a.adapter_body().is_empty());
+        if self.withhold_all_payloads && has_payload {
+            return RedactionDecision::Withhold {
+                reason: "withhold_all_payloads".into(),
+            };
+        }
+        if !self.keep_paths.is_empty() || !self.keep_receipts.is_empty() {
+            let res = call.resource();
+            let path_kept = self.keep_paths.iter().any(|p| p.contains(res));
+            if !path_kept {
+                return RedactionDecision::Withhold {
+                    reason: "outside_keep_filter".into(),
+                };
+            }
+        }
+        RedactionDecision::Disclose
+    }
 }
 
 /// Summary returned after producing and self-verifying a redacted audit bundle.
@@ -114,7 +139,13 @@ pub fn redact_audit_bundle(
     out_dir: &Path,
     filter: &RedactionFilter,
 ) -> Result<RedactionSummary, SdkError> {
-    redact_bundle_with_policy(src, deployment, out_dir, |ctx| filter.decide(ctx))
+    redact_bundle_with_policies(
+        src,
+        deployment,
+        out_dir,
+        |ctx| filter.decide(ctx),
+        |call| filter.decide_observation(call),
+    )
 }
 
 /// Verify a source bundle from genesis, apply a custom `policy` predicate (composable by
@@ -124,7 +155,19 @@ pub fn redact_bundle_with_policy(
     src: &RedactSourcePaths<'_>,
     deployment: &Deployment,
     out_dir: &Path,
+    policy: impl FnMut(&ActionRedactionContext<'_>) -> RedactionDecision,
+) -> Result<RedactionSummary, SdkError> {
+    redact_bundle_with_policies(src, deployment, out_dir, policy, |_| {
+        RedactionDecision::Disclose
+    })
+}
+
+fn redact_bundle_with_policies(
+    src: &RedactSourcePaths<'_>,
+    deployment: &Deployment,
+    out_dir: &Path,
     mut policy: impl FnMut(&ActionRedactionContext<'_>) -> RedactionDecision,
+    mut obs_policy: impl FnMut(&capgate_protocol::TypedToolCall) -> RedactionDecision,
 ) -> Result<RedactionSummary, SdkError> {
     let full_report = verify_redact_source_bundle(src, deployment)?;
     let raw_jsonl = read_input(src.jsonl)?;
@@ -136,8 +179,13 @@ pub fn redact_bundle_with_policy(
         .values()
         .map(|ep| (*ep.policy_digest().as_bytes(), ep))
         .collect();
-    let (redacted_jsonl, omissions) =
-        build_redacted_stream(&entries, deployment, &policies_by_digest, &mut policy)?;
+    let (redacted_jsonl, omissions) = build_redacted_stream(
+        &entries,
+        deployment,
+        &policies_by_digest,
+        &mut policy,
+        &mut obs_policy,
+    )?;
     let manifest = OmissionManifest::new(
         deployment.clone(),
         full_report.record_count,
@@ -234,6 +282,7 @@ fn build_redacted_stream(
     deployment: &Deployment,
     policies: &BTreeMap<[u8; 64], &ValidatedEpoch>,
     policy: &mut impl FnMut(&ActionRedactionContext<'_>) -> RedactionDecision,
+    obs_policy: &mut impl FnMut(&capgate_protocol::TypedToolCall) -> RedactionDecision,
 ) -> Result<(String, Vec<OmissionEntry>), SdkError> {
     let mut out_jsonl = String::new();
     let mut omissions = Vec::new();
@@ -244,49 +293,80 @@ fn build_redacted_stream(
             ));
         };
         let (domain, body, _) = ParsedRecord::peek_header(raw)?;
+        if domain == RecordDomain::Observations {
+            redact_observations_record(
+                raw,
+                &body,
+                policies,
+                obs_policy,
+                &mut out_jsonl,
+                &mut omissions,
+            )?;
+            continue;
+        }
         if domain != RecordDomain::Auth {
             out_jsonl.push_str(&format!("{{\"record\":\"{}\"}}\n", to_hex(raw)));
             continue;
         }
-        let auth = AuthRecordBody::decode_exact(&body)?;
-        if auth.request_kind != RequestKind::Action {
-            // Revoke records are never withheld.
-            out_jsonl.push_str(&format!("{{\"record\":\"{}\"}}\n", to_hex(raw)));
-            continue;
-        }
-        let sub = ActionSubmission::decode_exact(&auth.evidence)?;
-        let (_, dec_payload) = decode_envelope(&auth.decision)?;
-        let dec = DecisionFrameV1::decode_exact(dec_payload)?;
-        let ctx = ActionRedactionContext {
-            log_index: auth.common.log_index,
-            receipt_id: auth.receipt_id,
-            submission: &sub,
-            decision: &dec,
-            raw_evidence_bytes: &auth.evidence,
-        };
-        match policy(&ctx) {
-            RedactionDecision::Disclose => {
-                out_jsonl.push_str(&format!("{{\"record\":\"{}\"}}\n", to_hex(raw)));
-            }
-            RedactionDecision::Withhold { reason } => {
-                let record_hash = compute_verified_record_hash(raw, &auth.common, policies)?;
-                let stub = RedactedRecordStub::new(
-                    auth.common.log_index,
-                    record_hash,
-                    auth.common.recorded_at,
-                    auth.common.policy_digest,
-                    auth.common.signer_kid,
-                    auth.common.previous_record_hash,
-                    auth.receipt_id,
-                )?;
-                let omission =
-                    build_action_omission(&auth, &sub, &dec, deployment, record_hash, reason)?;
-                out_jsonl.push_str(&stub.to_jsonl_line());
-                omissions.push(omission);
-            }
-        }
+        redact_auth_record(
+            raw,
+            &body,
+            deployment,
+            policies,
+            policy,
+            &mut out_jsonl,
+            &mut omissions,
+        )?;
     }
     Ok((out_jsonl, omissions))
+}
+
+fn redact_auth_record(
+    raw: &[u8],
+    body: &[u8],
+    deployment: &Deployment,
+    policies: &BTreeMap<[u8; 64], &ValidatedEpoch>,
+    policy: &mut impl FnMut(&ActionRedactionContext<'_>) -> RedactionDecision,
+    out_jsonl: &mut String,
+    omissions: &mut Vec<OmissionEntry>,
+) -> Result<(), SdkError> {
+    let auth = AuthRecordBody::decode_exact(body)?;
+    if auth.request_kind != RequestKind::Action {
+        out_jsonl.push_str(&format!("{{\"record\":\"{}\"}}\n", to_hex(raw)));
+        return Ok(());
+    }
+    let sub = ActionSubmission::decode_exact(&auth.evidence)?;
+    let (_, dec_payload) = decode_envelope(&auth.decision)?;
+    let dec = DecisionFrameV1::decode_exact(dec_payload)?;
+    let ctx = ActionRedactionContext {
+        log_index: auth.common.log_index,
+        receipt_id: auth.receipt_id,
+        submission: &sub,
+        decision: &dec,
+        raw_evidence_bytes: &auth.evidence,
+    };
+    match policy(&ctx) {
+        RedactionDecision::Disclose => {
+            out_jsonl.push_str(&format!("{{\"record\":\"{}\"}}\n", to_hex(raw)));
+        }
+        RedactionDecision::Withhold { reason } => {
+            let record_hash = compute_verified_record_hash(raw, &auth.common, policies)?;
+            let stub = RedactedRecordStub::new(
+                auth.common.log_index,
+                record_hash,
+                auth.common.recorded_at,
+                auth.common.policy_digest,
+                auth.common.signer_kid,
+                auth.common.previous_record_hash,
+                auth.receipt_id,
+            )?;
+            let omission =
+                build_action_omission(&auth, &sub, &dec, deployment, record_hash, reason)?;
+            out_jsonl.push_str(&stub.to_jsonl_line());
+            omissions.push(omission);
+        }
+    }
+    Ok(())
 }
 
 fn compute_verified_record_hash(
@@ -302,7 +382,112 @@ fn compute_verified_record_hash(
         TrustRole::ReceiptSigner,
         common.recorded_at,
     )?;
-    Ok(digest_slot(signer.key.suite, DomainId::RecordDigest, raw).into_bytes())
+    Ok(capgate_crypto::compute_record_hash(signer.key.suite, raw)?.into_bytes())
+}
+
+fn redact_observations_record(
+    raw: &[u8],
+    body: &[u8],
+    policies: &BTreeMap<[u8; 64], &ValidatedEpoch>,
+    obs_policy: &mut impl FnMut(&capgate_protocol::TypedToolCall) -> RedactionDecision,
+    out_jsonl: &mut String,
+    omissions: &mut Vec<OmissionEntry>,
+) -> Result<(), SdkError> {
+    let obs = ObservationsRecordBody::decode_exact(body)?;
+    let common = obs.common();
+    let ep = policies
+        .get(&common.policy_digest)
+        .ok_or_else(|| SdkError::Evidence("record references unknown policy_digest".into()))?;
+    let signer = ep.lookup_key(
+        &common.signer_kid,
+        TrustRole::ReceiptSigner,
+        common.recorded_at,
+    )?;
+    let parsed = ParsedRecord::finish_with_suite(raw, signer.key.suite)?;
+    let openings_bytes = parsed
+        .openings
+        .as_deref()
+        .ok_or_else(|| SdkError::Evidence("Observations record missing openings".into()))?;
+    let openings = decode_observation_openings(openings_bytes, obs.batch().count())?;
+    let (slots, omitted_positions, omitted_bytes, first_reason) =
+        filter_observation_openings(openings, obs_policy);
+    if omitted_positions.is_empty() {
+        out_jsonl.push_str(&format!("{{\"record\":\"{}\"}}\n", to_hex(raw)));
+        return Ok(());
+    }
+    let redacted_openings = encode_redacted_observation_openings(&slots);
+    let (redacted_raw, prefix_len) =
+        ParsedRecord::encode_observations_raw(&parsed.body, &parsed.signature, &redacted_openings)?;
+    let record_hash = digest_slot(
+        signer.key.suite,
+        DomainId::RecordDigest,
+        &redacted_raw[..prefix_len],
+    )
+    .into_bytes();
+    out_jsonl.push_str(&format!("{{\"record\":\"{}\"}}\n", to_hex(&redacted_raw)));
+    omissions.push(build_observation_omission(
+        &obs,
+        record_hash,
+        omitted_bytes,
+        first_reason,
+        omitted_positions,
+    )?);
+    Ok(())
+}
+
+fn filter_observation_openings(
+    openings: Vec<capgate_protocol::ObservationOpening>,
+    obs_policy: &mut impl FnMut(&capgate_protocol::TypedToolCall) -> RedactionDecision,
+) -> (Vec<RedactedObservationSlot>, Vec<u16>, u64, Option<String>) {
+    let mut slots = Vec::with_capacity(openings.len());
+    let mut omitted_positions = Vec::new();
+    let mut omitted_bytes = 0u64;
+    let mut first_reason: Option<String> = None;
+    for (idx, opening) in openings.into_iter().enumerate() {
+        match obs_policy(opening.request().call()) {
+            RedactionDecision::Disclose => {
+                slots.push(RedactedObservationSlot::Disclosed(Box::new(opening)));
+            }
+            RedactionDecision::Withhold { reason } => {
+                omitted_positions.push(idx as u16);
+                omitted_bytes += (opening.request().to_bytes().len()
+                    + capgate_protocol::ObservationResult::WIRE_BYTES)
+                    as u64;
+                if first_reason.is_none() {
+                    first_reason = Some(reason);
+                }
+                slots.push(RedactedObservationSlot::Withheld);
+            }
+        }
+    }
+    (slots, omitted_positions, omitted_bytes, first_reason)
+}
+
+fn build_observation_omission(
+    obs: &ObservationsRecordBody,
+    record_hash: [u8; 64],
+    omitted_bytes: u64,
+    first_reason: Option<String>,
+    omitted_positions: Vec<u16>,
+) -> Result<OmissionEntry, SdkError> {
+    Ok(OmissionEntry::new(OmissionEntryFields {
+        log_index: obs.common().log_index,
+        record_hash,
+        receipt_id: obs.batch().batch_id(),
+        kind: OmissionKind::ObservationOpening,
+        action_digest: [0u8; 64],
+        chain_digest: *obs.batch().chain_digest(),
+        omitted_byte_len: omitted_bytes,
+        reason: first_reason.unwrap_or_else(|| "redacted_observation".into()),
+        decision: DecisionKind::Allow,
+        reason_code: ReasonCode::Ok,
+        backend: obs.backend(),
+        host_flags: 0,
+        stream_key_bytes: None,
+        stream_seq_after: None,
+        reserved_quotas: Vec::new(),
+        omitted_positions,
+    })?)
 }
 
 fn build_action_omission(
@@ -333,6 +518,7 @@ fn build_action_omission(
         stream_key_bytes,
         stream_seq_after,
         reserved_quotas,
+        omitted_positions: Vec::new(),
     })?)
 }
 

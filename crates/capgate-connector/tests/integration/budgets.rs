@@ -206,6 +206,7 @@ fn assert_offline_audit_and_zero_secret_leaks(
         strict_verdict: false,
         require_anchor: true,
         require_final_anchor: true,
+        require_strict_read_log: false,
     };
     let ok_v = BTreeMap::from([(
         NAMESPACE_CONNECTOR,

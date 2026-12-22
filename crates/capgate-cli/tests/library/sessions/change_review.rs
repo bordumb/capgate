@@ -870,6 +870,7 @@ fn staged_cow_review_diff_completeness_isolated_test_revocation_cas_conflict_and
             strict_verdict: false,
             require_anchor: true,
             require_final_anchor: true,
+            require_strict_read_log: false,
         },
         verifiers,
     )

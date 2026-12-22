@@ -255,12 +255,8 @@ pub(crate) fn log_head(tx: &rusqlite::Transaction<'_>) -> Result<(u64, [u8; 64])
                 TrustRole::ReceiptSigner,
                 common.recorded_at,
             )?;
-            let expected = digest_slot(
-                signer.key.suite,
-                capgate_protocol::DomainId::RecordDigest,
-                &raw,
-            )
-            .into_bytes();
+            let expected =
+                capgate_crypto::compute_record_hash(signer.key.suite, &raw)?.into_bytes();
             if hash != expected {
                 return Err(RuntimeError::State(
                     "cached log head hash disagrees with signed record".into(),

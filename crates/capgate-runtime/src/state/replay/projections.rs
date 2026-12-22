@@ -122,6 +122,33 @@ impl<'a> Projections<'a> {
         Ok(())
     }
 
+    pub(super) fn observations(
+        &mut self,
+        deployment: &Deployment,
+        obs: &capgate_protocol::ObservationsRecordBody,
+    ) -> Result<(), RuntimeError> {
+        let chain = capgate_protocol::DelegationChain::decode_exact(obs.chain_bytes())?;
+        let root = &chain.hops()[0];
+        let batch = obs.batch();
+        let root_key =
+            crate::root_binding_key(deployment, &root.body().parent_kid, root.body().chain_id);
+        self.roots
+            .entry(root_key)
+            .or_insert_with(|| root.raw_signed().to_vec());
+        if batch.count() > 0 {
+            let stream = stream_db_key(&StreamKey {
+                deployment_bytes: deployment.to_bytes(),
+                root_kid: root.body().parent_kid,
+                chain_id: root.body().chain_id,
+                terminal_hop_digest: capgate_crypto::terminal_hop_digest(&chain),
+                leaf_kid: *batch.leaf_kid(),
+            });
+            let final_seq = batch.first_seq() + (batch.count() as u64 - 1);
+            self.streams.insert(stream, final_seq);
+        }
+        Ok(())
+    }
+
     pub(super) fn dispatch(&mut self, dispatch: DispatchRecordBody) -> Result<(), RuntimeError> {
         let attempt = self
             .attempts

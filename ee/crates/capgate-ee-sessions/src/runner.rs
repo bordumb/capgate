@@ -1479,7 +1479,7 @@ fn verify_row_signer_and_sig<'a>(
     let parsed = ParsedRecord::finish_with_suite(rec_bytes, signer.suite)?;
     verify_domain(signer, domain.domain_id(), &parsed.body, &parsed.signature)
         .map_err(|e| RuntimeError::State(format!("runner log signature failed: {e}")))?;
-    let computed = digest_slot(signer.suite, DomainId::RecordDigest, rec_bytes);
+    let computed = digest_slot(signer.suite, DomainId::RecordDigest, parsed.hash_input());
     if computed.as_bytes() != rec_hash {
         return Err(RuntimeError::State(
             "runner log record_hash mismatch".into(),

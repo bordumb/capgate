@@ -62,6 +62,7 @@ pub(super) fn run_merge_enclaves(flags: &[String]) -> CliResult<()> {
         strict_verdict: false,
         require_anchor: p.has("--require-anchor") || p.has("--require-final-anchor"),
         require_final_anchor: p.has("--require-final-anchor"),
+        require_strict_read_log: false,
     };
     let report = verify_and_merge_enclaves_with_options(
         &mission,

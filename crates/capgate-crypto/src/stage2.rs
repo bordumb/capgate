@@ -498,7 +498,7 @@ fn validate_stage2_action_bindings(
     if a.policy_digest() != expected_pol_digest.as_bytes() {
         return Err(CryptoError::PolicyMismatch("action policy_digest mismatch"));
     }
-    if a.call().schema() != policy.schema {
+    if a.call().schema() != policy.call_schema() {
         return Err(CryptoError::PolicyMismatch("action call schema mismatch"));
     }
     if let Some(adapter) = a.call().adapter_v2() {

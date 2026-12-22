@@ -817,6 +817,7 @@ fn assert_wasm_bundle_replay_parity(
         require_anchor: true,
         require_final_anchor: true,
         redacted: false,
+        require_strict_read_log: false,
     };
     let mut input = BundleBytesInput {
         deployment: &env.deployment,

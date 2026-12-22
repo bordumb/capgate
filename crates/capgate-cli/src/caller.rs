@@ -682,7 +682,7 @@ fn build_cli_legacy_call(
     let leaf = load_secret_key(p.path("--leaf-key")?)?;
     let policy_path = policy_opt.ok_or("missing required flag --policy")?;
     let policy = PolicyRecord::decode_exact(&read_input(policy_path)?)?;
-    let call = raw_call.with_schema(policy.schema)?;
+    let call = raw_call.with_schema(policy.call_schema())?;
     Ok((chain_bytes, leaf, policy, call))
 }
 

@@ -59,6 +59,7 @@ fn end_to_end_gateway_scenario_and_offline_replay() {
         skew: 30,
         schema: SCHEMA_VERSION,
         trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &trust),
+        observation: None,
     };
     let epoch = ValidatedEpoch::validate(policy, trust).unwrap();
     let pol_digest = policy_digest(epoch.policy()).into_bytes();

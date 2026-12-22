@@ -46,6 +46,9 @@ pub(super) fn verify_log_tail_inner(
             RecordDomain::Exec => replay.execute(&record, options)?,
             RecordDomain::Reconcile => replay.reconcile(&record, options)?,
             RecordDomain::Checkpoint => replay.checkpoint(&record, options)?,
+            RecordDomain::Observations => {
+                let _ = replay.verify_observations(&record, &mut trust, options, None)?;
+            }
         }
     }
 
@@ -137,7 +140,7 @@ fn seed_replay_from_snapshot(
     }
     for tk in snapshot.tombstones() {
         let key = decode_tombstone_db_key(tk, &dep_bytes)?;
-        replay.tombstones.insert(key);
+        replay.tombstone_times.insert(key, 0);
     }
     for pool in snapshot.quota_pools() {
         let key = decode_tombstone_db_key(pool.tombstone_key(), &dep_bytes)?;

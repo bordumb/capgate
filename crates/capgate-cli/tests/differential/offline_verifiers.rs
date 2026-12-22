@@ -669,6 +669,7 @@ fn verify_in_pure_rust(spec: &BundleSpec, expected_native: &Value) {
         require_anchor: spec.require_anchor,
         require_final_anchor: spec.require_final_anchor,
         redacted: spec.redacted,
+        require_strict_read_log: false,
     };
     let outcome = verify_bundle_bytes(&input, reqs).expect("pure rust verify_bundle_bytes");
     assert_eq!(

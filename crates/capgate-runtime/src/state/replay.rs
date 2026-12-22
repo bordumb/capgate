@@ -163,11 +163,7 @@ impl StoredLog {
                 TrustRole::ReceiptSigner,
                 common.recorded_at,
             )?;
-            let digest = digest_slot(
-                signer.key.suite,
-                capgate_protocol::DomainId::RecordDigest,
-                raw,
-            );
+            let digest = capgate_crypto::compute_record_hash(signer.key.suite, raw)?;
             if digest.as_bytes() != cached_hash {
                 return Err(RuntimeError::State(format!(
                     "cached log.record_hash disagrees with signed record at index {index}"
@@ -207,6 +203,10 @@ impl StoredLog {
                     )?;
                 }
                 RecordDomain::Checkpoint => {}
+                RecordDomain::Observations => {
+                    let obs = capgate_protocol::ObservationsRecordBody::decode_exact(&body)?;
+                    expected.observations(deployment, &obs)?;
+                }
             }
         }
         Ok(expected)

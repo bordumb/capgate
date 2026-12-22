@@ -384,11 +384,7 @@ fn verify_tail_cached_columns(
             TrustRole::ReceiptSigner,
             common.recorded_at,
         )?;
-        let digest = digest_slot(
-            signer.key.suite,
-            capgate_protocol::DomainId::RecordDigest,
-            raw,
-        );
+        let digest = capgate_crypto::compute_record_hash(signer.key.suite, raw)?;
         if digest.as_bytes() != cached_hash {
             return Err(RuntimeError::State(format!(
                 "cached tail log.record_hash disagrees at index {}",
@@ -427,7 +423,7 @@ fn seed_temp_tables_from_snapshot(
                 let rec = ReconcileRecordBody::decode_exact(&body)?;
                 attempts::record_reconciled(conn, rec.auth_receipt_id(), rec.resolved_outcome())?;
             }
-            RecordDomain::Dispatch | RecordDomain::Checkpoint => {}
+            RecordDomain::Dispatch | RecordDomain::Checkpoint | RecordDomain::Observations => {}
         }
     }
     ownership::init_from_snapshot(conn, snapshot.component_owners(), tail_records)?;
@@ -544,6 +540,32 @@ fn apply_tail_records_to_delta(
                 delta.touched_attempts.insert(rec.auth_receipt_id());
             }
             RecordDomain::Checkpoint => {}
+            RecordDomain::Observations => {
+                let obs = capgate_protocol::ObservationsRecordBody::decode_exact(&body)?;
+                let chain = capgate_protocol::DelegationChain::decode_exact(obs.chain_bytes())?;
+                let root = &chain.hops()[0];
+                let batch = obs.batch();
+                let root_key = crate::root_binding_key(
+                    deployment,
+                    &root.body().parent_kid,
+                    root.body().chain_id,
+                );
+                delta
+                    .roots
+                    .entry(root_key)
+                    .or_insert_with(|| root.raw_signed().to_vec());
+                if batch.count() > 0 {
+                    let stream = stream_db_key(&StreamKey {
+                        deployment_bytes: deployment.to_bytes(),
+                        root_kid: root.body().parent_kid,
+                        chain_id: root.body().chain_id,
+                        terminal_hop_digest: capgate_crypto::terminal_hop_digest(&chain),
+                        leaf_kid: *batch.leaf_kid(),
+                    });
+                    let final_seq = batch.first_seq() + (batch.count() as u64 - 1);
+                    delta.streams.insert(stream, final_seq);
+                }
+            }
         }
     }
     Ok(())

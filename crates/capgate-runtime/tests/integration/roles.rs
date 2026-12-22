@@ -91,6 +91,7 @@ fn recorded_leaf_cannot_be_promoted() {
                 skew: 30,
                 schema: SCHEMA_VERSION,
                 trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust),
+                observation: None,
             };
             ValidatedEpoch::validate(policy, trust).unwrap()
         };
@@ -222,6 +223,7 @@ fn component_ownership_survives_rotation() {
                 skew: 30,
                 schema: SCHEMA_VERSION,
                 trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &trust),
+                observation: None,
             };
             ValidatedEpoch::validate(policy, trust).unwrap()
         };
@@ -437,6 +439,7 @@ fn startup_rejects_swapped_roles() {
             skew: 30,
             schema: SCHEMA_VERSION,
             trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &swapped_trust),
+            observation: None,
         };
         let swapped_ep = ValidatedEpoch::validate(swapped_pol, swapped_trust).unwrap();
         {
@@ -514,6 +517,7 @@ fn reject_delegated_component_reuse() {
                 skew: 30,
                 schema: SCHEMA_VERSION,
                 trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &trust),
+                observation: None,
             };
             ValidatedEpoch::validate(pol, trust).unwrap()
         };
@@ -680,6 +684,7 @@ fn same_second_rotation_fails_reconciliation() {
                 skew: 30,
                 schema: SCHEMA_VERSION,
                 trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust),
+                observation: None,
             };
             ValidatedEpoch::validate(pol, trust).unwrap()
         };

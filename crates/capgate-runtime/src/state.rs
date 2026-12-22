@@ -16,8 +16,7 @@ pub(crate) mod trust;
 
 use crate::RuntimeError;
 use capgate_crypto::{
-    EpochInterval, StreamKey, TombstoneKey, ValidatedEpoch, VerifyOptions, digest_slot,
-    verify_log_from_genesis,
+    EpochInterval, StreamKey, TombstoneKey, ValidatedEpoch, VerifyOptions, verify_log_from_genesis,
 };
 use capgate_protocol::{
     ActionSubmission, AuthRecordBody, DecisionFrameV1, DecisionKind, Deployment,

@@ -515,6 +515,7 @@ mod tests {
             skew,
             schema: SCHEMA_VERSION,
             trust_digest: CanonicalDigest64::zero(HashAlgId::Sha512),
+            observation: None,
         }
     }
 

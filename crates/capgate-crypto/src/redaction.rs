@@ -34,6 +34,7 @@ const MAX_OMISSION_REASON_BYTES: usize = 256;
 pub enum OmissionKind {
     ActionSubmission,
     OutputBytes,
+    ObservationOpening,
 }
 
 impl OmissionKind {
@@ -41,6 +42,7 @@ impl OmissionKind {
         match self {
             Self::ActionSubmission => "action_submission",
             Self::OutputBytes => "output_bytes",
+            Self::ObservationOpening => "observation_opening",
         }
     }
 
@@ -48,6 +50,7 @@ impl OmissionKind {
         match s {
             "action_submission" => Ok(Self::ActionSubmission),
             "output_bytes" => Ok(Self::OutputBytes),
+            "observation_opening" => Ok(Self::ObservationOpening),
             _ => Err(CryptoError::LogVerificationFailed(format!(
                 "unknown omission kind '{s}'"
             ))),
@@ -115,6 +118,7 @@ pub struct OmissionEntryFields {
     pub stream_key_bytes: Option<Vec<u8>>,
     pub stream_seq_after: Option<u64>,
     pub reserved_quotas: Vec<OmissionQuotaReservation>,
+    pub omitted_positions: Vec<u16>,
 }
 
 /// Single digest-pinned entry in [`OmissionManifest`]. Never permits withholding revocations.
@@ -135,6 +139,7 @@ pub struct OmissionEntry {
     stream_key_bytes: Option<Vec<u8>>,
     stream_seq_after: Option<u64>,
     reserved_quotas: Vec<OmissionQuotaReservation>,
+    omitted_positions: Vec<u16>,
 }
 
 impl OmissionEntry {
@@ -174,6 +179,7 @@ impl OmissionEntry {
             stream_key_bytes: fields.stream_key_bytes,
             stream_seq_after: fields.stream_seq_after,
             reserved_quotas: fields.reserved_quotas,
+            omitted_positions: fields.omitted_positions,
         })
     }
 
@@ -222,9 +228,13 @@ impl OmissionEntry {
     pub fn reserved_quotas(&self) -> &[OmissionQuotaReservation] {
         &self.reserved_quotas
     }
+    pub fn omitted_positions(&self) -> &[u16] {
+        &self.omitted_positions
+    }
 }
 
 fn validate_omission_backend_and_state(fields: &OmissionEntryFields) -> Result<(), CryptoError> {
+    validate_omission_positions(fields.kind, &fields.omitted_positions)?;
     match fields.backend {
         BackendId::VerifiedRattleElf if fields.host_flags != HOST_FLAGS_ENFORCED_ALL => {
             return Err(CryptoError::LogVerificationFailed(
@@ -276,7 +286,29 @@ fn validate_omission_backend_and_state(fields: &OmissionEntryFields) -> Result<(
     Ok(())
 }
 
-/// Canonical digest-pinned omission manifest (`omission-manifest.json`, `version = 1`).
+fn validate_omission_positions(kind: OmissionKind, positions: &[u16]) -> Result<(), CryptoError> {
+    if kind != OmissionKind::ObservationOpening {
+        if !positions.is_empty() {
+            return Err(CryptoError::LogVerificationFailed(
+                "omitted_positions is permitted only on observation_opening omissions".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if positions.is_empty() {
+        return Err(CryptoError::LogVerificationFailed(
+            "observation_opening omission requires non-empty omitted_positions".into(),
+        ));
+    }
+    if positions.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(CryptoError::LogVerificationFailed(
+            "observation_opening omitted_positions must be strictly sorted and unique".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Complete omission manifest (`omission-manifest.json`, `version = 1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OmissionManifest {
     version: u16,
@@ -722,24 +754,42 @@ fn format_omission_entry_json(out: &mut String, e: &OmissionEntry) {
         out.push_str(&seq.to_string());
     }
     if !e.reserved_quotas.is_empty() {
-        out.push_str(",\"reserved_quotas\":[");
-        for (j, rq) in e.reserved_quotas.iter().enumerate() {
-            if j > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"tombstone_key_hex\":\"");
-            out.push_str(&to_hex(&rq.tombstone_key_bytes));
-            out.push_str("\",\"slot_mask\":");
-            out.push_str(&rq.slot_mask.to_string());
-            out.push_str(",\"cost\":[");
-            out.push_str(&rq.cost[0].to_string());
-            out.push(',');
-            out.push_str(&rq.cost[1].to_string());
-            out.push_str("]}");
-        }
-        out.push(']');
+        format_reserved_quotas_json(out, &e.reserved_quotas);
+    }
+    if !e.omitted_positions.is_empty() {
+        format_omitted_positions_json(out, &e.omitted_positions);
     }
     out.push('}');
+}
+
+fn format_reserved_quotas_json(out: &mut String, quotas: &[OmissionQuotaReservation]) {
+    out.push_str(",\"reserved_quotas\":[");
+    for (j, rq) in quotas.iter().enumerate() {
+        if j > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"tombstone_key_hex\":\"");
+        out.push_str(&to_hex(&rq.tombstone_key_bytes));
+        out.push_str("\",\"slot_mask\":");
+        out.push_str(&rq.slot_mask.to_string());
+        out.push_str(",\"cost\":[");
+        out.push_str(&rq.cost[0].to_string());
+        out.push(',');
+        out.push_str(&rq.cost[1].to_string());
+        out.push_str("]}");
+    }
+    out.push(']');
+}
+
+fn format_omitted_positions_json(out: &mut String, positions: &[u16]) {
+    out.push_str(",\"omitted_positions\":[");
+    for (j, &pos) in positions.iter().enumerate() {
+        if j > 0 {
+            out.push(',');
+        }
+        out.push_str(&pos.to_string());
+    }
+    out.push(']');
 }
 
 fn decision_str(d: DecisionKind) -> &'static str {
@@ -778,7 +828,38 @@ fn parse_omission_entry(val: &JsonValue) -> Result<OmissionEntry, CryptoError> {
         "stream_key_hex",
         "stream_seq_after",
         "reserved_quotas",
+        "omitted_positions",
     ])?;
+    let (reason_code, backend, host_flags) = parse_omission_codes(obj)?;
+    let stream_key_bytes = obj
+        .opt_str("stream_key_hex")?
+        .map(|hex| {
+            parse_lower_hex(hex).map_err(|e| {
+                CryptoError::LogVerificationFailed(format!("omission stream_key_hex: {e}"))
+            })
+        })
+        .transpose()?;
+    OmissionEntry::new(OmissionEntryFields {
+        log_index: obj.req_u64("log_index")?,
+        record_hash: parse_hex_64(obj.req_str("record_hash")?, "omission.record_hash")?,
+        receipt_id: parse_object_id(obj.req_str("receipt_id")?, "omission.receipt_id")?,
+        kind: OmissionKind::parse(obj.req_str("kind")?)?,
+        action_digest: parse_hex_64(obj.req_str("action_digest")?, "omission.action_digest")?,
+        chain_digest: parse_hex_64(obj.req_str("chain_digest")?, "omission.chain_digest")?,
+        omitted_byte_len: obj.req_u64("omitted_byte_len")?,
+        reason: obj.req_str("reason")?.to_owned(),
+        decision: parse_decision_str(obj.req_str("decision")?)?,
+        reason_code,
+        backend,
+        host_flags,
+        stream_key_bytes,
+        stream_seq_after: obj.opt_u64("stream_seq_after")?,
+        reserved_quotas: parse_reserved_quotas(obj)?,
+        omitted_positions: parse_omitted_positions(obj)?,
+    })
+}
+
+fn parse_omission_codes(obj: &JsonObject) -> Result<(ReasonCode, BackendId, u8), CryptoError> {
     let rc_raw = u8::try_from(obj.req_u64("reason_code")?).map_err(|_| {
         CryptoError::LogVerificationFailed("omission reason_code out of u8 range".into())
     })?;
@@ -794,31 +875,22 @@ fn parse_omission_entry(val: &JsonValue) -> Result<OmissionEntry, CryptoError> {
     let host_flags = u8::try_from(obj.req_u64("host_flags")?).map_err(|_| {
         CryptoError::LogVerificationFailed("omission host_flags out of u8 range".into())
     })?;
-    let stream_key_bytes = match obj.opt_str("stream_key_hex")? {
-        Some(hex) => Some(parse_lower_hex(hex).map_err(|e| {
-            CryptoError::LogVerificationFailed(format!("omission stream_key_hex: {e}"))
-        })?),
-        None => None,
+    Ok((reason_code, backend, host_flags))
+}
+
+fn parse_omitted_positions(obj: &JsonObject) -> Result<Vec<u16>, CryptoError> {
+    let Some(arr) = obj.opt_array("omitted_positions")? else {
+        return Ok(Vec::new());
     };
-    let stream_seq_after = obj.opt_u64("stream_seq_after")?;
-    let reserved_quotas = parse_reserved_quotas(obj)?;
-    OmissionEntry::new(OmissionEntryFields {
-        log_index: obj.req_u64("log_index")?,
-        record_hash: parse_hex_64(obj.req_str("record_hash")?, "omission.record_hash")?,
-        receipt_id: parse_object_id(obj.req_str("receipt_id")?, "omission.receipt_id")?,
-        kind: OmissionKind::parse(obj.req_str("kind")?)?,
-        action_digest: parse_hex_64(obj.req_str("action_digest")?, "omission.action_digest")?,
-        chain_digest: parse_hex_64(obj.req_str("chain_digest")?, "omission.chain_digest")?,
-        omitted_byte_len: obj.req_u64("omitted_byte_len")?,
-        reason: obj.req_str("reason")?.to_owned(),
-        decision: parse_decision_str(obj.req_str("decision")?)?,
-        reason_code,
-        backend,
-        host_flags,
-        stream_key_bytes,
-        stream_seq_after,
-        reserved_quotas,
-    })
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let raw = item.as_u64("omitted_positions[]")?;
+        let pos = u16::try_from(raw).map_err(|_| {
+            CryptoError::LogVerificationFailed("omitted_positions entry out of u16 range".into())
+        })?;
+        out.push(pos);
+    }
+    Ok(out)
 }
 
 fn parse_reserved_quotas(obj: &JsonObject) -> Result<Vec<OmissionQuotaReservation>, CryptoError> {

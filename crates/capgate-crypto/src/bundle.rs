@@ -111,6 +111,7 @@ pub struct BundleRequirements {
     pub require_anchor: bool,
     pub require_final_anchor: bool,
     pub redacted: bool,
+    pub require_strict_read_log: bool,
 }
 
 /// Borrowed byte buffers representing one complete or redacted evidence bundle plus custody inputs.
@@ -673,6 +674,7 @@ fn build_bundle_verify_state(
         strict_manifest,
         require_anchor: requirements.require_anchor,
         require_final_anchor: requirements.require_final_anchor,
+        require_strict_read_log: requirements.require_strict_read_log,
         effective_intervals: Some(intervals),
         supplied_outputs,
         supplied_effects,

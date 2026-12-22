@@ -13,8 +13,12 @@ pub const FLAG_REQUIRE_ANCHOR: u8 = 0x01;
 pub const FLAG_REQUIRE_FINAL_ANCHOR: u8 = 0x02;
 pub const FLAG_STRICT_VERDICT: u8 = 0x04;
 pub const FLAG_REDACTED: u8 = 0x08;
-const KNOWN_VERIFY_FLAGS: u8 =
-    FLAG_REQUIRE_ANCHOR | FLAG_REQUIRE_FINAL_ANCHOR | FLAG_STRICT_VERDICT | FLAG_REDACTED;
+pub const FLAG_REQUIRE_STRICT_READ_LOG: u8 = 0x10;
+const KNOWN_VERIFY_FLAGS: u8 = FLAG_REQUIRE_ANCHOR
+    | FLAG_REQUIRE_FINAL_ANCHOR
+    | FLAG_STRICT_VERDICT
+    | FLAG_REDACTED
+    | FLAG_REQUIRE_STRICT_READ_LOG;
 
 /// Decoded `CPWV` v1 bundle verification request.
 pub struct DecodedVerifyRequest<'a> {
@@ -181,6 +185,7 @@ pub fn decode_verify_bundle_frame(bytes: &[u8]) -> Result<DecodedVerifyRequest<'
             require_final_anchor: (flags & FLAG_REQUIRE_FINAL_ANCHOR) != 0,
             strict_verdict: (flags & FLAG_STRICT_VERDICT) != 0,
             redacted: (flags & FLAG_REDACTED) != 0,
+            require_strict_read_log: (flags & FLAG_REQUIRE_STRICT_READ_LOG) != 0,
         },
         jsonl,
         sidecar,

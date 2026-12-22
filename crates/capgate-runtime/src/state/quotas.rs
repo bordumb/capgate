@@ -179,7 +179,7 @@ pub(super) fn rebuild(conn: &Connection, deployment: &Deployment) -> Result<(), 
             RecordDomain::Reconcile => {
                 rebuild_reconcile_row(&body, &mut pools, &mut active_receipts)?;
             }
-            RecordDomain::Dispatch | RecordDomain::Checkpoint => {}
+            RecordDomain::Dispatch | RecordDomain::Checkpoint | RecordDomain::Observations => {}
         }
     }
 
@@ -229,7 +229,7 @@ pub(super) fn init_from_snapshot(
             RecordDomain::Reconcile => {
                 rebuild_reconcile_row(&body, &mut pools, &mut active_receipts)?;
             }
-            RecordDomain::Dispatch | RecordDomain::Checkpoint => {}
+            RecordDomain::Dispatch | RecordDomain::Checkpoint | RecordDomain::Observations => {}
         }
     }
     for (tk, counts) in &pools {

@@ -2,7 +2,62 @@
 //! Only authenticated records advance the replay state.
 use super::history::ReplayHistory;
 use super::*;
-use capgate_protocol::{CanonicalName, RecordCommon, TypedToolCall, decode_read_slice_output};
+use capgate_protocol::{
+    CanonicalName, FILESYSTEM_OBSERVABLE_MASK, ObservationRelease, RecordCommon, SCHEMA_VERSION_V3,
+    TypedToolCall, decode_read_slice_output,
+};
+
+/// Lifecycle state of one fast observation session (`StreamKey`) during log replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ObservationSessionState {
+    Open,
+    CleanlyClosed,
+    UncleanlyClosed,
+}
+
+pub(super) fn permitted_observable_mask(namespace_id: u16, options: &VerifyOptions) -> u64 {
+    if namespace_id == NAMESPACE_FILESYSTEM {
+        FILESYSTEM_OBSERVABLE_MASK
+    } else {
+        options
+            .observable_adapters
+            .get(&namespace_id)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// Validate that every schema 3 policy in `history` only declares permitted observable operations,
+/// and return `true` if any policy in `history` permitted `fast`.
+pub(super) fn validate_history_observation_policies(
+    history: &BTreeMap<u64, ValidatedEpoch>,
+    options: &VerifyOptions,
+) -> Result<bool, CryptoError> {
+    let mut any_fast = false;
+    for epoch in history.values() {
+        let pol = epoch.policy();
+        if pol.schema < SCHEMA_VERSION_V3 {
+            continue;
+        }
+        let Some(obs) = pol.observation.as_ref() else {
+            return Err(CryptoError::PolicyMismatch(
+                "schema 3 policy missing observation configuration",
+            ));
+        };
+        if obs.release() == ObservationRelease::Fast {
+            any_fast = true;
+        }
+        for entry in obs.observable() {
+            let allowed_mask = permitted_observable_mask(entry.namespace_id(), options);
+            if allowed_mask == 0 || (entry.op_mask() & !allowed_mask) != 0 {
+                return Err(CryptoError::PolicyMismatch(
+                    "policy observable table lists an operation not permitted as an observation",
+                ));
+            }
+        }
+    }
+    Ok(any_fast)
+}
 
 pub(super) struct RecordChain {
     pub(super) prev_hash: [u8; 64],
@@ -13,6 +68,7 @@ pub(super) struct RecordChain {
 pub(super) struct AuthenticatedRecord<'a> {
     pub(super) domain: RecordDomain,
     pub(super) body: Vec<u8>,
+    pub(super) openings: Option<Vec<u8>>,
     pub(super) common: RecordCommon,
     pub(super) epoch: &'a ValidatedEpoch,
     pub(super) signer_suite: SuiteId,
@@ -88,7 +144,8 @@ impl RecordChain {
             &parsed.body,
             &parsed.signature,
         )?;
-        let record_hash = digest_slot(signer_suite, DomainId::RecordDigest, raw).into_bytes();
+        let record_hash =
+            digest_slot(signer_suite, DomainId::RecordDigest, parsed.hash_input()).into_bytes();
 
         self.prev_hash = record_hash;
         self.last_recorded_at = common.recorded_at;
@@ -96,6 +153,7 @@ impl RecordChain {
         Ok(AuthenticatedRecord {
             domain,
             body: parsed.body,
+            openings: parsed.openings,
             common,
             epoch,
             signer_suite,
@@ -129,7 +187,7 @@ pub(super) struct Replay {
     // All records have already been checked against one deployment.
     pub(super) root_bindings: BTreeMap<([u8; 32], ObjectId), Vec<u8>>,
     pub(super) streams: BTreeMap<StreamKey, u64>,
-    pub(super) tombstones: BTreeSet<TombstoneKey>,
+    pub(super) tombstone_times: BTreeMap<TombstoneKey, u64>,
     pub(super) action_ids: BTreeSet<(StreamKey, ObjectId)>,
     pub(super) order_ids: BTreeSet<([u8; 32], ObjectId)>,
     pub(super) used_receipt_ids: BTreeSet<ObjectId>,
@@ -156,6 +214,13 @@ pub(super) struct Replay {
     pub(super) unknown_count: u64,
     pub(super) precondition_failed_count: u64,
     pub(super) reconciled_count: u64,
+    pub(super) strict_observations: u64,
+    pub(super) fast_observations: u64,
+    pub(super) recovered_observations: u64,
+    pub(super) recovered_after_revocation_observations: u64,
+    pub(super) observation_sessions: BTreeMap<StreamKey, ObservationSessionState>,
+    pub(super) unclosed_completed_sessions: u64,
+    pub(super) any_policy_permitted_fast: bool,
 }
 
 pub(super) fn verify_log_inner(
@@ -172,6 +237,7 @@ pub(super) fn verify_log_inner(
         return Err(CryptoError::LogVerificationFailed("empty log".into()));
     }
 
+    let any_fast = validate_history_observation_policies(history, options)?;
     let mut trust =
         ReplayHistory::new(deployment, history, options.effective_intervals.as_deref())?;
     let mut chain = RecordChain {
@@ -179,7 +245,10 @@ pub(super) fn verify_log_inner(
         last_recorded_at: 0,
         last_epoch: None,
     };
-    let mut replay = Replay::default();
+    let mut replay = Replay {
+        any_policy_permitted_fast: any_fast,
+        ..Default::default()
+    };
     for (i, raw) in records.iter().enumerate() {
         let index = (i as u64)
             .checked_add(1)
@@ -192,6 +261,9 @@ pub(super) fn verify_log_inner(
             RecordDomain::Exec => replay.execute(&record, options)?,
             RecordDomain::Reconcile => replay.reconcile(&record, options)?,
             RecordDomain::Checkpoint => replay.checkpoint(&record, options)?,
+            RecordDomain::Observations => {
+                let _ = replay.verify_observations(&record, &mut trust, options, None)?;
+            }
         }
     }
     *current = None;
@@ -239,7 +311,7 @@ impl Replay {
         }
     }
 
-    fn bind_root(
+    pub(super) fn bind_root(
         &mut self,
         key: ([u8; 32], ObjectId),
         signed: &[u8],
@@ -307,7 +379,7 @@ impl Replay {
             .chain()
             .revocation_tombstones()
             .iter()
-            .any(|t| self.tombstones.contains(t));
+            .any(|t| self.tombstone_times.contains_key(t));
         if !verified.requires_v2_eval() {
             return Ok((
                 [0u64; MAX_QUOTA_SLOTS],
@@ -421,7 +493,7 @@ impl Replay {
             && verified
                 .issuer_prefix_tombstones()
                 .iter()
-                .any(|t| self.tombstones.contains(t))
+                .any(|t| self.tombstone_times.contains_key(t))
         {
             return Err(CryptoError::LogVerificationFailed(format!(
                 "record {expected_index}: intermediate revoker prefix is revoked"
@@ -433,7 +505,9 @@ impl Replay {
                 "record {expected_index}: duplicate order_id"
             )));
         }
-        let already_rev = self.tombstones.contains(verified.target_tombstone());
+        let already_rev = self
+            .tombstone_times
+            .contains_key(verified.target_tombstone());
         let expected_req = verified.build_eval_envelope(already_rev)?;
         if auth.eval_request != expected_req {
             return Err(CryptoError::LogVerificationFailed(format!(
@@ -446,7 +520,9 @@ impl Replay {
                 "record {expected_index}: expected REVOKED_ACK"
             )));
         }
-        self.tombstones.insert(verified.target_tombstone().clone());
+        self.tombstone_times
+            .entry(verified.target_tombstone().clone())
+            .or_insert(common.recorded_at);
         self.revoked_count += 1;
         Ok(())
     }
@@ -510,7 +586,7 @@ impl Replay {
             .chain()
             .revocation_tombstones()
             .iter()
-            .any(|t| self.tombstones.contains(t))
+            .any(|t| self.tombstone_times.contains_key(t))
         {
             return Err(CryptoError::LogVerificationFailed(format!(
                 "record {expected_index}: Dispatch after target was revoked"
@@ -800,7 +876,7 @@ impl Replay {
         Ok(())
     }
 
-    fn verify_output_digest(
+    pub(super) fn verify_output_digest(
         &mut self,
         auth_receipt_id: ObjectId,
         output_digest: &[u8; 64],
@@ -946,6 +1022,29 @@ impl Replay {
             )));
         }
 
+        let still_open_sessions = self
+            .observation_sessions
+            .values()
+            .filter(|&&st| st == ObservationSessionState::Open)
+            .count() as u64;
+        let unclosed_observation_sessions = self
+            .unclosed_completed_sessions
+            .saturating_add(still_open_sessions);
+        if options.require_strict_read_log
+            && (self.any_policy_permitted_fast
+                || self.fast_observations > 0
+                || self.recovered_observations > 0
+                || unclosed_observation_sessions > 0)
+        {
+            return Err(CryptoError::LogVerificationFailed(format!(
+                "strict read log required: any_policy_permitted_fast={} fast={} recovered={} unclosed_sessions={}",
+                self.any_policy_permitted_fast,
+                self.fast_observations,
+                self.recovered_observations,
+                unclosed_observation_sessions
+            )));
+        }
+
         Ok(AuditVerificationReport {
             record_count,
             head_hash: prev_hash,
@@ -973,6 +1072,12 @@ impl Replay {
             unanchored_suffix_records,
             backends_seen: self.backends_seen,
             host_assertions: self.host_assertions,
+            strict_observations: self.strict_observations,
+            fast_observations: self.fast_observations,
+            recovered_observations: self.recovered_observations,
+            recovered_after_revocation_observations: self.recovered_after_revocation_observations,
+            unclosed_observation_sessions,
+            any_policy_permitted_fast: self.any_policy_permitted_fast,
         })
     }
 

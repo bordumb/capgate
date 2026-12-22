@@ -305,7 +305,7 @@ impl Action {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EventKind {
     Authorization(ObjectId),
     RedactedAuthorization {
@@ -335,6 +335,25 @@ pub enum EventKind {
         grant: GrantId,
     },
     Checkpoint,
+    Observation {
+        batch_id: ObjectId,
+        entry_index: u16,
+        seq: u64,
+        chain: ObjectId,
+        leaf: [u8; 32],
+        operation_label: String,
+        resource: Option<ResourceScope>,
+        decided_at: u64,
+        outcome: Option<ExecOutcome>,
+        recovered: bool,
+        withheld: bool,
+    },
+    ObservationSessionMarker {
+        batch_id: ObjectId,
+        chain: ObjectId,
+        leaf: [u8; 32],
+        flags: u8,
+    },
 }
 
 pub struct Event {
@@ -552,14 +571,81 @@ impl Investigation {
         let (domain, body, _) = ParsedRecord::peek_header(raw)?;
         let common = ParsedRecord::peek_common(&body)?;
         let index = common.log_index;
+        let rec_sha: [u8; 64] = Sha512::digest(raw).into();
+        if domain == RecordDomain::Observations {
+            return self.push_observations_events(
+                raw,
+                &body,
+                index,
+                common.recorded_at,
+                index <= covered,
+                rec_sha,
+            );
+        }
         let kind = self.decode_record_event(deployment, domain, &body, index, supplied_inputs)?;
         self.events.push(Event {
             index,
             recorded_at: common.recorded_at,
             kind,
             covered: index <= covered,
-            record_sha512: Sha512::digest(raw).into(),
+            record_sha512: rec_sha,
         });
+        Ok(())
+    }
+
+    fn push_observations_events(
+        &mut self,
+        raw: &[u8],
+        body: &[u8],
+        index: u64,
+        recorded_at: u64,
+        covered: bool,
+        record_sha512: [u8; 64],
+    ) -> Result<(), SdkError> {
+        let obs = capgate_protocol::ObservationsRecordBody::decode_exact(body)?;
+        let batch = obs.batch();
+        let chain = capgate_protocol::DelegationChain::decode_exact(obs.chain_bytes())?;
+        let chain_id = chain.hops()[0].body().chain_id;
+        let leaf = *batch.leaf_kid();
+        if batch.count() == 0 {
+            self.events.push(Event {
+                index,
+                recorded_at,
+                kind: EventKind::ObservationSessionMarker {
+                    batch_id: batch.batch_id(),
+                    chain: chain_id,
+                    leaf,
+                    flags: batch.flags(),
+                },
+                covered,
+                record_sha512,
+            });
+            return Ok(());
+        }
+        let slots = decode_verified_observation_slots(raw, batch.count())?;
+        for (i, slot) in slots.into_iter().enumerate() {
+            self.events.push(Event {
+                index,
+                recorded_at,
+                kind: build_observation_event_kind(batch, chain_id, leaf, i, recorded_at, slot),
+                covered,
+                record_sha512,
+            });
+        }
+        if batch.is_closed() || batch.is_opened() {
+            self.events.push(Event {
+                index,
+                recorded_at,
+                kind: EventKind::ObservationSessionMarker {
+                    batch_id: batch.batch_id(),
+                    chain: chain_id,
+                    leaf,
+                    flags: batch.flags(),
+                },
+                covered,
+                record_sha512,
+            });
+        }
         Ok(())
     }
 
@@ -637,7 +723,7 @@ impl Investigation {
             RecordDomain::Reconcile => {
                 self.record_reconcile_event(ReconcileRecordBody::decode_exact(body)?, index)
             }
-            RecordDomain::Checkpoint => Ok(EventKind::Checkpoint),
+            RecordDomain::Checkpoint | RecordDomain::Observations => Ok(EventKind::Checkpoint),
         }
     }
 
@@ -841,13 +927,16 @@ impl Investigation {
 }
 
 fn event_action_receipt(kind: &EventKind) -> Option<ObjectId> {
-    match *kind {
+    match kind {
         EventKind::Authorization(id)
         | EventKind::RedactedAuthorization { receipt: id, .. }
         | EventKind::Dispatch { receipt: id, .. }
         | EventKind::Outcome { receipt: id, .. }
-        | EventKind::Reconcile { receipt: id, .. } => Some(id),
-        EventKind::Revocation { .. } | EventKind::Checkpoint => None,
+        | EventKind::Reconcile { receipt: id, .. } => Some(*id),
+        EventKind::Revocation { .. }
+        | EventKind::Checkpoint
+        | EventKind::Observation { .. }
+        | EventKind::ObservationSessionMarker { .. } => None,
     }
 }
 
@@ -880,8 +969,8 @@ fn event_included_in_timeline(
     if let Some(id) = event_action_receipt(&event.kind) {
         return receipts.contains(&id);
     }
-    match event.kind {
-        EventKind::Revocation { receipt, grant, .. } => {
+    match &event.kind {
+        &EventKind::Revocation { receipt, grant, .. } => {
             grants.contains(&grant)
                 || (no_action_filter
                     && in_range(event.recorded_at)
@@ -894,6 +983,96 @@ fn event_included_in_timeline(
                 && query.grant.is_none()
                 && in_range(event.recorded_at)
         }
+        EventKind::Observation {
+            resource,
+            decided_at,
+            ..
+        } => {
+            query.receipt.is_none()
+                && query.operation_id.is_none()
+                && query.grant.is_none()
+                && in_range(*decided_at)
+                && query.resource.as_ref().is_none_or(|scope| {
+                    resource.as_ref().is_some_and(|r| {
+                        scope.contains(r)
+                            || query
+                                .resource_alt
+                                .as_ref()
+                                .is_some_and(|alt| alt.contains(r))
+                    })
+                })
+        }
+        EventKind::ObservationSessionMarker { .. } => {
+            no_action_filter
+                && query.receipt.is_none()
+                && query.grant.is_none()
+                && in_range(event.recorded_at)
+        }
         _ => false,
     }
+}
+
+fn build_observation_event_kind(
+    batch: &capgate_protocol::ObservationBatch,
+    chain_id: ObjectId,
+    leaf: [u8; 32],
+    entry_index: usize,
+    recorded_at: u64,
+    slot: capgate_protocol::RedactedObservationSlot,
+) -> EventKind {
+    match slot {
+        capgate_protocol::RedactedObservationSlot::Disclosed(op) => {
+            let call = op.request().call();
+            EventKind::Observation {
+                batch_id: batch.batch_id(),
+                entry_index: entry_index as u16,
+                seq: batch.first_seq() + entry_index as u64,
+                chain: chain_id,
+                leaf,
+                operation_label: call.operation_label().into_owned(),
+                resource: Some(*call.resource()),
+                decided_at: op.result().decided_at(),
+                outcome: Some(op.result().outcome()),
+                recovered: batch.is_recovered(),
+                withheld: false,
+            }
+        }
+        capgate_protocol::RedactedObservationSlot::Withheld => EventKind::Observation {
+            batch_id: batch.batch_id(),
+            entry_index: entry_index as u16,
+            seq: batch.first_seq() + entry_index as u64,
+            chain: chain_id,
+            leaf,
+            operation_label: "withheld".into(),
+            resource: None,
+            decided_at: recorded_at,
+            outcome: None,
+            recovered: batch.is_recovered(),
+            withheld: true,
+        },
+    }
+}
+
+fn decode_verified_observation_slots(
+    raw: &[u8],
+    count: usize,
+) -> Result<Vec<capgate_protocol::RedactedObservationSlot>, SdkError> {
+    const SUITES: [capgate_protocol::SuiteId; 4] = [
+        capgate_protocol::SuiteId::HybridEd25519MlDsa65,
+        capgate_protocol::SuiteId::Cnsa2MlDsa87,
+        capgate_protocol::SuiteId::Ed25519Compat,
+        capgate_protocol::SuiteId::SlhDsaShake256f,
+    ];
+    for suite in SUITES {
+        if let Ok(parsed) = ParsedRecord::finish_with_suite(raw, suite)
+            && let Some(openings) = parsed.openings
+            && let Ok(slots) =
+                capgate_protocol::decode_redacted_observation_openings(&openings, count)
+        {
+            return Ok(slots);
+        }
+    }
+    Err(SdkError::Evidence(
+        "failed to decode verified observation openings".into(),
+    ))
 }

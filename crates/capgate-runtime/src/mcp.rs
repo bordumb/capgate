@@ -451,7 +451,7 @@ impl<'a> McpSession<'a> {
                     Endpoint::Local { gw, leaf, exports } => {
                         submit_and_publish(gw, *exports, |gw| {
                             let epoch = gw.store().current_epoch()?;
-                            let call = call.with_schema(epoch.policy().schema)?;
+                            let call = call.with_schema(epoch.policy().call_schema())?;
                             let sub = sign(active_chain, leaf, epoch.policy(), seq, now, call)
                                 .map_err(|e| Mcp(e.to_string()))?;
                             gw.submit_action(&sub)
@@ -459,7 +459,7 @@ impl<'a> McpSession<'a> {
                     }
                     #[cfg(unix)]
                     Endpoint::Remote { client, leaf } => {
-                        let call = call.with_schema(client.policy().schema)?;
+                        let call = call.with_schema(client.policy().call_schema())?;
                         sign(active_chain, leaf, client.policy(), seq, now, call)
                             .map_err(|e| Mcp(e.to_string()))
                             .and_then(|sub| client.submit_action_report(&sub))
@@ -964,7 +964,7 @@ impl<'a> MultiplexedMcpSession<'a> {
                         ))?;
                         let res = submit_and_publish(gw, *exports, |gw| {
                             let epoch = gw.store().current_epoch()?;
-                            let call = call.with_schema(epoch.policy().schema)?;
+                            let call = call.with_schema(epoch.policy().call_schema())?;
                             let sub = sign(&slot.chain, &slot.leaf, epoch.policy(), seq, now, call)
                                 .map_err(|e| Mcp(e.to_string()))?;
                             gw.submit_action(&sub)
@@ -985,7 +985,7 @@ impl<'a> MultiplexedMcpSession<'a> {
                             "stream sequence exhausted; use a fresh leaf key",
                         ))?;
                         let res = call
-                            .with_schema(slot.client.policy().schema)
+                            .with_schema(slot.client.policy().call_schema())
                             .map_err(RuntimeError::from)
                             .and_then(|call| {
                                 sign(&slot.chain, slot.leaf, slot.client.policy(), seq, now, call)

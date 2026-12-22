@@ -18,7 +18,7 @@ use crate::{
     operations::submit_and_publish,
 };
 use capgate_crypto::ipc_wire::{
-    IPC_HANDSHAKE_TIMEOUT as HANDSHAKE_TIMEOUT, IPC_MAGIC,
+    ExpectedPolicy, IPC_HANDSHAKE_TIMEOUT as HANDSHAKE_TIMEOUT, IPC_MAGIC,
     IPC_RESPONSE_TIMEOUT as RESPONSE_TIMEOUT, IPC_VERSION, IpcWireError, IpcWireReceipt,
     KIND_AUTH_OK, KIND_CLIENT_AUTH, KIND_CLIENT_HELLO, KIND_ERROR, KIND_REQUEST, KIND_RESPONSE,
     KIND_SERVER_HELLO, MAX_IPC_HANDSHAKE as MAX_HANDSHAKE, MAX_IPC_REQUEST as MAX_REQUEST,
@@ -784,6 +784,7 @@ pub struct GatewayClient<'a> {
     gateway: EncodedKey,
     principal: &'a KeyPair,
     policy: PolicyRecord,
+    pinned: bool,
 }
 
 impl<'a> GatewayClient<'a> {
@@ -794,12 +795,38 @@ impl<'a> GatewayClient<'a> {
     ) -> Result<Self, RuntimeError> {
         let socket = std::path::absolute(socket_path)
             .map_err(|e| RuntimeError::State(format!("resolve socket path: {e}")))?;
-        let (policy, _) = exchange(&socket, expected_gateway_pub, principal_key, None, None)?;
+        let (policy, _) = exchange(
+            &socket,
+            expected_gateway_pub,
+            principal_key,
+            ExpectedPolicy::Unknown,
+            None,
+        )?;
         Ok(Self {
             socket,
             gateway: expected_gateway_pub.clone(),
             principal: principal_key,
             policy,
+            pinned: false,
+        })
+    }
+
+    /// A client that already knows the gateway's policy, so it needs no first contact. Every call
+    /// still authenticates the gateway, and is refused with [`RuntimeError::Conflict`] before
+    /// anything is sent if the gateway presents any other policy.
+    pub fn with_pinned_policy(
+        socket_path: &Path,
+        expected_gateway_pub: &EncodedKey,
+        principal_key: &'a KeyPair,
+        policy: PolicyRecord,
+    ) -> Result<Self, RuntimeError> {
+        Ok(Self {
+            socket: std::path::absolute(socket_path)
+                .map_err(|e| RuntimeError::State(format!("resolve socket path: {e}")))?,
+            gateway: expected_gateway_pub.clone(),
+            principal: principal_key,
+            policy,
+            pinned: true,
         })
     }
 
@@ -863,11 +890,16 @@ impl<'a> GatewayClient<'a> {
         if payload.len() > capgate_protocol::MAX_RECORD_BYTES {
             return Err(RuntimeError::State("IPC request payload too large".into()));
         }
+        let expected = if self.pinned {
+            ExpectedPolicy::Exactly(&self.policy)
+        } else {
+            ExpectedPolicy::AtLeast(&self.policy)
+        };
         let (policy, body) = exchange(
             &self.socket,
             &self.gateway,
             self.principal,
-            Some(&self.policy),
+            expected,
             Some((method, payload)),
         )?;
         let reply = decode_method_body(method, &body)?.to_vec();
@@ -922,10 +954,10 @@ fn exchange(
     socket: &Path,
     gateway: &EncodedKey,
     principal: &KeyPair,
-    previous: Option<&PolicyRecord>,
+    expected: ExpectedPolicy<'_>,
     call: Option<(u8, &[u8])>,
 ) -> Result<(PolicyRecord, Vec<u8>), RuntimeError> {
-    ipc_client_exchange(socket, gateway, principal, previous, call).map_err(from_ipc_wire)
+    ipc_client_exchange(socket, gateway, principal, expected, call).map_err(from_ipc_wire)
 }
 
 #[cfg(test)]

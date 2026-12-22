@@ -100,6 +100,9 @@ filesystem mediation while preserving [Spec 0003](0003_cli_sdk_boundaries.md)
      range evidence.
    - Under `Policy.schema = 1`, preserve exact v1 whole-file `ReadFile`
      compatibility.
+   - Each action uses one connection. The gateway proves its identity and policy on
+     it first. If the policy is not exactly the session's, refuse with `EACCES`
+     before sending the action.
 2. **Immediate open-handle cutoff.** Neither the FUSE daemon nor the kernel
    caches authorized file bytes across calls. Once a leaf, intermediate, root or
    `Hop.version = 3` dependency grant is revoked, any subsequent `read(2)`,

@@ -315,19 +315,20 @@ impl KeyringGatewaySource {
             Ok(h) => h,
             Err(f) => return (Err(f), false),
         };
-        let mut client =
-            match GatewayClient::connect(&self.gateway_socket, &self.gateway_pub, &self.leaf_key) {
-                Ok(c) => c,
-                Err(_) => return (Err(VfsFault::Unavailable), false),
-            };
-        if client.policy() != self.epoch.policy() {
-            return (Err(VfsFault::Denied), false);
-        }
+        let mut client = match GatewayClient::with_pinned_policy(
+            &self.gateway_socket,
+            &self.gateway_pub,
+            &self.leaf_key,
+            self.epoch.policy().clone(),
+        ) {
+            Ok(c) => c,
+            Err(_) => return (Err(VfsFault::Unavailable), false),
+        };
         let seq = match next_hint {
             Some(s) => s,
             None => match client.next_seq(self.routes[route_idx].chain.raw()) {
                 Ok(s) => s,
-                Err(_) => return (Err(VfsFault::Unavailable), false),
+                Err(err) => return (Err(fault_from_gateway_error(&err)), false),
             },
         };
         let signed = match sign_typed_action(
@@ -445,18 +446,24 @@ fn connect_and_query_seq(
         .map_err(|e| format!("gateway next_seq failed: {e}"))
 }
 
+/// A pinned client reports a changed policy as a conflict, before it sends anything.
+const fn fault_from_gateway_error(err: &RuntimeError) -> VfsFault {
+    match err {
+        RuntimeError::SubmissionUncertain(_) | RuntimeError::ExecutionUncertain { .. } => {
+            VfsFault::Uncertain
+        }
+        RuntimeError::Conflict(_) => VfsFault::Denied,
+        _ => VfsFault::Unavailable,
+    }
+}
+
 fn evaluate_gateway_report(
     report: Result<PublishedSubmission, RuntimeError>,
     sent_seq: u64,
     evicted_supplemental: &mut bool,
     route_idx: usize,
 ) -> Result<Vec<u8>, VfsFault> {
-    let committed = report.map_err(|err| match err {
-        RuntimeError::SubmissionUncertain(_) | RuntimeError::ExecutionUncertain { .. } => {
-            VfsFault::Uncertain
-        }
-        _ => VfsFault::Unavailable,
-    })?;
+    let committed = report.map_err(|err| fault_from_gateway_error(&err))?;
     let receipt = committed.receipt;
     if route_idx > 0
         && receipt.decision.decision == DecisionKind::Deny

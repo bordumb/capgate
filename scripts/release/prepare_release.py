@@ -144,13 +144,6 @@ def set_version(new_version: str) -> None:
                 k: new_version for k in pkg_data["optionalDependencies"]
             }
         pkg_path.write_text(json.dumps(pkg_data, indent=2) + "\n")
-    ee_manifest = ROOT / "ee/Cargo.toml"
-    if ee_manifest.is_file():
-        ee_ver = tomllib.loads(ee_manifest.read_text()).get("workspace", {}).get("package", {}).get("version")
-        if ee_ver != version:
-            raise ValueError(
-                f"ee/Cargo.toml workspace.package.version {ee_ver!r} != {version!r}"
-            )
     for lock_rel in WORKSPACE_LOCKFILES:
         if lock_rel in OPTIONAL_LOCKFILES and not (ROOT / lock_rel).is_file():
             continue

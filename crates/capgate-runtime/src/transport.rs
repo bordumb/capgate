@@ -468,9 +468,11 @@ impl GatewayServer {
         getrandom::fill(&mut server_nonce).map_err(|_| RuntimeError::RandomFailure)?;
         let mut transcript =
             hello_transcript(&client_nonce, &server_nonce, epoch.policy(), &gw_kid);
-        let signature = gateway
-            .gateway_key
-            .sign_channel_auth(b"server-hello", &transcript)?;
+        let signature = capgate_crypto::sign_channel_auth_verified(
+            gateway.gateway_key.as_ref(),
+            b"server-hello",
+            &transcript,
+        )?;
         let mut hello = header(KIND_SERVER_HELLO);
         hello.write_bytes(&server_nonce);
         hello.write_blob(epoch.policy_bytes());
@@ -510,9 +512,11 @@ impl GatewayServer {
             return Ok(true);
         }
         transcript.extend_from_slice(&raw_sha512(&response));
-        let signature = gateway
-            .gateway_key
-            .sign_channel_auth(b"server-response", &transcript)?;
+        let signature = capgate_crypto::sign_channel_auth_verified(
+            gateway.gateway_key.as_ref(),
+            b"server-response",
+            &transcript,
+        )?;
         let mut reply = Writer::new();
         reply.write_blob(&response);
         reply.write_blob(&signature);

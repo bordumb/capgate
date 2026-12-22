@@ -53,7 +53,7 @@ pub use state::*;
 pub use transport::*;
 
 use capgate_crypto::{
-    CryptoError, KeyPair, VerifiedAction, compute_output_digest, sign_log_record,
+    CryptoError, DomainSigner, KeyPair, VerifiedAction, compute_output_digest, sign_log_record,
     verify_action_submission, verify_revoke_submission,
 };
 use capgate_protocol::{
@@ -86,12 +86,65 @@ pub struct ActionResult {
     pub output: Option<Vec<u8>>,
 }
 
+/// Shared receipt-signer handle wrapping any [`DomainSigner`] (`From<KeyPair>` and
+/// `From<Arc<dyn DomainSigner>>`).
+#[derive(Clone)]
+pub struct GatewaySigner(Arc<dyn DomainSigner>);
+
+impl GatewaySigner {
+    pub fn new(signer: Arc<dyn DomainSigner>) -> Self {
+        Self(signer)
+    }
+
+    pub fn into_arc(self) -> Arc<dyn DomainSigner> {
+        self.0
+    }
+}
+
+impl From<KeyPair> for GatewaySigner {
+    fn from(kp: KeyPair) -> Self {
+        Self(Arc::new(kp))
+    }
+}
+
+impl From<Arc<dyn DomainSigner>> for GatewaySigner {
+    fn from(signer: Arc<dyn DomainSigner>) -> Self {
+        Self(signer)
+    }
+}
+
+impl DomainSigner for GatewaySigner {
+    fn public_key(&self) -> &capgate_protocol::EncodedKey {
+        self.0.public_key()
+    }
+
+    fn kid(&self) -> [u8; 32] {
+        self.0.kid()
+    }
+
+    fn suite(&self) -> capgate_protocol::SuiteId {
+        self.0.suite()
+    }
+
+    fn sign_domain(
+        &self,
+        domain: capgate_protocol::DomainId,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.0.sign_domain(domain, payload)
+    }
+
+    fn sign_channel_auth(&self, role_tag: &[u8], payload: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.0.sign_channel_auth(role_tag, payload)
+    }
+}
+
 /// Stateful Capgate gateway generic over a transactional [`StateBackend`] (defaulting to
 /// embedded single-writer SQLite [`StateStore`]).
 pub struct Gateway<S: StateBackend = StateStore> {
     store: S,
     backend: EvaluatorBackend,
-    gateway_key: Arc<KeyPair>,
+    gateway_key: Arc<dyn DomainSigner>,
     executor: WorkspaceExecutor,
     adapters: BTreeMap<u16, Arc<dyn ResourceAdapter>>,
     clock: AnchoredClock,
@@ -106,7 +159,7 @@ impl Gateway<StateStore> {
     pub fn new(
         store: StateStore,
         backend: EvaluatorBackend,
-        gateway_key: KeyPair,
+        gateway_key: impl Into<GatewaySigner>,
         executor: WorkspaceExecutor,
         clock: AnchoredClock,
     ) -> Result<Self, RuntimeError> {
@@ -125,11 +178,30 @@ impl Gateway<StateStore> {
 }
 
 impl<S: StateBackend> Gateway<S> {
-    /// Construct a gateway backed by any transactional [`StateBackend`] implementation.
+    /// Construct a gateway backed by any transactional [`StateBackend`] implementation and any
+    /// [`DomainSigner`] (accepts [`KeyPair`] or `Arc<dyn DomainSigner>`).
     pub fn with_backend(
         store: S,
         backend: EvaluatorBackend,
-        gateway_key: KeyPair,
+        gateway_key: impl Into<GatewaySigner>,
+        executor: WorkspaceExecutor,
+        clock: AnchoredClock,
+    ) -> Result<Self, RuntimeError> {
+        Self::with_signer(
+            store,
+            backend,
+            gateway_key.into().into_arc(),
+            executor,
+            clock,
+        )
+    }
+
+    /// Construct a gateway backed by any transactional [`StateBackend`] and an explicit
+    /// `Arc<dyn DomainSigner>`.
+    pub fn with_signer(
+        store: S,
+        backend: EvaluatorBackend,
+        gateway_key: Arc<dyn DomainSigner>,
         executor: WorkspaceExecutor,
         clock: AnchoredClock,
     ) -> Result<Self, RuntimeError> {
@@ -159,7 +231,7 @@ impl<S: StateBackend> Gateway<S> {
         Ok(Self {
             store,
             backend,
-            gateway_key: Arc::new(gateway_key),
+            gateway_key,
             executor,
             adapters: BTreeMap::new(),
             clock,
@@ -200,7 +272,7 @@ impl<S: StateBackend> Gateway<S> {
 
     /// Public key of the gateway's active receipt signer (for mutual IPC authentication).
     pub fn gateway_public_key(&self) -> capgate_protocol::EncodedKey {
-        self.gateway_key.public_key()
+        self.gateway_key.public_key().clone()
     }
 
     /// Verify active policy epoch, clock monotonicity, and receipt signer authority for an IPC handshake.

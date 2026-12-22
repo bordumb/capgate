@@ -36,7 +36,7 @@ impl<S: StateBackend> Gateway<S> {
 
 fn recover_row_in_tx(
     tx: &mut dyn StateWriteTx,
-    gw_key: &Arc<KeyPair>,
+    gw_key: &Arc<dyn DomainSigner>,
     clock: &AnchoredClock,
     row: IncompleteAttempt,
     default_exec: CanonicalName,
@@ -76,7 +76,7 @@ fn recover_row_in_tx(
     })?;
     maybe_auto_checkpoint_in_tx(
         tx,
-        gw_key,
+        gw_key.as_ref(),
         &ctx.epoch,
         ctx.non_checkpoint_since_last + 1,
         log_index,

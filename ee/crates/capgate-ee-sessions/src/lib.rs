@@ -1,11 +1,14 @@
 //! Enterprise Edition multi-user fleet session supervisor, bounded staged workspace overlays,
 //! and `ThresholdV1` multi-reviewer change governance (`EE Spec 0002`).
 
+mod gc;
 mod governance;
 mod manifest;
+mod oidc;
 mod supervisor;
 mod workspace;
 
+pub use gc::SessionPurgeReport;
 pub use governance::{
     AcceptedHeadGuardAdapter, AcceptedHeadHttpGuardAdapter, NAMESPACE_REVIEWED_WORKSPACE,
     ReviewPublicationOp, ReviewedWorkspaceAdapter, ReviewedWorkspaceCall, ThresholdChangeGovernor,
@@ -15,6 +18,10 @@ pub use manifest::{
     CandidateChange, ChangeOp, FrozenCandidateManifest, MAX_EDIT_EVENTS, MAX_ENTRIES,
     MAX_FILE_BYTES, MAX_TOTAL_BYTES, WorkspaceObject, encode_canonical_snapshot, snapshot_sha512,
     verify_diff_completeness,
+};
+pub use oidc::{
+    OidcAssertionClaims, OidcIssuerPolicy, OidcPrincipalVerifier, RoleCeiling,
+    VerifiedOidcIdentity, mint_signed_oidc_assertion,
 };
 pub use supervisor::{
     FleetSessionSupervisor, HostModeVerdict, RegisteredSession, SessionInspection, SessionMode,

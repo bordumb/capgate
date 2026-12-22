@@ -19,4 +19,10 @@ capgate-protocol.workspace = true
 capgate-runtime.workspace = true
 capgate-sdk.workspace = true
 postgres.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde_json.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

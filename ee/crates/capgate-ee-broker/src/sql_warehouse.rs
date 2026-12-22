@@ -7,7 +7,7 @@ use capgate_protocol::{
     CanonicalName, ProfileId, ProtocolError, Reader, ResourceScope, TypedToolCall, Writer,
 };
 use capgate_runtime::{AdapterExecOutcome, AdapterReconcileOutcome, ResourceAdapter, RuntimeError};
-use postgres::{Client, NoTls};
+use postgres::Client;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha512};
 use std::sync::Arc;
@@ -263,6 +263,7 @@ fn decode_upsert_req(r: &mut Reader<'_>) -> Result<SqlWarehouseRequest, Protocol
 /// Production row-metered SQL warehouse `ResourceAdapter` (`namespace_id = 3`).
 pub struct RowMeteredSqlAdapter {
     conn_str: String,
+    tls_mode: capgate_ee_postgres::PostgresTlsMode,
     drop_after_commit_once: AtomicBool,
 }
 
@@ -270,7 +271,18 @@ impl RowMeteredSqlAdapter {
     /// Initialize warehouse DDL tables safely under a transaction-scoped advisory lock and return
     /// an adapter handle connected to `conn_str`.
     pub fn initialize(conn_str: &str) -> Result<Self, RuntimeError> {
-        let mut client = Client::connect(conn_str, NoTls)
+        Self::initialize_with_tls(
+            conn_str,
+            capgate_ee_postgres::PostgresTlsMode::DisableLoopbackOnly,
+        )
+    }
+
+    /// Initialize warehouse DDL tables under an explicit [`capgate_ee_postgres::PostgresTlsMode`].
+    pub fn initialize_with_tls(
+        conn_str: &str,
+        tls_mode: capgate_ee_postgres::PostgresTlsMode,
+    ) -> Result<Self, RuntimeError> {
+        let mut client = capgate_ee_postgres::connect_postgres_checked(conn_str, &tls_mode)
             .map_err(|e| RuntimeError::Executor(format!("warehouse connect: {e}")))?;
         let mut tx = client
             .transaction()
@@ -281,13 +293,25 @@ impl RowMeteredSqlAdapter {
             .map_err(|e| RuntimeError::Executor(format!("warehouse schema init: {e}")))?;
         tx.commit()
             .map_err(|e| RuntimeError::Executor(format!("warehouse schema commit: {e}")))?;
-        Ok(Self::connect(conn_str))
+        Ok(Self::connect_with_tls(conn_str, tls_mode))
     }
 
     /// Construct a stateless adapter handle pointing at an already-initialized warehouse database.
     pub fn connect(conn_str: &str) -> Self {
+        Self::connect_with_tls(
+            conn_str,
+            capgate_ee_postgres::PostgresTlsMode::DisableLoopbackOnly,
+        )
+    }
+
+    /// Construct a stateless adapter handle with an explicit [`capgate_ee_postgres::PostgresTlsMode`].
+    pub fn connect_with_tls(
+        conn_str: &str,
+        tls_mode: capgate_ee_postgres::PostgresTlsMode,
+    ) -> Self {
         Self {
             conn_str: conn_str.to_owned(),
+            tls_mode,
             drop_after_commit_once: AtomicBool::new(false),
         }
     }
@@ -331,14 +355,15 @@ impl ResourceAdapter for RowMeteredSqlAdapter {
             Ok(r) => r,
             Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e),
         };
-        let mut client = match Client::connect(&self.conn_str, NoTls) {
-            Ok(c) => c,
-            Err(e) => {
-                return AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::Executor(format!(
-                    "warehouse connect failed before query: {e}"
-                )));
-            }
-        };
+        let mut client =
+            match capgate_ee_postgres::connect_postgres_checked(&self.conn_str, &self.tls_mode) {
+                Ok(c) => c,
+                Err(e) => {
+                    return AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::Executor(format!(
+                        "warehouse connect failed before query: {e}"
+                    )));
+                }
+            };
         match req {
             SqlWarehouseRequest::SelectBounded {
                 columns,
@@ -387,7 +412,9 @@ impl ResourceAdapter for RowMeteredSqlAdapter {
             // Bounded reads leave no idempotency row; keep row quota locked when uncertain (`Spec 0000 §3`).
             return Ok(AdapterReconcileOutcome::StillUncertain);
         }
-        let Ok(mut client) = Client::connect(&self.conn_str, NoTls) else {
+        let Ok(mut client) =
+            capgate_ee_postgres::connect_postgres_checked(&self.conn_str, &self.tls_mode)
+        else {
             return Ok(AdapterReconcileOutcome::StillUncertain);
         };
         let idk_slice = idempotency_key.as_slice();

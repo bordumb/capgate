@@ -2,7 +2,7 @@
 
 use crate::{ChildHopSpec, GrantParams, GrantV2Params, SdkError, check_parent_to_child_narrowing};
 use capgate_crypto::{
-    KeyPair, assemble_threshold_public_key, assemble_threshold_signature,
+    DomainSigner, assemble_threshold_public_key, assemble_threshold_signature,
     decode_canonical_threshold_key, digest_slot, key_id, policy_digest, random_object_id,
     raw_sha512, sign_threshold_member_share,
 };
@@ -458,10 +458,11 @@ pub fn prepare_threshold_revocation(
     .encode())
 }
 
-/// Sign a detached member share over `intent_bytes` with `member_signer`'s local secret key.
-pub fn sign_threshold_intent_share(
+/// Sign a detached member share over `intent_bytes` using any [`DomainSigner`] (local [`crate::KeyPair`]
+/// or external signer) with post-sign verification (`Spec 0018 §2`).
+pub fn sign_threshold_intent_share<S: DomainSigner + ?Sized>(
     intent_bytes: &[u8],
-    member_signer: &KeyPair,
+    member_signer: &S,
 ) -> Result<Vec<u8>, SdkError> {
     let intent = ParsedThresholdIntent::decode_exact(intent_bytes)?;
     let intent_hash = raw_sha512(intent_bytes);

@@ -150,7 +150,7 @@ impl<S: StateBackend> Gateway<S> {
 }
 
 struct ActionAuthEnv<'a> {
-    gw_key: &'a Arc<KeyPair>,
+    gw_key: &'a Arc<dyn DomainSigner>,
     clock: &'a AnchoredClock,
     exec_mode: capgate_protocol::EnforcementMode,
     backend: EvaluatorBackend,
@@ -241,7 +241,7 @@ fn evaluate_and_commit_fresh_action(
     })?;
     maybe_auto_checkpoint_in_tx(
         tx,
-        env.gw_key,
+        env.gw_key.as_ref(),
         &ctx.epoch,
         ctx.non_checkpoint_since_last + 1,
         log_index,

@@ -51,7 +51,7 @@ impl<S: StateBackend> Gateway<S> {
             let now = sample_and_verify_head(&clock, &ctx, gw_kid)?;
             build_and_commit_checkpoint(
                 tx,
-                &gw_key,
+                gw_key.as_ref(),
                 &ctx.epoch,
                 ctx.prev_log_index,
                 ctx.prev_record_hash,
@@ -106,7 +106,7 @@ pub(super) fn next_record_common_from_head(
 
 pub(super) fn maybe_auto_checkpoint_in_tx(
     tx: &mut dyn StateWriteTx,
-    gateway_key: &KeyPair,
+    gateway_key: &dyn DomainSigner,
     epoch: &capgate_crypto::ValidatedEpoch,
     non_checkpoint_after_event: u64,
     prev_log_index: u64,
@@ -129,7 +129,7 @@ pub(super) fn maybe_auto_checkpoint_in_tx(
 
 fn build_and_commit_checkpoint(
     tx: &mut dyn StateWriteTx,
-    gateway_key: &KeyPair,
+    gateway_key: &dyn DomainSigner,
     epoch: &capgate_crypto::ValidatedEpoch,
     prev_idx: u64,
     prev_hash: [u8; 64],

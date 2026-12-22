@@ -143,11 +143,12 @@ pub fn assemble_threshold_public_key(
     Ok(encoded)
 }
 
-/// Sign a detached quorum share `(slot_index, member_signature)` for `threshold_key` using a member
-/// `KeyPair` over `domain` and `payload` (Spec 0018 §2).
-pub fn sign_threshold_member_share(
+/// Sign a detached quorum share `(slot_index, member_signature)` for `threshold_key` using any
+/// [`DomainSigner`] (local [`KeyPair`] or external signer) over `domain` and `payload`, verifying
+/// the returned share with [`verify_domain`] before returning (`Spec 0018 §2`).
+pub fn sign_threshold_member_share<S: DomainSigner + ?Sized>(
     threshold_key: &EncodedKey,
-    signer: &KeyPair,
+    signer: &S,
     domain: DomainId,
     payload: &[u8],
 ) -> Result<(u8, Vec<u8>), CryptoError> {
@@ -165,7 +166,7 @@ pub fn sign_threshold_member_share(
         .ok_or(CryptoError::UntrustedKey)? as u8;
     let tkid = key_id(threshold_key);
     let qpayload = quorum_member_payload(domain, &tkid, slot, payload);
-    let sig = signer.sign_domain(DomainId::ThresholdShare, &qpayload)?;
+    let sig = sign_domain_verified(signer, DomainId::ThresholdShare, &qpayload)?;
     Ok((slot, sig))
 }
 
@@ -538,13 +539,132 @@ enum KeyPairInner {
     },
 }
 
+/// Narrow domain-blind signing interface for protocol domains and local IPC channel handshakes.
+pub trait DomainSigner: Send + Sync {
+    /// Return the canonical public [`EncodedKey`] bound to this signer.
+    fn public_key(&self) -> &EncodedKey;
+
+    /// Return `kid(public_key())`.
+    fn kid(&self) -> [u8; 32] {
+        key_id(self.public_key())
+    }
+
+    /// Return `public_key().suite`.
+    fn suite(&self) -> SuiteId {
+        self.public_key().suite
+    }
+
+    /// Sign `payload` for `domain` using the exact Spec 0001 §4.A.1 signing inputs.
+    fn sign_domain(&self, domain: DomainId, payload: &[u8]) -> Result<Vec<u8>, CryptoError>;
+
+    /// Sign a domain-separated local IPC channel authentication proof (`CAPGATE-IPC-V1\0`).
+    fn sign_channel_auth(&self, _role_tag: &[u8], _payload: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        Err(CryptoError::KeyRoleMismatch)
+    }
+}
+
+impl<T: DomainSigner + ?Sized> DomainSigner for &T {
+    fn public_key(&self) -> &EncodedKey {
+        (**self).public_key()
+    }
+
+    fn kid(&self) -> [u8; 32] {
+        (**self).kid()
+    }
+
+    fn suite(&self) -> SuiteId {
+        (**self).suite()
+    }
+
+    fn sign_domain(&self, domain: DomainId, payload: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        (**self).sign_domain(domain, payload)
+    }
+
+    fn sign_channel_auth(&self, role_tag: &[u8], payload: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        (**self).sign_channel_auth(role_tag, payload)
+    }
+}
+
+impl<T: DomainSigner + ?Sized> DomainSigner for std::sync::Arc<T> {
+    fn public_key(&self) -> &EncodedKey {
+        (**self).public_key()
+    }
+
+    fn kid(&self) -> [u8; 32] {
+        (**self).kid()
+    }
+
+    fn suite(&self) -> SuiteId {
+        (**self).suite()
+    }
+
+    fn sign_domain(&self, domain: DomainId, payload: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        (**self).sign_domain(domain, payload)
+    }
+
+    fn sign_channel_auth(&self, role_tag: &[u8], payload: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        (**self).sign_channel_auth(role_tag, payload)
+    }
+}
+
+/// Invoke `signer.sign_domain` and immediately verify the returned signature against
+/// `signer.public_key()` so a faulty or compromised external signer can never emit an unverifiable
+/// receipt, checkpoint, grant, or threshold share.
+pub fn sign_domain_verified<S: DomainSigner + ?Sized>(
+    signer: &S,
+    domain: DomainId,
+    payload: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let pk = signer.public_key();
+    if !pk.suite.is_base_suite() {
+        return Err(CryptoError::InvalidKeyEncoding(
+            "DomainSigner public_key must use a base signature suite",
+        ));
+    }
+    if signer.kid() != key_id(pk) || signer.suite() != pk.suite {
+        return Err(CryptoError::BindingMismatch(
+            "DomainSigner kid or suite disagrees with public_key",
+        ));
+    }
+    let sig = signer.sign_domain(domain, payload)?;
+    verify_domain(pk, domain, payload, &sig)?;
+    Ok(sig)
+}
+
+/// Invoke `signer.sign_channel_auth` and immediately verify the returned signature with
+/// [`verify_channel_auth`] against `signer.public_key()`.
+pub fn sign_channel_auth_verified<S: DomainSigner + ?Sized>(
+    signer: &S,
+    role_tag: &[u8],
+    payload: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let pk = signer.public_key();
+    if !pk.suite.is_base_suite() {
+        return Err(CryptoError::InvalidKeyEncoding(
+            "DomainSigner public_key must use a base signature suite",
+        ));
+    }
+    if signer.kid() != key_id(pk) || signer.suite() != pk.suite {
+        return Err(CryptoError::BindingMismatch(
+            "DomainSigner kid or suite disagrees with public_key",
+        ));
+    }
+    let sig = signer.sign_channel_auth(role_tag, payload)?;
+    verify_channel_auth(pk, role_tag, payload, &sig)?;
+    Ok(sig)
+}
+
 /// Opaque private key material enforcing independent component seeds (RFC 10073 §9.3)
 /// and zeroizing secrets on drop.
-pub struct KeyPair(KeyPairInner);
+pub struct KeyPair {
+    inner: KeyPairInner,
+    pk: EncodedKey,
+    kid: [u8; 32],
+}
 
 impl Drop for KeyPair {
     fn drop(&mut self) {
-        match &mut self.0 {
+        match &mut self.inner {
             KeyPairInner::HybridEd25519MlDsa65 {
                 mldsa_seed,
                 ed_seed,
@@ -565,7 +685,44 @@ impl Drop for KeyPair {
     }
 }
 
+fn derive_public_key(inner: &KeyPairInner) -> Result<EncodedKey, CryptoError> {
+    match inner {
+        KeyPairInner::HybridEd25519MlDsa65 {
+            mldsa_seed,
+            ed_seed,
+        } => {
+            let ml_sk = MlSk::<MlDsa65>::from_seed(mldsa_seed.into());
+            let ed_sk = EdSk::from_bytes(ed_seed);
+            let mut raw = Vec::with_capacity(MLDSA65_PK_LEN + ED25519_LEN);
+            raw.extend_from_slice(ml_sk.verifying_key().encode().as_slice());
+            raw.extend_from_slice(ed_sk.verifying_key().as_bytes());
+            Ok(EncodedKey::new(SuiteId::HybridEd25519MlDsa65, raw)?)
+        }
+        KeyPairInner::Cnsa2MlDsa87 { mldsa_seed } => {
+            let ml_sk = MlSk::<MlDsa87>::from_seed(mldsa_seed.into());
+            let raw = ml_sk.verifying_key().encode().as_slice().to_vec();
+            debug_assert_eq!(raw.len(), MLDSA87_PK_LEN);
+            Ok(EncodedKey::new(SuiteId::Cnsa2MlDsa87, raw)?)
+        }
+        KeyPairInner::Ed25519Compat { ed_seed } => {
+            let ed_sk = EdSk::from_bytes(ed_seed);
+            let raw = ed_sk.verifying_key().as_bytes().to_vec();
+            Ok(EncodedKey::new(SuiteId::Ed25519Compat, raw)?)
+        }
+        KeyPairInner::SlhDsaShake256f { pk_cached, .. } => Ok(EncodedKey::new(
+            SuiteId::SlhDsaShake256f,
+            pk_cached.to_vec(),
+        )?),
+    }
+}
+
 impl KeyPair {
+    fn from_inner(inner: KeyPairInner) -> Result<Self, CryptoError> {
+        let pk = derive_public_key(&inner)?;
+        let kid = key_id(&pk);
+        Ok(Self { inner, pk, kid })
+    }
+
     /// Generate a fresh keypair using the OS CSPRNG.
     pub fn generate(suite: SuiteId) -> Result<Self, CryptoError> {
         match suite {
@@ -577,29 +734,29 @@ impl KeyPair {
                 if mldsa_seed == ed_seed {
                     return Err(CryptoError::RandomFailure);
                 }
-                Ok(Self(KeyPairInner::HybridEd25519MlDsa65 {
+                Self::from_inner(KeyPairInner::HybridEd25519MlDsa65 {
                     mldsa_seed,
                     ed_seed,
-                }))
+                })
             }
             SuiteId::Cnsa2MlDsa87 => {
                 let mut mldsa_seed = [0u8; 32];
                 getrandom::fill(&mut mldsa_seed).map_err(|_| CryptoError::RandomFailure)?;
-                Ok(Self(KeyPairInner::Cnsa2MlDsa87 { mldsa_seed }))
+                Self::from_inner(KeyPairInner::Cnsa2MlDsa87 { mldsa_seed })
             }
             SuiteId::Ed25519Compat => {
                 let mut ed_seed = [0u8; 32];
                 getrandom::fill(&mut ed_seed).map_err(|_| CryptoError::RandomFailure)?;
-                Ok(Self(KeyPairInner::Ed25519Compat { ed_seed }))
+                Self::from_inner(KeyPairInner::Ed25519Compat { ed_seed })
             }
             SuiteId::SlhDsaShake256f => {
                 let mut slh_seed = [0u8; SLH_DSA_SHAKE_256F_SEED_LEN];
                 getrandom::fill(&mut slh_seed).map_err(|_| CryptoError::RandomFailure)?;
                 let pk_cached = slh_public_key_from_seed(&slh_seed);
-                Ok(Self(KeyPairInner::SlhDsaShake256f {
+                Self::from_inner(KeyPairInner::SlhDsaShake256f {
                     slh_seed,
                     pk_cached,
-                }))
+                })
             }
             SuiteId::ThresholdV1 => Err(CryptoError::InvalidKeyEncoding(
                 "ThresholdV1 public keys are assembled from member public keys",
@@ -608,7 +765,7 @@ impl KeyPair {
     }
 
     pub const fn suite(&self) -> SuiteId {
-        match &self.0 {
+        match &self.inner {
             KeyPairInner::HybridEd25519MlDsa65 { .. } => SuiteId::HybridEd25519MlDsa65,
             KeyPairInner::Cnsa2MlDsa87 { .. } => SuiteId::Cnsa2MlDsa87,
             KeyPairInner::Ed25519Compat { .. } => SuiteId::Ed25519Compat,
@@ -620,7 +777,7 @@ impl KeyPair {
     pub fn to_secret_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(1 + SLH_DSA_SHAKE_256F_SEED_LEN);
         out.push(self.suite().as_u8());
-        match &self.0 {
+        match &self.inner {
             KeyPairInner::HybridEd25519MlDsa65 {
                 mldsa_seed,
                 ed_seed,
@@ -659,22 +816,22 @@ impl KeyPair {
                         "hybrid component seeds must be independent (RFC 10073 §9.3)",
                     ));
                 }
-                Ok(Self(KeyPairInner::HybridEd25519MlDsa65 {
+                Self::from_inner(KeyPairInner::HybridEd25519MlDsa65 {
                     mldsa_seed,
                     ed_seed,
-                }))
+                })
             }
             SuiteId::Cnsa2MlDsa87 => {
                 let mldsa_seed: [u8; 32] = rest.try_into().map_err(|_| {
                     CryptoError::InvalidKeyEncoding("mldsa87 secret must be 33 bytes")
                 })?;
-                Ok(Self(KeyPairInner::Cnsa2MlDsa87 { mldsa_seed }))
+                Self::from_inner(KeyPairInner::Cnsa2MlDsa87 { mldsa_seed })
             }
             SuiteId::Ed25519Compat => {
                 let ed_seed: [u8; 32] = rest.try_into().map_err(|_| {
                     CryptoError::InvalidKeyEncoding("ed25519 secret must be 33 bytes")
                 })?;
-                Ok(Self(KeyPairInner::Ed25519Compat { ed_seed }))
+                Self::from_inner(KeyPairInner::Ed25519Compat { ed_seed })
             }
             SuiteId::SlhDsaShake256f => {
                 let slh_seed: [u8; SLH_DSA_SHAKE_256F_SEED_LEN] =
@@ -684,10 +841,10 @@ impl KeyPair {
                         )
                     })?;
                 let pk_cached = slh_public_key_from_seed(&slh_seed);
-                Ok(Self(KeyPairInner::SlhDsaShake256f {
+                Self::from_inner(KeyPairInner::SlhDsaShake256f {
                     slh_seed,
                     pk_cached,
-                }))
+                })
             }
             SuiteId::ThresholdV1 => Err(CryptoError::InvalidKeyEncoding(
                 "ThresholdV1 has no monolithic secret key",
@@ -697,38 +854,16 @@ impl KeyPair {
 
     /// Derive the public `EncodedKey` (ML-DSA first for composite Suite 1).
     pub fn public_key(&self) -> EncodedKey {
-        match &self.0 {
-            KeyPairInner::HybridEd25519MlDsa65 {
-                mldsa_seed,
-                ed_seed,
-            } => {
-                let ml_sk = MlSk::<MlDsa65>::from_seed(mldsa_seed.into());
-                let ed_sk = EdSk::from_bytes(ed_seed);
-                let mut raw = Vec::with_capacity(MLDSA65_PK_LEN + ED25519_LEN);
-                raw.extend_from_slice(ml_sk.verifying_key().encode().as_slice());
-                raw.extend_from_slice(ed_sk.verifying_key().as_bytes());
-                EncodedKey::new(SuiteId::HybridEd25519MlDsa65, raw).expect("exact hybrid pk len")
-            }
-            KeyPairInner::Cnsa2MlDsa87 { mldsa_seed } => {
-                let ml_sk = MlSk::<MlDsa87>::from_seed(mldsa_seed.into());
-                let raw = ml_sk.verifying_key().encode().as_slice().to_vec();
-                debug_assert_eq!(raw.len(), MLDSA87_PK_LEN);
-                EncodedKey::new(SuiteId::Cnsa2MlDsa87, raw).expect("exact mldsa87 pk len")
-            }
-            KeyPairInner::Ed25519Compat { ed_seed } => {
-                let ed_sk = EdSk::from_bytes(ed_seed);
-                let raw = ed_sk.verifying_key().as_bytes().to_vec();
-                EncodedKey::new(SuiteId::Ed25519Compat, raw).expect("exact ed25519 pk len")
-            }
-            KeyPairInner::SlhDsaShake256f { pk_cached, .. } => {
-                EncodedKey::new(SuiteId::SlhDsaShake256f, pk_cached.to_vec())
-                    .expect("exact slh-dsa pk len")
-            }
-        }
+        self.pk.clone()
     }
 
-    pub fn kid(&self) -> [u8; 32] {
-        key_id(&self.public_key())
+    /// Borrow the cached public `EncodedKey`.
+    pub fn public_key_ref(&self) -> &EncodedKey {
+        &self.pk
+    }
+
+    pub const fn kid(&self) -> [u8; 32] {
+        self.kid
     }
 
     /// Sign `payload` for `domain` using the exact Spec 0001 §4.A.1 signing inputs.
@@ -736,7 +871,7 @@ impl KeyPair {
         let suite = self.suite();
         let transcript = build_transcript(suite, domain, payload);
         let ctx = domain.context_bytes();
-        match &self.0 {
+        match &self.inner {
             KeyPairInner::HybridEd25519MlDsa65 {
                 mldsa_seed,
                 ed_seed,
@@ -807,7 +942,7 @@ impl KeyPair {
     ) -> Result<Vec<u8>, CryptoError> {
         let suite = self.suite();
         let transcript = framed_transcript(domain, suite, role_tag, payload)?;
-        match &self.0 {
+        match &self.inner {
             KeyPairInner::HybridEd25519MlDsa65 {
                 mldsa_seed,
                 ed_seed,
@@ -850,6 +985,28 @@ impl KeyPair {
                 domain.context,
             ),
         }
+    }
+}
+
+impl DomainSigner for KeyPair {
+    fn public_key(&self) -> &EncodedKey {
+        &self.pk
+    }
+
+    fn kid(&self) -> [u8; 32] {
+        self.kid
+    }
+
+    fn suite(&self) -> SuiteId {
+        KeyPair::suite(self)
+    }
+
+    fn sign_domain(&self, domain: DomainId, payload: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        KeyPair::sign_domain(self, domain, payload)
+    }
+
+    fn sign_channel_auth(&self, role_tag: &[u8], payload: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        KeyPair::sign_channel_auth(self, role_tag, payload)
     }
 }
 

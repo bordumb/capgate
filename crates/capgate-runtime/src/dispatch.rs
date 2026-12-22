@@ -179,7 +179,7 @@ impl<S: StateBackend> Gateway<S> {
 
 fn claim_dispatch_in_tx(
     tx: &mut dyn StateWriteTx,
-    gw_key: &Arc<KeyPair>,
+    gw_key: &Arc<dyn DomainSigner>,
     clock: &AnchoredClock,
     exec_mode: capgate_protocol::EnforcementMode,
     exec_id: CanonicalName,
@@ -224,7 +224,7 @@ fn claim_dispatch_in_tx(
     let cp_cnt = ctx.non_checkpoint_since_last + 1;
     maybe_auto_checkpoint_in_tx(
         tx,
-        gw_key,
+        gw_key.as_ref(),
         &ctx.epoch,
         cp_cnt,
         log_index,
@@ -261,7 +261,7 @@ fn load_verified_pending_attempt(
 
 fn cancel_ineligible_attempt(
     tx: &mut dyn StateWriteTx,
-    gw_key: &Arc<KeyPair>,
+    gw_key: &Arc<dyn DomainSigner>,
     ctx: &TxHeadContext,
     common: RecordCommon,
     auth_receipt_id: ObjectId,
@@ -282,7 +282,7 @@ fn cancel_ineligible_attempt(
     })?;
     maybe_auto_checkpoint_in_tx(
         tx,
-        gw_key,
+        gw_key.as_ref(),
         &ctx.epoch,
         ctx.non_checkpoint_since_last + 1,
         log_index,
@@ -294,7 +294,7 @@ fn cancel_ineligible_attempt(
 
 fn record_exec_outcome_in_tx(
     tx: &mut dyn StateWriteTx,
-    gw_key: &Arc<KeyPair>,
+    gw_key: &Arc<dyn DomainSigner>,
     clock: &AnchoredClock,
     auth_receipt_id: ObjectId,
     outcome: ExecOutcome,
@@ -344,7 +344,7 @@ fn record_exec_outcome_in_tx(
     let cp_cnt = ctx.non_checkpoint_since_last + 1;
     maybe_auto_checkpoint_in_tx(
         tx,
-        gw_key,
+        gw_key.as_ref(),
         &ctx.epoch,
         cp_cnt,
         log_index,
@@ -381,7 +381,7 @@ fn compute_exec_digests(
 
 fn commit_reconcile_in_tx(
     tx: &mut dyn StateWriteTx,
-    gw_key: &Arc<KeyPair>,
+    gw_key: &Arc<dyn DomainSigner>,
     clock: &AnchoredClock,
     auth_receipt_id: ObjectId,
     resolved_outcome: ExecOutcome,
@@ -427,7 +427,7 @@ fn commit_reconcile_in_tx(
     })?;
     maybe_auto_checkpoint_in_tx(
         tx,
-        gw_key,
+        gw_key.as_ref(),
         &ctx.epoch,
         ctx.non_checkpoint_since_last + 1,
         log_index,

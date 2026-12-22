@@ -9,9 +9,9 @@
 //! artifacts verifiable offline by pure Apache-2.0 `capgate verify-receipt`.
 
 use capgate_crypto::{
-    KeyPair, decode_canonical_threshold_key, expand_key_kids, key_id, owned_base_components,
+    DomainSigner, decode_canonical_threshold_key, expand_key_kids, key_id, owned_base_components,
 };
-use capgate_ee_postgres::PostgresStateBackend;
+use capgate_ee_postgres::{PostgresStateBackend, PostgresTlsMode, connect_postgres_checked};
 use capgate_protocol::{
     DelegationChain, Deployment, EncodedKey, ObjectId, Reader, SuiteId, Writer,
 };
@@ -20,7 +20,7 @@ use capgate_sdk::{
     GrantV2Params, assemble_threshold_intent, prepare_threshold_attenuation_v2,
     sign_threshold_intent_share,
 };
-use postgres::{Client, NoTls};
+use postgres::Client;
 use std::collections::BTreeSet;
 
 const APPROVAL_SCHEMA_SQL: &str = r#"
@@ -68,6 +68,7 @@ pub enum ApprovalState {
 /// Networked multi-party approval router backed by PostgreSQL.
 pub struct ThresholdApprovalCoordinator {
     conn_str: String,
+    tls_mode: PostgresTlsMode,
 }
 
 struct PreparedEscalation {
@@ -80,8 +81,14 @@ struct PreparedEscalation {
 
 impl ThresholdApprovalCoordinator {
     pub fn initialize(conn_str: &str) -> Result<Self, RuntimeError> {
-        let mut client = Client::connect(conn_str, NoTls)
-            .map_err(|e| RuntimeError::State(format!("approval db connect: {e}")))?;
+        Self::initialize_with_tls(conn_str, PostgresTlsMode::DisableLoopbackOnly)
+    }
+
+    pub fn initialize_with_tls(
+        conn_str: &str,
+        tls_mode: PostgresTlsMode,
+    ) -> Result<Self, RuntimeError> {
+        let mut client = connect_postgres_checked(conn_str, &tls_mode)?;
         let mut tx = client
             .transaction()
             .map_err(|e| RuntimeError::State(format!("approval schema tx: {e}")))?;
@@ -93,6 +100,7 @@ impl ThresholdApprovalCoordinator {
             .map_err(|e| RuntimeError::State(format!("approval schema commit: {e}")))?;
         Ok(Self {
             conn_str: conn_str.to_owned(),
+            tls_mode,
         })
     }
 
@@ -135,7 +143,7 @@ impl ThresholdApprovalCoordinator {
             ));
         }
         let prep = prepare_validated_escalation(
-            (&self.conn_str, deployment),
+            (&self.conn_str, &self.tls_mode, deployment),
             (parent_chain_bytes, child_pub, extra_forbidden_keys),
             requested_grant,
             now,
@@ -184,11 +192,12 @@ impl ThresholdApprovalCoordinator {
         Ok(())
     }
 
-    /// Record an affirmative detached `ThresholdShare` vote from an authorized, disjoint quorum member.
-    pub fn record_approval(
+    /// Record an affirmative detached `ThresholdShare` vote using any [`DomainSigner`] (local key
+    /// or external KMS/HSM custodian signer).
+    pub fn record_approval<S: DomainSigner + ?Sized>(
         &self,
         request_id: ObjectId,
-        member_key: &KeyPair,
+        member_signer: &S,
         now: u64,
     ) -> Result<ApprovalState, RuntimeError> {
         let mut client = self.connect()?;
@@ -196,35 +205,29 @@ impl ThresholdApprovalCoordinator {
             .transaction()
             .map_err(|e| RuntimeError::State(format!("approval tx: {e}")))?;
         let req = load_locked_request(&mut tx, request_id, now)?;
-        ensure_member_in_quorum(&req.threshold_pub, &member_key.kid())?;
-        ensure_not_self_approver(&req.forbidden_principals, member_key)?;
-        let share = sign_threshold_intent_share(&req.intent_bytes, member_key)
+        let member_kid = member_signer.kid();
+        ensure_member_in_quorum(&req.threshold_pub, &member_kid)?;
+        ensure_not_self_approver(&req.forbidden_principals, member_signer.public_key())?;
+        let share = sign_threshold_intent_share(&req.intent_bytes, member_signer)
             .map_err(|_| RuntimeError::WrongPrincipal)?;
         if let Some(terminal) = resolve_terminal_state(&mut tx, request_id, &req, now)? {
             tx.commit()
                 .map_err(|e| RuntimeError::State(format!("commit terminal approval: {e}")))?;
             return Ok(terminal);
         }
-        insert_member_vote(
-            &mut tx,
-            request_id,
-            &member_key.kid(),
-            true,
-            Some(&share),
-            now,
-        )?;
+        insert_member_vote(&mut tx, request_id, &member_kid, true, Some(&share), now)?;
         let state = evaluate_quorum_progress(&mut tx, request_id, &req)?;
         tx.commit()
             .map_err(|e| RuntimeError::State(format!("commit approval vote: {e}")))?;
         Ok(state)
     }
 
-    /// Record an authenticated negative vote from a quorum member holding `member_key`, finalizing
-    /// as `FinalDenied` immediately when `rejections > n - k` (`Spec 0016`).
-    pub fn record_rejection(
+    /// Record an authenticated negative vote using any [`DomainSigner`] (local key or external KMS
+    /// custodian signer), finalizing as `FinalDenied` immediately when `rejections > n - k`.
+    pub fn record_rejection<S: DomainSigner + ?Sized>(
         &self,
         request_id: ObjectId,
-        member_key: &KeyPair,
+        member_signer: &S,
         now: u64,
     ) -> Result<ApprovalState, RuntimeError> {
         let mut client = self.connect()?;
@@ -232,15 +235,16 @@ impl ThresholdApprovalCoordinator {
             .transaction()
             .map_err(|e| RuntimeError::State(format!("rejection tx: {e}")))?;
         let req = load_locked_request(&mut tx, request_id, now)?;
-        ensure_member_in_quorum(&req.threshold_pub, &member_key.kid())?;
-        let _proof = sign_threshold_intent_share(&req.intent_bytes, member_key)
+        let member_kid = member_signer.kid();
+        ensure_member_in_quorum(&req.threshold_pub, &member_kid)?;
+        let _proof = sign_threshold_intent_share(&req.intent_bytes, member_signer)
             .map_err(|_| RuntimeError::WrongPrincipal)?;
         if let Some(terminal) = resolve_terminal_state(&mut tx, request_id, &req, now)? {
             tx.commit()
                 .map_err(|e| RuntimeError::State(format!("commit terminal rejection: {e}")))?;
             return Ok(terminal);
         }
-        insert_member_vote(&mut tx, request_id, &member_key.kid(), false, None, now)?;
+        insert_member_vote(&mut tx, request_id, &member_kid, false, None, now)?;
         let state = evaluate_quorum_progress(&mut tx, request_id, &req)?;
         tx.commit()
             .map_err(|e| RuntimeError::State(format!("commit rejection vote: {e}")))?;
@@ -248,18 +252,17 @@ impl ThresholdApprovalCoordinator {
     }
 
     fn connect(&self) -> Result<Client, RuntimeError> {
-        Client::connect(&self.conn_str, NoTls)
-            .map_err(|e| RuntimeError::State(format!("approval db connect: {e}")))
+        connect_postgres_checked(&self.conn_str, &self.tls_mode)
     }
 }
 
 fn prepare_validated_escalation(
-    target_db: (&str, &Deployment),
+    target_db: (&str, &PostgresTlsMode, &Deployment),
     principals: (&[u8], &EncodedKey, &[EncodedKey]),
     requested_grant: GrantV2Params,
     now: u64,
 ) -> Result<PreparedEscalation, RuntimeError> {
-    let (conn_str, deployment) = target_db;
+    let (conn_str, tls_mode, deployment) = target_db;
     let (parent_chain_bytes, child_pub, extra_forbidden_keys) = principals;
     let parent_chain = DelegationChain::decode_exact(parent_chain_bytes)?;
     let last = parent_chain
@@ -277,8 +280,9 @@ fn prepare_validated_escalation(
             "parent chain leaf must be a ThresholdV1 quorum key",
         ));
     }
-    PostgresStateBackend::verify_parent_chain_for_escalation(
+    PostgresStateBackend::verify_parent_chain_for_escalation_with_tls(
         conn_str,
+        tls_mode,
         deployment,
         &parent_chain,
         (requested_grant.not_before, requested_grant.exp),
@@ -385,9 +389,9 @@ fn decode_forbidden_principals(raw: &[u8]) -> Result<ForbiddenPrincipals, Runtim
 
 fn ensure_not_self_approver(
     forbidden: &ForbiddenPrincipals,
-    member_key: &KeyPair,
+    member_pub: &EncodedKey,
 ) -> Result<(), RuntimeError> {
-    if principal_overlaps(forbidden, &member_key.public_key()) {
+    if principal_overlaps(forbidden, member_pub) {
         return Err(RuntimeError::WrongPrincipal);
     }
     Ok(())

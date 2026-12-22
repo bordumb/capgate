@@ -2,6 +2,7 @@
 //! requester escalation submissions, and redacted notification outbox events (`EE Spec 0004 §3.1`).
 
 use crate::vault::SecretlessVault;
+use crate::webauthn::parse_json_no_duplicate_keys;
 use capgate_crypto::{KeyPair, decode_canonical_threshold_key, key_id, verify_broker_record};
 use capgate_protocol::{
     CanonicalName, DelegationChain, Deployment, EncodedKey, MAX_QUOTA_SLOTS, MatchMode, ObjectId,
@@ -313,7 +314,7 @@ impl OwnershipRoutingPolicy {
     }
 
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self, RuntimeError> {
-        let doc: Value = serde_json::from_slice(raw)
+        let doc = parse_json_no_duplicate_keys(raw)
             .map_err(|_| RuntimeError::Conflict("invalid JSON in OwnershipRoutingPolicy"))?;
         let _ = require_allowed_keys(&doc, POLICY_ROOT_KEYS)?;
         let audience = CanonicalName::parse(req_str(&doc, "audience")?)?;

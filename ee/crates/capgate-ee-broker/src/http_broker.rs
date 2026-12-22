@@ -162,6 +162,14 @@ pub fn execute_loopback_json_post(
     json_body: &[u8],
     (timeout, profile): (Duration, ProfileId),
 ) -> AdapterExecOutcome {
+    if vault.contains_any_secret_encoding(call.resource().path_str())
+        || core::str::from_utf8(json_body)
+            .is_ok_and(|body_str| vault.contains_any_secret_encoding(body_str))
+    {
+        return AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::Conflict(
+            "outbound connector request path or payload contains encoded vault secret",
+        ));
+    }
     execute_loopback_http_call(
         vault,
         namespace_id,

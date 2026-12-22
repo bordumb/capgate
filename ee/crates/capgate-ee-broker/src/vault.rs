@@ -13,6 +13,8 @@ use std::net::SocketAddr;
 use zeroize::Zeroizing;
 
 const REDACTED_MARKER: &[u8] = b"[REDACTED-BY-CAPGATE-VAULT]";
+const MIN_VAULT_SECRET_BYTES: usize = 8;
+const MAX_VAULT_SECRET_BYTES: usize = 4096;
 
 /// Zeroize-on-drop credential bytes whose `Debug` impl never prints secret contents.
 pub struct SecretValue {
@@ -21,9 +23,9 @@ pub struct SecretValue {
 
 impl SecretValue {
     pub fn new(raw: Vec<u8>) -> Result<Self, RuntimeError> {
-        if raw.is_empty() || raw.len() > 4096 {
+        if raw.len() < MIN_VAULT_SECRET_BYTES || raw.len() > MAX_VAULT_SECRET_BYTES {
             return Err(RuntimeError::Conflict(
-                "vault secret must be 1..=4096 bytes",
+                "vault secret must be 8..=4096 bytes",
             ));
         }
         if raw.iter().any(|&b| b < 0x20 || b == 0x7f) {
@@ -252,7 +254,7 @@ impl SecretlessVault {
         let mut current = raw.to_vec();
         for sec in self.secrets.values() {
             let needle = sec.as_bytes();
-            if needle.len() >= 4 {
+            if !needle.is_empty() {
                 current = replace_subslice(&current, needle, REDACTED_MARKER);
             }
         }
@@ -277,7 +279,7 @@ impl SecretlessVault {
 }
 
 fn secret_matches_any_encoding(secret_bytes: &[u8], candidate: &str, cand_lower: &str) -> bool {
-    if secret_bytes.len() < 4 {
+    if secret_bytes.is_empty() {
         return false;
     }
     if let Ok(raw_str) = core::str::from_utf8(secret_bytes)

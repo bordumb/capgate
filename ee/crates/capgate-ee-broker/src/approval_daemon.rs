@@ -14,14 +14,14 @@ use crate::routing_policy::{
 use crate::vault::SecretlessVault;
 use crate::webauthn::{
     RegisteredWebAuthnCredential, WebAuthnAssertion, WebAuthnPublicKeyP256,
-    verify_webauthn_step_up_assertion,
+    parse_json_no_duplicate_keys, verify_webauthn_step_up_assertion,
 };
 use capgate_crypto::{decode_canonical_threshold_key, key_id};
 use capgate_ee_postgres::{PostgresStateBackend, PostgresTlsMode, connect_postgres_checked};
 use capgate_protocol::{
     DelegationChain, Deployment, EncodedKey, ObjectId, QuotaLimit, parse_lower_hex, to_hex,
 };
-use capgate_runtime::{RuntimeError, random_object_id};
+use capgate_runtime::{AnchoredClock, RuntimeError, random_object_id};
 use capgate_sdk::{
     GrantV2Params, extract_chain_dependencies, prepare_threshold_attenuation_v3,
     verify_threshold_intent_share,
@@ -41,8 +41,10 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 const COALESCE_DOMAIN: &[u8] = b"capgate/ee/approval-coalesce/v1\0";
+const PRINCIPAL_LOCK_DOMAIN: &[u8] = b"capgate/ee/approval-principal-lock/v1\0";
 const MAX_DAEMON_HTTP_BYTES: usize = 512 * 1024;
 const MAX_SUBMIT_CLOCK_SKEW_S: u64 = 60;
+const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DAEMON_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS ee_routed_approvals (
@@ -208,6 +210,8 @@ pub struct ApprovalDaemonService {
     policy: OwnershipRoutingPolicy,
     vault: Option<Arc<SecretlessVault>>,
     bearer_token: Zeroizing<String>,
+    outbox_bearer_token: Option<Zeroizing<String>>,
+    clock: AnchoredClock,
 }
 
 impl ApprovalDaemonService {
@@ -234,25 +238,43 @@ impl ApprovalDaemonService {
         bearer_token: impl Into<String>,
     ) -> Result<Self, RuntimeError> {
         let tok = validate_daemon_token(bearer_token.into())?;
-        let mut client = connect_postgres_checked(conn_str, &tls_mode)?;
-        let mut tx = client
-            .transaction()
-            .map_err(|e| RuntimeError::State(format!("approval daemon schema tx: {e}")))?;
-        tx.batch_execute("SELECT pg_advisory_xact_lock(4855490659958572110)")
-            .map_err(|e| RuntimeError::State(format!("approval daemon schema lock: {e}")))?;
-        tx.batch_execute(APPROVAL_SCHEMA_SQL)
-            .map_err(|e| RuntimeError::State(format!("approval core schema init: {e}")))?;
-        tx.batch_execute(DAEMON_SCHEMA_SQL)
-            .map_err(|e| RuntimeError::State(format!("approval daemon schema init: {e}")))?;
-        tx.commit()
-            .map_err(|e| RuntimeError::State(format!("approval daemon schema commit: {e}")))?;
+        init_approval_daemon_schema(conn_str, &tls_mode)?;
+        let hwm = PostgresStateBackend::read_deployment_clock_hwm_with_tls(
+            conn_str,
+            &tls_mode,
+            policy.deployment(),
+        )?;
+        let clock = AnchoredClock::from_system_checked(hwm)?;
         Ok(Self {
             conn_str: conn_str.to_owned(),
             tls_mode,
             policy,
             vault,
             bearer_token: tok,
+            outbox_bearer_token: None,
+            clock,
         })
+    }
+
+    /// Configure a distinct bearer token strictly for notification-shipper `/v1/approvals/outbox-{poll,ack}`
+    /// endpoints so requesters holding `--token` cannot acknowledge or suppress alerts.
+    pub fn set_outbox_bearer_token(
+        &mut self,
+        token: impl Into<String>,
+    ) -> Result<(), RuntimeError> {
+        let tok = validate_daemon_token(token.into())?;
+        if tok
+            .as_bytes()
+            .ct_eq(self.bearer_token.as_bytes())
+            .unwrap_u8()
+            == 1
+        {
+            return Err(RuntimeError::Conflict(
+                "approval daemon --outbox-token must differ from requester --token",
+            ));
+        }
+        self.outbox_bearer_token = Some(tok);
+        Ok(())
     }
 
     pub fn deployment(&self) -> &Deployment {
@@ -662,6 +684,8 @@ impl ApprovalDaemonService {
         for (served, incoming) in listener.incoming().enumerate() {
             let mut stream =
                 incoming.map_err(|e| RuntimeError::Executor(format!("approval accept: {e}")))?;
+            stream.set_read_timeout(Some(SERVER_IO_TIMEOUT)).ok();
+            stream.set_write_timeout(Some(SERVER_IO_TIMEOUT)).ok();
             let _ = self.handle_http_stream(&mut stream);
             if max_requests.is_some_and(|lim| served + 1 >= lim) {
                 break;
@@ -679,6 +703,8 @@ impl ApprovalDaemonService {
         for (served, incoming) in listener.incoming().enumerate() {
             let mut stream = incoming
                 .map_err(|e| RuntimeError::Executor(format!("approval TCP accept: {e}")))?;
+            stream.set_read_timeout(Some(SERVER_IO_TIMEOUT)).ok();
+            stream.set_write_timeout(Some(SERVER_IO_TIMEOUT)).ok();
             let _ = self.handle_http_stream(&mut stream);
             if max_requests.is_some_and(|lim| served + 1 >= lim) {
                 break;
@@ -689,8 +715,7 @@ impl ApprovalDaemonService {
 
     pub fn handle_http_stream(&self, stream: &mut (impl Read + Write)) -> Result<(), RuntimeError> {
         let (path, auth_hdr, req_json) = read_daemon_http_request(stream)?;
-        let expected = format!("Bearer {}", self.bearer_token.as_str());
-        if auth_hdr.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() != 1 {
+        if !self.is_authorized_for_route(&path, &auth_hdr) {
             return write_daemon_http_response(stream, 401, &json!({ "error": "unauthorized" }));
         }
         match self.dispatch_http_route(&path, &req_json) {
@@ -708,6 +733,20 @@ impl ApprovalDaemonService {
         }
     }
 
+    fn is_authorized_for_route(&self, path: &str, auth_hdr: &str) -> bool {
+        let required_tok = match path {
+            "/v1/approvals/outbox-poll" | "/v1/approvals/outbox-ack" => {
+                let Some(tok) = self.outbox_bearer_token.as_ref() else {
+                    return false;
+                };
+                tok.as_str()
+            }
+            _ => self.bearer_token.as_str(),
+        };
+        let expected = Zeroizing::new(format!("Bearer {required_tok}"));
+        auth_hdr.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() == 1
+    }
+
     fn dispatch_http_route(&self, path: &str, req: &Value) -> Result<Value, ApprovalDaemonError> {
         match path {
             "/v1/approvals/submit" => self.http_submit(req),
@@ -721,10 +760,10 @@ impl ApprovalDaemonService {
     }
 
     fn http_submit(&self, req: &Value) -> Result<Value, ApprovalDaemonError> {
-        ensure_exact_json_keys(req, &["request_hex", "now"])?;
+        ensure_exact_json_keys(req, &["request_hex"])?;
         let raw = parse_lower_hex(req_json_str(req, "request_hex")?)?;
         let parsed = RoutedEscalationRequest::decode_exact(&raw)?;
-        let now = req_json_u64(req, "now")?;
+        let now = self.sample_server_now()?;
         let out = self.submit_routed_escalation(&parsed, now)?;
         Ok(json!({
             "request_id": to_hex(out.request_id().as_bytes()),
@@ -736,9 +775,9 @@ impl ApprovalDaemonService {
     }
 
     fn http_inspect(&self, req: &Value) -> Result<Value, RuntimeError> {
-        ensure_exact_json_keys(req, &["request_id", "now"])?;
+        ensure_exact_json_keys(req, &["request_id"])?;
         let rid = parse_obj_id_hex(req_json_str(req, "request_id")?)?;
-        let now = req_json_u64(req, "now")?;
+        let now = self.sample_server_now()?;
         let info = self.inspect_routed_request(rid, now)?;
         let mut resp = encode_approval_state_json(info.state());
         if let Some(obj) = resp.as_object_mut() {
@@ -752,13 +791,10 @@ impl ApprovalDaemonService {
     }
 
     fn http_approve(&self, req: &Value) -> Result<Value, RuntimeError> {
-        ensure_exact_json_keys(
-            req,
-            &["request_id", "share_hex", "webauthn_assertion", "now"],
-        )?;
+        ensure_exact_json_keys(req, &["request_id", "share_hex", "webauthn_assertion"])?;
         let rid = parse_obj_id_hex(req_json_str(req, "request_id")?)?;
         let share = parse_lower_hex(req_json_str(req, "share_hex")?)?;
-        let now = req_json_u64(req, "now")?;
+        let now = self.sample_server_now()?;
         let webauthn = match req.get("webauthn_assertion") {
             None | Some(Value::Null) => None,
             Some(v) => Some(WebAuthnAssertion::from_json_value(v)?),
@@ -768,10 +804,10 @@ impl ApprovalDaemonService {
     }
 
     fn http_reject(&self, req: &Value) -> Result<Value, RuntimeError> {
-        ensure_exact_json_keys(req, &["request_id", "share_hex", "now"])?;
+        ensure_exact_json_keys(req, &["request_id", "share_hex"])?;
         let rid = parse_obj_id_hex(req_json_str(req, "request_id")?)?;
         let share = parse_lower_hex(req_json_str(req, "share_hex")?)?;
-        let now = req_json_u64(req, "now")?;
+        let now = self.sample_server_now()?;
         let state = self.reject_routed_request(rid, &share, now)?;
         Ok(encode_approval_state_json(&state))
     }
@@ -796,16 +832,43 @@ impl ApprovalDaemonService {
     }
 
     fn http_outbox_ack(&self, req: &Value) -> Result<Value, RuntimeError> {
-        ensure_exact_json_keys(req, &["up_to_cursor", "now"])?;
+        ensure_exact_json_keys(req, &["up_to_cursor"])?;
         let cur = req_json_u64(req, "up_to_cursor")?;
-        let now = req_json_u64(req, "now")?;
+        let now = self.sample_server_now()?;
         let acked = self.ack_outbox(cur, now)?;
         Ok(json!({ "acked_count": acked }))
+    }
+
+    fn sample_server_now(&self) -> Result<u64, RuntimeError> {
+        let hwm = PostgresStateBackend::read_deployment_clock_hwm_with_tls(
+            &self.conn_str,
+            &self.tls_mode,
+            self.policy.deployment(),
+        )?;
+        self.clock.sample_checked(hwm, MAX_SUBMIT_CLOCK_SKEW_S)
     }
 
     fn connect(&self) -> Result<Client, RuntimeError> {
         connect_postgres_checked(&self.conn_str, &self.tls_mode)
     }
+}
+
+fn init_approval_daemon_schema(
+    conn_str: &str,
+    tls_mode: &PostgresTlsMode,
+) -> Result<(), RuntimeError> {
+    let mut client = connect_postgres_checked(conn_str, tls_mode)?;
+    let mut tx = client
+        .transaction()
+        .map_err(|e| RuntimeError::State(format!("approval daemon schema tx: {e}")))?;
+    tx.batch_execute("SELECT pg_advisory_xact_lock(4855490659958572110)")
+        .map_err(|e| RuntimeError::State(format!("approval daemon schema lock: {e}")))?;
+    tx.batch_execute(APPROVAL_SCHEMA_SQL)
+        .map_err(|e| RuntimeError::State(format!("approval core schema init: {e}")))?;
+    tx.batch_execute(DAEMON_SCHEMA_SQL)
+        .map_err(|e| RuntimeError::State(format!("approval daemon schema init: {e}")))?;
+    tx.commit()
+        .map_err(|e| RuntimeError::State(format!("approval daemon schema commit: {e}")))
 }
 
 /// Loopback / Unix-socket RPC client for `capgate-ee approval-{submit,inspect,approve,reject}`.
@@ -895,11 +958,19 @@ fn compute_coalesce_key(
     h.update(COALESCE_DOMAIN);
     h.update(dep.to_bytes());
     h.update(requester_kid);
+    h.update(Sha512::digest(req.originating_chain_bytes()));
     h.update(req.namespace_id().to_le_bytes());
     let mut w = capgate_protocol::Writer::new();
     req.target_scope().encode(&mut w);
+    w.write_u64(req.op_mask());
+    w.write_u16(req.requested_quotas().len() as u16);
+    for q in req.requested_quotas() {
+        w.write_u8(q.slot_id());
+        w.write_u64(q.max_per_call());
+        w.write_u64(q.max_total());
+    }
+    w.write_u64(req.requested_duration_s());
     h.update(w.into_bytes());
-    h.update(req.op_mask().to_le_bytes());
     h.update(req.call_digest());
     h.finalize().into()
 }
@@ -913,8 +984,13 @@ fn lock_principal_and_verify_chains(
     now: u64,
 ) -> Result<(), RuntimeError> {
     let dep = deployment.to_bytes();
+    let mut lock_hasher = Sha512::new();
+    lock_hasher.update(PRINCIPAL_LOCK_DOMAIN);
+    lock_hasher.update(&dep);
+    lock_hasher.update(requester_kid);
+    let lock_digest = lock_hasher.finalize();
     let mut lock_bytes = [0u8; 8];
-    lock_bytes.copy_from_slice(&requester_kid[..8]);
+    lock_bytes.copy_from_slice(&lock_digest[..8]);
     let lock_id = i64::from_le_bytes(lock_bytes);
     tx.execute("SELECT pg_advisory_xact_lock($1)", &[&lock_id])
         .map_err(|e| RuntimeError::State(format!("lock requester principal: {e}")))?;
@@ -1519,7 +1595,7 @@ fn read_daemon_http_request(
     stream
         .read_exact(&mut body)
         .map_err(|e| RuntimeError::Executor(format!("approval body read: {e}")))?;
-    let json_val: Value = serde_json::from_slice(&body)
+    let json_val = parse_json_no_duplicate_keys(&body)
         .map_err(|_| RuntimeError::Conflict("invalid JSON in approval HTTP request"))?;
     Ok((path, auth, json_val))
 }

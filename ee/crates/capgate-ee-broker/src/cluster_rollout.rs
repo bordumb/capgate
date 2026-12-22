@@ -185,6 +185,15 @@ impl ResourceAdapter for ClusterRolloutAdapter {
             Ok(p) => p,
             Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e),
         };
+        if let ClusterRolloutOp::RestartTargets(targets) = &parsed
+            && targets
+                .iter()
+                .any(|t| self.vault.contains_any_secret_encoding(t.as_str()))
+        {
+            return AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::Conflict(
+                "outbound cluster rollout target contains encoded vault secret",
+            ));
+        }
         let payload = match build_cluster_controller_json(&parsed) {
             Ok(b) => b,
             Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e),

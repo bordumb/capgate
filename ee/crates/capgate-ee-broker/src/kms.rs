@@ -596,6 +596,8 @@ impl HermeticKmsEngine {
         for (served, incoming) in listener.incoming().enumerate() {
             let mut stream =
                 incoming.map_err(|e| RuntimeError::Executor(format!("KMS accept: {e}")))?;
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
             let _ = self.handle_http_stream(&mut stream);
             if max_requests.is_some_and(|limit| served + 1 >= limit) {
                 break;
@@ -613,6 +615,8 @@ impl HermeticKmsEngine {
         for (served, incoming) in listener.incoming().enumerate() {
             let mut stream =
                 incoming.map_err(|e| RuntimeError::Executor(format!("KMS TCP accept: {e}")))?;
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
             let _ = self.handle_http_stream(&mut stream);
             if max_requests.is_some_and(|limit| served + 1 >= limit) {
                 break;

@@ -45,5 +45,6 @@ pub use treasury_credit::{
 pub use vault::{AuthInjectionScheme, PinnedServiceRoute, SecretValue, SecretlessVault};
 pub use webauthn::{
     RegisteredWebAuthnCredential, WebAuthnAssertion, WebAuthnPublicKeyP256,
-    compute_webauthn_approval_challenge, verify_webauthn_step_up_assertion,
+    compute_webauthn_approval_challenge, parse_json_no_duplicate_keys,
+    verify_webauthn_step_up_assertion,
 };

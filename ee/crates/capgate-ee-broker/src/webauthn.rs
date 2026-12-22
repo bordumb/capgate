@@ -13,6 +13,8 @@ use capgate_runtime::RuntimeError;
 use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, Sha512};
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use subtle::ConstantTimeEq;
 
 const WEBAUTHN_CHALLENGE_PREFIX: &[u8] = b"capgate/ee/webauthn/v1\0";
@@ -65,11 +67,7 @@ impl WebAuthnPublicKeyP256 {
                 ));
             }
         };
-        if sec1[1..33].iter().all(|&b| b == 0) || sec1[33..65].iter().all(|&b| b == 0) {
-            return Err(RuntimeError::Conflict(
-                "invalid zero coordinate in P-256 WebAuthn public key",
-            ));
-        }
+        verify_p256_sec1_on_curve(&sec1)?;
         Ok(Self {
             sec1_uncompressed: sec1,
         })
@@ -270,8 +268,7 @@ impl WebAuthnAssertion {
     }
 
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self, RuntimeError> {
-        let val: Value = serde_json::from_slice(raw)
-            .map_err(|_| RuntimeError::Conflict("invalid JSON in WebAuthn assertion"))?;
+        let val = parse_json_no_duplicate_keys(raw)?;
         Self::from_json_value(&val)
     }
 }
@@ -369,8 +366,7 @@ fn verify_client_data_json(
     expected_origin: &str,
     expected_challenge: &str,
 ) -> Result<(), RuntimeError> {
-    let doc: Value = serde_json::from_slice(raw_json)
-        .map_err(|_| RuntimeError::Conflict("invalid JSON in WebAuthn clientDataJSON"))?;
+    let doc = parse_json_no_duplicate_keys(raw_json)?;
     if doc.get("type").and_then(Value::as_str) != Some("webauthn.get") {
         return Err(RuntimeError::Conflict(
             "WebAuthn clientDataJSON.type must equal \"webauthn.get\"",
@@ -392,4 +388,256 @@ fn verify_client_data_json(
         ));
     }
     Ok(())
+}
+
+/// Parse UTF-8 JSON via `serde_json` while rejecting duplicate object keys (including `\uXXXX`
+/// escaped duplicates) at every nesting depth (`MAX_JSON_DEPTH = 32`).
+pub fn parse_json_no_duplicate_keys(raw: &[u8]) -> Result<Value, RuntimeError> {
+    let val: Value =
+        serde_json::from_slice(raw).map_err(|_| RuntimeError::Conflict("invalid JSON document"))?;
+    let end = scan_json_value_no_dup_keys(raw, skip_json_ws(raw, 0), 0)?;
+    if skip_json_ws(raw, end) != raw.len() {
+        return Err(RuntimeError::Conflict("trailing bytes after JSON document"));
+    }
+    Ok(val)
+}
+
+fn skip_json_ws(raw: &[u8], mut idx: usize) -> usize {
+    while idx < raw.len() && matches!(raw[idx], b' ' | b'\t' | b'\r' | b'\n') {
+        idx += 1;
+    }
+    idx
+}
+
+fn scan_json_value_no_dup_keys(
+    raw: &[u8],
+    idx: usize,
+    depth: usize,
+) -> Result<usize, RuntimeError> {
+    if depth > 32 || idx >= raw.len() {
+        return Err(RuntimeError::Conflict("JSON nesting depth or EOF invalid"));
+    }
+    match raw[idx] {
+        b'{' => scan_json_object_no_dup_keys(raw, idx + 1, depth + 1),
+        b'[' => scan_json_array_no_dup_keys(raw, idx + 1, depth + 1),
+        b'"' => scan_json_string_end(raw, idx),
+        _ => Ok(scan_json_primitive_end(raw, idx)),
+    }
+}
+
+fn scan_json_object_no_dup_keys(
+    raw: &[u8],
+    start: usize,
+    depth: usize,
+) -> Result<usize, RuntimeError> {
+    let mut pos = skip_json_ws(raw, start);
+    if pos < raw.len() && raw[pos] == b'}' {
+        return Ok(pos + 1);
+    }
+    let mut seen = BTreeSet::new();
+    loop {
+        pos = skip_json_ws(raw, pos);
+        let key_end = scan_json_string_end(raw, pos)?;
+        let decoded_key: String = serde_json::from_slice(&raw[pos..key_end])
+            .map_err(|_| RuntimeError::Conflict("invalid JSON object key"))?;
+        if !seen.insert(decoded_key) {
+            return Err(RuntimeError::Conflict(
+                "duplicate JSON object key rejected fail-closed",
+            ));
+        }
+        let colon = skip_json_ws(raw, key_end);
+        if colon >= raw.len() || raw[colon] != b':' {
+            return Err(RuntimeError::Conflict("expected ':' in JSON object"));
+        }
+        let val_end = scan_json_value_no_dup_keys(raw, skip_json_ws(raw, colon + 1), depth)?;
+        pos = skip_json_ws(raw, val_end);
+        if pos < raw.len() && raw[pos] == b',' {
+            pos += 1;
+            continue;
+        }
+        if pos < raw.len() && raw[pos] == b'}' {
+            return Ok(pos + 1);
+        }
+        return Err(RuntimeError::Conflict("unterminated JSON object"));
+    }
+}
+
+fn scan_json_array_no_dup_keys(
+    raw: &[u8],
+    start: usize,
+    depth: usize,
+) -> Result<usize, RuntimeError> {
+    let mut pos = skip_json_ws(raw, start);
+    if pos < raw.len() && raw[pos] == b']' {
+        return Ok(pos + 1);
+    }
+    loop {
+        let val_end = scan_json_value_no_dup_keys(raw, skip_json_ws(raw, pos), depth)?;
+        pos = skip_json_ws(raw, val_end);
+        if pos < raw.len() && raw[pos] == b',' {
+            pos += 1;
+            continue;
+        }
+        if pos < raw.len() && raw[pos] == b']' {
+            return Ok(pos + 1);
+        }
+        return Err(RuntimeError::Conflict("unterminated JSON array"));
+    }
+}
+
+fn scan_json_string_end(raw: &[u8], start: usize) -> Result<usize, RuntimeError> {
+    if start >= raw.len() || raw[start] != b'"' {
+        return Err(RuntimeError::Conflict("expected JSON string"));
+    }
+    let mut i = start + 1;
+    while i < raw.len() {
+        match raw[i] {
+            b'\\' => i += 2,
+            b'"' => return Ok(i + 1),
+            _ => i += 1,
+        }
+    }
+    Err(RuntimeError::Conflict("unterminated JSON string"))
+}
+
+fn scan_json_primitive_end(raw: &[u8], mut i: usize) -> usize {
+    while i < raw.len() && !matches!(raw[i], b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}') {
+        i += 1;
+    }
+    i
+}
+
+/// NIST FIPS 186-5 P-256 (`secp256r1`) prime `p` and constant `b` in little-endian `u64` limbs.
+const P256_P: [u64; 4] = [
+    0xffff_ffff_ffff_ffff,
+    0x0000_0000_ffff_ffff,
+    0x0000_0000_0000_0000,
+    0xffff_ffff_0000_0001,
+];
+const P256_B: [u64; 4] = [
+    0x3bce_3c3e_27d2_604b,
+    0x651d_06b0_cc53_b0f6,
+    0xb3eb_bd55_7698_86bc,
+    0x5ac6_35d8_aa3a_93e7,
+];
+
+fn verify_p256_sec1_on_curve(sec1: &[u8; 65]) -> Result<(), RuntimeError> {
+    let x = be32_to_limbs(&sec1[1..33]);
+    let y = be32_to_limbs(&sec1[33..65]);
+    if x == [0; 4]
+        || y == [0; 4]
+        || cmp_u256(&x, &P256_P) != Ordering::Less
+        || cmp_u256(&y, &P256_P) != Ordering::Less
+    {
+        return Err(RuntimeError::Conflict(
+            "P-256 WebAuthn public key coordinate out of [1, p - 1] field range",
+        ));
+    }
+    let y2 = mul_mod_p256(&y, &y);
+    let x2 = mul_mod_p256(&x, &x);
+    let x3 = mul_mod_p256(&x2, &x);
+    let three_x = add_mod_p256(&add_mod_p256(&x, &x), &x);
+    let rhs = add_mod_p256(&sub_mod_p256(&x3, &three_x), &P256_B);
+    if y2 != rhs {
+        return Err(RuntimeError::Conflict(
+            "P-256 WebAuthn public key point does not lie on secp256r1 curve",
+        ));
+    }
+    Ok(())
+}
+
+fn be32_to_limbs(be: &[u8]) -> [u64; 4] {
+    [
+        u64::from_be_bytes(be[24..32].try_into().unwrap_or([0; 8])),
+        u64::from_be_bytes(be[16..24].try_into().unwrap_or([0; 8])),
+        u64::from_be_bytes(be[8..16].try_into().unwrap_or([0; 8])),
+        u64::from_be_bytes(be[0..8].try_into().unwrap_or([0; 8])),
+    ]
+}
+
+fn cmp_u256(a: &[u64; 4], b: &[u64; 4]) -> Ordering {
+    for i in (0..4).rev() {
+        if a[i] != b[i] {
+            return a[i].cmp(&b[i]);
+        }
+    }
+    Ordering::Equal
+}
+
+fn cmp_u320(a: &[u64; 5], b: &[u64; 5]) -> Ordering {
+    for i in (0..5).rev() {
+        if a[i] != b[i] {
+            return a[i].cmp(&b[i]);
+        }
+    }
+    Ordering::Equal
+}
+
+fn sub_u320_assign(a: &mut [u64; 5], b: &[u64; 5]) {
+    let mut borrow = 0u128;
+    for i in 0..5 {
+        let diff = (u128::from(a[i]))
+            .wrapping_sub(u128::from(b[i]))
+            .wrapping_sub(borrow);
+        a[i] = diff as u64;
+        borrow = (diff >> 127) & 1;
+    }
+}
+
+fn add_mod_p256(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    let mut out = [0u64; 5];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let sum = u128::from(a[i]) + u128::from(b[i]) + carry;
+        out[i] = sum as u64;
+        carry = sum >> 64;
+    }
+    out[4] = carry as u64;
+    let p5 = [P256_P[0], P256_P[1], P256_P[2], P256_P[3], 0];
+    if cmp_u320(&out, &p5) != Ordering::Less {
+        sub_u320_assign(&mut out, &p5);
+    }
+    [out[0], out[1], out[2], out[3]]
+}
+
+fn sub_mod_p256(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    if cmp_u256(a, b) != Ordering::Less {
+        let mut a5 = [a[0], a[1], a[2], a[3], 0];
+        let b5 = [b[0], b[1], b[2], b[3], 0];
+        sub_u320_assign(&mut a5, &b5);
+        [a5[0], a5[1], a5[2], a5[3]]
+    } else {
+        let diff = sub_mod_p256(b, a);
+        let mut p5 = [P256_P[0], P256_P[1], P256_P[2], P256_P[3], 0];
+        let d5 = [diff[0], diff[1], diff[2], diff[3], 0];
+        sub_u320_assign(&mut p5, &d5);
+        [p5[0], p5[1], p5[2], p5[3]]
+    }
+}
+
+fn mul_mod_p256(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    let mut prod = [0u64; 8];
+    for i in 0..4 {
+        let mut carry = 0u128;
+        for j in 0..4 {
+            let cur = u128::from(prod[i + j]) + u128::from(a[i]) * u128::from(b[j]) + carry;
+            prod[i + j] = cur as u64;
+            carry = cur >> 64;
+        }
+        prod[i + 4] = carry as u64;
+    }
+    let p5 = [P256_P[0], P256_P[1], P256_P[2], P256_P[3], 0];
+    let mut rem = [0u64; 5];
+    for bit_idx in (0..512).rev() {
+        let bit = (prod[bit_idx / 64] >> (bit_idx % 64)) & 1;
+        rem[4] = (rem[4] << 1) | (rem[3] >> 63);
+        rem[3] = (rem[3] << 1) | (rem[2] >> 63);
+        rem[2] = (rem[2] << 1) | (rem[1] >> 63);
+        rem[1] = (rem[1] << 1) | (rem[0] >> 63);
+        rem[0] = (rem[0] << 1) | bit;
+        if cmp_u320(&rem, &p5) != Ordering::Less {
+            sub_u320_assign(&mut rem, &p5);
+        }
+    }
+    [rem[0], rem[1], rem[2], rem[3]]
 }

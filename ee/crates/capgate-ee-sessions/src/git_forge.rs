@@ -475,11 +475,18 @@ impl ResourceAdapter for RawGitForgeEgressAdapter {
         if let Err(e) = self.verify_commit_binding(&parsed) {
             return AdapterExecOutcome::ConfirmedNoEffect(e);
         }
-        if self.vault.contains_any_secret_encoding(parsed.title())
-            || self.vault.contains_any_secret_encoding(parsed.body())
+        if [
+            parsed.base_branch(),
+            parsed.head_branch(),
+            parsed.title(),
+            parsed.body(),
+            call.resource().path_str(),
+        ]
+        .into_iter()
+        .any(|field| self.vault.contains_any_secret_encoding(field))
         {
             return AdapterExecOutcome::ConfirmedNoEffect(RuntimeError::Conflict(
-                "outbound draft PR title or body contains encoded vault secret",
+                "outbound draft PR branch, title, body, or path contains encoded vault secret",
             ));
         }
         let body = match serde_json::to_vec(&json!({

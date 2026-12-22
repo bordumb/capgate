@@ -19,13 +19,13 @@ use base64::{
 };
 use capgate_crypto::{KeyPair, compute_effect_digest, random_object_id};
 use capgate_ee_broker::{
-    ApprovalDaemonClient, ApprovalDaemonEndpoint, ApprovalDaemonError, ApprovalRateLimits,
-    AuthInjectionScheme, ClusterRolloutAdapter, ClusterRolloutOp, EscalationRequestInput,
-    NAMESPACE_CLUSTER_ROLLOUT, NAMESPACE_TREASURY_CREDIT, OwnershipRoutingPolicy,
-    OwnershipRoutingRule, OwnershipRuleSpec, PinnedServiceRoute, RoutedEscalationRequest,
-    SecretValue, SecretlessVault, TREASURY_ISSUE_CREDIT_OP_BIT, TreasuryCreditAdapter,
-    TreasuryCreditCall, WebAuthnAssertion, WebAuthnPublicKeyP256,
-    compute_webauthn_approval_challenge,
+    ApprovalDaemonClient, ApprovalDaemonEndpoint, ApprovalDaemonError, ApprovalDaemonService,
+    ApprovalRateLimits, AuthInjectionScheme, ClusterRolloutAdapter, ClusterRolloutOp,
+    EscalationRequestInput, NAMESPACE_CLUSTER_ROLLOUT, NAMESPACE_TREASURY_CREDIT,
+    OwnershipRoutingPolicy, OwnershipRoutingRule, OwnershipRuleSpec, PinnedServiceRoute,
+    RegisteredWebAuthnCredential, RoutedEscalationRequest, SecretValue, SecretlessVault,
+    TREASURY_ISSUE_CREDIT_OP_BIT, TreasuryCreditAdapter, TreasuryCreditCall, WebAuthnAssertion,
+    WebAuthnPublicKeyP256, compute_webauthn_approval_challenge, verify_webauthn_step_up_assertion,
 };
 use capgate_ee_postgres::{EphemeralPostgresCluster, PostgresStateBackend};
 use capgate_ee_sessions::{
@@ -398,9 +398,10 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
     let wa_keys_path = tmp.path().join("webauthn-keys.json");
     fs::write(&wa_keys_path, serde_json::to_vec(&wa_keys_json).unwrap()).unwrap();
 
-    // Launch `capgate-ee approval-serve` over Unix domain socket (`0600`)!
+    // Launch `capgate-ee approval-serve` over Unix domain socket (`0600`) with distinct `--outbox-token`!
     let daemon_sock = tmp.path().join("approval.sock");
     let daemon_tok = "approval_daemon_tok_live_112233";
+    let outbox_tok = "approval_outbox_shipper_tok_998877";
     let _daemon_proc = ChildGuard(Some(
         Command::new(ee_bin())
             .args([
@@ -417,6 +418,8 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
                 daemon_sock.to_str().unwrap(),
                 "--token",
                 daemon_tok,
+                "--outbox-token",
+                outbox_tok,
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -431,8 +434,14 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
         Duration::from_secs(5),
     )
     .unwrap();
+    let outbox_client = ApprovalDaemonClient::new(
+        ApprovalDaemonEndpoint::UnixSocket(daemon_sock.clone()),
+        outbox_tok,
+        Duration::from_secs(5),
+    )
+    .unwrap();
 
-    // Negative 1: Caller attempting to supply `"threshold_key"` in JSON RPC MUST fail closed!
+    // Negative 1: Caller attempting to supply `"threshold_key"` or `"now"` in JSON RPC MUST fail closed!
     assert!(
         client
             .post_json(
@@ -440,8 +449,51 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
                 &json!({
                     "request_hex": "00",
                     "threshold_key": to_hex(&owners_quorum.to_bytes()),
-                    "now": now
                 }),
+            )
+            .is_err()
+    );
+    assert!(
+        client
+            .post_json(
+                "/v1/approvals/submit",
+                &json!({
+                    "request_hex": "00",
+                    "now": now + 601,
+                }),
+            )
+            .is_err()
+    );
+
+    // Negative 1b: Synthetic future `issued_at = now + 601` (`> MAX_SUBMIT_CLOCK_SKEW_S`) MUST fail closed
+    // against the daemon's server-owned `AnchoredClock`!
+    let future_skew_req = RoutedEscalationRequest::sign_with_leaf(
+        EscalationRequestInput {
+            originating_chain_bytes: orig_session_chain.clone(),
+            namespace_id: NAMESPACE_CLUSTER_ROLLOUT,
+            target_scope: ResourceScope::parse_resource(
+                MatchMode::Exact,
+                "clusters/prod-us/payments/checkout",
+            )
+            .unwrap(),
+            op_mask: 1,
+            requested_quotas: vec![
+                QuotaLimit::new(0, 1, 1).unwrap(),
+                QuotaLimit::new(1, 2, 2).unwrap(),
+            ],
+            requested_duration_s: 120,
+            call_digest: [0x91; 64],
+            untrusted_note: "skew bypass attempt".into(),
+            issued_at: now_unix() + 601,
+        },
+        &oncall_kp,
+    )
+    .unwrap();
+    assert!(
+        client
+            .post_json(
+                "/v1/approvals/submit",
+                &json!({ "request_hex": to_hex(&future_skew_req.encode()) }),
             )
             .is_err()
     );
@@ -464,7 +516,7 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
             requested_duration_s: 600,
             call_digest: [0xaa; 64],
             untrusted_note: "staging restart".into(),
-            issued_at: now,
+            issued_at: now_unix(),
         },
         &oncall_kp,
     )
@@ -473,7 +525,7 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
         client
             .post_json(
                 "/v1/approvals/submit",
-                &json!({ "request_hex": to_hex(&unmapped_req.encode()), "now": now }),
+                &json!({ "request_hex": to_hex(&unmapped_req.encode()) }),
             )
             .is_err()
     );
@@ -573,8 +625,27 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
     assert_eq!(dup_json["coalesced"], json!(true));
     assert_eq!(dup_json["request_id"], json!(req_id_hex));
 
-    // Poll outbox: verify ONLY 1 `"Pending"` event exists AND zero raw/Base64 vault secret leaked!
-    let outbox1 = client
+    // Negative 2b: Requester holding `--token` (`client`) CANNOT poll or acknowledge `ee_approval_outbox` (`HTTP 401`)!
+    assert!(
+        client
+            .post_json(
+                "/v1/approvals/outbox-ack",
+                &json!({ "up_to_cursor": 999_999 }),
+            )
+            .is_err()
+    );
+    assert!(
+        client
+            .post_json(
+                "/v1/approvals/outbox-poll",
+                &json!({ "after_cursor": 0, "limit": 50 }),
+            )
+            .is_err()
+    );
+
+    // Poll outbox with `outbox_client`: verify event was NOT silenced, ONLY 1 `"Pending"` event exists,
+    // AND zero raw/Base64 vault secret leaked!
+    let outbox1 = outbox_client
         .post_json(
             "/v1/approvals/outbox-poll",
             &json!({ "after_cursor": 0, "limit": 50 }),
@@ -608,7 +679,7 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
                 requested_duration_s: 120,
                 call_digest: [digest_byte; 64],
                 untrusted_note: "distinct".into(),
-                issued_at: now,
+                issued_at: now_unix(),
             },
             &oncall_kp,
         )
@@ -617,7 +688,7 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
     let sub2_resp = client
         .post_json(
             "/v1/approvals/submit",
-            &json!({ "request_hex": to_hex(&mk_distinct(0x77).encode()), "now": now }),
+            &json!({ "request_hex": to_hex(&mk_distinct(0x77).encode()) }),
         )
         .unwrap();
     let req2_id_hex = sub2_resp["request_id"].as_str().unwrap().to_owned();
@@ -626,7 +697,7 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
     assert!(matches!(
         client.post_json(
             "/v1/approvals/submit",
-            &json!({ "request_hex": to_hex(&mk_distinct(0x88).encode()), "now": now }),
+            &json!({ "request_hex": to_hex(&mk_distinct(0x88).encode()) }),
         ),
         Err(ApprovalDaemonError::RateLimited(_))
     ));
@@ -635,7 +706,7 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
     let insp = client
         .post_json(
             "/v1/approvals/inspect",
-            &json!({ "request_id": req_id_hex, "now": now }),
+            &json!({ "request_id": req_id_hex }),
         )
         .unwrap();
     let intent_bytes = parse_lower_hex(insp["intent_hex"].as_str().unwrap()).unwrap();
@@ -651,7 +722,6 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
                     "request_id": req_id_hex,
                     "share_hex": to_hex(&self_share),
                     "webauthn_assertion": Value::Null,
-                    "now": now
                 }),
             )
             .is_err()
@@ -667,7 +737,6 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
                     "request_id": req_id_hex,
                     "share_hex": to_hex(&share1),
                     "webauthn_assertion": Value::Null,
-                    "now": now
                 }),
             )
             .is_err()
@@ -687,7 +756,6 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
                         "request_id": req_id_hex,
                         "share_hex": to_hex(&share1),
                         "webauthn_assertion": bad_wa.to_json_value(),
-                        "now": now
                     }),
                 )
                 .is_err()
@@ -703,7 +771,6 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
                 "request_id": req_id_hex,
                 "share_hex": to_hex(&share1),
                 "webauthn_assertion": ok_wa1.to_json_value(),
-                "now": now
             }),
         )
         .unwrap();
@@ -749,8 +816,6 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
             wa2_path.to_str().unwrap(),
             "--out-chain",
             approved_chain_path.to_str().unwrap(),
-            "--now",
-            &now.to_string(),
         ])
         .output()
         .unwrap();
@@ -765,8 +830,8 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
     assert_eq!(leaf_hop.body().exp, orig_exp);
     assert_eq!(leaf_hop.dependencies().len(), 2); // Hop.version = 3 tethered to both hops of `orig_session_chain`!
 
-    // Acknowledge `"Assembled"` event in `ee_approval_outbox`:
-    let outbox_after = client
+    // Acknowledge `"Assembled"` event in `ee_approval_outbox` using `outbox_client`:
+    let outbox_after = outbox_client
         .post_json(
             "/v1/approvals/outbox-poll",
             &json!({ "after_cursor": 0, "limit": 50 }),
@@ -782,13 +847,13 @@ fn networked_approval_daemon_ownership_routing_webauthn_coalescing_ratelimit_and
     let max_cur = outbox_after["events"].as_array().unwrap().last().unwrap()["cursor_id"]
         .as_u64()
         .unwrap();
-    let _ = client
+    let _ = outbox_client
         .post_json(
             "/v1/approvals/outbox-ack",
-            &json!({ "up_to_cursor": max_cur, "now": now }),
+            &json!({ "up_to_cursor": max_cur }),
         )
         .unwrap();
-    let after_ack = client
+    let after_ack = outbox_client
         .post_json(
             "/v1/approvals/outbox-poll",
             &json!({ "after_cursor": 0, "limit": 50 }),
@@ -932,7 +997,7 @@ fn verify_webauthn_sign_count_rollback_blocked(
     (owner1_kp, owner2_key_path, auth1): (&KeyPair, &Path, &MockAuthenticator),
     (orig_chain, oncall_kp): (&[u8], &KeyPair),
     req2_id: ObjectId,
-    now: u64,
+    _now: u64,
 ) {
     // Reject `req2_id` with 2-of-3 rejections (`owner2` + `owner1`) via CLI + RPC so `max_pending = 2` frees a slot:
     let req2_hex = to_hex(req2_id.as_bytes());
@@ -947,17 +1012,12 @@ fn verify_webauthn_sign_count_rollback_blocked(
             &req2_hex,
             "--member-key",
             owner2_key_path.to_str().unwrap(),
-            "--now",
-            &now.to_string(),
         ])
         .status()
         .unwrap();
     assert!(st_rej.success());
     let insp2 = client
-        .post_json(
-            "/v1/approvals/inspect",
-            &json!({ "request_id": req2_hex, "now": now }),
-        )
+        .post_json("/v1/approvals/inspect", &json!({ "request_id": req2_hex }))
         .unwrap();
     let sh_rej1 = sign_threshold_intent_share(
         &parse_lower_hex(insp2["intent_hex"].as_str().unwrap()).unwrap(),
@@ -967,7 +1027,7 @@ fn verify_webauthn_sign_count_rollback_blocked(
     let rej_final = client
         .post_json(
             "/v1/approvals/reject",
-            &json!({ "request_id": req2_hex, "share_hex": to_hex(&sh_rej1), "now": now }),
+            &json!({ "request_id": req2_hex, "share_hex": to_hex(&sh_rej1) }),
         )
         .unwrap();
     assert_eq!(rej_final["status"], json!("FinalDenied"));
@@ -990,7 +1050,7 @@ fn verify_webauthn_sign_count_rollback_blocked(
             requested_duration_s: 180,
             call_digest: [0xee; 64],
             untrusted_note: "check rollback".into(),
-            issued_at: now,
+            issued_at: now_unix(),
         },
         oncall_kp,
     )
@@ -998,17 +1058,14 @@ fn verify_webauthn_sign_count_rollback_blocked(
     let sub3 = client
         .post_json(
             "/v1/approvals/submit",
-            &json!({ "request_hex": to_hex(&req3.encode()), "now": now }),
+            &json!({ "request_hex": to_hex(&req3.encode()) }),
         )
         .unwrap();
     let req3_hex = sub3["request_id"].as_str().unwrap().to_owned();
     let req3_id =
         ObjectId::from_bytes(parse_lower_hex(&req3_hex).unwrap().try_into().unwrap()).unwrap();
     let insp3 = client
-        .post_json(
-            "/v1/approvals/inspect",
-            &json!({ "request_id": req3_hex, "now": now }),
-        )
+        .post_json("/v1/approvals/inspect", &json!({ "request_id": req3_hex }))
         .unwrap();
     let sh3 = sign_threshold_intent_share(
         &parse_lower_hex(insp3["intent_hex"].as_str().unwrap()).unwrap(),
@@ -1026,7 +1083,6 @@ fn verify_webauthn_sign_count_rollback_blocked(
                         "request_id": req3_hex,
                         "share_hex": to_hex(&sh3),
                         "webauthn_assertion": bad_cnt_wa.to_json_value(),
-                        "now": now
                     }),
                 )
                 .is_err()
@@ -1037,7 +1093,7 @@ fn verify_webauthn_sign_count_rollback_blocked(
     let _ = client
         .post_json(
             "/v1/approvals/reject",
-            &json!({ "request_id": req3_hex, "share_hex": to_hex(&sh3), "now": now }),
+            &json!({ "request_id": req3_hex, "share_hex": to_hex(&sh3) }),
         )
         .unwrap();
 }
@@ -1497,6 +1553,38 @@ fn exercise_git_forge_connector(
         .unwrap();
     stream.observe_decision(&r_leak.decision);
     assert_eq!(r_leak.outcome, Some(ExecOutcome::Failed));
+    assert_eq!(forge_hits.load(Ordering::SeqCst), 0);
+
+    // Negative B2: Base64url-encoded vault secret smuggled in `head_branch` MUST fail closed BEFORE network I/O!
+    let secret_b64url = URL_SAFE_NO_PAD.encode(forge_secret.as_bytes());
+    let branch_leak_payload = GitForgeDraftCall::new(GitForgeDraftParams {
+        workspace_name: ws_name.clone(),
+        expected_revision: 1,
+        head_commit_oid: commit_rev1.to_owned(),
+        base_branch: "main".into(),
+        head_branch: format!("feat/{secret_b64url}"),
+        title: "Clean title".into(),
+        body: "Clean body".into(),
+    })
+    .unwrap();
+    let branch_leak_call = build_adapter_call_v2(
+        forge_worker.suite(),
+        NAMESPACE_GIT_FORGE_DRAFT,
+        GIT_FORGE_OPEN_DRAFT_PR_OP_BIT,
+        forge_target,
+        Some(*head1.effect_digest()),
+        branch_leak_payload.encode(),
+    )
+    .unwrap();
+    let r_branch_leak = gw
+        .submit_action(
+            &stream
+                .sign_next(epoch.policy(), now_unix(), branch_leak_call)
+                .unwrap(),
+        )
+        .unwrap();
+    stream.observe_decision(&r_branch_leak.decision);
+    assert_eq!(r_branch_leak.outcome, Some(ExecOutcome::Failed));
     assert_eq!(forge_hits.load(Ordering::SeqCst), 0);
 
     // Positive C: Valid draft PR at accepted `rev 1` succeeds with `"draft": true` hardcoded!
@@ -2263,4 +2351,284 @@ fn write_sidecar_resp(
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+}
+
+#[test]
+fn round1_audit_p256_dup_json_vault_bounds_coalesce_quotas_and_leaf_gc() {
+    // 1. Vault secret minimum length (`>= 8` bytes) & 8-byte multi-encoding detection:
+    assert!(SecretValue::new(b"".to_vec()).is_err());
+    assert!(SecretValue::new(b"short".to_vec()).is_err());
+    assert!(SecretValue::new(b"7777777".to_vec()).is_err());
+    let sec8 = SecretValue::new(b"tok8byte".to_vec()).unwrap();
+    let mut v8 = SecretlessVault::new();
+    v8.insert_secret(CanonicalName::parse("min-sec").unwrap(), sec8)
+        .unwrap();
+    assert!(v8.contains_any_secret_encoding(&URL_SAFE_NO_PAD.encode(b"tok8byte")));
+    assert_eq!(
+        v8.redact_output(b"echo tok8byte!"),
+        b"echo [REDACTED-BY-CAPGATE-VAULT]!"
+    );
+
+    // 2. NIST P-256 curve equation & field range checks at `WebAuthnPublicKeyP256::from_cose_or_sec1_bytes`:
+    let auth = MockAuthenticator::generate(b"yubi-curve", "rp.internal", "https://rp.internal");
+    let valid_pk = WebAuthnPublicKeyP256::from_cose_or_sec1_bytes(&auth.pub_cose).unwrap();
+    let mut off_curve_sec1 = *valid_pk.as_sec1_bytes();
+    off_curve_sec1[64] ^= 0x01; // Flip LSB of y -> violates y^2 = x^3 - 3x + b (mod p)
+    assert!(WebAuthnPublicKeyP256::from_cose_or_sec1_bytes(&off_curve_sec1).is_err());
+    let mut off_curve_cose = auth.pub_cose.clone();
+    off_curve_cose[76] ^= 0x01;
+    assert!(WebAuthnPublicKeyP256::from_cose_or_sec1_bytes(&off_curve_cose).is_err());
+    let mut x_ge_p_sec1 = *valid_pk.as_sec1_bytes();
+    x_ge_p_sec1[1..33].fill(0xff); // x = 2^256 - 1 >= p
+    assert!(WebAuthnPublicKeyP256::from_cose_or_sec1_bytes(&x_ge_p_sec1).is_err());
+
+    // 3. Duplicate JSON key rejection (literal + `\uXXXX` unicode-escaped duplicate `"challenge"`):
+    let req_id = random_object_id().unwrap();
+    let share_stub = b"threshold-share-bytes";
+    let ok_wa = auth.sign_assertion(req_id, share_stub, 0x05, 1, None, None);
+    let cred = RegisteredWebAuthnCredential::new(
+        [0x33; 32],
+        auth.cred_id.clone(),
+        "rp.internal",
+        "https://rp.internal",
+        valid_pk,
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        verify_webauthn_step_up_assertion(&cred, req_id, share_stub, &ok_wa).unwrap(),
+        1
+    );
+    let real_chal = compute_webauthn_approval_challenge(req_id, share_stub);
+    for dup_client_data in [
+        format!(
+            r#"{{"type":"webauthn.get","challenge":"evil","challenge":"{real_chal}","origin":"https://rp.internal"}}"#
+        ),
+        format!(
+            r#"{{"type":"webauthn.get","\u0063hallenge":"evil","challenge":"{real_chal}","origin":"https://rp.internal"}}"#
+        ),
+    ] {
+        let rp_hash: [u8; 32] = Sha256::digest(b"rp.internal").into();
+        let mut auth_data = rp_hash.to_vec();
+        auth_data.push(0x05);
+        auth_data.extend_from_slice(&2u32.to_be_bytes());
+        let mut signed = auth_data.clone();
+        signed.extend_from_slice(&Sha256::digest(dup_client_data.as_bytes()));
+        let sig = auth.p256_kp.sign(&SystemRandom::new(), &signed).unwrap();
+        let dup_wa = WebAuthnAssertion::new(
+            auth.cred_id.clone(),
+            auth_data,
+            dup_client_data.into_bytes(),
+            sig.as_ref().to_vec(),
+        )
+        .unwrap();
+        assert!(verify_webauthn_step_up_assertion(&cred, req_id, share_stub, &dup_wa).is_err());
+    }
+    assert!(
+        WebAuthnAssertion::from_json_bytes(
+            br#"{"credential_id_b64url":"YQ","credential_id_b64url":"Yg","authenticator_data_b64url":"YQ","client_data_json_b64url":"YQ","signature_der_b64url":"YQ"}"#
+        )
+        .is_err()
+    );
+
+    // 4. Coalescing key distinguishes `requested_quotas`, `--outbox-token != --token`, and `gc.rs`
+    //    purges acked terminal `ee_routed_approvals` + `ee_approval_rate_events` while preserving unacked outbox rows:
+    verify_coalesce_quotas_and_session_leaf_gc();
+}
+
+fn verify_coalesce_quotas_and_session_leaf_gc() {
+    let pg = EphemeralPostgresCluster::start().unwrap();
+    let pg_url = pg.connection_string();
+    let now = now_unix();
+    let root_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let gw_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let m1_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let m2_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let leaf_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+
+    let dep = Deployment {
+        audience: CanonicalName::parse("gc-routed-fleet").unwrap(),
+        workspace: random_object_id().unwrap(),
+    };
+    let epoch = Provisioning {
+        deployment: dep.clone(),
+        profile: ProfileId::Default,
+        mode: EnforcementMode::Cooperative,
+        epoch: 1,
+        ttl_limit: 7_200,
+        skew: 30,
+        root: root_kp.public_key(),
+        gateway: gw_kp.public_key(),
+        valid_from: now - 300,
+        valid_until: now + 14_400,
+    }
+    .build_with_schema(SCHEMA_VERSION_V2)
+    .unwrap();
+    let _backend =
+        PostgresStateBackend::provision(pg_url, &epoch, now - 300, now + 14_400).unwrap();
+
+    let sup = FleetSessionSupervisor::initialize(pg_url).unwrap();
+    let ws_store = StagedWorkspaceStore::initialize(pg_url).unwrap();
+    let ws_name = CanonicalName::parse("svc-gc").unwrap();
+    let tree = BTreeMap::from([
+        ("src".to_owned(), WorkspaceObject::directory(0o755).unwrap()),
+        (
+            "src/main.rs".to_owned(),
+            WorkspaceObject::text_file(0o644, b"fn main() {}\n".to_vec()).unwrap(),
+        ),
+    ]);
+    let head1 = ws_store
+        .provision_workspace(&dep, &ws_name, &tree, ProfileId::Default)
+        .unwrap();
+
+    let edit_sc = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src").unwrap();
+    let orig_chain = mint_root_grant_v2(
+        &root_kp,
+        &leaf_kp.public_key(),
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: edit_sc,
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: CallOperation::ReadFile.required_mask()
+                | CallOperation::WriteFile.required_mask(),
+            can_delegate: false,
+            not_before: now - 30,
+            exp: now + 600,
+        },
+    )
+    .unwrap();
+    let reg = sup
+        .register_session(
+            SessionRegisterParams::staged_review(
+                &dep,
+                ws_name,
+                CanonicalName::parse("worker-gc").unwrap(),
+                &orig_chain,
+                edit_sc,
+                (head1.revision(), *head1.manifest_digest()),
+                now + 120,
+            )
+            .unwrap(),
+            now,
+        )
+        .unwrap();
+
+    let quorum =
+        build_threshold_public_key(2, vec![m1_kp.public_key(), m2_kp.public_key()]).unwrap();
+    let parent_chain = mint_root_grant_v2(
+        &root_kp,
+        &quorum,
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_CLUSTER_ROLLOUT,
+            scope: ResourceScope::parse_resource(MatchMode::PrefixSubtree, "clusters/prod")
+                .unwrap(),
+            excludes: Vec::new(),
+            quotas: vec![
+                QuotaLimit::new(0, 1, 10).unwrap(),
+                QuotaLimit::new(1, 16, 64).unwrap(),
+            ],
+            mask: 1,
+            can_delegate: true,
+            not_before: now - 30,
+            exp: now + 3_600,
+        },
+    )
+    .unwrap();
+    let rule = OwnershipRoutingRule::new(OwnershipRuleSpec {
+        rule_id: CanonicalName::parse("prod-cluster").unwrap(),
+        namespace_id: NAMESPACE_CLUSTER_ROLLOUT,
+        scope: ResourceScope::parse_resource(MatchMode::PrefixSubtree, "clusters/prod").unwrap(),
+        excludes: Vec::new(),
+        allowed_ops_mask: 1,
+        issuing_parent_chain_bytes: parent_chain,
+        require_webauthn_step_up: false,
+        max_duration_s: 300,
+        max_quota: [Some((1, 4)), Some((8, 16))],
+    })
+    .unwrap();
+    let policy = OwnershipRoutingPolicy::new(
+        dep.clone(),
+        ApprovalRateLimits::new(5, 600, 10).unwrap(),
+        vec![rule],
+    )
+    .unwrap();
+    let mut svc =
+        ApprovalDaemonService::initialize(pg_url, policy, None, "req_tok_12345678").unwrap();
+    // Same `--outbox-token` as `--token` MUST fail closed!
+    assert!(svc.set_outbox_bearer_token("req_tok_12345678").is_err());
+    svc.set_outbox_bearer_token("outbox_tok_87654321").unwrap();
+
+    let mk_req = |slot1_limit: u64, dur_s: u64| {
+        RoutedEscalationRequest::sign_with_leaf(
+            EscalationRequestInput {
+                originating_chain_bytes: orig_chain.clone(),
+                namespace_id: NAMESPACE_CLUSTER_ROLLOUT,
+                target_scope: ResourceScope::parse_resource(
+                    MatchMode::Exact,
+                    "clusters/prod/api/gateway",
+                )
+                .unwrap(),
+                op_mask: 1,
+                requested_quotas: vec![
+                    QuotaLimit::new(0, 1, 1).unwrap(),
+                    QuotaLimit::new(1, slot1_limit, slot1_limit).unwrap(),
+                ],
+                requested_duration_s: dur_s,
+                call_digest: [0u8; 64], // Default `[0u8; 64]` call_digest!
+                untrusted_note: "quota test".into(),
+                issued_at: now,
+            },
+            &leaf_kp,
+        )
+        .unwrap()
+    };
+    let out_q2 = svc.submit_routed_escalation(&mk_req(2, 60), now).unwrap();
+    assert!(!out_q2.coalesced());
+    // Changing `requested_quotas` (`2:2` -> `4:4`) with identical `[0u8; 64]` `call_digest` MUST NOT coalesce!
+    let out_q4 = svc.submit_routed_escalation(&mk_req(4, 60), now).unwrap();
+    assert!(!out_q4.coalesced());
+    assert_ne!(out_q2.request_id(), out_q4.request_id());
+    // Retrying `4:4` identically MUST coalesce!
+    let out_q4_dup = svc.submit_routed_escalation(&mk_req(4, 60), now).unwrap();
+    assert!(out_q4_dup.coalesced());
+    assert_eq!(out_q4_dup.request_id(), out_q4.request_id());
+
+    // Acknowledge ONLY `out_q2`'s outbox event, leaving `out_q4`'s outbox event unacknowledged!
+    let evs = svc.poll_outbox(0, 10).unwrap();
+    assert_eq!(evs.len(), 2);
+    assert_eq!(evs[0].request_id(), out_q2.request_id());
+    assert_eq!(evs[1].request_id(), out_q4.request_id());
+    assert_eq!(svc.ack_outbox(evs[0].cursor_id(), now).unwrap(), 1);
+
+    // Advance past both escalation expiry (`now + 60`) and session lease + grace (`now + 120 + 60 = now + 180`):
+    let gc_now = now + 200;
+    let rep = sup.purge_expired_sessions(&dep, gc_now, 60).unwrap();
+    assert_eq!(rep.purged_sessions(), &[reg.session_id()]);
+
+    // Verify in PostgreSQL: `out_q2` and `ee_approval_rate_events` were purged, while `out_q4` (unacked outbox!) was preserved!
+    let mut pg_cli = postgres::Client::connect(pg_url, postgres::NoTls).unwrap();
+    let rate_cnt: i64 = pg_cli
+        .query_one("SELECT COUNT(*) FROM ee_approval_rate_events", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(rate_cnt, 0);
+    let q2_cnt: i64 = pg_cli
+        .query_one(
+            "SELECT COUNT(*) FROM ee_routed_approvals WHERE request_id = $1",
+            &[&out_q2.request_id().as_bytes().as_slice()],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(q2_cnt, 0);
+    let q4_cnt: i64 = pg_cli
+        .query_one(
+            "SELECT COUNT(*) FROM ee_routed_approvals WHERE request_id = $1",
+            &[&out_q4.request_id().as_bytes().as_slice()],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(q4_cnt, 1);
 }

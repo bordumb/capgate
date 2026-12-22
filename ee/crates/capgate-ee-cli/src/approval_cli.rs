@@ -8,7 +8,7 @@ use capgate_crypto::key_id;
 use capgate_ee_broker::{
     ApprovalDaemonClient, ApprovalDaemonEndpoint, ApprovalDaemonService, EscalationRequestInput,
     OwnershipRoutingPolicy, RegisteredWebAuthnCredential, RoutedEscalationRequest,
-    WebAuthnAssertion, WebAuthnPublicKeyP256,
+    WebAuthnAssertion, WebAuthnPublicKeyP256, parse_json_no_duplicate_keys,
 };
 use capgate_protocol::{
     EncodedKey, MatchMode, QuotaLimit, Reader, ResourceScope, parse_lower_hex, to_hex,
@@ -29,6 +29,7 @@ pub(crate) fn cmd_approval_serve(rest: &[String]) -> EeCliResult<()> {
             "--pg-tls-ca",
             "--routing-policy",
             "--token",
+            "--outbox-token",
             "--socket",
             "--addr",
             "--vault-config",
@@ -46,13 +47,16 @@ pub(crate) fn cmd_approval_serve(rest: &[String]) -> EeCliResult<()> {
         Some(p) => Some(Arc::new(load_private_vault_config(Path::new(p))?)),
         None => None,
     };
-    let svc = ApprovalDaemonService::initialize_with_tls(
+    let mut svc = ApprovalDaemonService::initialize_with_tls(
         f.req("--pg-url")?,
         tls_mode,
         policy,
         vault,
         f.req("--token")?,
     )?;
+    if let Some(out_tok) = f.opt("--outbox-token") {
+        svc.set_outbox_bearer_token(out_tok)?;
+    }
     if let Some(wa_path) = f.opt("--webauthn-keys") {
         register_webauthn_keys_file(&svc, Path::new(wa_path))?;
     }
@@ -76,8 +80,11 @@ pub(crate) fn cmd_approval_serve(rest: &[String]) -> EeCliResult<()> {
 
 fn register_webauthn_keys_file(svc: &ApprovalDaemonService, path: &Path) -> EeCliResult<()> {
     let raw = read_input(path)?;
-    let arr: Vec<Value> = serde_json::from_slice(&raw)?;
-    for entry in &arr {
+    let val = parse_json_no_duplicate_keys(&raw)?;
+    let arr = val
+        .as_array()
+        .ok_or("--webauthn-keys must be a JSON array")?;
+    for entry in arr {
         let cred = parse_single_webauthn_key_entry(entry)?;
         svc.register_custodian_webauthn_key(&cred)?;
     }
@@ -187,7 +194,7 @@ pub(crate) fn cmd_approval_submit(rest: &[String]) -> EeCliResult<()> {
     )?;
     let resp = client.post_json(
         "/v1/approvals/submit",
-        &json!({ "request_hex": to_hex(&req.encode()), "now": now }),
+        &json!({ "request_hex": to_hex(&req.encode()) }),
     )?;
     println!("{resp}");
     Ok(())
@@ -203,14 +210,12 @@ pub(crate) fn cmd_approval_inspect(rest: &[String]) -> EeCliResult<()> {
             "--request-id",
             "--out-chain",
             "--out-intent",
-            "--now",
         ],
     )?;
     let client = build_approval_cli_client(&f)?;
-    let now = resolve_cli_now(f.opt("--now"))?;
     let resp = client.post_json(
         "/v1/approvals/inspect",
-        &json!({ "request_id": f.req("--request-id")?, "now": now }),
+        &json!({ "request_id": f.req("--request-id")? }),
     )?;
     if let (Some(out_intent), Some(intent_hex)) = (
         f.opt("--out-intent"),
@@ -239,15 +244,13 @@ pub(crate) fn cmd_approval_approve(rest: &[String]) -> EeCliResult<()> {
             "--member-key",
             "--webauthn-assertion",
             "--out-chain",
-            "--now",
         ],
     )?;
     let client = build_approval_cli_client(&f)?;
-    let now = resolve_cli_now(f.opt("--now"))?;
     let req_id_hex = f.req("--request-id")?;
     let insp = client.post_json(
         "/v1/approvals/inspect",
-        &json!({ "request_id": req_id_hex, "now": now }),
+        &json!({ "request_id": req_id_hex }),
     )?;
     let intent_hex = insp
         .get("intent_hex")
@@ -266,7 +269,6 @@ pub(crate) fn cmd_approval_approve(rest: &[String]) -> EeCliResult<()> {
             "request_id": req_id_hex,
             "share_hex": to_hex(&share_bytes),
             "webauthn_assertion": wa_val,
-            "now": now,
         }),
     )?;
     if let (Some(out_chain), Some(chain_hex)) = (
@@ -288,15 +290,13 @@ pub(crate) fn cmd_approval_reject(rest: &[String]) -> EeCliResult<()> {
             "--token",
             "--request-id",
             "--member-key",
-            "--now",
         ],
     )?;
     let client = build_approval_cli_client(&f)?;
-    let now = resolve_cli_now(f.opt("--now"))?;
     let req_id_hex = f.req("--request-id")?;
     let insp = client.post_json(
         "/v1/approvals/inspect",
-        &json!({ "request_id": req_id_hex, "now": now }),
+        &json!({ "request_id": req_id_hex }),
     )?;
     let intent_hex = insp
         .get("intent_hex")
@@ -310,7 +310,6 @@ pub(crate) fn cmd_approval_reject(rest: &[String]) -> EeCliResult<()> {
         &json!({
             "request_id": req_id_hex,
             "share_hex": to_hex(&share_bytes),
-            "now": now,
         }),
     )?;
     println!("{resp}");

@@ -551,6 +551,119 @@ impl GatewayServer {
         Ok(handled)
     }
 
+    /// As [`Self::serve_observed`], sharing `gateway` behind an `Arc<Mutex<Gateway>>` so an
+    /// embedded session's [`crate::InProcessPort`] can submit directly under the exact same
+    /// gateway lock while external socket callers (`capgate revoke`, etc.) keep full mutual
+    /// channel authentication (`Spec 0038 §3.1`).
+    pub fn serve_shared_observed(
+        &self,
+        gateway: Arc<Mutex<Gateway>>,
+        max_requests: u64,
+        stop: &std::sync::atomic::AtomicBool,
+        mut observe: impl FnMut(&Gateway),
+    ) -> Result<u64, RuntimeError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.listener.set_nonblocking(true).map_err(ipc_io)?;
+        let signer = {
+            let gw = gateway
+                .lock()
+                .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+            gw.gateway_signer()
+        };
+        let mut handled = 0;
+        while handled < max_requests && !stop.load(Relaxed) {
+            {
+                let gw = gateway
+                    .lock()
+                    .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+                observe(&gw);
+            }
+            if !poll_listener_readable(&self.listener, 20)? {
+                continue;
+            }
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    if let Ok(true) = self.exchange_shared_observed(
+                        &mut stream,
+                        &gateway,
+                        signer.as_ref(),
+                        &mut observe,
+                    ) {
+                        handled += 1;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => {
+                    return Err(RuntimeError::State(format!("accept unix connection: {e}")));
+                }
+            }
+        }
+        Ok(handled)
+    }
+
+    fn exchange_shared_observed(
+        &self,
+        stream: &mut UnixStream,
+        gateway: &Arc<Mutex<Gateway>>,
+        signer: &dyn DomainSigner,
+        observe: &mut impl FnMut(&Gateway),
+    ) -> Result<bool, RuntimeError> {
+        let paths = self.export.as_ref().map(|exp| ExportPaths {
+            jsonl: &exp.jsonl_path,
+            sidecar: &exp.sidecar_path,
+        });
+        let HandshakeResult {
+            mut transcript,
+            peer_kid,
+            request,
+        } = run_authenticated_handshake(stream, signer, || {
+            let gw = gateway
+                .lock()
+                .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+            Ok(gw.verify_channel_epoch()?.0)
+        })?;
+        let response = if request.is_empty() {
+            header(KIND_AUTH_OK).into_bytes()
+        } else {
+            let mut gw = gateway
+                .lock()
+                .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+            let resp = match self.handle_request_frame_with(
+                &request,
+                &mut gw,
+                &peer_kid,
+                |gw, is_action, peer_kid, payload| {
+                    submit_and_publish(gw, paths, |gw| {
+                        if is_action {
+                            gw.submit_action_as(peer_kid, payload)
+                        } else {
+                            gw.submit_revoke_as(peer_kid, payload)
+                        }
+                    })
+                },
+            ) {
+                Ok(response) => response,
+                Err(err) => {
+                    let mut error = header(KIND_ERROR);
+                    error.write_blob(err.to_string().as_bytes());
+                    error.into_bytes()
+                }
+            };
+            observe(&gw);
+            resp
+        };
+        #[cfg(test)]
+        if !request.is_empty() && crate::recovery_tests::publication::DROP_REPLY.get() {
+            return Ok(true);
+        }
+        sign_and_write_reply(stream, signer, &mut transcript, &response)?;
+        Ok(!request.is_empty())
+    }
+
     fn exchange_observed(
         &self,
         stream: &mut UnixStream,

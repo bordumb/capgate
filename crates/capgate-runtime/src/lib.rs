@@ -33,6 +33,8 @@ pub mod mcp;
 pub mod operations;
 pub mod state;
 #[cfg(unix)]
+pub mod in_process;
+#[cfg(unix)]
 pub mod transport;
 
 pub use adapter::{
@@ -50,6 +52,8 @@ pub use mcp::{
 };
 pub use operations::*;
 pub use state::*;
+#[cfg(unix)]
+pub use in_process::{GatewayObserver, InProcessPort};
 #[cfg(unix)]
 pub use transport::*;
 

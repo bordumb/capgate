@@ -52,8 +52,8 @@ use capgate_protocol::{
 };
 #[cfg(target_os = "linux")]
 use capgate_runtime::{
-    AnchoredClock, EvaluatorBackend, Gateway, GatewayServer, RuntimeError, ServerExportConfig,
-    StateStore, WorkspaceExecutor,
+    AnchoredClock, EvaluatorBackend, Gateway, GatewayObserver, GatewayServer, InProcessPort,
+    RuntimeError, ServerExportConfig, StateStore, WorkspaceExecutor,
     local_session::{PrepareEnforcedParams, PreparedEnforcedSession, WorkspaceTreeSnapshot},
     operations::ExportPaths,
     random_object_id,
@@ -432,6 +432,16 @@ fn run_enforced_supervisor_threads(
     let revocation_tracker = embedded_gw
         .as_ref()
         .map(|_| Arc::new(SessionRevocationTracker::default()));
+    let in_process_port = match embedded_gw.as_ref() {
+        Some(gateway) => {
+            let obs: Option<GatewayObserver> = revocation_tracker.as_ref().map(|tracker| {
+                let t = Arc::clone(tracker);
+                Arc::new(move |gw: &Gateway| t.sync_from_store(gw.store())) as GatewayObserver
+            });
+            Some(gateway.open_in_process_port(&req.leaf_key, &primary_chain, obs)?)
+        }
+        None => None,
+    };
     let mut embedded_running = embedded_gw.map(|gateway| {
         gateway.spawn_serve_thread(liveness, revocation_tracker.as_ref().map(Arc::clone))
     });
@@ -445,10 +455,20 @@ fn run_enforced_supervisor_threads(
         req.leaf_key,
         primary_chain,
         req.epoch,
-        (gw_pub, gw_sock, req.now),
+        match in_process_port {
+            Some(port) => VfsGatewayEndpoint::InProcess {
+                port,
+                revocation: revocation_tracker,
+            },
+            None => VfsGatewayEndpoint::ExternalSocket {
+                gateway_pub: gw_pub,
+                gateway_socket: gw_sock,
+                revocation: revocation_tracker,
+            },
+        },
         prepared,
         req.changes == SessionChangesMode::Review,
-        revocation_tracker,
+        req.now,
     )?;
     let mut ctl_srv = RunningControlServer::spawn(
         ctl_guard,
@@ -516,26 +536,55 @@ fn run_enforced_supervisor_threads(
 }
 
 #[cfg(target_os = "linux")]
+enum VfsGatewayEndpoint {
+    InProcess {
+        port: InProcessPort,
+        revocation: Option<Arc<SessionRevocationTracker>>,
+    },
+    ExternalSocket {
+        gateway_pub: EncodedKey,
+        gateway_socket: PathBuf,
+        revocation: Option<Arc<SessionRevocationTracker>>,
+    },
+}
+
+#[cfg(target_os = "linux")]
 fn init_enforced_vfs_engine(
     leaf_key: KeyPair,
     primary_chain: DelegationChain,
     epoch: &ValidatedEpoch,
-    (gateway_pub, gateway_socket, now): (EncodedKey, PathBuf, u64),
+    endpoint: VfsGatewayEndpoint,
     prepared: PreparedEnforcedSession,
     review_overlay: bool,
-    revocation: Option<Arc<SessionRevocationTracker>>,
+    now: u64,
 ) -> Result<Arc<std::sync::Mutex<EnforcedVfsEngine>>, String> {
-    let source = KeyringGatewaySource::connect_primary_with_revocation(
-        SourceConnectParams {
-            leaf_key,
-            primary_chain,
-            epoch: epoch.clone(),
+    let source = match endpoint {
+        VfsGatewayEndpoint::InProcess { port, revocation } => {
+            KeyringGatewaySource::connect_in_process(
+                leaf_key,
+                primary_chain,
+                epoch.clone(),
+                port,
+                now,
+                revocation,
+            )?
+        }
+        VfsGatewayEndpoint::ExternalSocket {
             gateway_pub,
             gateway_socket,
-            now,
-        },
-        revocation,
-    )?;
+            revocation,
+        } => KeyringGatewaySource::connect_primary_with_revocation(
+            SourceConnectParams {
+                leaf_key,
+                primary_chain,
+                epoch: epoch.clone(),
+                gateway_pub,
+                gateway_socket,
+                now,
+            },
+            revocation,
+        )?,
+    };
     let engine = EnforcedVfsEngine::new(VfsInitParams {
         source,
         base_snapshot: prepared.base_snapshot,
@@ -708,7 +757,7 @@ struct PreparedEmbeddedGateway {
     dir: PathBuf,
     sock_path: PathBuf,
     server: GatewayServer,
-    gateway: Gateway,
+    gateway: Arc<std::sync::Mutex<Gateway>>,
     connector: Arc<OutboundConnector>,
     exports: Option<ServerExportConfig>,
 }
@@ -779,10 +828,26 @@ impl PreparedEmbeddedGateway {
             dir,
             sock_path,
             server,
-            gateway,
+            gateway: Arc::new(std::sync::Mutex::new(gateway)),
             connector,
             exports,
         })
+    }
+
+    fn open_in_process_port(
+        &self,
+        leaf_key: &KeyPair,
+        primary_chain: &DelegationChain,
+        observer: Option<GatewayObserver>,
+    ) -> Result<InProcessPort, String> {
+        InProcessPort::open(
+            Arc::clone(&self.gateway),
+            self.exports.clone(),
+            leaf_key,
+            primary_chain,
+            observer,
+        )
+        .map_err(|e| format!("open in-process gateway port: {e}"))
     }
 
     /// Serve the session's endpoint. The returned guard must move to the gateway thread, which
@@ -827,25 +892,32 @@ impl PreparedEmbeddedGateway {
             dir,
             sock_path,
             server,
-            mut gateway,
+            gateway,
             connector: _,
             exports,
         } = self;
         let join = std::thread::spawn(move || {
-            let served = server.serve_observed(&mut gateway, u64::MAX, &stop_flag, |gateway| {
-                if let Some(guard) = &mut liveness {
-                    guard.check(gateway.store());
-                }
-                if let Some(tracker) = &revocation {
-                    tracker.sync_from_store(gateway.store());
-                }
-            });
+            let served = server.serve_shared_observed(
+                Arc::clone(&gateway),
+                u64::MAX,
+                &stop_flag,
+                |gateway| {
+                    if let Some(guard) = &mut liveness {
+                        guard.check(gateway.store());
+                    }
+                    if let Some(tracker) = &revocation {
+                        tracker.sync_from_store(gateway.store());
+                    }
+                },
+            );
             if let Some(tracker) = &revocation {
                 tracker.mark_halted();
             }
             drop(liveness);
-            gateway
-                .settle_after_serving(export_paths(exports.as_ref()), served)
+            let mut gw = gateway
+                .lock()
+                .map_err(|_| RuntimeError::State("embedded gateway mutex poisoned".into()))?;
+            gw.settle_after_serving(export_paths(exports.as_ref()), served)
                 .map(|_| ())
         });
         EmbeddedGatewayGuard {

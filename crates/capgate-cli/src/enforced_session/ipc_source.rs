@@ -9,7 +9,7 @@ use capgate_protocol::{
     MatchMode, NAMESPACE_FILESYSTEM, PolicyRecord, ReadSlice, Reader, ReasonCode, ResourceScope,
     SCHEMA_VERSION_V2, TombstoneDependency, TypedToolCall, decode_read_slice_output,
 };
-use capgate_runtime::{GatewayClient, PublishedSubmission, RuntimeError};
+use capgate_runtime::{GatewayClient, InProcessPort, PublishedSubmission, RuntimeError};
 use capgate_sdk::{
     KeyPair, MAX_KEYRING_CHAINS, ValidatedEpoch, extract_chain_dependencies,
     select_unambiguous_chain_at, sign_typed_action, terminal_hop_digest, verify_chain,
@@ -62,13 +62,115 @@ pub(crate) struct AuthorizedFileOpen {
     pub tree_changed: bool,
 }
 
-/// Out-of-namespace caller IPC adapter mediating every non-synthetic VFS operation through
-/// `GatewayServer` and supporting live `CapabilityKeyring` route hot-reload.
+enum GatewayTransport {
+    ExternalSocket {
+        gateway_pub: EncodedKey,
+        gateway_socket: PathBuf,
+    },
+    InProcess(InProcessPort),
+}
+
+impl GatewayTransport {
+    fn query_initial_seq(
+        &self,
+        leaf_key: &KeyPair,
+        expected_policy: &PolicyRecord,
+        chain_raw: &[u8],
+    ) -> Result<u64, String> {
+        match self {
+            Self::ExternalSocket {
+                gateway_pub,
+                gateway_socket,
+            } => connect_and_query_seq(
+                gateway_socket,
+                gateway_pub,
+                leaf_key,
+                expected_policy,
+                chain_raw,
+            ),
+            Self::InProcess(port) => {
+                let live_policy = port
+                    .policy()
+                    .map_err(|e| format!("in-process gateway policy check failed: {e}"))?;
+                if &live_policy != expected_policy {
+                    return Err("gateway server policy disagrees with session policy".into());
+                }
+                port.next_seq(chain_raw)
+                    .map_err(|e| format!("in-process gateway next_seq failed: {e}"))
+            }
+        }
+    }
+
+    fn next_seq(
+        &self,
+        leaf_key: &KeyPair,
+        expected_policy: &PolicyRecord,
+        chain_raw: &[u8],
+    ) -> Result<u64, RuntimeError> {
+        match self {
+            Self::ExternalSocket {
+                gateway_pub,
+                gateway_socket,
+            } => {
+                let mut client = GatewayClient::with_pinned_policy(
+                    gateway_socket,
+                    gateway_pub,
+                    leaf_key,
+                    expected_policy.clone(),
+                )?;
+                client.next_seq(chain_raw)
+            }
+            Self::InProcess(port) => {
+                let live_policy = port.policy()?;
+                if &live_policy != expected_policy {
+                    return Err(RuntimeError::Conflict(
+                        "gateway server policy disagrees with pinned session policy",
+                    ));
+                }
+                port.next_seq(chain_raw)
+            }
+        }
+    }
+
+    fn submit_action_report(
+        &self,
+        leaf_key: &KeyPair,
+        expected_policy: &PolicyRecord,
+        signed: &[u8],
+    ) -> Result<PublishedSubmission, RuntimeError> {
+        match self {
+            Self::ExternalSocket {
+                gateway_pub,
+                gateway_socket,
+            } => {
+                let mut client = GatewayClient::with_pinned_policy(
+                    gateway_socket,
+                    gateway_pub,
+                    leaf_key,
+                    expected_policy.clone(),
+                )?;
+                client.submit_action_report(signed)
+            }
+            Self::InProcess(port) => {
+                let live_policy = port.policy()?;
+                if &live_policy != expected_policy {
+                    return Err(RuntimeError::Conflict(
+                        "gateway server policy disagrees with pinned session policy",
+                    ));
+                }
+                port.submit_action_report(signed)
+            }
+        }
+    }
+}
+
+/// Out-of-namespace caller adapter mediating every non-synthetic VFS operation through either
+/// an embedded [`InProcessPort`] (`Spec 0038 §3.1`) or an authenticated `GatewayServer` Unix
+/// socket, and supporting live `CapabilityKeyring` route hot-reload.
 pub(crate) struct KeyringGatewaySource {
     leaf_key: KeyPair,
     epoch: ValidatedEpoch,
-    gateway_pub: EncodedKey,
-    gateway_socket: PathBuf,
+    transport: GatewayTransport,
     primary_required_deps: Vec<TombstoneDependency>,
     primary_min_exp: u64,
     routes: Vec<KeyringRoute>,
@@ -94,49 +196,82 @@ impl KeyringGatewaySource {
         p: SourceConnectParams,
         revocation: Option<Arc<SessionRevocationTracker>>,
     ) -> Result<Self, String> {
-        let verified = verify_chain(&p.primary_chain, &p.epoch, p.now)
+        Self::connect_with_transport(
+            p.leaf_key,
+            p.primary_chain,
+            p.epoch,
+            GatewayTransport::ExternalSocket {
+                gateway_pub: p.gateway_pub,
+                gateway_socket: p.gateway_socket,
+            },
+            p.now,
+            revocation,
+        )
+    }
+
+    /// Connect an embedded session directly via its verified [`InProcessPort`] (`Spec 0038 §3.1`).
+    #[cfg(any(target_os = "linux", test))]
+    pub fn connect_in_process(
+        leaf_key: KeyPair,
+        primary_chain: DelegationChain,
+        epoch: ValidatedEpoch,
+        port: InProcessPort,
+        now: u64,
+        revocation: Option<Arc<SessionRevocationTracker>>,
+    ) -> Result<Self, String> {
+        Self::connect_with_transport(
+            leaf_key,
+            primary_chain,
+            epoch,
+            GatewayTransport::InProcess(port),
+            now,
+            revocation,
+        )
+    }
+
+    fn connect_with_transport(
+        leaf_key: KeyPair,
+        primary_chain: DelegationChain,
+        epoch: ValidatedEpoch,
+        transport: GatewayTransport,
+        now: u64,
+        revocation: Option<Arc<SessionRevocationTracker>>,
+    ) -> Result<Self, String> {
+        let verified = verify_chain(&primary_chain, &epoch, now)
             .map_err(|e| format!("primary session grant rejected: {e}"))?;
-        if verified.leaf_key != p.leaf_key.public_key() {
+        if verified.leaf_key != leaf_key.public_key() {
             return Err("supplied --leaf-key does not match primary session grant leaf".into());
         }
         let primary_tombstones = verified.revocation_tombstones().to_vec();
-        let (req_deps, min_exp) = extract_chain_dependencies(
-            &[(p.primary_chain.raw(), None)],
-            &p.epoch.policy().deployment,
-        )
-        .map_err(|e| format!("extract primary dependencies: {e}"))?;
+        let (req_deps, min_exp) =
+            extract_chain_dependencies(&[(primary_chain.raw(), None)], &epoch.policy().deployment)
+                .map_err(|e| format!("extract primary dependencies: {e}"))?;
         if let Some(ref tracker) = revocation {
             tracker.watch_route(0, primary_tombstones);
         }
-        let next_seq = match connect_and_query_seq(
-            &p.gateway_socket,
-            &p.gateway_pub,
-            &p.leaf_key,
-            p.epoch.policy(),
-            p.primary_chain.raw(),
-        ) {
-            Ok(seq) => seq,
-            Err(err) => {
-                if let Some(ref tracker) = revocation {
-                    tracker.unwatch_route(0);
+        let next_seq =
+            match transport.query_initial_seq(&leaf_key, epoch.policy(), primary_chain.raw()) {
+                Ok(seq) => seq,
+                Err(err) => {
+                    if let Some(ref tracker) = revocation {
+                        tracker.unwatch_route(0);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
-        };
-        let primary_has_quotas = chain_has_quotas(&p.primary_chain);
+            };
+        let primary_has_quotas = chain_has_quotas(&primary_chain);
         let primary_route = KeyringRoute {
-            hop_digest: terminal_hop_digest(&p.primary_chain),
-            chain: p.primary_chain,
+            hop_digest: terminal_hop_digest(&primary_chain),
+            chain: primary_chain,
             min_exp,
             has_quotas: primary_has_quotas,
             sequence: SequenceHint::Ready(next_seq),
             evicted: false,
         };
         Ok(Self {
-            leaf_key: p.leaf_key,
-            epoch: p.epoch,
-            gateway_pub: p.gateway_pub,
-            gateway_socket: p.gateway_socket,
+            leaf_key,
+            epoch,
+            transport,
             primary_required_deps: req_deps,
             primary_min_exp: min_exp,
             routes: vec![primary_route],
@@ -311,9 +446,7 @@ impl KeyringGatewaySource {
         if let Some(ref tracker) = self.revocation {
             tracker.watch_route(route_idx, supp_tombstones);
         }
-        let start_seq = match connect_and_query_seq(
-            &self.gateway_socket,
-            &self.gateway_pub,
+        let start_seq = match self.transport.query_initial_seq(
             &self.leaf_key,
             self.epoch.policy(),
             chain.raw(),
@@ -514,18 +647,13 @@ impl KeyringGatewaySource {
             Ok(h) => h,
             Err(f) => return (Err(f), false),
         };
-        let mut client = match GatewayClient::with_pinned_policy(
-            &self.gateway_socket,
-            &self.gateway_pub,
-            &self.leaf_key,
-            self.epoch.policy().clone(),
-        ) {
-            Ok(c) => c,
-            Err(_) => return (Err(VfsFault::Unavailable), false),
-        };
         let seq = match next_hint {
             Some(s) => s,
-            None => match client.next_seq(self.routes[route_idx].chain.raw()) {
+            None => match self.transport.next_seq(
+                &self.leaf_key,
+                self.epoch.policy(),
+                self.routes[route_idx].chain.raw(),
+            ) {
                 Ok(s) => s,
                 Err(err) => return (Err(fault_from_gateway_error(&err)), false),
             },
@@ -541,7 +669,9 @@ impl KeyringGatewaySource {
             Ok(b) => b,
             Err(_) => return (Err(VfsFault::Denied), false),
         };
-        let report = client.submit_action_report(&signed);
+        let report =
+            self.transport
+                .submit_action_report(&self.leaf_key, self.epoch.policy(), &signed);
         let outcome = evaluate_gateway_report(report, seq, &mut evicted_supplemental, route_idx);
         if evicted_supplemental && route_idx > 0 {
             self.routes[route_idx].evicted = true;

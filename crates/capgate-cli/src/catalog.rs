@@ -292,7 +292,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         path: &["run"],
         tier: CommandTier::Everyday,
         summary: "Run a command scoped to a single allowed file/folder (everyday) or explicit grant (expert).",
-        usage: "capgate run --allow PATH [--except PATH ...] [--read-only] [--ttl DUR] [--json] -- <CMD> [ARGS...]\n  capgate run (--home DIR | --workspace NAME --session-store DIR | --demo) --grant PATH [--policy PATH --trust PATH] [--leaf-key PATH] [--socket PATH --gateway-pub PATH | --state PATH [--gateway-key PATH]] [--mode enforced|cooperative|auto] [--changes read-only|review] [--session-id ID] [--issued-at SEC] [--json] -- <CMD> [ARGS...]",
+        usage: "capgate run --allow PATH [--except PATH ...] [--connect HOST[:PORT]] [--program DIR ...] [--pass-env NAME ...] [--read-only] [--ttl DUR] [--json] -- <CMD> [ARGS...]\n  capgate run (--home DIR | --workspace NAME --session-store DIR | --demo) --grant PATH [--policy PATH --trust PATH] [--leaf-key PATH] [--socket PATH --gateway-pub PATH | --state PATH [--gateway-key PATH]] [--mode enforced|cooperative|auto] [--changes read-only|review] [--session-id ID] [--issued-at SEC] [--json] -- <CMD> [ARGS...]",
         flags: &[
             fval(
                 "--allow",
@@ -304,6 +304,22 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
                 "--except",
                 "PATH",
                 "Exclude a subpath inside --allow (up to 4)",
+            ),
+            fval(
+                "--connect",
+                "HOST[:PORT]",
+                None,
+                "Let the command reach this one host over TLS and nothing else (protected sessions only; port defaults to 443). Capgate does not see or limit what is sent",
+            ),
+            fmul(
+                "--program",
+                "DIR",
+                "Let a protected session read and run programs from this directory (absolute path, read-only)",
+            ),
+            fmul(
+                "--pass-env",
+                "NAME",
+                "Copy this variable into a protected session. The command can read and copy its value, and stopping the session does not cancel it",
             ),
             fsw("--read-only", "Grant read/list only and discard any edits"),
             fval(
@@ -423,6 +439,54 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
                 "Requested --allow path is '.', a symlink, or does not exist.",
                 "capgate run --allow <subpath> -- <cmd>",
             ),
+            err(
+                "invalid_connect_host",
+                125,
+                "Requested --connect host is an IP address, wildcard, local name or malformed port.",
+                "capgate run --allow <subpath> --connect api.example.com -- <cmd>",
+            ),
+            err(
+                "connect_needs_enforced_mode",
+                125,
+                "--connect was used in cooperative mode, which cannot limit where a command connects.",
+                "capgate init --help --verbose",
+            ),
+            err(
+                "program_not_visible",
+                125,
+                "The command is installed in a directory that protected sessions do not show.",
+                "capgate run --allow <subpath> --program <dir> -- <cmd>",
+            ),
+            err(
+                "command_not_found",
+                125,
+                "No program with this name is on PATH.",
+                "capgate run --allow <subpath> -- <cmd>",
+            ),
+            err(
+                "invalid_program_dir",
+                125,
+                "The --program directory is relative, unsafe to show, or can be changed by other accounts.",
+                "capgate run --help --verbose",
+            ),
+            err(
+                "program_needs_enforced_mode",
+                125,
+                "--program was used in cooperative mode, where every program is already visible.",
+                "capgate init --help --verbose",
+            ),
+            err(
+                "invalid_pass_env",
+                125,
+                "The --pass-env variable is unset, too short, or set by the session itself.",
+                "capgate run --help --verbose",
+            ),
+            err(
+                "pass_env_needs_enforced_mode",
+                125,
+                "--pass-env was used in cooperative mode, which cannot keep the value out of saved files.",
+                "capgate init --help --verbose",
+            ),
         ],
         examples: &[
             ex(
@@ -514,8 +578,12 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         path: &["revoke"],
         tier: CommandTier::Everyday,
         summary: "End an active session immediately (everyday) or sign/submit a hop revocation order (expert).",
-        usage: "capgate revoke <SESSION_ID> [--json]\n  capgate revoke (--home DIR | --issuer-key PATH --policy PATH) --target-chain PATH --index <0..7> (--out PATH | --submit | --socket PATH --gateway-pub PATH) [--issued-at SEC] [--json]",
+        usage: "capgate revoke <SESSION_ID> [--connection] [--json]\n  capgate revoke (--home DIR | --issuer-key PATH --policy PATH) --target-chain PATH --index <0..7> (--out PATH | --submit | --socket PATH --gateway-pub PATH) [--issued-at SEC] [--json]",
         flags: &[
+            fsw(
+                "--connection",
+                "End only the session's outside connection and keep its file access",
+            ),
             fval("--home", "DIR", None, "Use an expert deployment home"),
             fval(
                 "--issuer-key",
@@ -569,6 +637,12 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         safe_to_repeat: "Yes; revoking an already-revoked hop is an idempotent latch.",
         output: "Revocation receipt ID and honest mode-specific status (or unconfirmed warning if transport reply was lost).",
         errors: &[
+            err(
+                "no_connection",
+                2,
+                "--connection was used on a session started without --connect.",
+                "capgate revoke <SESSION_ID>",
+            ),
             err(
                 "session_not_found",
                 2,

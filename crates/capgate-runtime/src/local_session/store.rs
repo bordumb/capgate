@@ -224,6 +224,11 @@ pub(crate) struct LedgerDecisionRecord {
     pub output_bytes: Vec<u8>,
 }
 
+const CONTROL_ENDPOINT_FILE: &str = "ctl_path";
+const GATEWAY_ENDPOINT_FILE: &str = "gateway_path";
+const CONNECTION_GRANT_FILE: &str = "connection.cap";
+const REVIEW_NOTICES_FILE: &str = "review-notices.txt";
+
 #[derive(Debug, Clone)]
 pub struct LocalSessionStore {
     root: PathBuf,
@@ -440,7 +445,7 @@ impl LocalSessionStore {
             .control_socket_path
             .to_str()
             .ok_or_else(|| RuntimeError::Filesystem("non-UTF-8 control socket path".into()))?;
-        write_atomic_private(&sdir.join("ctl_path"), ctl_str.as_bytes())?;
+        write_atomic_private(&sdir.join(CONTROL_ENDPOINT_FILE), ctl_str.as_bytes())?;
         Ok((session_id, head, base_snap, view_dir))
     }
 
@@ -448,13 +453,46 @@ impl LocalSessionStore {
         &self,
         session_id: ObjectId,
     ) -> Result<Option<PathBuf>, RuntimeError> {
-        let ctl_file = self.session_dir(session_id).join("ctl_path");
-        match open_regular(&ctl_file) {
+        self.read_live_endpoint(session_id, CONTROL_ENDPOINT_FILE)
+    }
+
+    /// Record the private gateway socket that owns the deployment state while this session runs.
+    pub fn publish_session_gateway_socket(
+        &self,
+        session_id: ObjectId,
+        socket_path: &Path,
+    ) -> Result<(), RuntimeError> {
+        let raw = socket_path
+            .to_str()
+            .ok_or_else(|| RuntimeError::Filesystem("non-UTF-8 gateway socket path".into()))?;
+        write_atomic_private(
+            &self.session_dir(session_id).join(GATEWAY_ENDPOINT_FILE),
+            raw.as_bytes(),
+        )
+    }
+
+    /// Gateway sockets published by running sessions. A crashed session can leave a stale entry,
+    /// so callers must authenticate the gateway before trusting one.
+    pub fn list_session_gateway_sockets(&self) -> Result<Vec<PathBuf>, RuntimeError> {
+        let mut sockets = Vec::new();
+        for view in self.list_sessions()? {
+            sockets.extend(self.read_live_endpoint(view.session_id(), GATEWAY_ENDPOINT_FILE)?);
+        }
+        Ok(sockets)
+    }
+
+    fn read_live_endpoint(
+        &self,
+        session_id: ObjectId,
+        name: &str,
+    ) -> Result<Option<PathBuf>, RuntimeError> {
+        let file = self.session_dir(session_id).join(name);
+        match open_regular(&file) {
             Ok(file) => {
                 let raw = read_bounded(file, 4096)
                     .map_err(|e| RuntimeError::Filesystem(e.to_string()))?;
                 let s = core::str::from_utf8(&raw)
-                    .map_err(|_| RuntimeError::Filesystem("corrupt ctl_path UTF-8".into()))?;
+                    .map_err(|_| RuntimeError::Filesystem(format!("corrupt {name} UTF-8")))?;
                 Ok(Some(PathBuf::from(s)))
             }
             Err(capgate_files::InputError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -482,13 +520,15 @@ impl LocalSessionStore {
     ) -> Result<LocalSessionView, RuntimeError> {
         let _guard = self.lock_exclusive()?;
         let sdir = self.session_dir(session_id);
-        let ctl_file = sdir.join("ctl_path");
-        match std::fs::remove_file(&ctl_file) {
-            Ok(()) => {
-                let _ = sync_parent_dir(&ctl_file);
+        for name in [CONTROL_ENDPOINT_FILE, GATEWAY_ENDPOINT_FILE] {
+            let endpoint = sdir.join(name);
+            match std::fs::remove_file(&endpoint) {
+                Ok(()) => {
+                    let _ = sync_parent_dir(&endpoint);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err(e)),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_err(e)),
         }
         let mut rec = self.read_session_record(session_id)?;
         if degraded_detach {
@@ -611,6 +651,72 @@ impl LocalSessionStore {
             .filter_map(LocalSessionView::review_id)
             .collect();
         capgate_protocol::resolve_hex_id_prefix(raw, &ids)
+    }
+
+    /// Keep the session's connection grant so its owner can revoke it separately (`Spec 0031 §3.4`).
+    pub fn save_connection_grant(
+        &self,
+        session_id: ObjectId,
+        chain_bytes: &[u8],
+    ) -> Result<(), RuntimeError> {
+        DelegationChain::decode_exact(chain_bytes)?;
+        let path = self.session_dir(session_id).join(CONNECTION_GRANT_FILE);
+        write_atomic_private(&path, chain_bytes)
+    }
+
+    pub fn read_connection_grant(
+        &self,
+        session_id: ObjectId,
+    ) -> Result<Option<Vec<u8>>, RuntimeError> {
+        let path = self.session_dir(session_id).join(CONNECTION_GRANT_FILE);
+        if !path.exists() {
+            return Ok(None);
+        }
+        read_regular_bytes(&path).map(Some)
+    }
+
+    /// Connection grants of running sessions whose own grant starts at `root_chain_id`. A crashed
+    /// session can stay listed, which overstates what is open but never hides it.
+    pub fn list_running_connection_grants(
+        &self,
+        root_chain_id: ObjectId,
+    ) -> Result<Vec<(ObjectId, Vec<u8>)>, RuntimeError> {
+        let mut grants = Vec::new();
+        for view in self.list_sessions()? {
+            let id = view.session_id();
+            let Some(grant) = self.read_connection_grant(id)? else {
+                continue;
+            };
+            let chain = DelegationChain::decode_exact(&self.read_session_chain_bytes(id)?)?;
+            if chain.hops()[0].body().chain_id == root_chain_id
+                && self
+                    .read_live_endpoint(id, GATEWAY_ENDPOINT_FILE)?
+                    .is_some()
+            {
+                grants.push((id, grant));
+            }
+        }
+        Ok(grants)
+    }
+
+    /// Record what the session's owner must know at review time, one line per notice.
+    pub fn save_review_notices(
+        &self,
+        session_id: ObjectId,
+        notices: &[String],
+    ) -> Result<(), RuntimeError> {
+        let path = self.session_dir(session_id).join(REVIEW_NOTICES_FILE);
+        write_atomic_private(&path, notices.join("\n").as_bytes())
+    }
+
+    pub fn read_review_notices(&self, session_id: ObjectId) -> Result<Vec<String>, RuntimeError> {
+        let path = self.session_dir(session_id).join(REVIEW_NOTICES_FILE);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let text = String::from_utf8(read_regular_bytes(&path)?)
+            .map_err(|_| RuntimeError::Filesystem("corrupt review notices".into()))?;
+        Ok(text.lines().map(str::to_owned).collect())
     }
 
     /// Return the stored worker delegation chain bytes for a session (`Spec 0029 §3.5, §4.6`).

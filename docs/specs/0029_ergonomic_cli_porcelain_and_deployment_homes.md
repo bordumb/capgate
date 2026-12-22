@@ -2,7 +2,7 @@
 
 **Status** In progress.
 
-**Evidence** Core implementation and automated acceptance/negative-control coverage verified on macOS (`arm64`) in [spec0029_porcelain_and_homes.rs](../../crates/capgate-cli/tests/spec0029_porcelain_and_homes.rs), [verify.rs](../../crates/capgate-crypto/src/verify.rs), [store.rs](../../crates/capgate-runtime/src/local_session/store.rs), [catalog.rs](../../crates/capgate-cli/src/catalog.rs), [home.rs](../../crates/capgate-cli/src/home.rs), [project_link.rs](../../crates/capgate-cli/src/project_link.rs), [writeback.rs](../../crates/capgate-cli/src/writeback.rs), and [everyday.rs](../../crates/capgate-cli/src/everyday.rs). Remaining open gates before marking Complete: enforced Linux host trials (mid-session expiry, FUSE revocation transcript parity, clean enforced 4-command walkthrough), multi-vendor agent help-only usability trials, and 5-person human usability study (§8).
+**Evidence** Core implementation and automated acceptance/negative-control coverage verified on macOS (`arm64`) in [spec0029_porcelain_and_homes.rs](../../crates/capgate-cli/tests/spec0029_porcelain_and_homes.rs), [verify.rs](../../crates/capgate-crypto/src/verify.rs), [store.rs](../../crates/capgate-runtime/src/local_session/store.rs), [catalog.rs](../../crates/capgate-cli/src/catalog.rs), [home.rs](../../crates/capgate-cli/src/home.rs), [project_link.rs](../../crates/capgate-cli/src/project_link.rs), [writeback.rs](../../crates/capgate-cli/src/writeback.rs), and [everyday.rs](../../crates/capgate-cli/src/everyday.rs). The enforced Linux tests in that first file, run on `aarch64`, cover the fixes in §2.2 to §2.4. Remaining open gates before marking Complete: the rest of the enforced Linux host trials (the §2.1 time-limit matrix, clean enforced 4-command walkthrough), multi-vendor agent help-only usability trials, and 5-person human usability study (§8).
 
 > **Must fix during implementation:** `capgate run` accepts an expired grant.
 > See [§2.1](#21-required-fix-expired-grants-are-accepted). This spec cannot be
@@ -161,6 +161,58 @@ gateway call, but these session steps do not go through it.
 
 Do this first, as its own change. It does not depend on the rest of this spec.
 
+### 2.2 Required fix: `run --allow` fails in enforced mode
+
+**Status.** Found and fixed on 22 December 2026, with the enforced Linux tests in
+[spec0029_porcelain_and_homes.rs](../../crates/capgate-cli/tests/spec0029_porcelain_and_homes.rs).
+
+**What happened.** In an enforced Linux session, `capgate run --allow src` stopped
+before the command started if the project had a file outside `src`:
+
+```text
+error: provisioned --workspace-dir tree disagrees with managed workspace head snapshot
+```
+
+We ran it in two projects. The one that held only `src` worked. The one that also
+had a `.env` file failed.
+
+**Why.** `run_allow_inner` in
+[everyday.rs](../../crates/capgate-cli/src/everyday.rs) copies only the allowed
+folder into the session, but the start-up check in
+[mod.rs](../../crates/capgate-cli/src/enforced_session/mod.rs) compared that copy
+with the whole project. The tests for this command set up their projects in
+cooperative mode, so they missed it.
+
+**What changed.** An everyday run now compares only the granted files. It still
+serves the project folder, because the gateway's state is bound to that folder.
+Files outside the grant are never scanned and stay denied. Expert commands still
+compare the whole folder.
+
+### 2.3 Required fix: a second enforced run fails
+
+**Status.** Found and fixed on 22 December 2026, with tests in the same file.
+
+**What happened.** The first enforced run in a project worked. The next one
+stopped before its command started. A session's gateway never recovered an
+interrupted request at start or wrote its final checkpoint at exit, so the next
+gateway refused to serve that state.
+
+**What changed.** Each session now settles that state before it serves and after
+it stops, as `capgate serve` already does. This includes a run after the previous
+one was killed.
+
+### 2.4 Required fix: revoking a running enforced session fails
+
+**Status.** Found and fixed on 22 December 2026, with a test in the same file.
+
+**What happened.** `capgate revoke <id>` stopped with "state store is already
+locked by another active gateway", and the session kept reading. The command
+opened the state file, which the running session holds.
+
+**What changed.** The order now goes to the running session's own gateway, after
+checking its pinned key. If no session answers, the command uses the state file as
+before.
+
 ## 3. The everyday commands
 
 Keep three parts separate, because they change for different reasons:
@@ -238,6 +290,9 @@ live outside the project, every result names it, and applying asks first.
 
 If the home has no root key because custody is separate, say so and point to
 `run --home <DIR> --grant <FILE>`. Refuse to combine `--allow` with `--grant`.
+
+[Spec 0031](0031_outbound_channels_for_enforced_sessions.md) adds `--connect`,
+`--program` and `--pass-env` for enforced sessions, and owns their rules.
 
 ### 3.3 `capgate review`
 
@@ -651,6 +706,11 @@ Everyday commands:
   against the rule chosen in §6, decision 1. Let a grant expire during an
   enforced session and require the next read to fail. Confirm that a valid grant
   still works. Remove the check in a test build and require these tests to fail.
+- [x] **Required fix (§2.2): enforced everyday runs start.** On Linux, run
+  `run --allow src` in enforced mode in a project that has `.env` and another
+  folder outside `src`. Require the command to run, `src` to be readable and
+  `.env` to be denied. Edit a file, then review and apply it. Restore the old
+  comparison in a test build and require this test to fail.
 - [ ] **The four commands work from nothing.** On a clean enforced Linux host and
   on macOS in cooperative mode, run §1 as written in a project that contains
   `.git`, a symlink and a file over 4 MiB outside `src/auth`. Require only the
@@ -680,6 +740,9 @@ Everyday commands:
   exit codes with the program's own definitions. Run every example. Add an
   undocumented flag in a test build and require the test to fail. Require help to
   work with no home folder, network or terminal, and to change no files.
+- [x] **Required fixes (§2.3, §2.4): enforced runs repeat and can be stopped.** Run
+  twice in one project, and again after killing a session. Revoke a running
+  session and require its next read to fail.
 - [ ] **Revoking says what is true.** In enforced mode, require the next read to
   fail. In cooperative mode, require the output to say that the command may
   still be running.

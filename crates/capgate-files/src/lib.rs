@@ -92,8 +92,7 @@ pub fn read_bounded(file: File, limit: u64) -> Result<Vec<u8>, InputError> {
 pub fn is_unprivileged_euid() -> bool {
     #[cfg(unix)]
     {
-        // SAFETY: `geteuid` has no preconditions and reads the calling process effective UID.
-        unsafe { libc::geteuid() != 0 }
+        effective_uid() != 0
     }
     #[cfg(not(unix))]
     {
@@ -379,10 +378,16 @@ pub fn account_home_dir() -> Result<std::path::PathBuf, InputError> {
     }
 }
 
+/// Account that this process acts as.
+#[cfg(unix)]
+pub fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and reads the effective UID.
+    unsafe { libc::geteuid() }
+}
+
 #[cfg(unix)]
 fn unix_account_home_dir() -> Result<std::path::PathBuf, InputError> {
-    // SAFETY: `geteuid` has no preconditions and reads the effective UID.
-    let uid = unsafe { libc::geteuid() };
+    let uid = effective_uid();
     let mut buf_len = 1024usize;
     loop {
         let mut buf = vec![0u8; buf_len];

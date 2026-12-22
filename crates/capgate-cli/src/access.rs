@@ -5,7 +5,9 @@ use super::CliResult;
 use super::args::{
     ParsedArgs, parse_duration_s, parse_quota_spec_with_catalog, parse_scope_for_ns,
 };
-use super::enforced_session::install_chain_into_live_session;
+use super::enforced_session::{
+    OpenConnection, install_chain_into_live_session, list_open_connections,
+};
 use super::help::{detect_help_mode, render_command_help};
 use super::home::{DeploymentHome, reject_home_conflicts, resolve_unit_catalog};
 use capgate_protocol::{
@@ -68,7 +70,13 @@ fn run_list(tail: &[String]) -> CliResult<()> {
         .collect();
     let mut out = std::io::stdout().lock();
     if p.has("--json") {
-        let arr: Vec<Value> = views.iter().map(|v| view_json(v, None)).collect();
+        let arr = views
+            .iter()
+            .map(|v| {
+                let connections = open_connections(home.as_ref(), v)?;
+                Ok(view_json(v, None, connections.as_deref()))
+            })
+            .collect::<CliResult<Vec<Value>>>()?;
         writeln!(out, "{}", serde_json::to_string(&arr)?)?;
         return Ok(());
     }
@@ -156,7 +164,7 @@ fn run_request(tail: &[String]) -> CliResult<()> {
             now: p.issued_at()?,
         },
     )?;
-    print_view(&view, Some(coalesced), p.has("--json"))
+    print_view(&view, Some(coalesced), home.as_ref(), p.has("--json"))
 }
 
 fn run_inspect(tail: &[String]) -> CliResult<()> {
@@ -169,7 +177,7 @@ fn run_inspect(tail: &[String]) -> CliResult<()> {
     let store = open_access_store(&p, home.as_ref())?;
     let req_id = resolve_request_id(&store, p.req("--request")?)?;
     let view = store.inspect_request(req_id, p.issued_at()?)?;
-    print_view(&view, None, p.has("--json"))
+    print_view(&view, None, home.as_ref(), p.has("--json"))
 }
 
 fn run_prepare_approve(tail: &[String]) -> CliResult<()> {
@@ -197,6 +205,8 @@ fn run_prepare_approve(tail: &[String]) -> CliResult<()> {
     let req_id = resolve_request_id(&store, p.req("--request")?)?;
     let now = p.issued_at()?;
     let current = store.inspect_request(req_id, now)?;
+    let connections = open_connections(home.as_ref(), &current)?;
+    write_connection_lines(&mut std::io::stderr().lock(), connections.as_deref())?;
     let catalog = resolve_unit_catalog(p.opt_path("--unit-catalog"), home.as_ref())?;
     let threshold_pub = load_public_key(p.path("--threshold-pub")?)?;
     let issuer_chain = p.opt_path("--issuer-chain").map(read_input).transpose()?;
@@ -248,6 +258,9 @@ fn run_approve(tail: &[String]) -> CliResult<()> {
     let request_id = resolve_request_id(&store, p.req("--request")?)?;
     let now = p.issued_at()?;
     let current = store.inspect_request(request_id, now)?;
+    // Say where the file could go before the approval exists, and stop if that cannot be told.
+    let connections = open_connections(home.as_ref(), &current)?;
+    write_connection_lines(&mut std::io::stderr().lock(), connections.as_deref())?;
     let catalog = resolve_unit_catalog(p.opt_path("--unit-catalog"), home.as_ref())?;
     let issuer_chain = p.opt_path("--issuer-chain").map(read_input).transpose()?;
     let dur_opt = p.opt("--duration").map(parse_duration_s).transpose()?;
@@ -268,7 +281,11 @@ fn run_approve(tail: &[String]) -> CliResult<()> {
     if let Some(out_path) = p.opt_path("--out") {
         write_artifact(out_path, Artifact::Grant(&chain_bytes), &[])?;
     }
-    print_view(&view, None, p.has("--json"))
+    if p.has("--json") {
+        return print_view(&view, None, home.as_ref(), true);
+    }
+    // The connections were already listed above.
+    Ok(write_view_fields(&mut std::io::stdout().lock(), &view)?)
 }
 
 struct ParsedApproveCtx<'a> {
@@ -398,7 +415,7 @@ fn run_deny(tail: &[String]) -> CliResult<()> {
         issuer_chain.as_deref(),
         p.issued_at()?,
     )?;
-    print_view(&view, None, p.has("--json"))
+    print_view(&view, None, home.as_ref(), p.has("--json"))
 }
 
 fn run_cancel(tail: &[String]) -> CliResult<()> {
@@ -418,7 +435,7 @@ fn run_cancel(tail: &[String]) -> CliResult<()> {
     let leaf_key = load_secret_key(p.path("--leaf-key")?)?;
     let req_id = resolve_request_id(&store, p.req("--request")?)?;
     let view = store.cancel_request(req_id, &leaf_key, p.issued_at()?)?;
-    print_view(&view, None, p.has("--json"))
+    print_view(&view, None, home.as_ref(), p.has("--json"))
 }
 
 fn run_install(tail: &[String]) -> CliResult<()> {
@@ -458,7 +475,7 @@ fn run_install(tail: &[String]) -> CliResult<()> {
     if let Some(out_path) = p.opt_path("--out") {
         write_artifact(out_path, Artifact::Grant(&chain_bytes), &[])?;
     }
-    print_view(&view, None, p.has("--json"))
+    print_view(&view, None, home.as_ref(), p.has("--json"))
 }
 
 fn open_access_store(p: &ParsedArgs, home: Option<&DeploymentHome>) -> CliResult<AccessStore> {
@@ -527,7 +544,57 @@ fn parse_quotas(
         .collect()
 }
 
-fn view_json(view: &AccessRequestView, coalesced: Option<bool>) -> Value {
+/// Connections the requesting session can send files over, or `None` when no `--home` says which
+/// sessions exist (`Spec 0031 §3.4`).
+fn open_connections(
+    home: Option<&DeploymentHome>,
+    view: &AccessRequestView,
+) -> CliResult<Option<Vec<OpenConnection>>> {
+    home.map(|h| {
+        Ok(list_open_connections(
+            &h.sessions_dir(),
+            view.session_chain_id(),
+        )?)
+    })
+    .transpose()
+}
+
+fn write_connection_lines(
+    out: &mut impl Write,
+    connections: Option<&[OpenConnection]>,
+) -> std::io::Result<()> {
+    let Some(connections) = connections else {
+        return writeln!(
+            out,
+            "connection=unknown: add --home DIR to see whether this session can send files out"
+        );
+    };
+    for connection in connections {
+        writeln!(
+            out,
+            "connection={} session={}: this session can send any file it may read to that host",
+            connection.target,
+            &to_hex(connection.session_id.as_bytes())[..8],
+        )?;
+    }
+    Ok(())
+}
+
+fn view_json(
+    view: &AccessRequestView,
+    coalesced: Option<bool>,
+    connections: Option<&[OpenConnection]>,
+) -> Value {
+    let connections: Option<Vec<Value>> = connections.map(|open| {
+        open.iter()
+            .map(|c| {
+                json!({
+                    "host": c.target.to_string(),
+                    "session_id": to_hex(c.session_id.as_bytes()),
+                })
+            })
+            .collect()
+    });
     let mut obj = json!({
         "request_id": to_hex(view.request_id().as_bytes()),
         "stage": view.stage().as_str(),
@@ -546,6 +613,7 @@ fn view_json(view: &AccessRequestView, coalesced: Option<bool>) -> Value {
         "approved_exp": view.approved_exp(),
         "issued_chain_sha512": view.issued_chain_sha512().map(|d| to_hex(d)),
         "installed_at": view.installed_at(),
+        "open_connections": connections,
     });
     if let Some(c) = coalesced {
         obj["coalesced"] = json!(c);
@@ -553,13 +621,29 @@ fn view_json(view: &AccessRequestView, coalesced: Option<bool>) -> Value {
     obj
 }
 
-fn print_view(view: &AccessRequestView, coalesced: Option<bool>, as_json: bool) -> CliResult<()> {
-    let req_hex = to_hex(view.request_id().as_bytes());
+fn print_view(
+    view: &AccessRequestView,
+    coalesced: Option<bool>,
+    home: Option<&DeploymentHome>,
+    as_json: bool,
+) -> CliResult<()> {
+    let connections = open_connections(home, view)?;
     let mut out = std::io::stdout().lock();
     if as_json {
-        writeln!(out, "{}", view_json(view, coalesced))?;
+        writeln!(
+            out,
+            "{}",
+            view_json(view, coalesced, connections.as_deref())
+        )?;
         return Ok(());
     }
+    write_view_fields(&mut out, view)?;
+    write_connection_lines(&mut out, connections.as_deref())?;
+    Ok(())
+}
+
+fn write_view_fields(out: &mut impl Write, view: &AccessRequestView) -> std::io::Result<()> {
+    let req_hex = to_hex(view.request_id().as_bytes());
     writeln!(
         out,
         "request_id={req_hex} stage={} requester_kid={} session_chain_id={} ns={} op_mask={} scope={} deadline_ceiling={}",

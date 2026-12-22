@@ -7,7 +7,7 @@ use super::home::{
 use capgate_protocol::{
     DelegationChain, Deployment, EncodedKey, PolicyRecord, RequestKind, TombstoneDependency, to_hex,
 };
-use capgate_runtime::{Artifact, RuntimeError};
+use capgate_runtime::{Artifact, RuntimeError, local_session::LocalSessionStore};
 use capgate_sdk::{
     GrantParams, GrantV2Params, attenuate_grant, attenuate_grant_v2, attenuate_grant_v3,
     load_public_key, load_secret_key, mint_root_grant, mint_root_grant_v2, mint_root_grant_v3,
@@ -347,6 +347,10 @@ fn send_revoke_order(
         }
     }
     let h = home.ok_or("--submit requires --home DIR (or supply --socket)")?;
+    #[cfg(unix)]
+    if let Some(mut client) = connect_running_session_gateway(h, issuer)? {
+        return Ok(client.submit_revoke_report(order_bytes).map(|r| r.receipt));
+    }
     let owned = h.gateway_config_owned()?;
     let tmp_order = preserve_order_file(Some(h.root()), order_bytes)?;
     let res = owned.as_config().submit_file_with_genesis_check(
@@ -362,6 +366,22 @@ fn send_revoke_order(
         let _ = r.export?;
         Ok(r.receipt)
     }))
+}
+
+/// A running enforced session holds the lock on its home's state, so an order must go through
+/// that session's gateway. Connecting authenticates it against the pinned gateway key, which
+/// skips stale entries left by a crashed session.
+#[cfg(unix)]
+fn connect_running_session_gateway<'a>(
+    home: &DeploymentHome,
+    issuer: &'a capgate_sdk::KeyPair,
+) -> CliResult<Option<capgate_runtime::GatewayClient<'a>>> {
+    let gateway_pub = load_public_key(&home.gateway_pub_path())?;
+    let store = LocalSessionStore::open_or_init(&home.sessions_dir())?;
+    Ok(store
+        .list_session_gateway_sockets()?
+        .iter()
+        .find_map(|sock| capgate_runtime::GatewayClient::connect(sock, &gateway_pub, issuer).ok()))
 }
 
 fn preserve_order_file(base_dir: Option<&Path>, order_bytes: &[u8]) -> CliResult<PathBuf> {

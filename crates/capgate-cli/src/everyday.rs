@@ -6,12 +6,22 @@ use super::{
     CliResult,
     args::{ParsedArgs, parse_mode, parse_ttl_duration},
     delegate::submit_signed_revoke_order,
-    enforced_session::{EnforcedGatewayMode, EnforcedSessionRequest, run_enforced_fuse_session},
-    format::{CliError, closest_match, escape_terminal_text},
+    enforced_session::{
+        BackingTree, EnforcedGatewayMode, EnforcedSessionEnd, EnforcedSessionRequest,
+        channel::{ChannelGrant, ChannelTarget, Traffic, mint_channel_grant},
+        run_enforced_fuse_session,
+        setup::{
+            SessionSetup,
+            passed_env::PassedVariables,
+            program::{CommandError, ProgramDir, ProtectedDirs, SESSION_DIRS, resolve_command},
+        },
+    },
+    format::{CliError, closest_match, escape_terminal_text, shell_quote_arg},
     home::{DeploymentHome, init_expert_home, mode_str},
     project_link::{
         LinkOutcome, ProjectLink, existing_link_home_dir, find_linked_project,
-        inspect_exact_project_link, link_or_inspect_project, refuse_inside_active_session,
+        inspect_exact_project_link, link_or_inspect_project, private_registry_root,
+        refuse_inside_active_session,
     },
     session::{host_env_allowlist, split_double_dash},
     writeback::{
@@ -19,6 +29,7 @@ use super::{
         preflight_project_writeback,
     },
 };
+use capgate_files::account_home_dir;
 use capgate_protocol::{
     CallOperation, CanonicalName, DecisionKind, DelegationChain, EnforcementMode, ExecOutcome,
     MatchMode, NAMESPACE_FILESYSTEM, ObjectId, PolicyRecord, ProfileId, ResourceScope, SuiteId,
@@ -29,8 +40,8 @@ use capgate_runtime::{
     local_session::{
         CandidateChangeOp, FrozenCandidateManifest, LocalSessionLifecycle, LocalSessionStore,
         LocalSessionView, NAMESPACE_LOCAL_WORKSPACE_REVISION, OP_BIT_WORKSPACE_APPLY,
-        OP_BIT_WORKSPACE_DISCARD, SessionChangesMode, SessionDecisionParams, SessionRunParams,
-        WorkspaceTreeSnapshot, run_bounded_subprocess_session,
+        OP_BIT_WORKSPACE_DISCARD, ScrubbedEnvAllowlist, SessionChangesMode, SessionDecisionParams,
+        SessionRunParams, WorkspaceTreeSnapshot, run_bounded_subprocess_session,
     },
 };
 use capgate_sdk::{
@@ -299,31 +310,37 @@ fn run_allow_inner(rest: &[String]) -> CliResult<i32> {
     let (flag_slice, command) = split_double_dash(rest)?;
     let p = ParsedArgs::parse_with_multi(
         flag_slice,
-        &["--allow", "--ttl"],
-        &["--except"],
+        &["--allow", "--connect", "--ttl"],
+        &["--except", "--program", "--pass-env"],
         &["--read-only", "--json"],
     )?;
     p.require_all(&["--allow"])?;
     let (link, home) = require_linked_project()?;
     require_local_root_key(&home)?;
+    let connect = parse_connect_flag(&p, &home)?;
+    let allowlist = host_env_allowlist();
+    let (setup, command) = parse_session_setup(&p, &home, &allowlist, command)?;
     let (include, excludes) = parse_and_validate_allow_scopes(&link.project_path, &p)?;
-    let ttl_s = p
-        .opt("--ttl")
-        .map(parse_ttl_duration)
-        .transpose()?
-        .unwrap_or_else(|| home.default_ttl_s());
+    let ttl_s = parse_ttl_flag(&p, &home)?;
     let read_only = p.has("--read-only");
     let now = unix_now()?;
     let epoch = home.load_epoch()?;
     let snapshot = WorkspaceTreeSnapshot::scan_subset_dir(&link.project_path, &include, &excludes)?;
-    let session_id = capgate_runtime::random_object_id()?;
-    let ws_name = CanonicalName::parse(&format!("run-{}", &to_hex(session_id.as_bytes())[..12]))?;
-    let store = LocalSessionStore::open_or_init(&home.sessions_dir())?;
-    let _ = store.init_workspace_from_snapshot(&ws_name, &snapshot, home.profile())?;
+    let (store, session_id, ws_name) = init_everyday_workspace(&home, &snapshot)?;
     let (leaf_key, chain_bytes) =
         mint_everyday_session_grant(&home, &include, &excludes, read_only, now, ttl_s)?;
-    emit_run_banner(&home, session_id, &include, read_only);
-    let view = execute_everyday_session(
+    let channel = connect
+        .map(|target| mint_everyday_channel(&home, &chain_bytes, &target, &epoch, now))
+        .transpose()?;
+    let target = channel.as_ref().map(|c| c.target().clone());
+    emit_run_banner(
+        &home,
+        session_id,
+        &include,
+        read_only,
+        (target.as_ref(), &setup.passed),
+    );
+    let end = execute_everyday_session(
         EverydayRunCtx {
             home: &home,
             store: &store,
@@ -333,17 +350,42 @@ fn run_allow_inner(rest: &[String]) -> CliResult<i32> {
             epoch: &epoch,
             read_only,
             now,
-            command,
+            allowlist: &allowlist,
+            command: &command,
         },
         leaf_key,
+        channel,
+        setup,
     )?;
     let changed = if read_only {
         0
     } else {
         store.count_staged_view_changes(session_id).unwrap_or(0)
     };
-    emit_run_footer(&home, &view, changed, p.has("--json"))?;
-    Ok(view.cmd_exit_code().unwrap_or(0))
+    emit_run_footer(&home, &end, changed, target.as_ref(), p.has("--json"))?;
+    Ok(end.view.cmd_exit_code().unwrap_or(0))
+}
+
+fn parse_ttl_flag(p: &ParsedArgs, home: &DeploymentHome) -> CliResult<u64> {
+    let requested = p.opt("--ttl").map(parse_ttl_duration).transpose()?;
+    Ok(requested.unwrap_or_else(|| home.default_ttl_s()))
+}
+
+fn parse_connect_flag(p: &ParsedArgs, home: &DeploymentHome) -> CliResult<Option<ChannelTarget>> {
+    p.opt("--connect")
+        .map(|raw| parse_connect_target(raw, home.mode()))
+        .transpose()
+}
+
+fn init_everyday_workspace(
+    home: &DeploymentHome,
+    snapshot: &WorkspaceTreeSnapshot,
+) -> CliResult<(LocalSessionStore, ObjectId, CanonicalName)> {
+    let session_id = capgate_runtime::random_object_id()?;
+    let ws_name = CanonicalName::parse(&format!("run-{}", &to_hex(session_id.as_bytes())[..12]))?;
+    let store = LocalSessionStore::open_or_init(&home.sessions_dir())?;
+    let _ = store.init_workspace_from_snapshot(&ws_name, snapshot, home.profile())?;
+    Ok((store, session_id, ws_name))
 }
 
 struct EverydayRunCtx<'a> {
@@ -355,46 +397,27 @@ struct EverydayRunCtx<'a> {
     epoch: &'a capgate_sdk::ValidatedEpoch,
     read_only: bool,
     now: u64,
+    allowlist: &'a ScrubbedEnvAllowlist,
     command: &'a [String],
 }
 
 fn execute_everyday_session(
     ctx: EverydayRunCtx<'_>,
     leaf_key: KeyPair,
-) -> CliResult<LocalSessionView> {
+    channel: Option<ChannelGrant>,
+    setup: SessionSetup,
+) -> CliResult<EnforcedSessionEnd> {
     let caps = HostContainmentCapabilities::probe();
-    let allowlist = host_env_allowlist();
     let changes = if ctx.read_only {
         SessionChangesMode::ReadOnly
     } else {
         SessionChangesMode::Review
     };
     if ctx.home.mode() == EnforcementMode::Enforced {
-        let gw_key = load_secret_key(&ctx.home.gateway_key_path())?;
-        return Ok(run_enforced_fuse_session(EnforcedSessionRequest {
-            store: ctx.store,
-            workspace_name: ctx.ws_name.clone(),
-            changes,
-            session_id: Some(ctx.session_id),
-            worker_chain_bytes: ctx.chain_bytes,
-            leaf_key,
-            epoch: ctx.epoch,
-            gateway_mode: EnforcedGatewayMode::EmbeddedState {
-                state_path: &ctx.home.state_path(),
-                gateway_key: Box::new(gw_key),
-                gateway_key_path: &ctx.home.gateway_key_path(),
-                workspace_dir: Some(ctx.home.workspace_dir()),
-                export_paths: Some((&ctx.home.audit_jsonl_path(), &ctx.home.audit_sidecar_path())),
-            },
-            host_feature_paths: vec![ctx.home.policy_path(), ctx.home.trust_path()],
-            host_caps: &caps,
-            env_allowlist: &allowlist,
-            now: ctx.now,
-            command: ctx.command,
-        })?);
+        return execute_enforced_session(ctx, changes, &caps, leaf_key, channel, setup);
     }
     let live_state = StateStore::open_existing(&ctx.home.state_path(), &ctx.home.deployment())?;
-    Ok(run_bounded_subprocess_session(
+    let view = run_bounded_subprocess_session(
         ctx.store,
         SessionRunParams {
             workspace_name: ctx.ws_name.clone(),
@@ -405,10 +428,222 @@ fn execute_everyday_session(
             epoch: ctx.epoch,
             live_state: Some(&live_state),
             host_caps: &caps,
-            env_allowlist: &allowlist,
+            env_allowlist: ctx.allowlist,
             now: ctx.now,
             command: ctx.command,
         },
+    )?;
+    Ok(EnforcedSessionEnd {
+        view,
+        traffic: None,
+        held_back: Vec::new(),
+    })
+}
+
+fn execute_enforced_session(
+    ctx: EverydayRunCtx<'_>,
+    changes: SessionChangesMode,
+    caps: &HostContainmentCapabilities,
+    leaf_key: KeyPair,
+    channel: Option<ChannelGrant>,
+    setup: SessionSetup,
+) -> CliResult<EnforcedSessionEnd> {
+    let gateway_key = load_secret_key(&ctx.home.gateway_key_path())?;
+    Ok(run_enforced_fuse_session(EnforcedSessionRequest {
+        store: ctx.store,
+        workspace_name: ctx.ws_name.clone(),
+        changes,
+        session_id: Some(ctx.session_id),
+        worker_chain_bytes: ctx.chain_bytes,
+        leaf_key,
+        epoch: ctx.epoch,
+        gateway_mode: EnforcedGatewayMode::EmbeddedState {
+            state_path: &ctx.home.state_path(),
+            gateway_key: Box::new(gateway_key),
+            gateway_key_path: &ctx.home.gateway_key_path(),
+            backing_tree: BackingTree::GrantedSubset(ctx.home.workspace_dir()),
+            export_paths: Some((&ctx.home.audit_jsonl_path(), &ctx.home.audit_sidecar_path())),
+        },
+        host_feature_paths: vec![ctx.home.policy_path(), ctx.home.trust_path()],
+        host_caps: caps,
+        env_allowlist: ctx.allowlist,
+        now: ctx.now,
+        channel,
+        setup,
+        command: ctx.command,
+    })?)
+}
+
+/// These options only limit something when nothing else can get around them.
+fn require_protected_session(
+    mode: EnforcementMode,
+    code: &'static str,
+    flag: &str,
+    why: &'static str,
+) -> CliResult<()> {
+    if mode == EnforcementMode::Enforced {
+        return Ok(());
+    }
+    Err(
+        CliError::new(code, format!("{flag} needs a protected session"))
+            .with_why(why)
+            .into(),
+    )
+}
+
+/// Check what the session may see and find its command, before anything is created.
+fn parse_session_setup(
+    p: &ParsedArgs,
+    home: &DeploymentHome,
+    allowlist: &ScrubbedEnvAllowlist,
+    command: &[String],
+) -> CliResult<(SessionSetup, Vec<String>)> {
+    refuse_setup_flags_if_cooperative(p, home)?;
+    if home.mode() != EnforcementMode::Enforced {
+        return Ok((SessionSetup::default(), command.to_vec()));
+    }
+    let protected = protected_dirs(home)?;
+    let programs = p
+        .multi("--program")
+        .iter()
+        .map(|raw| {
+            ProgramDir::verify(Path::new(raw), &protected).map_err(|err| {
+                CliError::new(
+                    "invalid_program_dir",
+                    format!("cannot show '{}' to the session", escape_terminal_text(raw)),
+                )
+                .with_why(err.to_string())
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let scratch = Path::new("/");
+    let pairs =
+        allowlist.scrubbed_env_pairs(ObjectId::from_bytes([1; 16])?, scratch, scratch, scratch);
+    let set_by_session: Vec<&str> = pairs.iter().map(|(name, _)| *name).collect();
+    let passed = read_passed_variables(p, &set_by_session)?;
+    let search_path = pairs
+        .iter()
+        .find_map(|(name, value)| (*name == "PATH").then_some(value.as_str()))
+        .unwrap_or_default();
+    let mut command = command.to_vec();
+    if let Some(first) = command.first_mut() {
+        *first = resolve_command(first, search_path, &programs)
+            .map_err(|err| command_error(first, err, &protected))?;
+    }
+    Ok((SessionSetup { programs, passed }, command))
+}
+
+fn refuse_setup_flags_if_cooperative(p: &ParsedArgs, home: &DeploymentHome) -> CliResult<()> {
+    if !p.multi("--program").is_empty() {
+        require_protected_session(
+            home.mode(),
+            "program_needs_enforced_mode",
+            "--program",
+            "in cooperative mode the command can already see every program",
+        )?;
+    }
+    if !p.multi("--pass-env").is_empty() {
+        require_protected_session(
+            home.mode(),
+            "pass_env_needs_enforced_mode",
+            "--pass-env",
+            "in cooperative mode the command writes straight to disk, so Capgate cannot keep the value out of saved files",
+        )?;
+    }
+    Ok(())
+}
+
+fn read_passed_variables(
+    p: &ParsedArgs,
+    set_by_session: &[&str],
+) -> Result<PassedVariables, CliError> {
+    PassedVariables::read(p.multi("--pass-env"), set_by_session, |name| {
+        std::env::var_os(name)
+    })
+    .map_err(|(name, err)| {
+        CliError::new(
+            "invalid_pass_env",
+            format!("cannot pass '{}'", escape_terminal_text(name)),
+        )
+        .with_why(err.to_string())
+    })
+}
+
+fn protected_dirs(home: &DeploymentHome) -> CliResult<ProtectedDirs> {
+    let mut homes = vec![account_home_dir()?];
+    homes.extend(std::env::var_os("HOME").map(PathBuf::from));
+    Ok(ProtectedDirs {
+        homes,
+        private: vec![
+            private_registry_root()?,
+            home.root().to_path_buf(),
+            home.workspace_dir().to_path_buf(),
+        ],
+        session: SESSION_DIRS,
+    })
+}
+
+fn command_error(command: &str, err: CommandError, protected: &ProtectedDirs) -> CliError {
+    let shown = escape_terminal_text(command);
+    let dir = match err {
+        CommandError::NotFound => {
+            return CliError::new("command_not_found", format!("cannot find '{shown}'"));
+        }
+        CommandError::Hidden(dir) => dir,
+    };
+    let what = format!("the session cannot see the program '{shown}'");
+    let place = escape_terminal_text(&dir.display().to_string());
+    let error = CliError::new("program_not_visible", what);
+    match ProgramDir::verify(&dir, protected) {
+        Ok(_) => error.with_why(format!(
+            "it is in a directory that sessions do not show. Add this option: --program {}",
+            shell_quote_arg(&dir.display().to_string())
+        )),
+        Err(why) => error.with_why(format!(
+            "it is in '{place}', which cannot be added because {why}. Install it somewhere else"
+        )),
+    }
+}
+
+fn parse_connect_target(raw: &str, mode: EnforcementMode) -> CliResult<ChannelTarget> {
+    require_protected_session(
+        mode,
+        "connect_needs_enforced_mode",
+        "--connect",
+        "in cooperative mode the command can already reach any host, so a limit would be false",
+    )?;
+    ChannelTarget::parse_owner_input(raw).map_err(|err| {
+        CliError::new(
+            "invalid_connect_host",
+            format!("cannot connect to '{}': {err}", escape_terminal_text(raw)),
+        )
+        .into()
+    })
+}
+
+fn mint_everyday_channel(
+    home: &DeploymentHome,
+    workspace_chain_bytes: &[u8],
+    target: &ChannelTarget,
+    epoch: &capgate_sdk::ValidatedEpoch,
+    now: u64,
+) -> CliResult<ChannelGrant> {
+    let root_key = load_secret_key(&home.root_key_path())?;
+    let leaf_key = KeyPair::generate(suite_for_profile(home.profile()))?;
+    let workspace_chain = DelegationChain::decode_exact(workspace_chain_bytes)?;
+    let chain = mint_channel_grant(
+        &root_key,
+        &leaf_key.public_key(),
+        &workspace_chain,
+        target,
+        now,
+    )?;
+    Ok(ChannelGrant::verify(
+        &chain,
+        leaf_key,
+        &workspace_chain,
+        epoch,
+        now,
     )?)
 }
 
@@ -547,6 +782,7 @@ fn emit_run_banner(
     session_id: ObjectId,
     include: &ResourceScope,
     read_only: bool,
+    (connect, passed): (Option<&ChannelTarget>, &PassedVariables),
 ) {
     let short = &to_hex(session_id.as_bytes())[..8];
     let mut err = std::io::stderr().lock();
@@ -563,6 +799,18 @@ fn emit_run_banner(
         escape_terminal_text(include.path_str()),
         if read_only { "read-only" } else { "review" },
     );
+    if let Some(target) = connect {
+        let _ = writeln!(
+            err,
+            "[capgate] connection={target}: the command can reach only this host. Capgate cannot see or limit what it sends there"
+        );
+    }
+    for name in passed.names() {
+        let _ = writeln!(
+            err,
+            "[capgate] passed={name}: the command can read and copy this value. Stopping the session does not cancel it. Do that where you got it"
+        );
+    }
     let _ = writeln!(
         err,
         "[capgate] stop it from another terminal: capgate revoke {short}"
@@ -570,25 +818,85 @@ fn emit_run_banner(
     let _ = err.flush();
 }
 
+/// These are this computer's own counts, not signed evidence (`Spec 0031 §3.3`).
+fn traffic_json(target: &ChannelTarget, traffic: &Traffic) -> serde_json::Value {
+    json!({
+        "host": target.to_string(),
+        "opened": traffic.opened,
+        "bytes_sent": traffic.sent,
+        "bytes_received": traffic.received,
+        "refused": traffic.refused,
+        "signed": false,
+    })
+}
+
+fn write_traffic_lines(
+    err: &mut impl Write,
+    target: &ChannelTarget,
+    traffic: &Traffic,
+) -> std::io::Result<()> {
+    writeln!(
+        err,
+        "[capgate] connection={target} opened={} sent={}B received={}B (counted by this computer, not signed)",
+        traffic.opened, traffic.sent, traffic.received
+    )?;
+    for (why, count) in &traffic.refused {
+        writeln!(err, "[capgate] refused {count}: {why}")?;
+    }
+    Ok(())
+}
+
+/// The check finds exact copies only, and the owner should know that (`Spec 0031 §3.6`).
+fn write_held_back_lines(out: &mut impl Write, held_back: &[String]) -> std::io::Result<()> {
+    for line in held_back {
+        writeln!(
+            out,
+            "[capgate] change not kept: {}",
+            escape_terminal_text(line)
+        )?;
+    }
+    if !held_back.is_empty() {
+        writeln!(
+            out,
+            "[capgate] only exact copies are found, so look for encoded ones yourself"
+        )?;
+    }
+    Ok(())
+}
+
 fn emit_run_footer(
     home: &DeploymentHome,
-    view: &LocalSessionView,
+    EnforcedSessionEnd {
+        view,
+        traffic,
+        held_back,
+    }: &EnforcedSessionEnd,
     changed_files: usize,
+    target: Option<&ChannelTarget>,
     as_json: bool,
 ) -> CliResult<()> {
+    let connection = target.zip(traffic.as_ref());
     let sid = to_hex(view.session_id().as_bytes());
     let mut err = std::io::stderr().lock();
+    if let (Some((target, traffic)), false) = (connection, as_json) {
+        write_traffic_lines(&mut err, target, traffic)?;
+    }
+    if !as_json {
+        write_held_back_lines(&mut err, held_back)?;
+    }
     if as_json {
         writeln!(
             err,
             "{}",
             json!({
+                "connection": connection.map(|(target, traffic)| traffic_json(target, traffic)),
                 "project": home.audience().as_str(),
                 "session_id": sid,
                 "mode": mode_str(view.mode()),
                 "changes": view.changes().as_str(),
                 "status": view.status().as_str(),
                 "changed_files": changed_files,
+                "held_back": held_back,
                 "cmd_exit_code": view.cmd_exit_code(),
             })
         )?;
@@ -705,6 +1013,10 @@ fn freeze_and_handle_review(
         Some(unix_now()?),
     )?;
     drop(live_state);
+    write_held_back_lines(
+        &mut std::io::stderr().lock(),
+        &store.read_review_notices(session_id)?,
+    )?;
     if !args.as_json {
         print_review_summary_and_diff(home, store, session_id, &manifest, &rendered)?;
     }
@@ -1104,7 +1416,8 @@ fn print_everyday_review_result(
     Ok(())
 }
 
-/// Everyday `capgate revoke [<SESSION_ID>] [--json]` (`Spec 0029 §3.5`): immediate, never prompts.
+/// Everyday `capgate revoke [<SESSION_ID>] [--connection] [--json]` (`Spec 0029 §3.5`): immediate,
+/// never prompts.
 pub(super) fn revoke_session(rest: &[String]) -> CliResult<()> {
     refuse_inside_active_session()?;
     let (id_opt, flags) = if rest.first().is_some_and(|a| !a.starts_with('-')) {
@@ -1112,12 +1425,21 @@ pub(super) fn revoke_session(rest: &[String]) -> CliResult<()> {
     } else {
         (None, rest)
     };
-    let p = ParsedArgs::parse(flags, &[], &["--json"])?;
+    let p = ParsedArgs::parse(flags, &[], &["--connection", "--json"])?;
     let (_, home) = require_linked_project()?;
     let store = LocalSessionStore::open_or_init(&home.sessions_dir())?;
     let raw_id = id_opt.ok_or_else(|| missing_revoke_session_error(&store))?;
     let session_id = store.resolve_session_id(raw_id)?;
-    let chain_bytes = store.read_session_chain_bytes(session_id)?;
+    let chain_bytes = if p.has("--connection") {
+        store.read_connection_grant(session_id)?.ok_or_else(|| {
+            CliError::new(
+                "no_connection",
+                "this session was started without --connect, so it has no connection to revoke",
+            )
+        })?
+    } else {
+        store.read_session_chain_bytes(session_id)?
+    };
     let chain = DelegationChain::decode_exact(&chain_bytes)?;
     let leaf_index = chain.hops().len().checked_sub(1).ok_or("empty chain")? as u8;
     let leaf_rev_id = chain.hops()[usize::from(leaf_index)].body().revocation_id;

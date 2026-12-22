@@ -379,11 +379,25 @@ impl GatewayServer {
         max_requests: u64,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<u64, RuntimeError> {
+        self.serve_observed(gateway, max_requests, stop, |_| {})
+    }
+
+    /// As [`Self::serve_until_stopped`], calling `observe` between requests and at least every
+    /// 20 ms while idle. This gateway holds the only lock on its state, so an observer sees each
+    /// committed revocation before the next request is served.
+    pub fn serve_observed(
+        &self,
+        gateway: &mut Gateway,
+        max_requests: u64,
+        stop: &std::sync::atomic::AtomicBool,
+        mut observe: impl FnMut(&Gateway),
+    ) -> Result<u64, RuntimeError> {
         use std::os::fd::AsRawFd;
         use std::sync::atomic::Ordering::Relaxed;
         self.listener.set_nonblocking(true).map_err(ipc_io)?;
         let mut handled = 0;
         while handled < max_requests && !stop.load(Relaxed) {
+            observe(gateway);
             let mut pfd = libc::pollfd {
                 fd: self.listener.as_raw_fd(),
                 events: libc::POLLIN,

@@ -10,8 +10,9 @@ Each session runs in a small, disposable Linux virtual machine (VM). The project
 the keys and every decision stay on the Mac. It builds on
 [design philosophy](0000_design_philosophy.md),
 [enforced Linux sessions](0026_linux_enforced_fuse_sessions_and_hot_reload.md),
-[everyday commands](0029_ergonomic_cli_porcelain_and_deployment_homes.md) and the
-[outbound channels](0031_outbound_channels_for_enforced_sessions.md).
+[everyday commands](0029_ergonomic_cli_porcelain_and_deployment_homes.md),
+[outbound channels](0031_outbound_channels_for_enforced_sessions.md) and
+[fast protected file access](0035_fast_protected_file_access_and_concurrency.md).
 
 ## 1. The same promise on the laptop I own
 
@@ -65,8 +66,8 @@ The names, wording and download size are illustrative.
 |---|---|
 | On a Mac, `--mode enforced` is refused. Only `cooperative` mode runs. | A command can read any file the owner can. |
 | The mount, the process isolation and the memory-map guard use Linux kernel features. | They need a Linux kernel, not only a port of the code. |
-| The file rules, gateway client and review overlay do not depend on Linux. They are compiled for Linux and tests only. | They can run on the Mac. |
-| The FUSE bridge calls the file engine directly, in one process. | The two must be separated before one can run in a VM. |
+| The file rules, gateway client and review overlay do not depend on Linux. They are compiled for Linux and tests only. | Until they run in production on both systems behind one shared port, Mac and Linux take different runtime paths and can drift. |
+| The FUSE bridge calls the file engine directly, in one process. | Separating the mount adapter from the shared session engine lets Linux call it in-process while macOS carries the exact same requests across a VM link. |
 
 **One check on a real Mac.** On 22 December 2026, on an M1 Max running macOS 27.4,
 we started a Linux 6.12 VM through Apple's
@@ -104,24 +105,32 @@ Both were fixed on 22 December 2026.
 
 ## 3. Normative contracts
 
-Keep four parts separate, because they change for different reasons:
+Put every session rule in **one shared, OS-independent session engine** behind a
+single **session delivery port**, and keep OS delivery mechanisms as thin adapters
+that change for different reasons:
 
-| Part | Runs on | Owns |
-|---|---|---|
-| **Session host** | Mac | Grants, keys, state, file decisions, review and evidence |
-| **Link** | Both | Typed, bounded messages between the two sides |
-| **Guest helper** | VM | The mount, process isolation and starting the command |
-| **VM launcher** | Mac | Starting, limiting and stopping one VM |
+| Part | Runs on | Role | Owns |
+|---|---|---|---|
+| **Shared session engine** | Mac or Linux host | Core (behind the session port) | Grants, file visibility, open-handle authorization and instant revocation cutoff ([Spec 0035](0035_fast_protected_file_access_and_concurrency.md)), live keyring hot-reload, review overlay, outbound host checks and evidence |
+| **Linux direct adapter** | Linux host | Thin delivery adapter | Wiring local `/dev/fuse` and the local outbound listener directly into the session port in one process (no VM, no link hop) |
+| **VM link + guest helper** | Mac host + Linux VM | Thin delivery adapter | Carrying the exact same session-port file requests and outbound streams over a typed, bounded link into the VM's mount and namespace wrapper |
+| **VM launcher** | Mac host | Host lifecycle adapter | Starting, limiting and stopping one disposable VM per Mac session |
 
-The core grant, evaluator, state tables and record formats do not change. Only the
-launcher may use an Apple interface. Linux hosts keep their current path and never
-need a VM.
+The core grant, evaluator, state tables and record formats do not change. The shared
+session engine must contain **no OS-specific branches**: every change to path rules,
+open-handle caching and revocation, supplemental grants, staged edits or outbound
+connection policy is written once in the shared engine and takes effect on Mac and
+Linux together. Only the VM launcher may use an Apple interface, and only the mount
+and namespace setup may use Linux kernel interfaces.
 
-### 3.1 What crosses into the VM
+### 3.1 What crosses the session port and link
 
-1. **Decide on the Mac.** The existing file engine runs in the session host. Every
-   lookup, read, listing and write from the mount becomes one request over the
-   link. The host checks it through the gateway, as on Linux.
+1. **One engine, one contract.** Both the Linux direct adapter and the Mac VM link
+   drive the exact same session delivery port on the host. Every lookup, open, read,
+   listing, write and outbound stream event from the guest mount becomes one typed
+   operation on that port. Open-time handle authorization and zero-window revocation
+   ([Spec 0035 §3.2](0035_fast_protected_file_access_and_concurrency.md#32-open-time-file-authorization--instant-revocation-cutoff-2-items-2--3))
+   live inside the shared host engine, never in the guest.
 2. **Send answers, not the project.** The VM receives only the names and bytes that
    an allowed request returns. Never share the project folder with it, not even
    read-only.
@@ -222,10 +231,13 @@ freezing the link.
 | Decision | Every request | When the connection opens, then liveness |
 | After revocation | The next request fails | Open streams close |
 
-Both must share the same link, limits and shutdown rules. The link may know about
-requests and streams. It must not know about editors, models, hosts or projects.
-A native Mac backend could later replace the VM and the link. Nothing in the
-session host's file decisions may assume that a VM exists.
+Both must share the same session delivery port, link framing, limits and shutdown
+rules. The port and link may know about file operations, handles and byte streams.
+They must not know about editors, models, remote hosts or projects. A future native
+Mac adapter (such as FSKit) or an in-memory test driver can replace the VM link
+adapter without changing a line of the shared session engine, and nothing in the
+shared engine's decisions may assume whether the caller arrived from local FUSE or
+from a VM.
 
 ## 6. Build it in this order
 
@@ -248,6 +260,12 @@ that is already open.
   outside the session. Run `capgate run --allow` in a project with files outside
   the allowed folder and require it to work. Undo each fix in a test build and
   require its test to fail.
+- [ ] **One shared engine, thin OS adapters.** Verify that the shared session engine
+  compiles and runs on both macOS and Linux with zero `target_os` conditionals inside
+  its decision, handle-revocation, keyring, review-overlay or outbound-policy logic.
+  Run one shared behavioral conformance suite against the in-memory adapter, the
+  Linux direct FUSE adapter, the two-process Linux link adapter (§6 step 2) and the
+  Mac VM adapter, requiring identical outcomes and error codes across all four.
 - [ ] **The Linux tests pass on a Mac.** Run Spec 0026's enforced tests through the
   split design, including an open file that fails after revocation.
 - [ ] **Nothing extra enters the VM.** Place unique secrets in `.env`, another

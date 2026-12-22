@@ -410,7 +410,7 @@ pub trait StateBackend {
         Ok(())
     }
 
-    fn lock_lease(&self) -> Option<Arc<std::fs::File>> {
+    fn lock_lease(&self) -> Option<Arc<crate::state::DbInodeLock>> {
         None
     }
 }

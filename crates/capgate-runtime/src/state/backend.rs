@@ -386,7 +386,7 @@ impl StateBackend for StateStore {
         self.ensure_not_store_path(candidate)
     }
 
-    fn lock_lease(&self) -> Option<std::sync::Arc<std::fs::File>> {
+    fn lock_lease(&self) -> Option<std::sync::Arc<crate::state::DbInodeLock>> {
         Some(StateStore::lock_lease(self))
     }
 }

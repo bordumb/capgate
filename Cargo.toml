@@ -20,3 +20,21 @@ opt-level = 2
 
 [profile.dev.package.shake]
 opt-level = 2
+
+[profile.dev.package.capgate-crypto]
+opt-level = 2
+
+[profile.dev.package.ml-dsa]
+opt-level = 2
+
+[profile.dev.package.module-lattice]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 2
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 2

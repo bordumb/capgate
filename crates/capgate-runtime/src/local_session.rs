@@ -24,6 +24,6 @@ pub use snapshot::{
     SnapshotObject, WorkspaceTreeSnapshot,
 };
 pub use store::{
-    LocalSessionLifecycle, LocalSessionStore, LocalSessionView, SessionChangesMode,
-    WorkspaceHeadView,
+    LocalSessionLifecycle, LocalSessionStore, LocalSessionView, PrepareEnforcedParams,
+    PreparedEnforcedSession, SessionChangesMode, WorkspaceHeadView,
 };

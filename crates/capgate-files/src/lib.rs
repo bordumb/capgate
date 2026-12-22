@@ -185,7 +185,9 @@ impl HostContainmentCapabilities {
     pub fn probe() -> Self {
         let os = std::env::consts::OS;
         let unprivileged = is_unprivileged_euid();
-        let fuse = os == "linux" && is_char_device_no_follow(Path::new("/dev/fuse"));
+        let fuse = os == "linux"
+            && is_char_device_no_follow(Path::new("/dev/fuse"))
+            && is_rw_accessible_cstr(c"/dev/fuse");
         let openat2 = probe_linux_openat2();
         let seccomp = probe_linux_seccomp_unotify();
         let user_ns = probe_linux_user_ns_mount_isolation();
@@ -266,6 +268,17 @@ impl HostContainmentCapabilities {
     }
 }
 
+#[cfg(unix)]
+fn is_rw_accessible_cstr(path: &core::ffi::CStr) -> bool {
+    // SAFETY: `path` is a valid NUL-terminated C string; `access` inspects effective permissions.
+    unsafe { libc::access(path.as_ptr(), libc::R_OK | libc::W_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+const fn is_rw_accessible_cstr(_path: &core::ffi::CStr) -> bool {
+    false
+}
+
 #[cfg(target_os = "linux")]
 fn probe_linux_openat2() -> bool {
     #[repr(C)]
@@ -328,6 +341,12 @@ fn probe_linux_user_ns_mount_isolation() -> bool {
     }
     if let Ok(clone_ctl) = std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
         && clone_ctl.trim() == "0"
+    {
+        return false;
+    }
+    if let Ok(apparmor_ctl) =
+        std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        && apparmor_ctl.trim() != "0"
     {
         return false;
     }

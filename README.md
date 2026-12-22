@@ -90,7 +90,7 @@ See [operations](docs/operations.md) for recovery and Linux isolation.
 ## Deployment boundaries
 
 - **Cooperative mode** runs on macOS and Linux. A caller with independent filesystem access can bypass the gateway.
-- **Enforced mode** requires Linux `openat2`, an isolated workspace, separate principals and no alternate path to the files. The operator supplies that isolation. See the [threat boundary](docs/specs/0001_initial_spec.md#1-threat-boundary).
+- **Enforced mode** runs on Linux via `capgate run --mode enforced` (unprivileged user/mount/network namespaces, `/dev/fuse` with `FOPEN_DIRECT_IO` per-read mediation, `openat2`, `seccomp_unotify` `mmap` supervision, and live `capgate access install --session <ID>` keyring hot-reload) or operator-supplied multi-principal isolation. Non-Linux and unconfigured containers fail closed without silent downgrade. See the [threat boundary](docs/specs/0001_initial_spec.md#1-threat-boundary) and [Spec 0026](docs/specs/0026_linux_enforced_fuse_sessions_and_hot_reload.md).
 - **Socket transport** uses one authenticated Unix socket connection per call. Upgrade the daemon and clients together for IPC v2. Clients pin the gateway public key. Requests and replies are signed and include fresh challenges from both peers. Local filesystem permissions and OS isolation protect confidentiality. Keep the socket in a trusted directory outside the workspace, without group or other write access. Use mode `0600` by default or `0660` with a dedicated group.
 - **Evidence** separates authorization from execution. A signed outcome is a gateway assertion. Offline replay checks the signed history against independently supplied policy history and activation intervals. Only a trusted checkpoint bounds truncation. `--strict-verdict` requires a publisher-signed `RattleReleaseManifest` (`--release-manifest` and `--publisher-key`); `--check-host-claim` fails closed until authenticated host markers are supplied.
 
@@ -166,6 +166,7 @@ and research requirements.
 - [Spec 0022 — Schema-v2 policy discovery, counterfactual quota simulation and FIPS 205 `SlhDsaShake256f`](docs/specs/0022_schema_v2_policy_simulation_and_slh_dsa_profile.md)
 - [Spec 0023 — Unified single-host session CLI, staged CoW workspace lifecycle and disconnected edge enclave merge](docs/specs/0023_unified_session_cli_cow_workspaces_and_edge_merge.md)
 - [Spec 0024 — Thirty-second local developer quickstart and README front door](docs/specs/0024_thirty_second_developer_quickstart.md)
+- [Spec 0026 — Single-user Linux Enforced FUSE session supervision, held-handle revocation and live keyring hot-reload](docs/specs/0026_linux_enforced_fuse_sessions_and_hot_reload.md)
 - [Deterministic protocol fixtures](docs/vectors/README.md)
 - [Engineering rules](AGENTS.md)
 

@@ -65,7 +65,7 @@ capgate access prepare-approve --store DIR --request ID --policy PATH --trust PA
 capgate access approve --store DIR --request ID --policy PATH --trust PATH (--issuer-key PATH | --threshold-pub PATH --intent PATH --share PATH ...) [--issuer-chain PATH] [--duration <SEC|Nm>] [--quota SLOT:PER_CALL:TOTAL ...] [--out PATH] [--issued-at SEC] [--json]\n  \
 capgate access deny --store DIR --request ID --policy PATH --trust PATH --decider-key PATH [--issuer-chain PATH] [--issued-at SEC] [--json]\n  \
 capgate access cancel --store DIR --request ID --leaf-key PATH [--issued-at SEC] [--json]\n  \
-capgate access install --store DIR --request ID --leaf-key PATH [--out PATH] [--issued-at SEC] [--json]",
+capgate access install --store DIR --request ID --leaf-key PATH [--session ID --session-store DIR] [--out PATH] [--issued-at SEC] [--json]",
         ),
         "revoke" => Some(
             "Usage: capgate revoke --issuer-key PATH --target-chain PATH --index <0..7> --policy PATH \
@@ -82,8 +82,8 @@ capgate access install --store DIR --request ID --leaf-key PATH [--out PATH] [--
         ),
         "run" => Some(
             "Usage: capgate run (--workspace NAME --session-store DIR | --demo [--session-store DIR]) \
---grant PATH --policy PATH --trust PATH [--state PATH] [--mode <enforced|cooperative>] \
-[--changes <read-only|review>] [--session-id ID] [--issued-at SEC] [--json] -- <CMD> [ARGS...]",
+--grant PATH --policy PATH --trust PATH [--leaf-key PATH (--socket PATH --gateway-pub PATH | --state PATH --gateway-key PATH [--workspace-dir DIR] [--export-jsonl PATH --export-sidecar PATH]) | --state PATH] \
+[--mode <enforced|cooperative|auto>] [--changes <read-only|review>] [--session-id ID] [--issued-at SEC] [--json] -- <CMD> [ARGS...]",
         ),
         "session" => Some(
             "Usage:\n  \

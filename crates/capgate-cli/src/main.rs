@@ -6,6 +6,7 @@ mod caller;
 mod custody;
 mod delegate;
 mod demo;
+mod enforced_session;
 mod evidence;
 mod gateway;
 mod help;

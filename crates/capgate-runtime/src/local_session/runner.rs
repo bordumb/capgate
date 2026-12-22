@@ -112,6 +112,33 @@ impl ScrubbedEnvAllowlist {
             term: sanitize_token(term, "dumb"),
         }
     }
+
+    /// Build the canonical scrubbed `(key, value)` environment variable set for a session child
+    /// (`Spec 0023 §3.1.2`, `Spec 0026 §3.1.2`).
+    pub fn scrubbed_env_pairs(
+        &self,
+        session_id: ObjectId,
+        scratch_root: &Path,
+        home_dir: &Path,
+        tmp_dir: &Path,
+    ) -> Vec<(&'static str, String)> {
+        vec![
+            ("PATH", self.path.clone()),
+            ("LANG", self.lang.clone()),
+            ("LC_ALL", self.lc_all.clone()),
+            ("TERM", self.term.clone()),
+            ("CAPGATE_SCRATCH_DIR", scratch_root.display().to_string()),
+            ("CAPGATE_SESSION_ID", to_hex(session_id.as_bytes())),
+            ("HOME", home_dir.display().to_string()),
+            ("TMPDIR", tmp_dir.display().to_string()),
+            ("CARGO_NET_OFFLINE", "true".to_owned()),
+            ("PIP_NO_INDEX", "1".to_owned()),
+            ("NPM_CONFIG_OFFLINE", "true".to_owned()),
+            ("GIT_CONFIG_NOSYSTEM", "1".to_owned()),
+            ("HTTP_PROXY", "http://127.0.0.1:0".to_owned()),
+            ("HTTPS_PROXY", "http://127.0.0.1:0".to_owned()),
+        ]
+    }
 }
 
 fn sanitize_search_path(raw: &str) -> String {
@@ -253,6 +280,7 @@ fn prepare_session_view(
     RuntimeError,
 > {
     let _guard = store.lock_exclusive()?;
+    store.ensure_workspace_mount_clean(&params.workspace_name)?;
     let require_write = params.changes == SessionChangesMode::Review;
     let (include, excludes) = verify_worker_chain_live(
         params.worker_chain_bytes,
@@ -338,23 +366,10 @@ fn spawn_scrubbed_in_view(
     create_private_dir_exact(&home_dir, 0o700)?;
     create_private_dir_exact(&tmp_dir, 0o700)?;
     let mut cmd = Command::new(&command[0]);
-    cmd.args(&command[1..])
-        .current_dir(working_dir)
-        .env_clear()
-        .env("PATH", &allowlist.path)
-        .env("LANG", &allowlist.lang)
-        .env("LC_ALL", &allowlist.lc_all)
-        .env("TERM", &allowlist.term)
-        .env("CAPGATE_SCRATCH_DIR", scratch.path())
-        .env("CAPGATE_SESSION_ID", to_hex(session_id.as_bytes()))
-        .env("HOME", &home_dir)
-        .env("TMPDIR", &tmp_dir)
-        .env("CARGO_NET_OFFLINE", "true")
-        .env("PIP_NO_INDEX", "1")
-        .env("NPM_CONFIG_OFFLINE", "true")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("HTTP_PROXY", "http://127.0.0.1:0")
-        .env("HTTPS_PROXY", "http://127.0.0.1:0");
+    cmd.args(&command[1..]).current_dir(working_dir).env_clear();
+    for (k, v) in allowlist.scrubbed_env_pairs(session_id, scratch.path(), &home_dir, &tmp_dir) {
+        cmd.env(k, v);
+    }
     let status = cmd.status().map_err(|e| {
         RuntimeError::Filesystem(format!("failed to execute '{}': {e}", command[0]))
     })?;

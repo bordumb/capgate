@@ -229,6 +229,29 @@ pub struct LocalSessionStore {
     root: PathBuf,
 }
 
+/// Inputs for registering an active `EnforcementMode::Enforced` FUSE session (`Spec 0026 §3.1`).
+pub struct PrepareEnforcedParams<'a> {
+    pub workspace_name: &'a CanonicalName,
+    pub changes: SessionChangesMode,
+    pub session_id: Option<ObjectId>,
+    pub worker_chain_bytes: &'a [u8],
+    pub epoch: &'a ValidatedEpoch,
+    pub live_state: Option<&'a StateStore>,
+    pub bound_state_deployment: Option<Deployment>,
+    pub control_socket_path: &'a Path,
+    pub now: u64,
+}
+
+/// Validated metadata and initial workspace snapshot for a live `Enforced` session.
+pub struct PreparedEnforcedSession {
+    pub session_id: ObjectId,
+    pub head: WorkspaceHeadView,
+    pub base_snapshot: WorkspaceTreeSnapshot,
+    pub primary_include: ResourceScope,
+    pub primary_excludes: Vec<ResourceScope>,
+    pub view_dir: PathBuf,
+}
+
 impl LocalSessionStore {
     pub fn open_or_init(dir: &Path) -> Result<Self, RuntimeError> {
         ensure_private_dir(dir)?;
@@ -307,6 +330,173 @@ impl LocalSessionStore {
 
     pub fn workspace_exists(&self, name: &CanonicalName) -> bool {
         self.workspace_dir(name).join("head.bin").is_file()
+    }
+
+    pub fn ensure_workspace_mount_clean(&self, name: &CanonicalName) -> Result<(), RuntimeError> {
+        let marker = self.workspace_dir(name).join("degraded_mount.flag");
+        if marker.exists() || std::fs::symlink_metadata(&marker).is_ok() {
+            return Err(RuntimeError::Filesystem(format!(
+                "workspace '{}' had a busy FUSE MNT_DETACH fallback; refusing reuse until clean",
+                name.as_str()
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn prepare_enforced_session(
+        &self,
+        params: PrepareEnforcedParams<'_>,
+    ) -> Result<PreparedEnforcedSession, RuntimeError> {
+        if params.epoch.policy().mode != EnforcementMode::Enforced {
+            return Err(RuntimeError::Conflict(
+                "prepare_enforced_session requires Policy.mode == Enforced",
+            ));
+        }
+        let _guard = self.lock_exclusive()?;
+        self.ensure_workspace_mount_clean(params.workspace_name)?;
+        let require_write = params.changes == SessionChangesMode::Review;
+        let (include, excludes) = verify_worker_chain_live(
+            params.worker_chain_bytes,
+            params.epoch,
+            params.live_state,
+            params.now,
+            require_write,
+        )?;
+        let (session_id, head, base_snap, view_dir) =
+            self.persist_initial_enforced_record(&params, &include, &excludes)?;
+        Ok(PreparedEnforcedSession {
+            session_id,
+            head,
+            base_snapshot: base_snap,
+            primary_include: include,
+            primary_excludes: excludes,
+            view_dir,
+        })
+    }
+
+    fn persist_initial_enforced_record(
+        &self,
+        params: &PrepareEnforcedParams<'_>,
+        include: &ResourceScope,
+        excludes: &[ResourceScope],
+    ) -> Result<(ObjectId, WorkspaceHeadView, WorkspaceTreeSnapshot, PathBuf), RuntimeError> {
+        let chain = DelegationChain::decode_exact(params.worker_chain_bytes)?;
+        let leaf_pub = chain
+            .hops()
+            .last()
+            .ok_or(RuntimeError::Conflict("empty worker chain"))?
+            .body()
+            .child
+            .clone();
+        let (head, base_snap, _) =
+            self.load_workspace_head(params.workspace_name, params.epoch.policy().profile)?;
+        let session_id = match params.session_id {
+            Some(id) => id,
+            None => random_object_id()?,
+        };
+        let sdir = self.session_dir(session_id);
+        if sdir.exists() || std::fs::symlink_metadata(&sdir).is_ok() {
+            return Err(RuntimeError::Conflict(
+                "session_id already exists in session store",
+            ));
+        }
+        create_private_dir_exact(&sdir, 0o700)?;
+        let view_dir = sdir.join("view");
+        if params.changes == SessionChangesMode::Review {
+            base_snap
+                .project_authorized(include, excludes)
+                .materialize_to(&view_dir, false)?;
+        }
+        let rec = StoredSessionRecord {
+            session_id,
+            workspace_name: params.workspace_name.clone(),
+            base_revision: head.revision(),
+            base_effect_digest: *head.effect_digest(),
+            mode: EnforcementMode::Enforced,
+            changes: params.changes,
+            status: LocalSessionLifecycle::Active,
+            worker_leaf_pub: leaf_pub,
+            worker_chain_bytes: params.worker_chain_bytes.to_vec(),
+            policy_digest: *policy_digest(params.epoch.policy()).as_bytes(),
+            bound_state_deployment: params.bound_state_deployment.clone(),
+            cmd_exit_code: None,
+            review_id: None,
+            candidate_sha512: None,
+            last_test_exit_code: None,
+            published_revision: None,
+            decision_receipt_id: None,
+        };
+        self.save_session_record(&rec)?;
+        let ctl_str = params
+            .control_socket_path
+            .to_str()
+            .ok_or_else(|| RuntimeError::Filesystem("non-UTF-8 control socket path".into()))?;
+        write_atomic_private(&sdir.join("ctl_path"), ctl_str.as_bytes())?;
+        Ok((session_id, head, base_snap, view_dir))
+    }
+
+    pub fn read_active_enforced_control_socket(
+        &self,
+        session_id: ObjectId,
+    ) -> Result<Option<PathBuf>, RuntimeError> {
+        let ctl_file = self.session_dir(session_id).join("ctl_path");
+        match open_regular(&ctl_file) {
+            Ok(file) => {
+                let raw = read_bounded(file, 4096)
+                    .map_err(|e| RuntimeError::Filesystem(e.to_string()))?;
+                let s = core::str::from_utf8(&raw)
+                    .map_err(|_| RuntimeError::Filesystem("corrupt ctl_path UTF-8".into()))?;
+                Ok(Some(PathBuf::from(s)))
+            }
+            Err(capgate_files::InputError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            Err(e) => Err(RuntimeError::Filesystem(e.to_string())),
+        }
+    }
+
+    pub fn sync_enforced_review_overlay(
+        &self,
+        session_id: ObjectId,
+        staged: &WorkspaceTreeSnapshot,
+    ) -> Result<(), RuntimeError> {
+        let view_dir = self.session_dir(session_id).join("view");
+        staged.replace_materialized_dir(&view_dir, false)
+    }
+
+    pub fn finish_enforced_session(
+        &self,
+        session_id: ObjectId,
+        final_overlay: Option<&WorkspaceTreeSnapshot>,
+        exit_code: i32,
+        degraded_detach: bool,
+    ) -> Result<LocalSessionView, RuntimeError> {
+        let _guard = self.lock_exclusive()?;
+        let sdir = self.session_dir(session_id);
+        let ctl_file = sdir.join("ctl_path");
+        match std::fs::remove_file(&ctl_file) {
+            Ok(()) => {
+                let _ = sync_parent_dir(&ctl_file);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(e)),
+        }
+        let mut rec = self.read_session_record(session_id)?;
+        if degraded_detach {
+            let marker = self
+                .workspace_dir(&rec.workspace_name)
+                .join("degraded_mount.flag");
+            write_atomic_private(&marker, b"MNT_DETACH\n")?;
+        }
+        if rec.status == LocalSessionLifecycle::Active
+            && rec.changes == SessionChangesMode::Review
+            && let Some(staged) = final_overlay
+        {
+            staged.replace_materialized_dir(&sdir.join("view"), false)?;
+        }
+        rec.cmd_exit_code = Some(exit_code);
+        self.save_session_record(&rec)?;
+        Ok(rec.to_view())
     }
 
     pub fn load_workspace_head(
@@ -398,6 +588,35 @@ impl LocalSessionStore {
         };
         self.save_session_record(&rec)?;
         Ok((rec.to_view(), view_dir))
+    }
+
+    /// Pre-validate policy digest, bound state deployment, and live worker chain before signaling
+    /// an active `Enforced` supervisor to flip its writable review overlay to frozen.
+    pub fn validate_freeze_preflight(
+        &self,
+        session_id: ObjectId,
+        epoch: &ValidatedEpoch,
+        live_state: Option<&StateStore>,
+        now: u64,
+    ) -> Result<(), RuntimeError> {
+        let _guard = self.lock_exclusive()?;
+        let rec = self.read_session_record(session_id)?;
+        if rec.changes != SessionChangesMode::Review {
+            return Err(RuntimeError::Conflict(
+                "read-only session has no staged review changes to freeze or diff",
+            ));
+        }
+        if rec.status != LocalSessionLifecycle::Active {
+            return Ok(());
+        }
+        if *policy_digest(epoch.policy()).as_bytes() != rec.policy_digest {
+            return Err(RuntimeError::Conflict(
+                "supplied policy disagrees with session's pinned policy digest",
+            ));
+        }
+        verify_bound_state_on_freeze(&rec, live_state)?;
+        let _ = verify_worker_chain_live(&rec.worker_chain_bytes, epoch, live_state, now, true)?;
+        Ok(())
     }
 
     /// Freeze a `review` session into an immutable [`FrozenCandidateManifest`] and verify 1-for-1

@@ -9,7 +9,6 @@ license-file = "../../LICENSE"
 capgate-crypto.workspace = true
 capgate-ee-broker = { path = "../capgate-ee-broker" }
 capgate-ee-postgres = { path = "../capgate-ee-postgres" }
-capgate-ee-witness = { path = "../capgate-ee-witness" }
 capgate-protocol.workspace = true
 capgate-runtime.workspace = true
 capgate-sdk.workspace = true

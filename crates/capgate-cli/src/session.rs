@@ -2,7 +2,11 @@
 
 use super::{
     CliResult,
-    args::{ParsedArgs, parse_id, parse_mode, parse_profile},
+    args::{ParsedArgs, RequestedRunMode, parse_id, parse_profile, parse_requested_run_mode},
+    enforced_session::{
+        EnforcedGatewayMode, EnforcedSessionRequest, notify_live_session_freeze_if_active,
+        run_enforced_fuse_session,
+    },
     help,
 };
 use capgate_protocol::{
@@ -15,10 +19,10 @@ use capgate_runtime::{
         FrozenCandidateManifest, LocalSessionStore, LocalSessionView, OP_BIT_WORKSPACE_APPLY,
         OP_BIT_WORKSPACE_DISCARD, ScrubbedEnvAllowlist, SessionChangesMode, SessionDecisionParams,
         SessionRunParams, ensure_demo_workspace_initialized, run_bounded_subprocess_session,
-        test_frozen_candidate, verify_session_mode_preflight,
+        test_frozen_candidate, verify_session_mode_preflight, verify_session_mode_with_supervisor,
     },
 };
-use capgate_sdk::{ValidatedEpoch, load_secret_key, read_input};
+use capgate_sdk::{ValidatedEpoch, load_public_key, load_secret_key, read_input};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,31 +31,17 @@ pub(super) fn run_command(rest: &[String]) -> CliResult<()> {
     let (flag_slice, command) = split_double_dash(rest)?;
     let p = parse_run_flags(flag_slice)?;
     let epoch = load_validated_epoch(p.path("--policy")?, p.path("--trust")?)?;
-    let requested_mode = p.opt("--mode").map(parse_mode).transpose()?;
+    let requested = p
+        .opt("--mode")
+        .map(parse_requested_run_mode)
+        .transpose()?
+        .unwrap_or(RequestedRunMode::Auto);
     let host_caps = HostContainmentCapabilities::probe();
-    let _ = verify_session_mode_preflight(requested_mode, epoch.policy().mode, &host_caps)?;
-    let grant_bytes = read_input(p.path("--grant")?)?;
-    let live_state = open_optional_state(&p, &epoch)?;
-    let mut temp_demo_guard = None;
-    let store = open_run_session_store(&p, &mut temp_demo_guard)?;
-    let workspace_name = resolve_run_workspace_name(&p, &store, epoch.policy().profile)?;
-    let allowlist = host_env_allowlist();
-    let view = run_bounded_subprocess_session(
-        &store,
-        SessionRunParams {
-            workspace_name,
-            requested_mode,
-            changes: parse_changes_mode(p.opt("--changes"))?,
-            session_id: p.opt("--session-id").map(parse_id).transpose()?,
-            worker_chain_bytes: &grant_bytes,
-            epoch: &epoch,
-            live_state: live_state.as_ref(),
-            host_caps: &host_caps,
-            env_allowlist: &allowlist,
-            now: p.issued_at()?,
-            command,
-        },
-    )?;
+    let effective_mode = resolve_effective_run_mode(requested, epoch.policy().mode, &host_caps)?;
+    let view = match effective_mode {
+        EnforcementMode::Cooperative => execute_cooperative_run(&p, &epoch, &host_caps, command)?,
+        EnforcementMode::Enforced => execute_enforced_run(&p, &epoch, &host_caps, command)?,
+    };
     print_session_view(&view, p.has("--json"))?;
     if let Some(code) = view.cmd_exit_code()
         && code != 0
@@ -61,6 +51,193 @@ pub(super) fn run_command(rest: &[String]) -> CliResult<()> {
     Ok(())
 }
 
+fn resolve_effective_run_mode(
+    requested: RequestedRunMode,
+    policy_mode: EnforcementMode,
+    host_caps: &HostContainmentCapabilities,
+) -> CliResult<EnforcementMode> {
+    let target = match requested {
+        RequestedRunMode::Enforced => Some(EnforcementMode::Enforced),
+        RequestedRunMode::Cooperative => Some(EnforcementMode::Cooperative),
+        RequestedRunMode::Auto => Some(policy_mode),
+    };
+    let supervisor_attached =
+        target == Some(EnforcementMode::Enforced) && cfg!(target_os = "linux");
+    Ok(verify_session_mode_with_supervisor(
+        target,
+        policy_mode,
+        host_caps,
+        supervisor_attached,
+    )?)
+}
+
+fn execute_cooperative_run(
+    p: &ParsedArgs,
+    epoch: &ValidatedEpoch,
+    host_caps: &HostContainmentCapabilities,
+    command: &[String],
+) -> CliResult<LocalSessionView> {
+    for enforced_only in [
+        "--leaf-key",
+        "--socket",
+        "--gateway-pub",
+        "--gateway-key",
+        "--workspace-dir",
+        "--export-jsonl",
+        "--export-sidecar",
+    ] {
+        if p.opt(enforced_only).is_some() {
+            return Err(format!("{enforced_only} applies only to enforced FUSE sessions").into());
+        }
+    }
+    let _ = verify_session_mode_preflight(
+        Some(EnforcementMode::Cooperative),
+        epoch.policy().mode,
+        host_caps,
+    )?;
+    let grant_bytes = read_input(p.path("--grant")?)?;
+    let live_state = open_optional_state(p, epoch)?;
+    let mut temp_demo_guard = None;
+    let store = open_run_session_store(p, &mut temp_demo_guard)?;
+    let workspace_name = resolve_run_workspace_name(p, &store, epoch.policy().profile)?;
+    let allowlist = host_env_allowlist();
+    Ok(run_bounded_subprocess_session(
+        &store,
+        SessionRunParams {
+            workspace_name,
+            requested_mode: Some(EnforcementMode::Cooperative),
+            changes: parse_changes_mode(p.opt("--changes"))?,
+            session_id: p.opt("--session-id").map(parse_id).transpose()?,
+            worker_chain_bytes: &grant_bytes,
+            epoch,
+            live_state: live_state.as_ref(),
+            host_caps,
+            env_allowlist: &allowlist,
+            now: p.issued_at()?,
+            command,
+        },
+    )?)
+}
+
+fn execute_enforced_run(
+    p: &ParsedArgs,
+    epoch: &ValidatedEpoch,
+    host_caps: &HostContainmentCapabilities,
+    command: &[String],
+) -> CliResult<LocalSessionView> {
+    if p.has("--demo") {
+        return Err(
+            "--demo synthetic workspace applies only to cooperative sessions; enforced FUSE sessions require --workspace NAME"
+                .into(),
+        );
+    }
+    let grant_path = p.path("--grant")?;
+    let grant_bytes = read_input(grant_path)?;
+    let leaf_key_path = p.opt_path("--leaf-key").ok_or(
+        "enforced FUSE session requires --leaf-key PATH for per-operation Proof-of-Possession signing",
+    )?;
+    let leaf_key = load_secret_key(leaf_key_path)?;
+    let changes = parse_changes_mode(p.opt("--changes"))?;
+    let session_id = p.opt("--session-id").map(parse_id).transpose()?;
+    let now = p.issued_at()?;
+    let (gw_mode, mut host_paths) = parse_enforced_gateway_mode(p)?;
+    host_paths.push(grant_path.to_path_buf());
+    host_paths.push(leaf_key_path.to_path_buf());
+    host_paths.push(p.path("--policy")?.to_path_buf());
+    host_paths.push(p.path("--trust")?.to_path_buf());
+
+    let mut temp_demo_guard = None;
+    let store = open_run_session_store(p, &mut temp_demo_guard)?;
+    let workspace_name = resolve_run_workspace_name(p, &store, epoch.policy().profile)?;
+    let allowlist = host_env_allowlist();
+    Ok(run_enforced_fuse_session(EnforcedSessionRequest {
+        store: &store,
+        workspace_name,
+        changes,
+        session_id,
+        worker_chain_bytes: &grant_bytes,
+        leaf_key,
+        epoch,
+        gateway_mode: gw_mode,
+        host_feature_paths: host_paths,
+        host_caps,
+        env_allowlist: &allowlist,
+        now,
+        command,
+    })?)
+}
+
+fn parse_enforced_gateway_mode<'a>(
+    p: &'a ParsedArgs,
+) -> CliResult<(EnforcedGatewayMode<'a>, Vec<PathBuf>)> {
+    match (p.opt_path("--socket"), p.opt_path("--state")) {
+        (Some(sock), None) => parse_external_socket_mode(p, sock),
+        (None, Some(state_path)) => parse_embedded_state_mode(p, state_path),
+        (Some(_), Some(_)) => {
+            Err("specify either --socket or --state for enforced session, not both".into())
+        }
+        (None, None) => Err(
+            "enforced FUSE session requires either (--socket PATH --gateway-pub PATH) or (--state PATH --gateway-key PATH)"
+                .into(),
+        ),
+    }
+}
+
+fn parse_external_socket_mode<'a>(
+    p: &'a ParsedArgs,
+    sock: &'a Path,
+) -> CliResult<(EnforcedGatewayMode<'a>, Vec<PathBuf>)> {
+    for forbidden in [
+        "--gateway-key",
+        "--workspace-dir",
+        "--export-jsonl",
+        "--export-sidecar",
+    ] {
+        if p.opt(forbidden).is_some() {
+            return Err(format!("{forbidden} cannot be combined with --socket").into());
+        }
+    }
+    let gw_pub_path = p
+        .opt_path("--gateway-pub")
+        .ok_or("enforced session with --socket requires --gateway-pub PATH")?;
+    let gateway_pub = load_public_key(gw_pub_path)?;
+    Ok((
+        EnforcedGatewayMode::ExternalSocket {
+            socket_path: sock,
+            gateway_pub,
+        },
+        vec![gw_pub_path.to_path_buf()],
+    ))
+}
+
+fn parse_embedded_state_mode<'a>(
+    p: &'a ParsedArgs,
+    state_path: &'a Path,
+) -> CliResult<(EnforcedGatewayMode<'a>, Vec<PathBuf>)> {
+    if p.opt("--gateway-pub").is_some() {
+        return Err("--gateway-pub applies to --socket; use --gateway-key with --state".into());
+    }
+    let gw_key_path = p.opt_path("--gateway-key").ok_or(
+        "enforced session with --state requires --gateway-key PATH (or use --socket + --gateway-pub)",
+    )?;
+    let gateway_key = load_secret_key(gw_key_path)?;
+    let export_paths = match (p.opt_path("--export-jsonl"), p.opt_path("--export-sidecar")) {
+        (Some(j), Some(s)) => Some((j, s)),
+        (None, None) => None,
+        _ => return Err("--export-jsonl and --export-sidecar must be supplied together".into()),
+    };
+    Ok((
+        EnforcedGatewayMode::EmbeddedState {
+            state_path,
+            gateway_key: Box::new(gateway_key),
+            gateway_key_path: gw_key_path,
+            workspace_dir: p.opt_path("--workspace-dir"),
+            export_paths,
+        },
+        Vec::new(),
+    ))
+}
+
 fn parse_run_flags(flag_slice: &[String]) -> CliResult<ParsedArgs> {
     let p = ParsedArgs::parse(
         flag_slice,
@@ -68,9 +245,16 @@ fn parse_run_flags(flag_slice: &[String]) -> CliResult<ParsedArgs> {
             "--workspace",
             "--session-store",
             "--grant",
+            "--leaf-key",
             "--policy",
             "--trust",
+            "--socket",
+            "--gateway-pub",
             "--state",
+            "--gateway-key",
+            "--workspace-dir",
+            "--export-jsonl",
+            "--export-sidecar",
             "--mode",
             "--changes",
             "--session-id",
@@ -232,12 +416,11 @@ fn cmd_freeze(flags: &[String]) -> CliResult<()> {
     let epoch = load_validated_epoch(p.path("--policy")?, p.path("--trust")?)?;
     let live_state = open_optional_state(&p, &epoch)?;
     let session_id = parse_id(p.req("--session")?)?;
-    let (view, manifest, rendered) = store.freeze_or_diff_session(
-        session_id,
-        Some(&epoch),
-        live_state.as_ref(),
-        Some(p.issued_at()?),
-    )?;
+    let now = p.issued_at()?;
+    store.validate_freeze_preflight(session_id, &epoch, live_state.as_ref(), now)?;
+    let _ = notify_live_session_freeze_if_active(&store, session_id)?;
+    let (view, manifest, rendered) =
+        store.freeze_or_diff_session(session_id, Some(&epoch), live_state.as_ref(), Some(now))?;
     print_manifest_diff(&view, &manifest, &rendered, p.has("--json"))
 }
 

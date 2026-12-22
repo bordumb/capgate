@@ -7,6 +7,7 @@ unsafe_allowed_modules = [
     "capgate_runtime::executor",
     "capgate_runtime::state",
     "capgate_runtime::transport",
+    "capgate_cli::enforced_session::linux_sys",
 ]
 
 [[crate_policies]]
@@ -64,18 +65,22 @@ name = "capgate-cli binary allowlist (no direct rusqlite)"
 packages = ["capgate-cli"]
 allowed = [
     "capgate-crypto",
+    "capgate-files",
     "capgate-protocol",
     "capgate-runtime",
     "capgate-sdk",
+    "fuser",
+    "libc",
     "serde_json",
+    "sha2",
 ]
 
 [[transitive_crate_policies]]
-name = "Forbid SQLite and runtime in pure protocol, crypto, files, and caller SDK"
+name = "Forbid SQLite, FUSE, and runtime in pure protocol, crypto, files, and caller SDK"
 packages = [
     "capgate-files",
     "capgate-protocol",
     "capgate-crypto",
     "capgate-sdk",
 ]
-forbidden = ["rusqlite", "capgate-runtime", "capgate-cli"]
+forbidden = ["fuser", "rusqlite", "capgate-runtime", "capgate-cli"]

@@ -59,6 +59,18 @@ Run [test_linux_isolation.sh](verification/test_linux_isolation.sh) only as
 root inside a disposable Linux environment. The [CI workflow](../.github/workflows/ci.yml)
 shows how to mount the packaged binary and run it in an isolated container.
 
+## Stress trials
+
+Run the black-box everyday work stress suite ([Spec 0032](../docs/specs/0032_everyday_work_stress_test.md))
+against the real compiled CLI (`$0` external model cost; uses local callers and a local HTTPS fake service):
+
+```sh
+cargo build --locked -p capgate-cli
+scripts/stress/run.sh --trial all --size short --verify-negative-controls
+```
+
+See [stress/README.md](stress/README.md) for `--size full` and per-trial options.
+
 ## Release previews
 
 Build and check a local preview under `target/preview/`. The native build

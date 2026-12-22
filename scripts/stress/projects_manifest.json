@@ -1,0 +1,156 @@
+{
+  "manifest_version": 1,
+  "selection_rule": "Fixed before running Trial 1. Never drop or substitute a project because it failed. Covers >= 5 languages, spaces, @, brackets, c++, non-Latin UTF-8 names, symlinks, files > 4 MiB, > 4,096 files, installed packages, and multi-commit Git history.",
+  "short_fixtures": [
+    {
+      "id": "clean-python",
+      "language": "Python",
+      "allow_path": "src",
+      "challenges": ["clean ASCII baseline", "git history", "pytest/unittest"],
+      "build_cmd": ["python3", "-m", "py_compile", "src/app.py"],
+      "test_cmd": ["python3", "-m", "unittest", "discover", "-s", "src", "-p", "test_*.py"]
+    },
+    {
+      "id": "spaces-mobile",
+      "language": "Swift/Shell",
+      "allow_path": "Sources",
+      "challenges": ["filename with spaces (Preview Content/icon.png)"],
+      "build_cmd": ["python3", "-c", "import pathlib; assert pathlib.Path('Sources/app.py').exists()"],
+      "test_cmd": ["python3", "Sources/app.py"]
+    },
+    {
+      "id": "ts-special-chars",
+      "language": "TypeScript/JS",
+      "allow_path": "src",
+      "challenges": ["@types directory", "[id].tsx brackets", "c++ dir", "non-Latin UTF-8 filename", "installed node_modules"],
+      "build_cmd": ["node", "-c", "src/index.mjs"],
+      "test_cmd": ["node", "src/index.mjs"]
+    },
+    {
+      "id": "symlink-rust-like",
+      "language": "Rust/C",
+      "allow_path": "src",
+      "challenges": ["relative symlink inside allowed subtree", "relative symlink outside allowed subtree"],
+      "build_cmd": ["python3", "-c", "import pathlib; assert pathlib.Path('src/lib.txt').exists()"],
+      "test_cmd": ["python3", "-c", "import pathlib; assert 'ok' in pathlib.Path('src/lib.txt').read_text()"]
+    },
+    {
+      "id": "large-file-assets",
+      "language": "Go/Assets",
+      "allow_path": "src",
+      "challenges": ["file > 4 MiB (5 MiB binary asset outside src)", "file > 4 MiB inside src"],
+      "build_cmd": ["python3", "-c", "import pathlib; assert pathlib.Path('src/blob.bin').stat().st_size > 4*1024*1024"],
+      "test_cmd": ["python3", "src/check.py"]
+    },
+    {
+      "id": "many-files-git",
+      "language": "Multi-lang",
+      "allow_path": "src",
+      "challenges": ["> 4,096 files (4,200 files simulating installed packages)", "long Git history (60 commits)"],
+      "build_cmd": ["python3", "src/main.py"],
+      "test_cmd": ["python3", "src/main.py", "--test"]
+    }
+  ],
+  "full_projects": [
+    {
+      "id": "ripgrep",
+      "language": "Rust",
+      "repo": "https://github.com/BurntSushi/ripgrep.git",
+      "ref": "14.1.1",
+      "allow_path": "crates/searcher",
+      "challenges": ["Rust workspace", "long Git history", "compiled test execution"],
+      "build_cmd": ["cargo", "check", "-p", "grep-searcher"],
+      "test_cmd": ["cargo", "test", "-p", "grep-searcher", "--lib"]
+    },
+    {
+      "id": "serde",
+      "language": "Rust",
+      "repo": "https://github.com/serde-rs/serde.git",
+      "ref": "v1.0.219",
+      "allow_path": "serde_core",
+      "challenges": ["Rust proc-macro/core split", "long Git history"],
+      "build_cmd": ["cargo", "check"],
+      "test_cmd": ["cargo", "test", "--lib"]
+    },
+    {
+      "id": "flask",
+      "language": "Python",
+      "repo": "https://github.com/pallets/flask.git",
+      "ref": "3.1.0",
+      "allow_path": "src/flask",
+      "challenges": ["Python package", "long Git history", "pytest suite"],
+      "build_cmd": ["python3", "-m", "compileall", "-q", "src/flask"],
+      "test_cmd": ["python3", "-m", "pytest", "-q", "tests/test_basic.py"]
+    },
+    {
+      "id": "requests",
+      "language": "Python",
+      "repo": "https://github.com/psf/requests.git",
+      "ref": "v2.32.3",
+      "allow_path": "src/requests",
+      "challenges": ["Python package", "non-ASCII test fixtures", "long Git history"],
+      "build_cmd": ["python3", "-m", "compileall", "-q", "src/requests"],
+      "test_cmd": ["python3", "-m", "pytest", "-q", "tests/test_utils.py"]
+    },
+    {
+      "id": "express",
+      "language": "JavaScript",
+      "repo": "https://github.com/expressjs/express.git",
+      "ref": "5.0.1",
+      "allow_path": "lib",
+      "challenges": ["Node.js package", "installed node_modules", "> 4,096 files after install"],
+      "build_cmd": ["node", "-c", "lib/express.js"],
+      "test_cmd": ["npm", "test"]
+    },
+    {
+      "id": "nextjs-examples",
+      "language": "TypeScript",
+      "repo": "https://github.com/vercel/next.js.git",
+      "ref": "v15.1.7",
+      "allow_path": "examples/hello-world",
+      "challenges": ["@types", "[id].tsx brackets", "spaces", "> 4,096 files", "long Git history"],
+      "build_cmd": ["node", "-e", "console.log('checked')"],
+      "test_cmd": ["node", "-e", "console.log('checked')"]
+    },
+    {
+      "id": "cobra",
+      "language": "Go",
+      "repo": "https://github.com/spf13/cobra.git",
+      "ref": "v1.9.1",
+      "allow_path": "doc",
+      "challenges": ["Go module", "compiled test execution"],
+      "build_cmd": ["go", "build", "./..."],
+      "test_cmd": ["go", "test", "./doc/..."]
+    },
+    {
+      "id": "nlohmann-json",
+      "language": "C++",
+      "repo": "https://github.com/nlohmann/json.git",
+      "ref": "v3.11.3",
+      "allow_path": "include",
+      "challenges": ["C++ headers", "Unicode test data", "large header files"],
+      "build_cmd": ["python3", "-c", "import pathlib; assert pathlib.Path('include/nlohmann/json.hpp').exists()"],
+      "test_cmd": ["python3", "-c", "import pathlib; assert pathlib.Path('include/nlohmann/json.hpp').stat().st_size > 100000"]
+    },
+    {
+      "id": "fmt",
+      "language": "C++",
+      "repo": "https://github.com/fmtlib/fmt.git",
+      "ref": "11.1.4",
+      "allow_path": "include/fmt",
+      "challenges": ["C++ library", "non-Latin UTF-8 tests", "long Git history"],
+      "build_cmd": ["python3", "-c", "import pathlib; assert pathlib.Path('include/fmt/core.h').exists()"],
+      "test_cmd": ["python3", "-c", "import pathlib; assert pathlib.Path('include/fmt/format.h').exists()"]
+    },
+    {
+      "id": "jq",
+      "language": "C",
+      "repo": "https://github.com/jqlang/jq.git",
+      "ref": "jq-1.7.1",
+      "allow_path": "src",
+      "challenges": ["C codebase", "symlinks/submodules", "long Git history"],
+      "build_cmd": ["python3", "-c", "import pathlib; assert pathlib.Path('src/main.c').exists()"],
+      "test_cmd": ["python3", "-c", "import pathlib; assert pathlib.Path('src/jv.c').exists()"]
+    }
+  ]
+}

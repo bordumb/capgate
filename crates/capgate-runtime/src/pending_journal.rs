@@ -405,9 +405,9 @@ fn decode_hex_lower(s: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(b.len() / 2);
-    for pair in b.chunks_exact(2) {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
+    for &[hi_c, lo_c] in b.as_chunks::<2>().0 {
+        let hi = hex_nibble(hi_c)?;
+        let lo = hex_nibble(lo_c)?;
         out.push((hi << 4) | lo);
     }
     Some(out)

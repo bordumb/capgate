@@ -793,7 +793,13 @@ fn decision_parity_across_individual_strict_and_fast_paths() {
     ];
     for release in [ObservationRelease::Strict, ObservationRelease::Fast] {
         let obs = ObservationPolicy::default_filesystem(release);
-        let fx = FastHarness::new(SuiteId::Ed25519Compat, ProfileId::Ed25519Compat, obs, 2, Vec::new());
+        let fx = FastHarness::new(
+            SuiteId::Ed25519Compat,
+            ProfileId::Ed25519Compat,
+            obs,
+            2,
+            Vec::new(),
+        );
         let chain = fx.mint_fs_chain("src", 0x03);
         let port = InProcessPort::open(fx.shared(), None, &fx.leaf, &chain, None).unwrap();
         let mut seq = 1u64;
@@ -806,11 +812,17 @@ fn decision_parity_across_individual_strict_and_fast_paths() {
             )
             .unwrap();
             let obs_res = match release {
-                ObservationRelease::Strict => port.submit_strict_observation(&fx.leaf, &chain, call.clone()).unwrap(),
-                ObservationRelease::Fast => port.submit_fast_observation(&chain, call.clone()).unwrap(),
+                ObservationRelease::Strict => port
+                    .submit_strict_observation(&fx.leaf, &chain, call.clone())
+                    .unwrap(),
+                ObservationRelease::Fast => {
+                    port.submit_fast_observation(&chain, call.clone()).unwrap()
+                }
             };
             match obs_res {
-                ObservationOutcome::Recorded { outcome, seq: used, .. } => {
+                ObservationOutcome::Recorded {
+                    outcome, seq: used, ..
+                } => {
                     assert!(expect_allow, "{release:?} allowed denied call {path}");
                     assert_eq!(outcome == ExecOutcome::Succeeded, expect_ok);
                     seq = used + 1;
@@ -818,7 +830,10 @@ fn decision_parity_across_individual_strict_and_fast_paths() {
                 ObservationOutcome::FallbackIndividual => {
                     let sub = fx.sign_action(&chain, seq, call);
                     let rep = port.submit_action_report(&sub).unwrap();
-                    assert_eq!(rep.receipt.decision.decision == DecisionKind::Allow, expect_allow);
+                    assert_eq!(
+                        rep.receipt.decision.decision == DecisionKind::Allow,
+                        expect_allow
+                    );
                     if expect_allow {
                         seq += 1;
                     }
@@ -826,7 +841,13 @@ fn decision_parity_across_individual_strict_and_fast_paths() {
             }
         }
         port.close_observations().unwrap();
-        let records = fx.shared().lock().unwrap().store().load_log_records().unwrap();
+        let records = fx
+            .shared()
+            .lock()
+            .unwrap()
+            .store()
+            .load_log_records()
+            .unwrap();
         let rep = fx.verify_records(&records);
         assert_eq!((rep.allowed_count, rep.denied_count), (2, 2));
     }
@@ -859,7 +880,8 @@ fn run_thousand_file_and_100k_scaling_bench() {
     let base_ms = t_base.elapsed().as_secs_f64() * 1000.0;
 
     let chain = fx.mint_fs_chain("src", 0x03);
-    let port = InProcessPort::open(fx.shared(), Some(fx.export_cfg()), &fx.leaf, &chain, None).unwrap();
+    let port =
+        InProcessPort::open(fx.shared(), Some(fx.export_cfg()), &fx.leaf, &chain, None).unwrap();
     let (med1, tot1) = measure_thousand_fast_opens(&port, &chain);
     for round in 0..99 {
         for i in 0..1000 {
@@ -873,7 +895,13 @@ fn run_thousand_file_and_100k_scaling_bench() {
     }
     let (med2, tot2) = measure_thousand_fast_opens(&port, &chain);
     port.close_observations().unwrap();
-    let records = fx.shared().lock().unwrap().store().load_log_records().unwrap();
+    let records = fx
+        .shared()
+        .lock()
+        .unwrap()
+        .store()
+        .load_log_records()
+        .unwrap();
     let bytes_per_file = records.iter().map(Vec::len).sum::<usize>() / 101_000;
     let delta_pct = ((tot2 - tot1) / tot1.max(1.0)) * 100.0;
     eprintln!(
@@ -882,8 +910,14 @@ fn run_thousand_file_and_100k_scaling_bench() {
     );
     assert!(med1 <= 1.0, "fast median {med1:.3}ms > 1.0ms");
     assert!(tot1 <= 1500.0, "fast 1k search {tot1:.1}ms > 1500ms");
-    assert!(delta_pct <= 20.0, "100k scaling delta {delta_pct:.1}% > 20%");
-    assert!(bytes_per_file <= 2048, "log size {bytes_per_file} B/file > 2048");
+    assert!(
+        delta_pct <= 20.0,
+        "100k scaling delta {delta_pct:.1}% > 20%"
+    );
+    assert!(
+        bytes_per_file <= 2048,
+        "log size {bytes_per_file} B/file > 2048"
+    );
 }
 
 fn measure_thousand_fast_opens(port: &InProcessPort, chain: &DelegationChain) -> (f64, f64) {
@@ -912,7 +946,8 @@ fn run_strict_latency_bench() {
         Vec::new(),
     );
     let chain = fx.mint_fs_chain("src", 0x03);
-    let port = InProcessPort::open(fx.shared(), Some(fx.export_cfg()), &fx.leaf, &chain, None).unwrap();
+    let port =
+        InProcessPort::open(fx.shared(), Some(fx.export_cfg()), &fx.leaf, &chain, None).unwrap();
     let mut lats = Vec::with_capacity(50);
     for i in 0..50 {
         let t0 = Instant::now();
@@ -935,16 +970,28 @@ fn run_thousand_revocation_races_per_mode() {
     assert!(run_revocation_race_trial(true).is_err());
     let obs_s = ObservationPolicy::default_filesystem(ObservationRelease::Strict);
     for _ in 0..1000 {
-        let fx = FastHarness::new(SuiteId::Ed25519Compat, ProfileId::Ed25519Compat, obs_s.clone(), 2, Vec::new());
+        let fx = FastHarness::new(
+            SuiteId::Ed25519Compat,
+            ProfileId::Ed25519Compat,
+            obs_s.clone(),
+            2,
+            Vec::new(),
+        );
         let chain = fx.mint_fs_chain("src", 0x03);
         let port = InProcessPort::open(fx.shared(), None, &fx.leaf, &chain, None).unwrap();
-        let _ = port.submit_strict_observation(&fx.leaf, &chain, read_call("src/f0000.rs")).unwrap();
+        let _ = port
+            .submit_strict_observation(&fx.leaf, &chain, read_call("src/f0000.rs"))
+            .unwrap();
         let rev = fx.sign_revoke(&chain);
         let _ = fx.shared().lock().unwrap().submit_revoke(&rev).unwrap();
-        let post = port.submit_strict_observation(&fx.leaf, &chain, read_call("src/f0001.rs")).unwrap();
+        let post = port
+            .submit_strict_observation(&fx.leaf, &chain, read_call("src/f0001.rs"))
+            .unwrap();
         assert!(matches!(post, ObservationOutcome::FallbackIndividual));
     }
-    eprintln!("STRESS_REVOKE: 1000x fast + 1000x strict revocation races PASSED (+ negative control)");
+    eprintln!(
+        "STRESS_REVOKE: 1000x fast + 1000x strict revocation races PASSED (+ negative control)"
+    );
 }
 
 fn run_thousand_crash_and_200_power_loss_trials() {
@@ -962,7 +1009,9 @@ fn run_thousand_crash_and_200_power_loss_trials() {
         );
         let ch = fx_f.mint_fs_chain("src", 0x03);
         let port = InProcessPort::open(fx_f.shared(), None, &fx_f.leaf, &ch, None).unwrap();
-        let _ = port.submit_fast_observation(&ch, read_call("src/f0000.rs")).unwrap();
+        let _ = port
+            .submit_fast_observation(&ch, read_call("src/f0000.rs"))
+            .unwrap();
         drop(port);
         let _ = std::fs::remove_dir_all(pending_observations_dir(&fx_f.db));
         let mut gw = fx_f.crash_and_reopen();
@@ -980,11 +1029,23 @@ fn run_thousand_crash_and_200_power_loss_trials() {
         );
         let ch = fx_s.mint_fs_chain("src", 0x03);
         let port = InProcessPort::open(fx_s.shared(), None, &fx_s.leaf, &ch, None).unwrap();
-        let _ = port.submit_strict_observation(&fx_s.leaf, &ch, read_call("src/f0000.rs")).unwrap();
+        let _ = port
+            .submit_strict_observation(&fx_s.leaf, &ch, read_call("src/f0000.rs"))
+            .unwrap();
         drop(port);
         let _ = std::fs::remove_dir_all(pending_observations_dir(&fx_s.db));
-        let rep = fx_s.verify_records(&fx_s.shared().lock().unwrap().store().load_log_records().unwrap());
+        let rep = fx_s.verify_records(
+            &fx_s
+                .shared()
+                .lock()
+                .unwrap()
+                .store()
+                .load_log_records()
+                .unwrap(),
+        );
         assert_eq!(rep.strict_observations, 1);
     }
-    eprintln!("STRESS_CRASH_POWER: 1000x crash-kill + 200x fast power-loss + 200x strict power-loss PASSED");
+    eprintln!(
+        "STRESS_CRASH_POWER: 1000x crash-kill + 200x fast power-loss + 200x strict power-loss PASSED"
+    );
 }

@@ -1098,7 +1098,12 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             ),
             fval("--skew", "SEC", Some("30"), "Clock freshness skew (0..=30)"),
             fval("--schema", "1|2|3", Some("1"), "Policy schema version"),
-            fval("--read-log", "MODE", None, "Schema 3 read log mode (fast or strict)"),
+            fval(
+                "--read-log",
+                "MODE",
+                None,
+                "Schema 3 read log mode (fast or strict)",
+            ),
             fval("--root-pub", "PATH", None, "Root public key"),
             fval("--gateway-pub", "PATH", None, "Gateway receipt public key"),
             fval(

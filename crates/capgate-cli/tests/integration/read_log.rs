@@ -65,7 +65,7 @@ fn mint_read_chain(
         dep,
         GrantV2Params {
             namespace_id: NAMESPACE_FILESYSTEM,
-            scope: ResourceScope::parse(scope, MatchMode::Prefix).unwrap(),
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, scope).unwrap(),
             excludes: Vec::new(),
             quotas: Vec::new(),
             mask: CallOperation::ReadFile.required_mask()
@@ -264,7 +264,7 @@ fn expert_home_read_log_rotation_strict_verifier_gate_and_audit_explain() {
     let dep = load_home_deployment(&home);
     let ws_hex = to_hex(dep.workspace.as_bytes());
     let root = load_secret_key(&home.join("keys/root.key")).unwrap();
-    let leaf = KeyPair::generate(SuiteId::Ed25519).unwrap();
+    let leaf = KeyPair::generate(SuiteId::Ed25519Compat).unwrap();
     let export_cfg = ServerExportConfig {
         jsonl_path: home.join("audit/audit.jsonl"),
         sidecar_path: home.join("audit/sidecar.bin"),
@@ -275,11 +275,16 @@ fn expert_home_read_log_rotation_strict_verifier_gate_and_audit_explain() {
         let (gw, t1) = open_home_gateway(&home, &ws, &dep);
         let chain1 = mint_read_chain(&root, &leaf, dep.clone(), "src", t1);
         let port = InProcessPort::open(gw, Some(export_cfg.clone()), &leaf, &chain1, None).unwrap();
-        let call = TypedToolCall::read_file(
-            ResourceScope::parse("src/a.txt", MatchMode::Exact).unwrap(),
-        );
-        let out = port.submit_strict_observation(&leaf, &chain1, call).unwrap();
-        assert!(matches!(out, ObservationOutcome::Observed { .. }));
+        let call = TypedToolCall::new(
+            CallOperation::ReadFile,
+            ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+            None,
+        )
+        .unwrap();
+        let out = port
+            .submit_strict_observation(&leaf, &chain1, call)
+            .unwrap();
+        assert!(matches!(out, ObservationOutcome::Recorded { .. }));
     }
     let verify_strict_ok = run_capgate(
         None,
@@ -330,15 +335,18 @@ fn expert_home_read_log_rotation_strict_verifier_gate_and_audit_explain() {
         let (gw, t2) = open_home_gateway(&home, &ws, &dep);
         let chain_closed = mint_read_chain(&root, &leaf, dep.clone(), "src", t2);
         let chain_unclosed = mint_read_chain(&root, &leaf, dep.clone(), "src/a.txt", t2);
-        let port =
-            InProcessPort::open(gw, Some(export_cfg), &leaf, &chain_closed, None).unwrap();
-        let call = TypedToolCall::read_file(
-            ResourceScope::parse("src/a.txt", MatchMode::Exact).unwrap(),
-        );
+        let port = InProcessPort::open(gw, Some(export_cfg), &leaf, &chain_closed, None).unwrap();
+        let call = TypedToolCall::new(
+            CallOperation::ReadFile,
+            ResourceScope::parse_fs(MatchMode::Exact, "src/a.txt").unwrap(),
+            None,
+        )
+        .unwrap();
         let out = port.submit_fast_observation(&chain_closed, call).unwrap();
-        assert!(matches!(out, ObservationOutcome::Observed { .. }));
+        assert!(matches!(out, ObservationOutcome::Recorded { .. }));
         port.close_observations().unwrap();
-        port.open_fast_session(&leaf, &chain_unclosed).unwrap();
+        port.open_fast_observation_marker(&leaf, &chain_unclosed)
+            .unwrap();
     }
 
     // Plain `verify-receipt` succeeds and reports strict + fast + unclosed counts.

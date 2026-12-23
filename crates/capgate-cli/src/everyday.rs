@@ -147,7 +147,8 @@ pub(super) fn init_dispatch(rest: &[String]) -> CliResult<()> {
     }
     let mode = resolve_everyday_init_mode(&p)?;
     let effective_read_log = Some(read_log.unwrap_or(capgate_protocol::ObservationRelease::Fast));
-    let outcome = link_or_inspect_project(&project_dir, mode, p.has("--relink"), effective_read_log)?;
+    let outcome =
+        link_or_inspect_project(&project_dir, mode, p.has("--relink"), effective_read_log)?;
     print_everyday_init_outcome(&project_dir, outcome, p.has("--json"))
 }
 

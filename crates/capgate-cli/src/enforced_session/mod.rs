@@ -809,9 +809,10 @@ fn finalize_host_session(mut p: FinalizeSessionParams<'_>) -> Result<EnforcedSes
         .map_err(|_| "VFS mutex poisoned on teardown".to_owned())?
         .export_review_overlay()
         .map_err(|e| e.to_string())?;
+    let seal = p.seal;
     let (final_overlay, held_back) = match final_overlay {
         Some(staged) => {
-            let (kept, held_back) = p.seal.hold_back(staged).map_err(|e| e.to_string())?;
+            let (kept, held_back) = seal.hold_back(staged).map_err(|e| e.to_string())?;
             (Some(kept), held_back)
         }
         None => (None, Vec::new()),

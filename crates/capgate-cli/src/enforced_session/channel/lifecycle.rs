@@ -47,7 +47,13 @@ impl Refusal {
         match self {
             Self::HostUnreachable => 502,
             Self::GatewayUnavailable => 503,
-            _ => 403,
+            Self::BadRequest
+            | Self::HostNotGranted
+            | Self::LimitReached
+            | Self::Revoked
+            | Self::Expired
+            | Self::NotEncryptedToHost
+            | Self::SessionEnded => 403,
         }
     }
 }

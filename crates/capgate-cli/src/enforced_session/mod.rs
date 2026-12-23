@@ -1,19 +1,26 @@
-//! Single-user Linux `Enforced` FUSE session supervisor, portable VFS + `GatewayServer` IPC engine,
-//! private `--changes review` overlay, and live `CapabilityKeyring` hot-reload (`Spec 0026`).
+//! OS-independent `Enforced` session engine, typed [`port::SessionDeliveryPort`], host-guest
+//! [`link`] adapter, private `--changes review` overlay, and live `CapabilityKeyring` hot-reload
+//! (`Spec 0026`, `Spec 0033 §3.1`).
+//!
+//! Only the Linux kernel containment adapters (`fuse_bridge`, `linux_sys`, `startup_check`,
+//! `terminal`) are `target_os = "linux"`. All authority checks, open-handle revocation cutoffs,
+//! Spec 0038 read-log batching, keyring hot-reload, review staging, and outbound channel policy
+//! compile and run identically on macOS and Linux.
 
 pub(crate) mod channel;
 pub(crate) mod control;
+#[cfg(test)]
+mod delivery_conformance_tests;
 #[cfg(target_os = "linux")]
 mod fuse_bridge;
-#[cfg(any(target_os = "linux", test))]
 pub(crate) mod ipc_source;
 #[cfg(test)]
 mod ipc_source_tests;
+pub(crate) mod link;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_sys;
-#[cfg(any(target_os = "linux", test))]
 pub(crate) mod overlay;
-#[cfg(any(target_os = "linux", test))]
+pub(crate) mod port;
 pub(crate) mod revocation;
 pub(crate) mod setup;
 #[cfg(target_os = "linux")]
@@ -22,57 +29,53 @@ mod startup_check;
 mod terminal;
 #[cfg(test)]
 mod tests;
-#[cfg(any(target_os = "linux", test))]
 pub(crate) mod types;
-#[cfg(any(target_os = "linux", test))]
 pub(crate) mod vfs;
 
-use self::channel::{ChannelGrant, ChannelTarget, Traffic};
-#[cfg(target_os = "linux")]
 use self::channel::{
-    GatewayOpener, Lifecycle, LivenessGuard, OutboundConnector, PublicDialer, RunningEndpoint,
+    ChannelGrant, ChannelTarget, GatewayOpener, Lifecycle, LivenessGuard, OutboundConnector,
+    PublicDialer, RunningEndpoint, Traffic,
 };
-#[cfg(target_os = "linux")]
 use self::control::{ControlEndpointGuard, RunningControlServer};
-#[cfg(target_os = "linux")]
 use self::ipc_source::{KeyringGatewaySource, SourceConnectParams};
-#[cfg(target_os = "linux")]
+use self::link::{
+    host::{HostLinkOutcome, SingleAcceptLinkServer, serve_host_link_with_shutdown},
+    wire::GuestSessionStart,
+};
+use self::port::SessionDeliveryPort;
 use self::revocation::SessionRevocationTracker;
-use self::setup::SessionSetup;
-#[cfg(target_os = "linux")]
-use self::setup::passed_env::SealGuard;
+use self::setup::{SessionSetup, passed_env::SealGuard};
 #[cfg(target_os = "linux")]
 use self::terminal::{TerminalRelay, owner_has_terminal};
-#[cfg(target_os = "linux")]
 use self::types::OverlayBudgets;
-#[cfg(target_os = "linux")]
 use self::vfs::{EnforcedVfsEngine, VfsInitParams};
 use capgate_protocol::{
     CanonicalName, DelegationChain, EncodedKey, EnforcementMode, ObjectId, to_hex,
 };
-#[cfg(target_os = "linux")]
 use capgate_runtime::{
-    AnchoredClock, EvaluatorBackend, Gateway, GatewayServer, RuntimeError, ServerExportConfig,
-    StateStore, WorkspaceExecutor,
+    AnchoredClock, EvaluatorBackend, Gateway, GatewayServer, HostContainmentCapabilities,
+    RuntimeError, ServerExportConfig, StateStore, WorkspaceExecutor,
     in_process::{GatewayObserver, InProcessPort},
-    local_session::{PrepareEnforcedParams, PreparedEnforcedSession, WorkspaceTreeSnapshot},
+    local_session::{
+        LocalSessionLifecycle, LocalSessionStore, LocalSessionView, PrepareEnforcedParams,
+        PreparedEnforcedSession, ScrubbedEnvAllowlist, SessionChangesMode, WorkspaceTreeSnapshot,
+        verify_session_mode_with_supervisor,
+    },
     operations::ExportPaths,
     random_object_id,
 };
-use capgate_runtime::{
-    HostContainmentCapabilities,
-    local_session::{
-        LocalSessionLifecycle, LocalSessionStore, LocalSessionView, ScrubbedEnvAllowlist,
-        SessionChangesMode, verify_session_mode_with_supervisor,
-    },
-};
 use capgate_sdk::{KeyPair, ValidatedEpoch};
+use std::io::IsTerminal;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
+
+const GUEST_GIT_SHIM_PATH_DIR: &str = "/run/capgate/bin";
+const LINK_ACCEPT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Directory tree an embedded gateway serves, and how much of it must equal the session snapshot
 /// before the child starts.
@@ -210,13 +213,20 @@ pub(crate) fn notify_live_session_freeze_if_active(
 }
 
 /// Execute `capgate run --mode enforced` (or `--mode auto` when `Policy.mode == Enforced`).
-/// Fails closed before spawning the child or creating active session state whenever any Linux
-/// kernel prerequisite or preflight check is missing (`Spec 0026 §2, §3.1`).
+/// Fails closed before spawning the child or creating active session state whenever any host
+/// prerequisite or preflight check is missing (`Spec 0026 §2, §3.1`, `Spec 0033 §3.1`).
 pub(crate) fn run_enforced_fuse_session(
     req: EnforcedSessionRequest<'_>,
 ) -> Result<EnforcedSessionEnd, String> {
     if req.command.is_empty() {
         return Err("capgate run requires a command after '--'".into());
+    }
+    if req
+        .host_feature_paths
+        .iter()
+        .any(|p| p.as_os_str().is_empty())
+    {
+        return Err("host feature probe path must not be empty".into());
     }
     let _ = verify_session_mode_with_supervisor(
         Some(EnforcementMode::Enforced),
@@ -241,30 +251,369 @@ pub(crate) fn run_enforced_fuse_session(
         return Err("an outside connection needs a session that runs its own gateway".into());
     }
 
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (
-            &req.store,
-            &req.workspace_name,
-            req.changes,
-            req.session_id,
-            &req.host_feature_paths,
-            req.env_allowlist,
-            req.now,
-            &req.channel,
-            &req.setup.programs,
-        );
-        Err(format!(
-            "enforced FUSE session unavailable on host '{}' (missing: {}); refusing silent fallback to cooperative mode",
-            req.host_caps.os(),
-            req.host_caps.missing_enforced_prerequisites().join(", ")
-        ))
-    }
-
     #[cfg(target_os = "linux")]
     {
+        if std::env::var_os("CAPGATE_ENFORCED_TRANSPORT").as_deref()
+            == Some(std::ffi::OsStr::new("link"))
+        {
+            return run_enforced_linked_session(req, primary_chain, spawn_linux_guest_helper);
+        }
         run_enforced_on_linux(req, primary_chain)
     }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Preflight above always rejects non-Linux hosts until a native macOS adapter is wired.
+        // Calling the OS-independent linked host runner here keeps the shared engine, delivery
+        // port, and link server compiled without dead-code exceptions on macOS.
+        run_enforced_linked_session(req, primary_chain, |_sock| {
+            Err("no local guest containment adapter is attached on this host".into())
+        })
+    }
+}
+
+/// Shared, OS-independent host runtime for a two-process / linked enforced session
+/// (`Spec 0033 §3.1, §3.5`).
+///
+/// Drives the exact same `PreparedEmbeddedGateway`, `EnforcedVfsEngine`, `SessionDeliveryPort`,
+/// `RunningControlServer`, `SealGuard`, and `RunningEndpoint` as direct Linux FUSE sessions,
+/// delegating only guest process attachment to `attach_guest`.
+pub(crate) fn run_enforced_linked_session(
+    req: EnforcedSessionRequest<'_>,
+    primary_chain: DelegationChain,
+    attach_guest: impl FnOnce(&Path) -> Result<LinkedGuestChild, String>,
+) -> Result<EnforcedSessionEnd, String> {
+    let store = req.store;
+    #[cfg(target_os = "linux")]
+    let _signals = linux_sys::SignalHandlerGuard::install()
+        .map_err(|e| format!("install host session signals: {e}"))?;
+    let mut host = start_linked_host(req, primary_chain)?;
+    let outcome = run_link_exchange(
+        attach_guest,
+        &host.engine,
+        host.outbound_addr,
+        host.start_spec,
+    );
+    let HostLinkOutcome {
+        exit_code,
+        degraded_detach,
+        ran_startup_check,
+    } = match outcome {
+        Ok(ok) => ok,
+        Err(err) => {
+            abort_host_services(
+                &mut host.ctl_srv,
+                host.channel.as_mut(),
+                &host.engine,
+                host.embedded_running.take(),
+            );
+            return Err(err);
+        }
+    };
+    finalize_host_session(FinalizeSessionParams {
+        store,
+        session_id: host.session_id,
+        engine: &host.engine,
+        seal: &host.seal,
+        ctl_srv: &mut host.ctl_srv,
+        channel: host.channel.as_mut(),
+        embedded_running: host.embedded_running.take(),
+        exit_code,
+        degraded_detach,
+        ran_startup_check,
+    })
+}
+
+struct StartedLinkedHost {
+    session_id: ObjectId,
+    engine: Arc<Mutex<EnforcedVfsEngine>>,
+    seal: Arc<SealGuard>,
+    _running: std::os::unix::net::UnixListener,
+    ctl_srv: RunningControlServer,
+    channel: Option<RunningEndpoint>,
+    outbound_addr: Option<std::net::SocketAddr>,
+    embedded_running: Option<EmbeddedGatewayGuard>,
+    start_spec: GuestSessionStart,
+}
+
+fn start_linked_host(
+    mut req: EnforcedSessionRequest<'_>,
+    primary_chain: DelegationChain,
+) -> Result<StartedLinkedHost, String> {
+    let (ctl_guard, ctl_listener) = ControlEndpointGuard::bind_private()?;
+    let prepared = prepare_session_state(&req, ctl_guard.socket_path())?;
+    let (embedded_gw, gw_sock, gw_pub) = prepare_gateway_endpoint(&req, &prepared)?;
+    publish_session_metadata(&req, &prepared, embedded_gw.is_some(), &gw_sock)?;
+    let started_channel =
+        start_linked_channel(req.channel.take(), embedded_gw.as_ref(), req.epoch, &gw_pub)?;
+    let (channel, liveness, outbound_addr) = match started_channel {
+        Some(ch) => (Some(ch.endpoint), Some(ch.liveness), Some(ch.addr)),
+        None => (None, None, None),
+    };
+    let start_spec = build_guest_start_spec(&req, &prepared, outbound_addr.is_some());
+    let seal = Arc::new(SealGuard::new(req.setup.passed.clone(), || {
+        prepared
+            .base_snapshot
+            .project_authorized(&prepared.primary_include, &prepared.primary_excludes)
+    }));
+    let session_id = prepared.session_id;
+    let (engine, embedded_running) = start_host_engine(HostEngineParams {
+        leaf_key: req.leaf_key,
+        primary_chain,
+        epoch: req.epoch,
+        embedded_gw,
+        gw_sock,
+        gw_pub,
+        liveness,
+        prepared,
+        review_overlay: req.changes == SessionChangesMode::Review,
+        now: req.now,
+    })?;
+    let (running, ctl_srv) = spawn_linked_control(
+        ctl_guard,
+        ctl_listener,
+        &engine,
+        req.store,
+        session_id,
+        &seal,
+    )?;
+    Ok(StartedLinkedHost {
+        session_id,
+        engine,
+        seal,
+        _running: running,
+        ctl_srv,
+        channel,
+        outbound_addr,
+        embedded_running,
+        start_spec,
+    })
+}
+
+fn spawn_linked_control(
+    ctl_guard: ControlEndpointGuard,
+    ctl_listener: std::os::unix::net::UnixListener,
+    engine: &Arc<Mutex<EnforcedVfsEngine>>,
+    store: &LocalSessionStore,
+    session_id: ObjectId,
+    seal: &Arc<SealGuard>,
+) -> Result<(std::os::unix::net::UnixListener, RunningControlServer), String> {
+    let running = ctl_listener
+        .try_clone()
+        .map_err(|e| format!("hold session control socket: {e}"))?;
+    let ctl_srv = RunningControlServer::spawn(
+        ctl_guard,
+        ctl_listener,
+        Arc::clone(engine),
+        store.clone(),
+        session_id,
+        Arc::clone(seal),
+    );
+    Ok((running, ctl_srv))
+}
+
+fn prepare_session_state(
+    req: &EnforcedSessionRequest<'_>,
+    control_socket_path: &Path,
+) -> Result<PreparedEnforcedSession, String> {
+    let (live_state_opt, bound_dep) = open_preflight_state(req)?;
+    let prepared = req
+        .store
+        .prepare_enforced_session(PrepareEnforcedParams {
+            workspace_name: &req.workspace_name,
+            changes: req.changes,
+            session_id: req.session_id,
+            worker_chain_bytes: req.worker_chain_bytes,
+            epoch: req.epoch,
+            live_state: live_state_opt.as_ref(),
+            bound_state_deployment: bound_dep,
+            control_socket_path,
+            now: req.now,
+        })
+        .map_err(|e| e.to_string())?;
+    drop(live_state_opt);
+    Ok(prepared)
+}
+
+struct StartedLinkedChannel {
+    endpoint: RunningEndpoint,
+    liveness: LivenessGuard,
+    addr: std::net::SocketAddr,
+}
+
+fn start_linked_channel(
+    channel: Option<ChannelGrant>,
+    embedded_gw: Option<&PreparedEmbeddedGateway>,
+    epoch: &ValidatedEpoch,
+    gw_pub: &EncodedKey,
+) -> Result<Option<StartedLinkedChannel>, String> {
+    let (Some(grant), Some(gateway)) = (channel, embedded_gw) else {
+        return Ok(None);
+    };
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("bind host channel loopback listener: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("read host channel loopback addr: {e}"))?;
+    let (endpoint, liveness) = gateway.start_channel(grant, listener, epoch, gw_pub)?;
+    Ok(Some(StartedLinkedChannel {
+        endpoint,
+        liveness,
+        addr,
+    }))
+}
+
+fn build_guest_start_spec(
+    req: &EnforcedSessionRequest<'_>,
+    prepared: &PreparedEnforcedSession,
+    with_endpoint: bool,
+) -> GuestSessionStart {
+    let (env_pairs, install_git_refusal_shim) = build_guest_env(req, prepared);
+    GuestSessionStart {
+        read_only_mount: req.changes == SessionChangesMode::ReadOnly,
+        with_endpoint,
+        with_terminal: host_has_terminal(),
+        install_git_refusal_shim,
+        env_pairs: env_pairs
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+        passed_env: req
+            .setup
+            .passed
+            .for_exec()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+        program_dirs: req
+            .setup
+            .programs
+            .iter()
+            .map(|p| p.path().display().to_string())
+            .collect(),
+        command: req.command.to_vec(),
+    }
+}
+
+pub(crate) fn run_link_exchange(
+    attach_guest: impl FnOnce(&Path) -> Result<LinkedGuestChild, String>,
+    engine: &Arc<Mutex<EnforcedVfsEngine>>,
+    outbound_addr: Option<std::net::SocketAddr>,
+    start_spec: GuestSessionStart,
+) -> Result<HostLinkOutcome, String> {
+    let mut link_server = SingleAcceptLinkServer::bind_private()?;
+    let mut guest = attach_guest(link_server.socket_path())?;
+    let link_stream = match link_server.accept_one(LINK_ACCEPT_TIMEOUT, || guest.ensure_running()) {
+        Ok(stream) => stream,
+        Err(err) => {
+            guest.kill_and_reap();
+            return Err(err);
+        }
+    };
+    let port = SessionDeliveryPort::new(Arc::clone(engine), outbound_addr);
+    match serve_host_link_with_shutdown(link_stream, &port, start_spec, host_shutdown_requested) {
+        Ok(outcome) => {
+            let _ = guest.finish();
+            Ok(outcome)
+        }
+        Err(err) => {
+            guest.kill_and_reap();
+            Err(format!(
+                "linked guest session terminated fail-closed: {err}"
+            ))
+        }
+    }
+}
+
+fn host_shutdown_requested() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux_sys::has_termination_signal()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn host_has_terminal() -> bool {
+    std::io::stdin().is_terminal()
+        || std::io::stdout().is_terminal()
+        || std::io::stderr().is_terminal()
+}
+
+fn abort_host_services(
+    ctl_srv: &mut RunningControlServer,
+    channel: Option<&mut RunningEndpoint>,
+    engine: &Arc<Mutex<EnforcedVfsEngine>>,
+    embedded_running: Option<EmbeddedGatewayGuard>,
+) {
+    ctl_srv.shutdown();
+    let _ = channel.map(RunningEndpoint::shutdown);
+    let _ = engine.lock().map(|e| e.close_observations());
+    if let Some(mut emb) = embedded_running {
+        let _ = emb.shutdown();
+    }
+}
+
+/// Handle to an attached guest helper process or background link peer.
+pub(crate) struct LinkedGuestChild {
+    child: Option<std::process::Child>,
+}
+
+impl LinkedGuestChild {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn from_child(child: std::process::Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    pub(crate) fn ensure_running(&mut self) -> Result<(), String> {
+        let Some(child) = self.child.as_mut() else {
+            return Err("guest process handle was already reaped".into());
+        };
+        match child.try_wait() {
+            Ok(None) => Ok(()),
+            Ok(Some(status)) => {
+                self.child.take();
+                Err(format!(
+                    "guest process exited before connecting to session link ({status})"
+                ))
+            }
+            Err(err) => Err(format!("poll guest process status: {err}")),
+        }
+    }
+
+    pub(crate) fn finish(&mut self) -> Result<(), String> {
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
+        };
+        let _ = child.wait();
+        Ok(())
+    }
+
+    pub(crate) fn kill_and_reap(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for LinkedGuestChild {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_linux_guest_helper(link_sock: &Path) -> Result<LinkedGuestChild, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("locate capgate binary: {e}"))?;
+    let child = std::process::Command::new(exe)
+        .arg("internal-guest-helper")
+        .arg("--link-unix")
+        .arg(link_sock)
+        .spawn()
+        .map_err(|e| format!("spawn internal-guest-helper: {e}"))?;
+    Ok(LinkedGuestChild::from_child(child))
 }
 
 fn validate_gateway_mode_inputs(mode: &EnforcedGatewayMode<'_>) -> Result<(), String> {
@@ -314,6 +663,183 @@ fn validate_gateway_mode_inputs(mode: &EnforcedGatewayMode<'_>) -> Result<(), St
     }
 }
 
+fn publish_session_metadata(
+    req: &EnforcedSessionRequest<'_>,
+    prepared: &PreparedEnforcedSession,
+    has_embedded: bool,
+    gw_sock: &Path,
+) -> Result<(), String> {
+    if has_embedded {
+        req.store
+            .publish_session_gateway_socket(prepared.session_id, gw_sock)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(channel) = &req.channel {
+        req.store
+            .save_connection_grant(prepared.session_id, channel.chain_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn build_guest_env(
+    req: &EnforcedSessionRequest<'_>,
+    prepared: &PreparedEnforcedSession,
+) -> (Vec<(&'static str, String)>, bool) {
+    let mut env_pairs = req.env_allowlist.scrubbed_env_pairs(
+        prepared.session_id,
+        Path::new("/scratch"),
+        Path::new("/scratch/home"),
+        Path::new("/scratch/tmp"),
+    );
+    let git_in_grant =
+        capgate_protocol::ResourceScope::parse_fs(capgate_protocol::MatchMode::Exact, ".git")
+            .is_ok_and(|scope| {
+                capgate_protocol::carve_out_rule_matches(
+                    &prepared.primary_include,
+                    &prepared.primary_excludes,
+                    &scope,
+                )
+            });
+    let git_in_snapshot = prepared
+        .base_snapshot
+        .entries()
+        .keys()
+        .any(|p| p == ".git" || p.starts_with(".git/"));
+    let install_git_refusal_shim = !git_in_grant && !git_in_snapshot;
+    if install_git_refusal_shim {
+        if let Some((_, path_val)) = env_pairs.iter_mut().find(|(k, _)| *k == "PATH") {
+            *path_val = format!("{GUEST_GIT_SHIM_PATH_DIR}:{path_val}");
+        } else {
+            env_pairs.push(("PATH", format!("{GUEST_GIT_SHIM_PATH_DIR}:/usr/bin:/bin")));
+        }
+    }
+    (env_pairs, install_git_refusal_shim)
+}
+
+struct HostEngineParams<'a> {
+    leaf_key: KeyPair,
+    primary_chain: DelegationChain,
+    epoch: &'a ValidatedEpoch,
+    embedded_gw: Option<PreparedEmbeddedGateway>,
+    gw_sock: PathBuf,
+    gw_pub: EncodedKey,
+    liveness: Option<LivenessGuard>,
+    prepared: PreparedEnforcedSession,
+    review_overlay: bool,
+    now: u64,
+}
+
+fn start_host_engine(
+    p: HostEngineParams<'_>,
+) -> Result<(Arc<Mutex<EnforcedVfsEngine>>, Option<EmbeddedGatewayGuard>), String> {
+    let revocation_tracker = p
+        .embedded_gw
+        .as_ref()
+        .map(|_| Arc::new(SessionRevocationTracker::default()));
+    let in_process_port = match p.embedded_gw.as_ref() {
+        Some(gateway) => {
+            let obs: Option<GatewayObserver> = revocation_tracker.as_ref().map(|tracker| {
+                let t = Arc::clone(tracker);
+                Arc::new(move |gw: &Gateway| t.sync_from_gateway(gw)) as GatewayObserver
+            });
+            Some(gateway.open_in_process_port(&p.leaf_key, &p.primary_chain, obs)?)
+        }
+        None => None,
+    };
+    let embedded_running = p.embedded_gw.map(|gateway| {
+        gateway.spawn_serve_thread(p.liveness, revocation_tracker.as_ref().map(Arc::clone))
+    });
+    let engine = init_enforced_vfs_engine(
+        p.leaf_key,
+        p.primary_chain,
+        p.epoch,
+        match in_process_port {
+            Some(port) => VfsGatewayEndpoint::InProcess {
+                port,
+                revocation: revocation_tracker,
+            },
+            None => VfsGatewayEndpoint::ExternalSocket {
+                gateway_pub: p.gw_pub,
+                gateway_socket: p.gw_sock,
+                revocation: revocation_tracker,
+            },
+        },
+        p.prepared,
+        p.review_overlay,
+        p.now,
+    )?;
+    Ok((engine, embedded_running))
+}
+
+struct FinalizeSessionParams<'a> {
+    store: &'a LocalSessionStore,
+    session_id: ObjectId,
+    engine: &'a Arc<Mutex<EnforcedVfsEngine>>,
+    seal: &'a SealGuard,
+    ctl_srv: &'a mut RunningControlServer,
+    channel: Option<&'a mut RunningEndpoint>,
+    embedded_running: Option<EmbeddedGatewayGuard>,
+    exit_code: i32,
+    degraded_detach: bool,
+    ran_startup_check: bool,
+}
+
+fn finalize_host_session(mut p: FinalizeSessionParams<'_>) -> Result<EnforcedSessionEnd, String> {
+    p.ctl_srv.shutdown();
+    let traffic = p.channel.map(RunningEndpoint::shutdown);
+    let traffic = if p.ran_startup_check {
+        traffic.map(Traffic::without_startup_check)
+    } else {
+        traffic
+    };
+    let obs_closed = p
+        .engine
+        .lock()
+        .map_err(|_| "VFS mutex poisoned on teardown".to_owned())?
+        .close_observations();
+    let settled = match p.embedded_running.take() {
+        Some(mut emb) => emb.shutdown(),
+        None => Ok(()),
+    };
+    let settled = obs_closed.and(settled);
+    let final_overlay = p
+        .engine
+        .lock()
+        .map_err(|_| "VFS mutex poisoned on teardown".to_owned())?
+        .export_review_overlay()
+        .map_err(|e| e.to_string())?;
+    let seal = p.seal;
+    let (final_overlay, held_back) = match final_overlay {
+        Some(staged) => {
+            let (kept, held_back) = seal.hold_back(staged).map_err(|e| e.to_string())?;
+            (Some(kept), held_back)
+        }
+        None => (None, Vec::new()),
+    };
+    if !held_back.is_empty() {
+        p.store
+            .save_review_notices(p.session_id, &held_back)
+            .map_err(|e| e.to_string())?;
+    }
+    let view = p
+        .store
+        .finish_enforced_session(
+            p.session_id,
+            final_overlay.as_ref(),
+            p.exit_code,
+            p.degraded_detach,
+        )
+        .map_err(|e| e.to_string())?;
+    // Keep the child's staged edits even when the audit log could not be settled.
+    settled?;
+    Ok(EnforcedSessionEnd {
+        view,
+        traffic,
+        held_back,
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn run_enforced_on_linux(
     req: EnforcedSessionRequest<'_>,
@@ -340,49 +866,10 @@ fn run_enforced_on_linux(
     drop(live_state_opt);
 
     let (embedded_gw, gw_sock, gw_pub) = prepare_gateway_endpoint(&req, &prepared)?;
-    if embedded_gw.is_some() {
-        req.store
-            .publish_session_gateway_socket(prepared.session_id, &gw_sock)
-            .map_err(|e| e.to_string())?;
-    }
-    if let Some(channel) = &req.channel {
-        req.store
-            .save_connection_grant(prepared.session_id, channel.chain_bytes())
-            .map_err(|e| e.to_string())?;
-    }
+    publish_session_metadata(&req, &prepared, embedded_gw.is_some(), &gw_sock)?;
     let (forbidden_dirs, forbidden_files) =
         collect_forbidden_host_paths(&req, &ctl_guard, embedded_gw.as_ref(), &gw_sock);
-    let mut env_pairs = req.env_allowlist.scrubbed_env_pairs(
-        prepared.session_id,
-        Path::new("/scratch"),
-        Path::new("/scratch/home"),
-        Path::new("/scratch/tmp"),
-    );
-    let git_in_grant =
-        capgate_protocol::ResourceScope::parse_fs(capgate_protocol::MatchMode::Exact, ".git")
-            .is_ok_and(|scope| {
-                capgate_protocol::carve_out_rule_matches(
-                    &prepared.primary_include,
-                    &prepared.primary_excludes,
-                    &scope,
-                )
-            });
-    let git_in_snapshot = prepared
-        .base_snapshot
-        .entries()
-        .keys()
-        .any(|p| p == ".git" || p.starts_with(".git/"));
-    let install_git_refusal_shim = !git_in_grant && !git_in_snapshot;
-    if install_git_refusal_shim {
-        if let Some((_, path_val)) = env_pairs.iter_mut().find(|(k, _)| *k == "PATH") {
-            *path_val = format!("{}:{path_val}", linux_sys::GUEST_GIT_SHIM_DIR);
-        } else {
-            env_pairs.push((
-                "PATH",
-                format!("{}:/usr/bin:/bin", linux_sys::GUEST_GIT_SHIM_DIR),
-            ));
-        }
-    }
+    let (env_pairs, install_git_refusal_shim) = build_guest_env(&req, &prepared);
 
     // Fork the namespace child BEFORE spawning background threads in the supervisor process!
     let spawned = linux_sys::spawn_isolated_fuse_child(linux_sys::LinuxChildSpec {
@@ -430,47 +917,24 @@ fn run_enforced_supervisor_threads(
         _ => None,
     };
     let (mut channel, liveness) = channel.unzip();
-    let revocation_tracker = embedded_gw
-        .as_ref()
-        .map(|_| Arc::new(SessionRevocationTracker::default()));
-    let in_process_port = match embedded_gw.as_ref() {
-        Some(gateway) => {
-            let obs: Option<GatewayObserver> = revocation_tracker.as_ref().map(|tracker| {
-                let t = Arc::clone(tracker);
-                Arc::new(move |gw: &Gateway| t.sync_from_gateway(gw)) as GatewayObserver
-            });
-            Some(gateway.open_in_process_port(&req.leaf_key, &primary_chain, obs)?)
-        }
-        None => None,
-    };
-    let mut embedded_running = embedded_gw.map(|gateway| {
-        gateway.spawn_serve_thread(liveness, revocation_tracker.as_ref().map(Arc::clone))
-    });
     let session_id = prepared.session_id;
     let seal = Arc::new(SealGuard::new(req.setup.passed.clone(), || {
         prepared
             .base_snapshot
             .project_authorized(&prepared.primary_include, &prepared.primary_excludes)
     }));
-    let engine = init_enforced_vfs_engine(
-        req.leaf_key,
+    let (engine, embedded_running) = start_host_engine(HostEngineParams {
+        leaf_key: req.leaf_key,
         primary_chain,
-        req.epoch,
-        match in_process_port {
-            Some(port) => VfsGatewayEndpoint::InProcess {
-                port,
-                revocation: revocation_tracker,
-            },
-            None => VfsGatewayEndpoint::ExternalSocket {
-                gateway_pub: gw_pub,
-                gateway_socket: gw_sock,
-                revocation: revocation_tracker,
-            },
-        },
+        epoch: req.epoch,
+        embedded_gw,
+        gw_sock,
+        gw_pub,
+        liveness,
         prepared,
-        req.changes == SessionChangesMode::Review,
-        req.now,
-    )?;
+        review_overlay: req.changes == SessionChangesMode::Review,
+        now: req.now,
+    })?;
     // Keeps the session visible as running until its edits are saved or this process dies.
     let _running = ctl_listener
         .try_clone()
@@ -497,55 +961,21 @@ fn run_enforced_supervisor_threads(
         spawned.host_uid,
     )?;
     drop(terminal);
-    ctl_srv.shutdown();
-    let traffic = channel.as_mut().map(RunningEndpoint::shutdown);
-    let traffic = traffic.map(Traffic::without_startup_check);
     let degraded_detach = child_detach || !wait_for_fuse_drain(&fuse_done, fuse_join);
-    let obs_closed = engine
-        .lock()
-        .map_err(|_| "VFS mutex poisoned on teardown".to_owned())?
-        .close_observations();
-    let settled = match embedded_running.take() {
-        Some(mut emb) => emb.shutdown(),
-        None => Ok(()),
-    };
-    let settled = obs_closed.and(settled);
-    let final_overlay = engine
-        .lock()
-        .map_err(|_| "VFS mutex poisoned on teardown".to_owned())?
-        .export_review_overlay()
-        .map_err(|e| e.to_string())?;
-    let (final_overlay, held_back) = match final_overlay {
-        Some(staged) => {
-            let (kept, held_back) = seal.hold_back(staged).map_err(|e| e.to_string())?;
-            (Some(kept), held_back)
-        }
-        None => (None, Vec::new()),
-    };
-    if !held_back.is_empty() {
-        req.store
-            .save_review_notices(session_id, &held_back)
-            .map_err(|e| e.to_string())?;
-    }
-    let view = req
-        .store
-        .finish_enforced_session(
-            session_id,
-            final_overlay.as_ref(),
-            exit_code,
-            degraded_detach,
-        )
-        .map_err(|e| e.to_string())?;
-    // Keep the child's staged edits even when the audit log could not be settled.
-    settled?;
-    Ok(EnforcedSessionEnd {
-        view,
-        traffic,
-        held_back,
+    finalize_host_session(FinalizeSessionParams {
+        store: req.store,
+        session_id,
+        engine: &engine,
+        seal: &seal,
+        ctl_srv: &mut ctl_srv,
+        channel: channel.as_mut(),
+        embedded_running,
+        exit_code,
+        degraded_detach,
+        ran_startup_check: true,
     })
 }
 
-#[cfg(target_os = "linux")]
 enum VfsGatewayEndpoint {
     InProcess {
         port: InProcessPort,
@@ -558,7 +988,6 @@ enum VfsGatewayEndpoint {
     },
 }
 
-#[cfg(target_os = "linux")]
 fn init_enforced_vfs_engine(
     leaf_key: KeyPair,
     primary_chain: DelegationChain,
@@ -567,7 +996,7 @@ fn init_enforced_vfs_engine(
     prepared: PreparedEnforcedSession,
     review_overlay: bool,
     now: u64,
-) -> Result<Arc<std::sync::Mutex<EnforcedVfsEngine>>, String> {
+) -> Result<Arc<Mutex<EnforcedVfsEngine>>, String> {
     let source = match endpoint {
         VfsGatewayEndpoint::InProcess { port, revocation } => {
             KeyringGatewaySource::connect_in_process(
@@ -603,26 +1032,26 @@ fn init_enforced_vfs_engine(
         review_overlay,
         budgets: OverlayBudgets::default(),
     })?;
-    Ok(Arc::new(std::sync::Mutex::new(engine)))
+    Ok(Arc::new(Mutex::new(engine)))
 }
 
 #[cfg(target_os = "linux")]
 fn spawn_fuse_worker(
-    engine: Arc<std::sync::Mutex<EnforcedVfsEngine>>,
+    engine: Arc<Mutex<EnforcedVfsEngine>>,
     fuse_file: std::fs::File,
     uid: u32,
     gid: u32,
 ) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
     let fuse_done = Arc::new(AtomicBool::new(false));
     let fuse_done_flag = Arc::clone(&fuse_done);
+    let port = SessionDeliveryPort::new(engine, None);
     let join = std::thread::spawn(move || {
-        let _ = fuse_bridge::LinuxFuseBridge::serve_fd(engine, fuse_file, uid, gid);
+        let _ = fuse_bridge::LinuxFuseBridge::serve_fd(port, fuse_file, uid, gid);
         fuse_done_flag.store(true, Ordering::SeqCst);
     });
     (fuse_done, join)
 }
 
-#[cfg(target_os = "linux")]
 fn open_preflight_state(
     req: &EnforcedSessionRequest<'_>,
 ) -> Result<(Option<StateStore>, Option<capgate_protocol::Deployment>), String> {
@@ -636,7 +1065,6 @@ fn open_preflight_state(
     }
 }
 
-#[cfg(target_os = "linux")]
 fn prepare_gateway_endpoint(
     req: &EnforcedSessionRequest<'_>,
     prepared: &PreparedEnforcedSession,
@@ -677,7 +1105,6 @@ fn prepare_gateway_endpoint(
 /// Resolve `(bound_root, materialized_view_root)` and require the live tree to equal the session
 /// snapshot over the bound extent. Keeps `bound_root` pinned for `WorkspaceChanged` detection
 /// while serving symlink-free regular files from `prepared.head.tree_path()`.
-#[cfg(target_os = "linux")]
 fn verify_backing_tree<'a>(
     tree: BackingTree<'a>,
     prepared: &'a PreparedEnforcedSession,
@@ -710,12 +1137,14 @@ fn collect_forbidden_host_paths(
     embedded: Option<&PreparedEmbeddedGateway>,
     gw_sock: &Path,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let mut dirs = vec![
-        canonical_or_owned(req.store.root_path()),
-        ctl_guard.dir_path().to_path_buf(),
-    ];
-    if let Some(emb) = embedded {
-        dirs.push(emb.dir_path().to_path_buf());
+    let mut dirs = vec![canonical_or_owned(req.store.root_path())];
+    if let Some(parent) = ctl_guard.socket_path().parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    if let Some(emb) = embedded
+        && let Some(parent) = emb.socket_path().parent()
+    {
+        dirs.push(parent.to_path_buf());
     }
     if let EnforcedGatewayMode::EmbeddedState { backing_tree, .. } = &req.gateway_mode
         && let Some(ws) = backing_tree.provisioned_dir()
@@ -763,17 +1192,15 @@ fn canonical_or_owned(p: &Path) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 
-#[cfg(target_os = "linux")]
 struct PreparedEmbeddedGateway {
     dir: PathBuf,
     sock_path: PathBuf,
     server: GatewayServer,
-    gateway: Arc<std::sync::Mutex<Gateway>>,
+    gateway: Arc<Mutex<Gateway>>,
     connector: Arc<OutboundConnector>,
     exports: Option<ServerExportConfig>,
 }
 
-#[cfg(target_os = "linux")]
 fn export_paths(cfg: Option<&ServerExportConfig>) -> Option<ExportPaths<'_>> {
     cfg.map(|c| ExportPaths {
         jsonl: &c.jsonl_path,
@@ -781,7 +1208,6 @@ fn export_paths(cfg: Option<&ServerExportConfig>) -> Option<ExportPaths<'_>> {
     })
 }
 
-#[cfg(target_os = "linux")]
 impl PreparedEmbeddedGateway {
     fn bind(
         state_path: &Path,
@@ -791,55 +1217,20 @@ impl PreparedEmbeddedGateway {
         gateway_key: KeyPair,
         exports: Option<ServerExportConfig>,
     ) -> Result<Self, String> {
-        use std::os::unix::fs::DirBuilderExt;
-        let store = StateStore::open_existing(state_path, expected_deployment)
-            .map_err(|e| e.to_string())?;
-        let hwm = store.clock_high_water().map_err(|e| e.to_string())?;
-        let clock = AnchoredClock::from_system_checked(hwm).map_err(|e| e.to_string())?;
-        let exec = WorkspaceExecutor::open_with_materialized_view(
+        let (gateway, connector) = open_embedded_gateway(
+            state_path,
+            expected_deployment,
             workspace_root,
             materialized_view_root,
-            EnforcementMode::Enforced,
-            "enforced-session-exec",
-        )
-        .map_err(|e| e.to_string())?;
-        let mut gateway = Gateway::new(
-            store,
-            EvaluatorBackend::ReferenceRust,
             gateway_key,
-            exec,
-            clock,
-        )
-        .map_err(|e| e.to_string())?;
-        // Always registered: an earlier session on this state may have left a connection to settle.
-        // Without a grant, no action can reach it.
-        let connector = Arc::new(OutboundConnector::new(PublicDialer::default()));
-        gateway
-            .register_adapter(connector.clone())
-            .map_err(|e| e.to_string())?;
-        gateway
-            .settle_before_serving(export_paths(exports.as_ref()))
-            .map_err(|e| format!("settle embedded gateway state: {e}"))?;
-        let nonce = random_object_id().map_err(|e| e.to_string())?;
-        let short = &to_hex(nonce.as_bytes())[..16];
-        let dir = std::env::temp_dir().join(format!("cg-egw-{short}"));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|e| format!("create embedded gateway dir: {e}"))?;
-        let sock_path = dir.join("gw.sock");
-        let server = match GatewayServer::bind(&gateway, &sock_path, 0o600, exports.clone()) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(format!("bind embedded GatewayServer: {e}"));
-            }
-        };
+            exports.as_ref(),
+        )?;
+        let (dir, sock_path, server) = bind_embedded_socket(&gateway, exports.clone())?;
         Ok(Self {
             dir,
             sock_path,
             server,
-            gateway: Arc::new(std::sync::Mutex::new(gateway)),
+            gateway: Arc::new(Mutex::new(gateway)),
             connector,
             exports,
         })
@@ -866,7 +1257,7 @@ impl PreparedEmbeddedGateway {
     fn start_channel(
         &self,
         grant: ChannelGrant,
-        listener: std::net::TcpListener,
+        listener: TcpListener,
         epoch: &ValidatedEpoch,
         gateway_pub: &EncodedKey,
     ) -> Result<(RunningEndpoint, LivenessGuard), String> {
@@ -882,10 +1273,6 @@ impl PreparedEmbeddedGateway {
         let endpoint = RunningEndpoint::start(listener, target, opener, lifecycle, expires_at)
             .map_err(|e| format!("start session endpoint: {e}"))?;
         Ok((endpoint, liveness))
-    }
-
-    fn dir_path(&self) -> &Path {
-        &self.dir
     }
 
     fn socket_path(&self) -> &Path {
@@ -940,7 +1327,6 @@ impl PreparedEmbeddedGateway {
     }
 }
 
-#[cfg(target_os = "linux")]
 struct EmbeddedGatewayGuard {
     dir: PathBuf,
     sock_path: PathBuf,
@@ -948,7 +1334,6 @@ struct EmbeddedGatewayGuard {
     join: Option<std::thread::JoinHandle<Result<(), RuntimeError>>>,
 }
 
-#[cfg(target_os = "linux")]
 impl EmbeddedGatewayGuard {
     /// Stop serving, then report whether the final checkpoint and export succeeded.
     fn shutdown(&mut self) -> Result<(), String> {
@@ -966,9 +1351,70 @@ impl EmbeddedGatewayGuard {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for EmbeddedGatewayGuard {
     fn drop(&mut self) {
         let _ = self.shutdown();
     }
+}
+
+fn open_embedded_gateway(
+    state_path: &Path,
+    expected_deployment: &capgate_protocol::Deployment,
+    workspace_root: &Path,
+    materialized_view_root: &Path,
+    gateway_key: KeyPair,
+    exports: Option<&ServerExportConfig>,
+) -> Result<(Gateway, Arc<OutboundConnector>), String> {
+    let store =
+        StateStore::open_existing(state_path, expected_deployment).map_err(|e| e.to_string())?;
+    let hwm = store.clock_high_water().map_err(|e| e.to_string())?;
+    let clock = AnchoredClock::from_system_checked(hwm).map_err(|e| e.to_string())?;
+    let exec = WorkspaceExecutor::open_with_materialized_view(
+        workspace_root,
+        materialized_view_root,
+        EnforcementMode::Enforced,
+        "enforced-session-exec",
+    )
+    .map_err(|e| e.to_string())?;
+    let mut gateway = Gateway::new(
+        store,
+        EvaluatorBackend::ReferenceRust,
+        gateway_key,
+        exec,
+        clock,
+    )
+    .map_err(|e| e.to_string())?;
+    // Always registered: an earlier session on this state may have left a connection to settle.
+    // Without a grant, no action can reach it.
+    let connector = Arc::new(OutboundConnector::new(PublicDialer::default()));
+    gateway
+        .register_adapter(connector.clone())
+        .map_err(|e| e.to_string())?;
+    gateway
+        .settle_before_serving(export_paths(exports))
+        .map_err(|e| format!("settle embedded gateway state: {e}"))?;
+    Ok((gateway, connector))
+}
+
+fn bind_embedded_socket(
+    gateway: &Gateway,
+    exports: Option<ServerExportConfig>,
+) -> Result<(PathBuf, PathBuf, GatewayServer), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let nonce = random_object_id().map_err(|e| e.to_string())?;
+    let short = &to_hex(nonce.as_bytes())[..16];
+    let dir = std::env::temp_dir().join(format!("cg-egw-{short}"));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("create embedded gateway dir: {e}"))?;
+    let sock_path = dir.join("gw.sock");
+    let server = match GatewayServer::bind(gateway, &sock_path, 0o600, exports) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("bind embedded GatewayServer: {e}"));
+        }
+    };
+    Ok((dir, sock_path, server))
 }

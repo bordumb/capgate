@@ -18,6 +18,7 @@ use capgate_runtime::local_session::{
     WorkspaceTreeSnapshot,
 };
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -39,12 +40,14 @@ impl WritebackStatus {
 }
 
 /// Phase 1 pre-check: confirm every changed path in `manifest` still matches `base_snap` on disk
-/// inside `project_dir` (and contains zero symlinks along the path) BEFORE committing apply.
+/// inside `project_dir` (and contains zero symlinks along the path) and has zero case-only path
+/// collisions before committing apply (`Spec 0029 §3.4`, `Spec 0033 §4`).
 pub(super) fn preflight_project_writeback(
     project_dir: &Path,
     manifest: &FrozenCandidateManifest,
     base_snap: &WorkspaceTreeSnapshot,
 ) -> CliResult<()> {
+    check_case_collisions(project_dir, manifest, base_snap)?;
     let mut conflicts = Vec::new();
     for ch in manifest.changes() {
         if let Err(reason) = verify_path_matches_expected(
@@ -68,6 +71,140 @@ pub(super) fn preflight_project_writeback(
         .into());
     }
     Ok(())
+}
+
+/// Refuse to apply changes whose resulting paths collide when compared case-insensitively
+/// (`Login.rs` vs `login.rs`), protecting case-insensitive filesystems from silent overwrite.
+fn check_case_collisions(
+    project_dir: &Path,
+    manifest: &FrozenCandidateManifest,
+    base_snap: &WorkspaceTreeSnapshot,
+) -> CliResult<()> {
+    let mut post_paths: BTreeSet<String> = base_snap.entries().keys().cloned().collect();
+    let mut deleted: BTreeSet<&str> = BTreeSet::new();
+    let mut added: Vec<&str> = Vec::new();
+    for ch in manifest.changes() {
+        match ch.op() {
+            CandidateChangeOp::Added => {
+                post_paths.insert(ch.path().to_owned());
+                added.push(ch.path());
+            }
+            CandidateChangeOp::Modified => {
+                post_paths.insert(ch.path().to_owned());
+            }
+            CandidateChangeOp::Deleted => {
+                post_paths.remove(ch.path());
+                deleted.insert(ch.path());
+            }
+        }
+    }
+    check_case_only_renames(&deleted, &added)?;
+    for rel_path in &added {
+        collect_disk_ancestor_siblings(project_dir, rel_path, &deleted, &mut post_paths);
+    }
+
+    let mut folded: BTreeMap<String, String> = BTreeMap::new();
+    for path in &post_paths {
+        register_case_folded(&mut folded, path)?;
+        let mut cursor = path.as_str();
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            register_case_folded(&mut folded, parent)?;
+            cursor = parent;
+        }
+    }
+    Ok(())
+}
+
+/// Refuse case-only rename/replace pairs (`Deleted("src/login.rs")` + `Added("src/Login.rs")`),
+/// which collide on case-insensitive filesystems such as default macOS APFS.
+fn check_case_only_renames(deleted: &BTreeSet<&str>, added: &[&str]) -> CliResult<()> {
+    let folded_deleted: BTreeMap<String, &str> =
+        deleted.iter().map(|d| (d.to_lowercase(), *d)).collect();
+    for add in added {
+        let key = add.to_lowercase();
+        if let Some(&del) = folded_deleted.get(&key)
+            && del != *add
+        {
+            return Err(case_collision_error(del, add).into());
+        }
+    }
+    Ok(())
+}
+
+/// Walk every existing ancestor directory of `rel_path` from the project root downward so a new
+/// nested directory (e.g. `src/Auth/helper.rs`) still detects an untouched case-colliding sibling
+/// (`src/auth`) on disk even when `src/Auth` does not yet exist.
+fn collect_disk_ancestor_siblings(
+    project_dir: &Path,
+    rel_path: &str,
+    deleted: &BTreeSet<&str>,
+    post_paths: &mut BTreeSet<String>,
+) {
+    collect_dir_entries(project_dir, "", deleted, post_paths);
+    let mut prefix = String::new();
+    let segments: Vec<&str> = rel_path.split('/').collect();
+    for seg in &segments[..segments.len().saturating_sub(1)] {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        collect_dir_entries(project_dir, &prefix, deleted, post_paths);
+    }
+}
+
+fn collect_dir_entries(
+    project_dir: &Path,
+    parent_rel: &str,
+    deleted: &BTreeSet<&str>,
+    post_paths: &mut BTreeSet<String>,
+) {
+    let parent_dir = if parent_rel.is_empty() {
+        project_dir.to_path_buf()
+    } else {
+        project_dir.join(parent_rel)
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&parent_dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&parent_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let sibling_rel = if parent_rel.is_empty() {
+            name
+        } else {
+            format!("{parent_rel}/{name}")
+        };
+        if !deleted.contains(sibling_rel.as_str()) {
+            post_paths.insert(sibling_rel);
+        }
+    }
+}
+
+fn register_case_folded(folded: &mut BTreeMap<String, String>, path: &str) -> CliResult<()> {
+    let key = path.to_lowercase();
+    if let Some(existing) = folded.get(&key) {
+        if existing != path {
+            return Err(case_collision_error(existing, path).into());
+        }
+    } else {
+        folded.insert(key, path.to_owned());
+    }
+    Ok(())
+}
+
+fn case_collision_error(first: &str, second: &str) -> CliError {
+    CliError::new(
+        "case_collision",
+        format!("refusing to apply changes: '{first}' and '{second}' differ only in letter case"),
+    )
+    .with_why("case-insensitive filesystems cannot store both paths without overwriting one")
 }
 
 /// Return `true` iff a private writeback journal for `session_id` exists in `in_progress` state.
@@ -162,7 +299,18 @@ fn run_writeback_steps(
         manifest.review_id(),
         "in_progress",
     )?;
-    for ch in manifest.changes() {
+    // Apply deletions before additions/modifications as defense-in-depth on case-insensitive disks.
+    for ch in manifest
+        .changes()
+        .iter()
+        .filter(|c| c.op() == CandidateChangeOp::Deleted)
+        .chain(
+            manifest
+                .changes()
+                .iter()
+                .filter(|c| c.op() != CandidateChangeOp::Deleted),
+        )
+    {
         apply_single_change(
             project_dir,
             ch.path(),
@@ -556,6 +704,156 @@ mod tests {
             std::fs::read(proj.join("src/lib.txt")).unwrap(),
             b"original lib\n"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn writeback_preflight_rejects_case_only_path_collision() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cg-wb-case-{}-{}",
+            std::process::id(),
+            capgate_protocol::to_hex(capgate_runtime::random_object_id().unwrap().as_bytes())
+        ));
+        let proj = tmp.join("project");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("src/login.rs"), b"pub fn login() {}\n").unwrap();
+
+        let inc = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src").unwrap();
+        let base_snap = WorkspaceTreeSnapshot::scan_subset_dir(&proj, &inc, &[]).unwrap();
+
+        let mut cand_entries = base_snap.entries().clone();
+        cand_entries.insert(
+            "src/Login.rs".to_owned(),
+            SnapshotObject::new_file("src/Login.rs", 0o644, b"pub fn colliding() {}\n".to_vec())
+                .unwrap(),
+        );
+        let cand_snap = WorkspaceTreeSnapshot::from_entries_checked(cand_entries).unwrap();
+        let base_raw = base_snap.encode_canonical();
+        let cand_raw = cand_snap.encode_canonical();
+
+        let manifest = FrozenCandidateManifest::build(
+            capgate_runtime::random_object_id().unwrap(),
+            capgate_runtime::random_object_id().unwrap(),
+            1,
+            &base_snap,
+            &base_raw,
+            &cand_snap,
+            &cand_raw,
+        )
+        .unwrap();
+
+        let err = preflight_project_writeback(&proj, &manifest, &base_snap)
+            .expect_err("case-only collision between src/login.rs and src/Login.rs must fail");
+        let cli_err = err
+            .downcast_ref::<CliError>()
+            .expect("expected structured CliError");
+        assert_eq!(cli_err.code, "case_collision");
+        assert!(cli_err.what.contains("src/login.rs"));
+        assert!(cli_err.what.contains("src/Login.rs"));
+        assert_eq!(
+            std::fs::read(proj.join("src/login.rs")).unwrap(),
+            b"pub fn login() {}\n"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn writeback_preflight_rejects_case_only_rename() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cg-wb-case-rename-{}-{}",
+            std::process::id(),
+            capgate_protocol::to_hex(capgate_runtime::random_object_id().unwrap().as_bytes())
+        ));
+        let proj = tmp.join("project");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("src/login.rs"), b"pub fn login() {}\n").unwrap();
+
+        let inc = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src").unwrap();
+        let base_snap = WorkspaceTreeSnapshot::scan_subset_dir(&proj, &inc, &[]).unwrap();
+
+        let mut cand_entries = base_snap.entries().clone();
+        cand_entries.remove("src/login.rs");
+        cand_entries.insert(
+            "src/Login.rs".to_owned(),
+            SnapshotObject::new_file("src/Login.rs", 0o644, b"pub fn login() {}\n".to_vec())
+                .unwrap(),
+        );
+        let cand_snap = WorkspaceTreeSnapshot::from_entries_checked(cand_entries).unwrap();
+        let base_raw = base_snap.encode_canonical();
+        let cand_raw = cand_snap.encode_canonical();
+
+        let manifest = FrozenCandidateManifest::build(
+            capgate_runtime::random_object_id().unwrap(),
+            capgate_runtime::random_object_id().unwrap(),
+            1,
+            &base_snap,
+            &base_raw,
+            &cand_snap,
+            &cand_raw,
+        )
+        .unwrap();
+
+        let err = preflight_project_writeback(&proj, &manifest, &base_snap)
+            .expect_err("case-only rename src/login.rs -> src/Login.rs must fail closed");
+        let cli_err = err
+            .downcast_ref::<CliError>()
+            .expect("expected structured CliError");
+        assert_eq!(cli_err.code, "case_collision");
+        assert!(cli_err.what.contains("src/login.rs"));
+        assert!(cli_err.what.contains("src/Login.rs"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn writeback_preflight_rejects_nested_new_dir_case_collision() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cg-wb-case-dir-{}-{}",
+            std::process::id(),
+            capgate_protocol::to_hex(capgate_runtime::random_object_id().unwrap().as_bytes())
+        ));
+        let proj = tmp.join("project");
+        std::fs::create_dir_all(proj.join("src/auth")).unwrap();
+        std::fs::create_dir_all(proj.join("src/other")).unwrap();
+        std::fs::write(proj.join("src/auth/existing.rs"), b"pub fn existing() {}\n").unwrap();
+        std::fs::write(proj.join("src/other/file.rs"), b"pub fn other() {}\n").unwrap();
+
+        // Narrow base snapshot that only includes `src/other`, leaving `src/auth` untouched on disk.
+        let inc = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src/other").unwrap();
+        let base_snap = WorkspaceTreeSnapshot::scan_subset_dir(&proj, &inc, &[]).unwrap();
+
+        let mut cand_entries = base_snap.entries().clone();
+        cand_entries.insert(
+            "src/Auth/helper.rs".to_owned(),
+            SnapshotObject::new_file(
+                "src/Auth/helper.rs",
+                0o644,
+                b"pub fn helper() {}\n".to_vec(),
+            )
+            .unwrap(),
+        );
+        let cand_snap = WorkspaceTreeSnapshot::from_entries_checked(cand_entries).unwrap();
+        let base_raw = base_snap.encode_canonical();
+        let cand_raw = cand_snap.encode_canonical();
+
+        let manifest = FrozenCandidateManifest::build(
+            capgate_runtime::random_object_id().unwrap(),
+            capgate_runtime::random_object_id().unwrap(),
+            1,
+            &base_snap,
+            &base_raw,
+            &cand_snap,
+            &cand_raw,
+        )
+        .unwrap();
+
+        let err = preflight_project_writeback(&proj, &manifest, &base_snap)
+            .expect_err("new nested dir src/Auth colliding with on-disk src/auth must fail closed");
+        let cli_err = err
+            .downcast_ref::<CliError>()
+            .expect("expected structured CliError");
+        assert_eq!(cli_err.code, "case_collision");
+        assert!(cli_err.what.contains("src/Auth"));
+        assert!(cli_err.what.contains("src/auth"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

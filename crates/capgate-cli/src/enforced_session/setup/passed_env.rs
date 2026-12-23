@@ -1,11 +1,8 @@
 //! Variables the owner passes into a session, and keeping their values out of anything Capgate
 //! stores (`Spec 0031 §3.6`).
 
-#[cfg(any(target_os = "linux", test))]
 use crate::format::escape_terminal_text;
-#[cfg(any(target_os = "linux", test))]
 use capgate_runtime::{RuntimeError, local_session::WorkspaceTreeSnapshot};
-#[cfg(any(target_os = "linux", test))]
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
@@ -17,7 +14,6 @@ const MIN_VALUE_BYTES: usize = 8;
 
 struct PassedVariable {
     name: String,
-    #[cfg(any(target_os = "linux", test))]
     value: String,
 }
 
@@ -78,7 +74,6 @@ impl PassedVariables {
             if passed.iter().all(|known| known.name != *name) {
                 passed.push(PassedVariable {
                     name: name.clone(),
-                    #[cfg(any(target_os = "linux", test))]
                     value,
                 });
             }
@@ -91,7 +86,6 @@ impl PassedVariables {
     }
 
     /// Names and values, for starting the session's program and nothing else.
-    #[cfg(target_os = "linux")]
     pub fn for_exec(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0
             .iter()
@@ -115,13 +109,11 @@ fn is_reserved(name: &str) -> bool {
 
 /// Refuses changes that contain a passed value. It finds exact copies only: an encoded or split
 /// copy passes.
-#[cfg(any(target_os = "linux", test))]
 pub(crate) struct SealGuard {
     passed: PassedVariables,
     base: Option<WorkspaceTreeSnapshot>,
 }
 
-#[cfg(any(target_os = "linux", test))]
 impl SealGuard {
     /// `base` is what the session started from. It is only built when there is a value to find.
     pub fn new(passed: PassedVariables, base: impl FnOnce() -> WorkspaceTreeSnapshot) -> Self {
@@ -185,7 +177,6 @@ impl SealGuard {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|part| part == needle)
 }

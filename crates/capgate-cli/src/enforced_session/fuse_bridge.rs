@@ -1,9 +1,12 @@
-//! Thin Linux `fuser::Filesystem` adapter bridging `/dev/fuse` requests to [`EnforcedVfsEngine`]
-//! with `FOPEN_DIRECT_IO`, `Duration::ZERO` attribute/entry TTLs, disabled kernel page/writeback
-//! caches, and strict caller UID matching (`Spec 0005 §6`, `Spec 0026 §3.1–3.3`).
+//! Thin Linux `fuser::Filesystem` adapter bridging `/dev/fuse` requests to any
+//! [`FileOpTransport`] (`SessionDeliveryPort` locally on Linux or `LinkFileClient` inside a
+//! guest helper) with `FOPEN_DIRECT_IO`, `Duration::ZERO` attribute/entry TTLs, disabled kernel
+//! page/writeback caches, and strict caller UID matching (`Spec 0005 §6`, `Spec 0026 §3.1–3.3`,
+//! `Spec 0033 §3.1`).
 
+use super::link::wire::MAX_LINK_FILE_IO_BYTES;
+use super::port::{FileMutation, FileOpReply, FileOpRequest, FileOpTransport};
 use super::types::{VfsAttr, VfsFault, VfsNodeKind};
-use super::vfs::EnforcedVfsEngine;
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     InitFlags, KernelConfig, LockOwner, Mode, OpenFlags, Owner, RenameFlags, ReplyAttr,
@@ -13,25 +16,24 @@ use fuser::{
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-pub(crate) struct LinuxFuseBridge {
-    engine: Arc<Mutex<EnforcedVfsEngine>>,
+pub(crate) struct LinuxFuseBridge<T: FileOpTransport> {
+    transport: T,
     expected_uid: u32,
     expected_gid: u32,
 }
 
-impl LinuxFuseBridge {
+impl<T: FileOpTransport + 'static> LinuxFuseBridge<T> {
     pub fn serve_fd(
-        engine: Arc<Mutex<EnforcedVfsEngine>>,
+        transport: T,
         fuse_fd: File,
         expected_uid: u32,
         expected_gid: u32,
     ) -> io::Result<()> {
         Session::from_fd(
             Self {
-                engine,
+                transport,
                 expected_uid,
                 expected_gid,
             },
@@ -42,16 +44,11 @@ impl LinuxFuseBridge {
         .run()
     }
 
-    fn with_engine<T>(
-        &self,
-        req: &Request,
-        f: impl FnOnce(&mut EnforcedVfsEngine) -> Result<(T, u64), VfsFault>,
-    ) -> Result<(T, u64), Errno> {
+    fn exec(&self, req: &Request, op: FileOpRequest) -> Result<FileOpReply, Errno> {
         if req.uid() != Some(self.expected_uid) {
             return Err(Errno::EACCES);
         }
-        let mut guard = self.engine.lock().map_err(|_| Errno::EIO)?;
-        f(&mut guard).map_err(map_vfs_errno)
+        self.transport.execute_file_op(op).map_err(map_vfs_errno)
     }
 
     fn to_fuse_attr(&self, a: VfsAttr) -> FileAttr {
@@ -75,48 +72,54 @@ impl LinuxFuseBridge {
     }
 
     fn finish_handle(&self, ino: INodeNo, fh: FileHandle, reply: ReplyEmpty) {
-        let res = self
-            .engine
-            .lock()
-            .map_err(|_| VfsFault::Unavailable)
-            .and_then(|mut g| g.release(ino.0, fh.0));
-        match res {
-            Ok(()) => reply.ok(),
+        match self.transport.execute_file_op(FileOpRequest::Release {
+            ino: ino.0,
+            fh: fh.0,
+        }) {
+            Ok(_) => reply.ok(),
             Err(f) => reply.error(map_vfs_errno(f)),
         }
     }
 }
 
-impl Filesystem for LinuxFuseBridge {
+impl<T: FileOpTransport + 'static> Filesystem for LinuxFuseBridge<T> {
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
         configure_uncached_kernel(config)
     }
 
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let res = self.with_engine(req, |g| {
-            let s = name.to_str().ok_or(VfsFault::Denied)?;
-            let attr = g.lookup(parent.0, s)?;
-            Ok((attr, g.generation()))
-        });
-        match res {
-            Ok((attr, generation)) => {
+        let Some(name) = name.to_str() else {
+            return reply.error(Errno::EACCES);
+        };
+        match self.exec(
+            req,
+            FileOpRequest::Lookup {
+                parent_ino: parent.0,
+                name: name.to_owned(),
+            },
+        ) {
+            Ok(FileOpReply::Entry { attr, generation }) => {
                 reply.entry(
                     &Duration::ZERO,
                     &self.to_fuse_attr(attr),
                     Generation(generation),
                 );
             }
+            Ok(_) => reply.error(Errno::EIO),
             Err(e) => reply.error(e),
         }
     }
 
     fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
-        let res = self.with_engine(req, |g| {
-            let attr = g.getattr(ino.0, fh.map(|h| h.0))?;
-            Ok((attr, g.generation()))
-        });
-        match res {
-            Ok((attr, _)) => reply.attr(&Duration::ZERO, &self.to_fuse_attr(attr)),
+        match self.exec(
+            req,
+            FileOpRequest::GetAttr {
+                ino: ino.0,
+                fh: fh.map(|h| h.0),
+            },
+        ) {
+            Ok(FileOpReply::Attr { attr }) => reply.attr(&Duration::ZERO, &self.to_fuse_attr(attr)),
+            Ok(_) => reply.error(Errno::EIO),
             Err(e) => reply.error(e),
         }
     }
@@ -129,12 +132,19 @@ impl Filesystem for LinuxFuseBridge {
         let writable = acc == libc::O_WRONLY || acc == libc::O_RDWR;
         let truncate = (flags.0 & libc::O_TRUNC) != 0;
         let append = (flags.0 & libc::O_APPEND) != 0;
-        let res = self.with_engine(req, |g| {
-            let fh = g.open(ino.0, writable, truncate, append)?;
-            Ok((fh, g.generation()))
-        });
-        match res {
-            Ok((fh, _)) => reply.opened(FileHandle(fh), FopenFlags::FOPEN_DIRECT_IO),
+        match self.exec(
+            req,
+            FileOpRequest::Open {
+                ino: ino.0,
+                writable,
+                truncate,
+                append,
+            },
+        ) {
+            Ok(FileOpReply::Opened { fh }) => {
+                reply.opened(FileHandle(fh), FopenFlags::FOPEN_DIRECT_IO);
+            }
+            Ok(_) => reply.error(Errno::EIO),
             Err(e) => reply.error(e),
         }
     }
@@ -143,12 +153,9 @@ impl Filesystem for LinuxFuseBridge {
         if (flags.0 & libc::O_ACCMODE) != libc::O_RDONLY {
             return reply.error(Errno::EROFS);
         }
-        let res = self.with_engine(req, |g| {
-            let fh = g.opendir(ino.0)?;
-            Ok((fh, g.generation()))
-        });
-        match res {
-            Ok((fh, _)) => reply.opened(FileHandle(fh), FopenFlags::empty()),
+        match self.exec(req, FileOpRequest::OpenDir { ino: ino.0 }) {
+            Ok(FileOpReply::Opened { fh }) => reply.opened(FileHandle(fh), FopenFlags::empty()),
+            Ok(_) => reply.error(Errno::EIO),
             Err(e) => reply.error(e),
         }
     }
@@ -164,12 +171,17 @@ impl Filesystem for LinuxFuseBridge {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let res = self.with_engine(req, |g| {
-            let data = g.read(ino.0, fh.0, offset, size)?;
-            Ok((data, g.generation()))
-        });
-        match res {
-            Ok((bytes, _)) => reply.data(&bytes),
+        match self.exec(
+            req,
+            FileOpRequest::Read {
+                ino: ino.0,
+                fh: fh.0,
+                offset,
+                size,
+            },
+        ) {
+            Ok(FileOpReply::Data { bytes }) => reply.data(&bytes),
+            Ok(_) => reply.error(Errno::EIO),
             Err(e) => reply.error(e),
         }
     }
@@ -182,12 +194,15 @@ impl Filesystem for LinuxFuseBridge {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let res = self.with_engine(req, |g| {
-            let entries = g.readdir(ino.0, fh.0, offset)?;
-            Ok((entries, g.generation()))
-        });
-        match res {
-            Ok((entries, _)) => {
+        match self.exec(
+            req,
+            FileOpRequest::ReadDir {
+                ino: ino.0,
+                fh: fh.0,
+                offset,
+            },
+        ) {
+            Ok(FileOpReply::DirEntries { entries }) => {
                 for (idx, item) in entries.into_iter().enumerate() {
                     if reply.add(
                         INodeNo(item.ino),
@@ -200,6 +215,7 @@ impl Filesystem for LinuxFuseBridge {
                 }
                 reply.ok();
             }
+            Ok(_) => reply.error(Errno::EIO),
             Err(e) => reply.error(e),
         }
     }
@@ -217,20 +233,31 @@ impl Filesystem for LinuxFuseBridge {
         _: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
+        let Some(name) = entry.to_str() else {
+            return reply.error(Errno::EINVAL);
+        };
         let append = (flags.0 & libc::O_APPEND) != 0;
-        let res = self.with_engine(req, |g| {
-            let s = entry.to_str().ok_or(VfsFault::Invalid)?;
-            let (attr, fh) = g.create(dir.0, s, u32::from(mode.bits()), append)?;
-            Ok(((attr, fh), g.generation()))
-        });
-        match res {
-            Ok(((attr, fh), generation)) => reply.created(
+        match self.exec(
+            req,
+            FileOpRequest::Mutate(FileMutation::Create {
+                parent_ino: dir.0,
+                name: name.to_owned(),
+                mode: u32::from(mode.bits()),
+                append,
+            }),
+        ) {
+            Ok(FileOpReply::Created {
+                attr,
+                fh,
+                generation,
+            }) => reply.created(
                 &Duration::ZERO,
                 &self.to_fuse_attr(attr),
                 Generation(generation),
                 FileHandle(fh),
                 FopenFlags::FOPEN_DIRECT_IO,
             ),
+            Ok(_) => reply.error(Errno::EIO),
             Err(e) => reply.error(e),
         }
     }
@@ -246,19 +273,24 @@ impl Filesystem for LinuxFuseBridge {
         _: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        let res = self.with_engine(req, |g| {
-            let s = entry.to_str().ok_or(VfsFault::Invalid)?;
-            let attr = g.mkdir(dir.0, s)?;
-            Ok((attr, g.generation()))
-        });
-        match res {
-            Ok((attr, generation)) => {
+        let Some(name) = entry.to_str() else {
+            return reply.error(Errno::EINVAL);
+        };
+        match self.exec(
+            req,
+            FileOpRequest::Mutate(FileMutation::Mkdir {
+                parent_ino: dir.0,
+                name: name.to_owned(),
+            }),
+        ) {
+            Ok(FileOpReply::Entry { attr, generation }) => {
                 reply.entry(
                     &Duration::ZERO,
                     &self.to_fuse_attr(attr),
                     Generation(generation),
                 );
             }
+            Ok(_) => reply.error(Errno::EIO),
             Err(e) => reply.error(e),
         }
     }
@@ -275,12 +307,17 @@ impl Filesystem for LinuxFuseBridge {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let res = self.with_engine(req, |g| {
-            let written = g.write(ino.0, fh.0, offset, data)?;
-            Ok((written, g.generation()))
-        });
-        match res {
-            Ok((written, _)) => reply.written(written),
+        match self.exec(
+            req,
+            FileOpRequest::Mutate(FileMutation::Write {
+                ino: ino.0,
+                fh: fh.0,
+                offset,
+                data: data.to_vec(),
+            }),
+        ) {
+            Ok(FileOpReply::Written { count }) => reply.written(count),
+            Ok(_) => reply.error(Errno::EIO),
             Err(e) => reply.error(e),
         }
     }
@@ -297,33 +334,51 @@ impl Filesystem for LinuxFuseBridge {
         if changes.uid.is_some() || changes.gid.is_some() || changes.flags.is_some() {
             return reply.error(Errno::EOPNOTSUPP);
         }
-        let res = self.with_engine(req, |g| apply_setattr_changes(g, ino.0, fh, &changes));
-        match res {
-            Ok((attr, _)) => reply.attr(&Duration::ZERO, &self.to_fuse_attr(attr)),
+        match self.exec(
+            req,
+            FileOpRequest::Mutate(FileMutation::SetAttr {
+                ino: ino.0,
+                fh: fh.map(|h| h.0),
+                size: changes.size,
+                mode: changes.mode.map(|m| u32::from(m.bits())),
+            }),
+        ) {
+            Ok(FileOpReply::Attr { attr }) => reply.attr(&Duration::ZERO, &self.to_fuse_attr(attr)),
+            Ok(_) => reply.error(Errno::EIO),
             Err(e) => reply.error(e),
         }
     }
 
     fn unlink(&self, req: &Request, dir: INodeNo, entry: &OsStr, reply: ReplyEmpty) {
-        let res = self.with_engine(req, |g| {
-            let s = entry.to_str().ok_or(VfsFault::Invalid)?;
-            g.unlink(dir.0, s)?;
-            Ok(((), g.generation()))
-        });
-        match res {
-            Ok(((), _)) => reply.ok(),
+        let Some(name) = entry.to_str() else {
+            return reply.error(Errno::EINVAL);
+        };
+        match self.exec(
+            req,
+            FileOpRequest::Mutate(FileMutation::Unlink {
+                parent_ino: dir.0,
+                name: name.to_owned(),
+            }),
+        ) {
+            Ok(FileOpReply::Empty) => reply.ok(),
+            Ok(_) => reply.error(Errno::EIO),
             Err(e) => reply.error(e),
         }
     }
 
     fn rmdir(&self, req: &Request, dir: INodeNo, entry: &OsStr, reply: ReplyEmpty) {
-        let res = self.with_engine(req, |g| {
-            let s = entry.to_str().ok_or(VfsFault::Invalid)?;
-            g.rmdir(dir.0, s)?;
-            Ok(((), g.generation()))
-        });
-        match res {
-            Ok(((), _)) => reply.ok(),
+        let Some(name) = entry.to_str() else {
+            return reply.error(Errno::EINVAL);
+        };
+        match self.exec(
+            req,
+            FileOpRequest::Mutate(FileMutation::Rmdir {
+                parent_ino: dir.0,
+                name: name.to_owned(),
+            }),
+        ) {
+            Ok(FileOpReply::Empty) => reply.ok(),
+            Ok(_) => reply.error(Errno::EIO),
             Err(e) => reply.error(e),
         }
     }
@@ -343,14 +398,21 @@ impl Filesystem for LinuxFuseBridge {
             return reply.error(Errno::EOPNOTSUPP);
         }
         let no_replace = flags.contains(RenameFlags::RENAME_NOREPLACE);
-        let res = self.with_engine(req, |g| {
-            let src = from.to_str().ok_or(VfsFault::Invalid)?;
-            let dst = to.to_str().ok_or(VfsFault::Invalid)?;
-            g.rename(parent.0, src, newparent.0, dst, no_replace)?;
-            Ok(((), g.generation()))
-        });
-        match res {
-            Ok(((), _)) => reply.ok(),
+        let (Some(src), Some(dst)) = (from.to_str(), to.to_str()) else {
+            return reply.error(Errno::EINVAL);
+        };
+        match self.exec(
+            req,
+            FileOpRequest::Mutate(FileMutation::Rename {
+                parent_ino: parent.0,
+                name: src.to_owned(),
+                new_parent_ino: newparent.0,
+                new_name: dst.to_owned(),
+                no_replace,
+            }),
+        ) {
+            Ok(FileOpReply::Empty) => reply.ok(),
+            Ok(_) => reply.error(Errno::EIO),
             Err(e) => reply.error(e),
         }
     }
@@ -363,12 +425,15 @@ impl Filesystem for LinuxFuseBridge {
     }
 
     fn fsync(&self, req: &Request, ino: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {
-        let res = self.with_engine(req, |g| {
-            g.fsync(ino.0, fh.0)?;
-            Ok(((), g.generation()))
-        });
-        match res {
-            Ok(((), _)) => reply.ok(),
+        match self.exec(
+            req,
+            FileOpRequest::Fsync {
+                ino: ino.0,
+                fh: fh.0,
+            },
+        ) {
+            Ok(FileOpReply::Empty) => reply.ok(),
+            Ok(_) => reply.error(Errno::EIO),
             Err(e) => reply.error(e),
         }
     }
@@ -405,29 +470,6 @@ impl Filesystem for LinuxFuseBridge {
     }
 }
 
-fn apply_setattr_changes(
-    engine: &mut EnforcedVfsEngine,
-    ino: u64,
-    fh: Option<FileHandle>,
-    changes: &SetAttr,
-) -> Result<(VfsAttr, u64), VfsFault> {
-    if !engine.is_writable_mount() {
-        return Err(VfsFault::ReadOnlyFs);
-    }
-    let mut latest = None;
-    if let Some(size) = changes.size {
-        latest = Some(engine.truncate(ino, fh.map(|h| h.0), size)?);
-    }
-    if let Some(mode) = changes.mode {
-        latest = Some(engine.chmod(ino, u32::from(mode.bits()))?);
-    }
-    let attr = match latest {
-        Some(a) => a,
-        None => engine.getattr(ino, fh.map(|h| h.0))?,
-    };
-    Ok((attr, engine.generation()))
-}
-
 const fn map_file_type(kind: VfsNodeKind) -> FileType {
     match kind {
         VfsNodeKind::Directory => FileType::Directory,
@@ -462,6 +504,9 @@ fn configure_uncached_kernel(config: &mut KernelConfig) -> io::Result<()> {
             | InitFlags::FUSE_DO_READDIRPLUS
             | InitFlags::FUSE_READDIRPLUS_AUTO,
     );
+    config
+        .set_max_write(MAX_LINK_FILE_IO_BYTES as u32)
+        .map_err(|_| io::Error::other("set_max_write failed"))?;
     config
         .set_max_readahead(1)
         .map_err(|_| io::Error::other("set_max_readahead failed"))?;

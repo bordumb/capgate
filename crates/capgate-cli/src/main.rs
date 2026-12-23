@@ -168,12 +168,41 @@ fn unknown_command_error(other: &str) -> CliError {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str) == Some("internal-guest-helper") {
+        return run_internal_guest_helper(&args[1..]);
+    }
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let cli = classify_error(err, &args);
             cli.write_stderr(wants_json(&args));
             ExitCode::from(cli.exit_code)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_internal_guest_helper(rest: &[String]) -> ExitCode {
+    let [flag, sock_path] = rest else {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "capgate internal-guest-helper: expected --link-unix <PATH>"
+        );
+        return ExitCode::from(125);
+    };
+    if flag != "--link-unix" {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "capgate internal-guest-helper: unsupported flag '{flag}'"
+        );
+        return ExitCode::from(125);
+    }
+    match enforced_session::link::guest::run_guest_helper(std::path::Path::new(sock_path)) {
+        Ok(code) => ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1)),
+        Err(msg) => {
+            let _ = writeln!(std::io::stderr().lock(), "capgate guest helper: {msg}");
+            ExitCode::from(125)
         }
     }
 }

@@ -1,6 +1,22 @@
 # Spec 0033 — Protected sessions on a Mac
 
-**Status** Draft.
+**Status** In progress.
+
+**Evidence** Phase 1 (shared OS-independent session engine, typed `SessionDeliveryPort`,
+hostile-guest-safe `CGLK` host/guest IPC link with stream reaping, bounded 256 KiB file I/O
+framing, and shared-fate signal/crash teardown, two-process Linux helper, and case-only
+writeback collision/rename/ancestor refusal) is implemented in
+[port.rs](../../crates/capgate-cli/src/enforced_session/port.rs),
+[link/wire.rs](../../crates/capgate-cli/src/enforced_session/link/wire.rs),
+[link/host.rs](../../crates/capgate-cli/src/enforced_session/link/host.rs),
+[link/guest.rs](../../crates/capgate-cli/src/enforced_session/link/guest.rs), and
+[writeback.rs](../../crates/capgate-cli/src/writeback.rs), verified on macOS and Linux
+(including live two-process `CAPGATE_ENFORCED_TRANSPORT=link` Linux kernel FUSE runs) by
+[delivery_conformance_tests.rs](../../crates/capgate-cli/src/enforced_session/delivery_conformance_tests.rs)
+and the case-collision preflight unit suite in `writeback.rs`. Remaining gates (Phase 2):
+native macOS FSKit v3 + Seatbelt containment adapter plugging into `SessionDeliveryPort`,
+end-to-end macOS enforced runs, hostile-agent stress harness on macOS, benchmarks, and
+clean-Mac human trials.
 
 > **Two existing problems had to be fixed first.** Both are now fixed on Linux. See
 > [§2.1](#21-two-problems-fixed-first).
@@ -291,8 +307,10 @@ that is already open.
 - [ ] **Sleep and crashes are safe.** Let a grant expire during sleep. Kill the
   host, the launcher and the helper in turn. Require the session to end, no VM to
   remain, and the log to verify offline.
-- [ ] **Names that clash are caught.** Create names that differ only in case, then
-  apply. Require a refusal and an unchanged project.
+- [x] **Names that clash are caught.** Create names that differ only in case, then
+  apply. Require a refusal and an unchanged project. (Verified in
+  [writeback.rs](../../crates/capgate-cli/src/writeback.rs)
+  `writeback_preflight_rejects_case_only_path_collision`.)
 - [ ] **It is fast enough to use.** Measure start time, a search of 4,000 files, an
   editor save and memory use, next to the same work in a Linux session. Set limits
   from the first run and hold later versions to them.

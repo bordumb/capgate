@@ -2,7 +2,6 @@
 
 use super::target::ChannelTarget;
 use capgate_protocol::{DelegationChain, EncodedKey, QuotaLimit};
-#[cfg(any(target_os = "linux", test))]
 use capgate_sdk::TombstoneKey;
 use capgate_sdk::{
     GrantV2Params, KeyPair, SdkError, ValidatedEpoch, extract_chain_dependencies,
@@ -18,11 +17,8 @@ const MAX_CONNECTIONS_PER_SESSION: u64 = 1_000;
 /// A verified grant for one destination, tied to the session's workspace grant.
 pub(crate) struct ChannelGrant {
     pub(super) target: ChannelTarget,
-    #[cfg(any(target_os = "linux", test))]
     pub(super) chain: DelegationChain,
-    #[cfg(any(target_os = "linux", test))]
     pub(super) leaf_key: KeyPair,
-    #[cfg(any(target_os = "linux", test))]
     pub(super) expires_at: u64,
 }
 
@@ -92,11 +88,8 @@ impl ChannelGrant {
         }
         Ok(Self {
             target,
-            #[cfg(any(target_os = "linux", test))]
             chain,
-            #[cfg(any(target_os = "linux", test))]
             leaf_key,
-            #[cfg(any(target_os = "linux", test))]
             expires_at,
         })
     }
@@ -105,18 +98,15 @@ impl ChannelGrant {
         &self.target
     }
 
-    #[cfg(target_os = "linux")]
     pub fn chain_bytes(&self) -> &[u8] {
         self.chain.raw()
     }
 
-    #[cfg(target_os = "linux")]
     pub fn expires_at(&self) -> u64 {
         self.expires_at
     }
 
     /// Every revocation that ends this grant, including one of the workspace grant.
-    #[cfg(any(target_os = "linux", test))]
     pub fn revocation_keys(&self, epoch: &ValidatedEpoch) -> Result<Vec<TombstoneKey>, String> {
         let not_before = self.chain.hops().iter().map(|h| h.body().not_before).max();
         let verified = verify_chain(&self.chain, epoch, not_before.unwrap_or(0))

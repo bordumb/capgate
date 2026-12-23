@@ -55,7 +55,6 @@ impl PrivateReviewOverlay {
         self.frozen
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub const fn generation(&self) -> u64 {
         self.generation
     }

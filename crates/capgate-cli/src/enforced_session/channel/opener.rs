@@ -96,7 +96,12 @@ fn ticket_from(receipt: ActionResult) -> Result<Vec<u8>, Refusal> {
             ReasonCode::Expired => Refusal::Expired,
             ReasonCode::QuotaExceeded => Refusal::LimitReached,
             ReasonCode::CapDenied | ReasonCode::ResourceDenied => Refusal::HostNotGranted,
-            _ => Refusal::GatewayUnavailable,
+            ReasonCode::Ok
+            | ReasonCode::Malformed
+            | ReasonCode::Replay
+            | ReasonCode::NotYetValid
+            | ReasonCode::Escalation
+            | ReasonCode::RevocationApplied => Refusal::GatewayUnavailable,
         }),
         _ => Err(Refusal::GatewayUnavailable),
     }

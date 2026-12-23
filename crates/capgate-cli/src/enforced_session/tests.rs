@@ -71,8 +71,8 @@ pub(super) struct LiveGatewayFixture {
     pub(super) epoch: ValidatedEpoch,
     pub(super) sock_path: PathBuf,
     pub(super) shared_gateway: Arc<Mutex<Gateway>>,
-    base_snapshot: WorkspaceTreeSnapshot,
-    ws_dir: PathBuf,
+    pub(super) base_snapshot: WorkspaceTreeSnapshot,
+    pub(super) ws_dir: PathBuf,
     pub(super) now: u64,
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -746,7 +746,7 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
     ctl_srv.shutdown();
 }
 
-fn start_review_session(
+pub(super) fn start_review_session(
     store: &LocalSessionStore,
     fx: &LiveGatewayFixture,
     workspace: &CanonicalName,

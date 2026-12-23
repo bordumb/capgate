@@ -5,16 +5,16 @@ use capgate_runtime::local_session::{
     MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_TOTAL_BYTES,
 };
 
-pub const INO_ROOT: u64 = 1;
-pub const MAX_VFS_NODES: usize = 100_000;
-pub const MAX_VFS_DIR_ENTRIES: usize = 10_000;
-pub const MAX_VFS_OPEN_HANDLES: usize = 1_024;
-pub const MAX_VFS_READ_FILE_BYTES: u64 = 16 << 20;
-pub const DEFAULT_MAX_OVERLAY_EVENTS: usize = 4_096;
+pub(crate) const INO_ROOT: u64 = 1;
+pub(crate) const MAX_VFS_NODES: usize = 100_000;
+pub(crate) const MAX_VFS_DIR_ENTRIES: usize = 10_000;
+pub(crate) const MAX_VFS_OPEN_HANDLES: usize = 1_024;
+pub(crate) const MAX_VFS_READ_FILE_BYTES: u64 = 16 << 20;
+pub(crate) const DEFAULT_MAX_OVERLAY_EVENTS: usize = 4_096;
 
 /// Structured VFS fault mapped deterministically to POSIX `errno` values (`Spec 0005 §6`, `Spec 0026 §2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VfsFault {
+pub(crate) enum VfsFault {
     Denied,
     Missing,
     Exists,
@@ -33,20 +33,20 @@ pub enum VfsFault {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VfsNodeKind {
+pub(crate) enum VfsNodeKind {
     Directory,
     File,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VfsDirEntry {
+pub(crate) struct VfsDirEntry {
     pub name: String,
     pub ino: u64,
     pub kind: VfsNodeKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VfsAttr {
+pub(crate) struct VfsAttr {
     pub ino: u64,
     pub kind: VfsNodeKind,
     pub size: u64,
@@ -56,7 +56,7 @@ pub struct VfsAttr {
 /// Resource ceilings enforced transactionally on every private `--changes review` mutation
 /// (`Spec 0007 §3`, `Spec 0026 §3.3.2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OverlayBudgets {
+pub(crate) struct OverlayBudgets {
     pub max_events: usize,
     pub max_entries: usize,
     pub max_file_bytes: u64,

@@ -3,51 +3,36 @@
 //! `CapabilityKeyring` hot-reload and `capgate session freeze` atomic overlay cutoff
 //! (`Spec 0026 §3.3.1–2`).
 
-#[cfg(any(target_os = "linux", test))]
-use capgate_protocol::ObjectId;
-use capgate_protocol::to_hex;
-#[cfg(any(target_os = "linux", test))]
+use capgate_protocol::{ObjectId, to_hex};
 use capgate_runtime::local_session::LocalSessionStore;
-#[cfg(any(target_os = "linux", test))]
 use capgate_runtime::random_object_id;
 use std::io::{Read, Write};
-#[cfg(any(target_os = "linux", test))]
-use std::os::unix::net::UnixListener;
-use std::os::unix::net::UnixStream;
-use std::path::Path;
-#[cfg(any(target_os = "linux", test))]
-use std::path::PathBuf;
-#[cfg(any(target_os = "linux", test))]
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
 
-#[cfg(any(target_os = "linux", test))]
 use super::setup::passed_env::SealGuard;
-#[cfg(any(target_os = "linux", test))]
 use super::vfs::EnforcedVfsEngine;
 
 const CONTROL_MAGIC: &[u8; 5] = b"CGSC\x01";
 const CMD_INSTALL_CHAIN: u8 = 0x01;
 const CMD_FREEZE_OVERLAY: u8 = 0x02;
-#[cfg(any(target_os = "linux", test))]
 const CMD_SHUTDOWN: u8 = 0x03;
 const RESP_OK: u8 = 0x00;
-#[cfg(any(target_os = "linux", test))]
 const RESP_ERR: u8 = 0x01;
 const MAX_CONTROL_PAYLOAD_BYTES: usize = 262_144;
 const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Host-private `0700` directory + `0600` Unix control socket cleaned up unconditionally on `Drop`.
-#[cfg(any(target_os = "linux", test))]
 pub(crate) struct ControlEndpointGuard {
     dir: PathBuf,
     sock_path: PathBuf,
 }
 
-#[cfg(any(target_os = "linux", test))]
 impl ControlEndpointGuard {
     pub fn bind_private() -> Result<(Self, UnixListener), String> {
         let nonce = random_object_id().map_err(|e| e.to_string())?;
@@ -70,17 +55,11 @@ impl ControlEndpointGuard {
         Ok((Self { dir, sock_path }, listener))
     }
 
-    #[cfg(target_os = "linux")]
-    pub fn dir_path(&self) -> &Path {
-        &self.dir
-    }
-
     pub fn socket_path(&self) -> &Path {
         &self.sock_path
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 impl Drop for ControlEndpointGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.sock_path);
@@ -88,7 +67,6 @@ impl Drop for ControlEndpointGuard {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 pub(crate) struct RunningControlServer {
     sock_path: PathBuf,
     stop: Arc<AtomicBool>,
@@ -96,7 +74,6 @@ pub(crate) struct RunningControlServer {
     _guard: ControlEndpointGuard,
 }
 
-#[cfg(any(target_os = "linux", test))]
 impl RunningControlServer {
     pub fn spawn(
         guard: ControlEndpointGuard,
@@ -137,7 +114,6 @@ impl RunningControlServer {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 impl Drop for RunningControlServer {
     fn drop(&mut self) {
         self.shutdown();
@@ -159,7 +135,6 @@ pub(crate) fn send_control_freeze(socket_path: &Path) -> Result<(), String> {
     send_raw_control_request(socket_path, CMD_FREEZE_OVERLAY, 0, &[])
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn serve_control_loop(
     listener: UnixListener,
     engine: Arc<Mutex<EnforcedVfsEngine>>,
@@ -184,7 +159,6 @@ fn serve_control_loop(
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn handle_one_control_conn(
     stream: &mut UnixStream,
     engine: &Arc<Mutex<EnforcedVfsEngine>>,
@@ -215,7 +189,6 @@ fn handle_one_control_conn(
     false
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn dispatch_control_command(
     (cmd, ts, payload): (u8, u64, &[u8]),
     engine: &Arc<Mutex<EnforcedVfsEngine>>,
@@ -253,7 +226,6 @@ fn dispatch_control_command(
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn read_control_request(stream: &mut UnixStream) -> Result<(u8, u64, Vec<u8>), String> {
     let mut header = [0u8; 18];
     stream
@@ -275,7 +247,6 @@ fn read_control_request(stream: &mut UnixStream) -> Result<(u8, u64, Vec<u8>), S
     Ok((cmd, ts, payload))
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn write_control_reply(stream: &mut UnixStream, status: u8, payload: &[u8]) -> Result<(), String> {
     let len = u32::try_from(payload.len()).map_err(|_| "control reply overflow")?;
     let mut frame = Vec::with_capacity(5 + payload.len());
@@ -357,7 +328,6 @@ fn verify_control_socket_file(socket_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn create_dir_0700(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
@@ -366,7 +336,6 @@ fn create_dir_0700(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("create private control dir: {e}"))
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn set_mode_0600(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))

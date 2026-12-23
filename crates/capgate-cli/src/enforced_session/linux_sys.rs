@@ -106,6 +106,15 @@ extern "C" fn handle_termination_signal(sig: libc::c_int) {
     TERMINATION_SIGNAL.store(sig, Ordering::SeqCst);
 }
 
+pub(crate) fn has_termination_signal() -> bool {
+    TERMINATION_SIGNAL.load(Ordering::SeqCst) != 0
+}
+
+pub(crate) fn request_termination() {
+    let _ =
+        TERMINATION_SIGNAL.compare_exchange(0, libc::SIGTERM, Ordering::SeqCst, Ordering::SeqCst);
+}
+
 impl SignalHandlerGuard {
     pub fn install() -> io::Result<Self> {
         TERMINATION_SIGNAL.store(0, Ordering::SeqCst);

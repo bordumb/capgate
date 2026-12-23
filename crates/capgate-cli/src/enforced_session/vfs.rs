@@ -127,7 +127,6 @@ impl EnforcedVfsEngine {
         self.clock_override = ts;
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn generation(&self) -> u64 {
         self.overlay
             .as_ref()
@@ -143,7 +142,6 @@ impl EnforcedVfsEngine {
         self.handles.len()
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn export_review_overlay(&self) -> Result<Option<WorkspaceTreeSnapshot>, RuntimeError> {
         self.overlay
             .as_ref()
@@ -160,7 +158,6 @@ impl EnforcedVfsEngine {
         ov.freeze().map_err(|e| e.to_string())
     }
 
-    #[cfg(target_os = "linux")]
     pub fn close_observations(&self) -> Result<(), String> {
         self.source.close_observations()
     }
@@ -172,7 +169,6 @@ impl EnforcedVfsEngine {
         Ok(idx)
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn lookup(&mut self, parent_ino: u64, name: &str) -> Result<VfsAttr, VfsFault> {
         let now = self.refresh_expiry()?;
         validate_entry_component(name)?;
@@ -208,7 +204,6 @@ impl EnforcedVfsEngine {
         self.stat_visible_entry(child_ino, &child_path, kind, now)
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn getattr(&mut self, ino: u64, fh: Option<u64>) -> Result<VfsAttr, VfsFault> {
         let now = self.refresh_expiry()?;
         let path = self.path_for_ino(ino)?;
@@ -224,7 +219,6 @@ impl EnforcedVfsEngine {
         self.stat_visible_entry(ino, &path, kind, now)
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn open(
         &mut self,
         ino: u64,
@@ -271,7 +265,6 @@ impl EnforcedVfsEngine {
         })
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn opendir(&mut self, ino: u64) -> Result<u64, VfsFault> {
         let now = self.refresh_expiry()?;
         if self.handles.len() >= MAX_VFS_OPEN_HANDLES {
@@ -286,7 +279,6 @@ impl EnforcedVfsEngine {
         self.alloc_handle(OpenHandle::plain(ino, VfsNodeKind::Directory, false, false))
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn read(&mut self, ino: u64, fh: u64, offset: u64, size: u32) -> Result<Vec<u8>, VfsFault> {
         let now = self.refresh_expiry()?;
         let handle = self.require_handle(ino, fh)?;
@@ -325,7 +317,6 @@ impl EnforcedVfsEngine {
         Ok(bytes)
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn readdir(
         &mut self,
         ino: u64,
@@ -353,7 +344,6 @@ impl EnforcedVfsEngine {
         Ok(all_entries[start..].to_vec())
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn create(
         &mut self,
         parent_ino: u64,
@@ -383,7 +373,6 @@ impl EnforcedVfsEngine {
         Ok((attr, fh))
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn mkdir(&mut self, parent_ino: u64, name: &str) -> Result<VfsAttr, VfsFault> {
         let now = self.refresh_expiry()?;
         validate_entry_component(name)?;
@@ -402,7 +391,6 @@ impl EnforcedVfsEngine {
         Ok(self.build_attr(ino, &created_path, VfsNodeKind::Directory, 0))
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn write(&mut self, ino: u64, fh: u64, offset: u64, data: &[u8]) -> Result<u32, VfsFault> {
         let now = self.refresh_expiry()?;
         let handle = self.require_handle(ino, fh)?;
@@ -435,7 +423,6 @@ impl EnforcedVfsEngine {
         Ok(data.len() as u32)
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn truncate(&mut self, ino: u64, fh: Option<u64>, size: u64) -> Result<VfsAttr, VfsFault> {
         let now = self.refresh_expiry()?;
         if let Some(h) = fh {
@@ -466,7 +453,6 @@ impl EnforcedVfsEngine {
         Ok(self.build_attr(ino, &path, VfsNodeKind::File, new_size))
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn chmod(&mut self, ino: u64, mode: u32) -> Result<VfsAttr, VfsFault> {
         let now = self.refresh_expiry()?;
         if self
@@ -488,17 +474,14 @@ impl EnforcedVfsEngine {
         Ok(self.build_attr(ino, &path, kind, size))
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn unlink(&mut self, parent_ino: u64, name: &str) -> Result<(), VfsFault> {
         self.remove_in_overlay(parent_ino, name, false)
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn rmdir(&mut self, parent_ino: u64, name: &str) -> Result<(), VfsFault> {
         self.remove_in_overlay(parent_ino, name, true)
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn rename(
         &mut self,
         parent_ino: u64,
@@ -528,7 +511,6 @@ impl EnforcedVfsEngine {
             .map_err(|_| VfsFault::Invalid)
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn fsync(&self, ino: u64, fh: u64) -> Result<(), VfsFault> {
         let _ = self.require_handle(ino, fh)?;
         Ok(())
@@ -536,7 +518,6 @@ impl EnforcedVfsEngine {
 
     /// Release an open file or directory handle. Always succeeds on a valid handle even after
     /// grant revocation or session freeze (`Spec 0026 §3.2.2`).
-    #[cfg(any(target_os = "linux", test))]
     pub fn release(&mut self, ino: u64, fh: u64) -> Result<(), VfsFault> {
         let _ = self.require_handle(ino, fh)?;
         self.handles.remove(&fh);

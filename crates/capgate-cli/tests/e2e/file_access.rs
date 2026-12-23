@@ -1652,4 +1652,127 @@ print("MAC_CHANNEL_PINNED_OK")
         assert!(String::from_utf8_lossy(&out.stdout).contains("MAC_CHANNEL_PINNED_OK"));
         drop(forbidden);
     }
+
+    const MACH_DENY_PROBE_PY: &str = r#"
+import ctypes, sys
+lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+bp = ctypes.c_uint32.in_dll(lib, "bootstrap_port").value
+assert bp != 0, "expected valid bootstrap_port"
+lib.bootstrap_look_up.argtypes = [ctypes.c_uint32, ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32)]
+lib.bootstrap_look_up.restype = ctypes.c_int
+for name in [
+    b"com.apple.pasteboard.1",
+    b"com.apple.SecurityServer",
+    b"com.apple.coreservices.launchservicesd",
+    b"com.apple.lsd.open",
+]:
+    port = ctypes.c_uint32(0)
+    rc = lib.bootstrap_look_up(bp, name, ctypes.byref(port))
+    assert rc != 0 and port.value == 0, f"sensitive Mach service reachable: {name!r} rc={rc} port={port.value}"
+print("MACH_DENY_VERIFIED_OK")
+"#;
+
+    #[test]
+    fn macos_enforced_blocks_sensitive_mach_services() {
+        if !macos_enforced_ready() {
+            return;
+        }
+        let _serial = lock_registry();
+        let tmp = TempDirGuard::new("mac-mach-deny");
+        let (proj, _cleanup) = link_enforced_project(tmp.path());
+        let out = run_capgate(
+            Some(&proj),
+            &[
+                "run",
+                "--allow",
+                "src/auth",
+                "--read-only",
+                "--",
+                "/usr/bin/python3",
+                "-c",
+                MACH_DENY_PROBE_PY,
+            ],
+            &[],
+        );
+        assert!(
+            out.status.success(),
+            "macOS Mach deny probe failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("MACH_DENY_VERIFIED_OK"));
+    }
+
+    fn wait_for_reaped_capgate_mounts_and_pid(child_pid: &str) -> (bool, bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            let mounts = Command::new("/sbin/mount").output().unwrap();
+            let mount_text = String::from_utf8_lossy(&mounts.stdout);
+            let no_mounts = !mount_text.contains("capgate://session");
+            let child_dead = !Command::new("/bin/kill")
+                .args(["-0", child_pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if no_mounts && child_dead {
+                return (true, true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let mounts = Command::new("/sbin/mount").output().unwrap();
+        let no_mounts = !String::from_utf8_lossy(&mounts.stdout).contains("capgate://session");
+        let child_dead = !Command::new("/bin/kill")
+            .args(["-0", child_pid])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        (no_mounts, child_dead)
+    }
+
+    #[test]
+    fn macos_enforced_sigkill_reaps_mount_and_child_process_group() {
+        if !macos_enforced_ready() {
+            return;
+        }
+        let _serial = lock_registry();
+        let tmp = TempDirGuard::new("mac-sigkill-reap");
+        let (proj, _cleanup) = link_enforced_project(tmp.path());
+        let mut child = Command::new(capgate_bin())
+            .current_dir(&proj)
+            .args([
+                "run",
+                "--allow",
+                "src/auth",
+                "--read-only",
+                "--",
+                "/usr/bin/python3",
+                "-c",
+                "import os, sys, time; print(f'READY {os.getpid()}', flush=True); time.sleep(60)",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let child_pid = line
+            .trim()
+            .strip_prefix("READY ")
+            .expect("expected READY <pid>")
+            .to_owned();
+        child.kill().unwrap();
+        let _ = child.wait().unwrap();
+        let (no_mounts, child_dead) = wait_for_reaped_capgate_mounts_and_pid(&child_pid);
+        assert!(
+            no_mounts,
+            "leaked capgate://session mount remained after SIGKILL"
+        );
+        assert!(
+            child_dead,
+            "sandboxed child pid {child_pid} survived SIGKILL"
+        );
+    }
 }

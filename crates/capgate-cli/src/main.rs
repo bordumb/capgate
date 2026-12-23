@@ -172,6 +172,10 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("internal-guest-helper") {
         return run_internal_guest_helper(&args[1..]);
     }
+    #[cfg(target_os = "macos")]
+    if args.first().map(String::as_str) == Some("internal-macos-reaper") {
+        return run_internal_macos_reaper(&args[1..]);
+    }
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -204,5 +208,16 @@ fn run_internal_guest_helper(rest: &[String]) -> ExitCode {
             let _ = writeln!(std::io::stderr().lock(), "capgate guest helper: {msg}");
             ExitCode::from(125)
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_internal_macos_reaper(rest: &[String]) -> ExitCode {
+    let [root_dir] = rest else {
+        return ExitCode::from(125);
+    };
+    match enforced_session::macos::session::run_macos_reaper(std::path::Path::new(root_dir)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::from(125),
     }
 }

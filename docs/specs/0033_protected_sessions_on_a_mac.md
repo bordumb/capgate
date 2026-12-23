@@ -184,9 +184,13 @@ and only the Linux mount/namespace layer may touch Linux kernel APIs.
    until clean.
 2. **Default-deny Seatbelt profile.** Start from `(version 1) (deny default)` and allow only:
    - Read-only access to standard macOS system and toolchain roots (`/System`, `/usr`,
-     `/bin`, `/sbin`, `/Library`, `/opt/homebrew`, `/Applications/Xcode*.app`,
-     `/private/etc`, `/private/var/db`, `/dev`) plus any owner-verified `--program`
-     directories ([Spec 0031 §3.5](0031_outbound_channels_for_enforced_sessions.md#35-making-the-client-available)).
+     `/usr/local`, `/bin`, `/sbin`, `/Library`, `/opt/homebrew`, `/Applications/Xcode*.app`,
+     `/private/etc`, `/private/var/db`, `/dev`, and read-only `xcrun_db`) plus any
+     owner-verified `--program` directories ([Spec 0031 §3.5](0031_outbound_channels_for_enforced_sessions.md#35-making-the-client-available)).
+   - Explicit `(deny mach-lookup ...)` rules blocking sensitive user-session Mach services
+     (pasteboard, Keychain/`SecurityServer`/`securityd`, LaunchServices open/modifydb,
+     AppleEvents, distributed notifications, user notifications, DiskArbitration,
+     ScreenSharing, accessibility, and WindowServer).
    - Read-only (for `--read-only`) or read-write (for `--changes review`) access to
      `<root>/ws`, with `(deny process-exec (subpath "<root>/ws"))`.
    - Read-write + execute access to `<root>/scratch` and `/dev/null`, `/dev/tty`, `/dev/fd`.
@@ -195,16 +199,17 @@ and only the Linux mount/namespace layer may touch Linux kernel APIs.
    - No network access unless `--allow-host` is active, in which case allow outbound TCP
      exclusively to `(remote ip "localhost:<channel_port>")` (no raw UDP, no arbitrary
      loopback ports, no external IPs, no Unix sockets outside system Mach/IPC).
-3. **Process-group cleanup and signal handling.** Spawn the sandboxed command in its own
-   process group. On `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT` or normal exit, terminate the
-   entire child process group so background children cannot outlive the session, unmount
-   the FSKit volume, and settle the review overlay and audit log cleanly.
+3. **Process-group cleanup, signal handling, and crash reaping.** Spawn the sandboxed
+   command in its own process group alongside a lightweight keepalive-pipe reaper helper
+   (`capgate internal-macos-reaper`). On normal exit, `SIGINT`/`SIGTERM`, or abrupt
+   `SIGKILL` of the supervisor, the child process group is terminated, the FSKit volume is
+   unmounted, and the temporary session root is cleaned up without leaving leaked mounts.
 4. **Use the Mac's clock.** Expiry and clock checks run on the host clock inside the shared
    session engine; after macOS sleeps past grant expiry, the very next FSKit operation is
    refused with `EACCES`.
-5. **Pre-exec self-probe (or launch verification).** Verify the mount is active (`statfs`
-   matches `capgate` FSKit volume) before spawning the sandboxed command; fail closed if
-   the mount or link handshake does not succeed.
+5. **Pre-exec mount verification.** Verify the mountpoint device changed from its parent
+   session directory (`mount_meta.dev() != root_meta.dev()`) before spawning the sandboxed
+   command; fail closed if the mount or link handshake does not succeed.
 
 ### 3.3 Installing and enabling `CapgateFS`
 
@@ -214,7 +219,8 @@ and only the Linux mount/namespace layer may touch Linux kernel APIs.
 2. `HostContainmentCapabilities::probe()` on macOS checks:
    - Unprivileged caller (`euid != 0`),
    - `/usr/bin/sandbox-exec` present and executable,
-   - `dev.capgate.fs` installed and enabled (`+`) via `pluginkit -m -v -i dev.capgate.fs`.
+   - `dev.capgate.fs` installed and enabled via `CapgateFS --check` (which queries
+     `FSClient.shared.fetchInstalledExtensions`, avoiding stale `pluginkit` `+` reporting).
 3. `capgate init` on macOS:
    - If `CapgateFS` is installed and enabled, selects `Enforced` mode automatically.
    - If `CapgateFS` is not yet installed/enabled, offers to install/register it and open

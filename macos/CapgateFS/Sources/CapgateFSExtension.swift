@@ -75,19 +75,6 @@ final class CapgateItem: FSItem {
         return openHandles.last?.fh ?? pendingCreateFh
     }
 
-    func popHandleForClose() -> UInt64? {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        if !openHandles.isEmpty {
-            return openHandles.removeLast().fh
-        }
-        if let fh = pendingCreateFh {
-            pendingCreateFh = nil
-            return fh
-        }
-        return nil
-    }
-
     func drainAllHandles() -> [UInt64] {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -673,8 +660,8 @@ final class CapgateVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler
         context: FSContext,
         replyHandler: @escaping () -> Void
     ) {
-        if let ci = item as? CapgateItem, !ci.isDir, let fh = ci.popHandleForClose() {
-            try? client.release(ino: ci.vfsIno, fh: fh)
+        if let ci = item as? CapgateItem, !ci.isDir {
+            releaseHandles(ci.drainAllHandles(), ino: ci.vfsIno)
         }
         replyHandler()
     }
@@ -690,7 +677,12 @@ final class CapgateVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler
             return
         }
         do {
-            _ = try client.getattr(ino: ci.vfsIno, fh: ci.activeHandle(preferWritable: false))
+            if !ci.isDir && cacheMode == .readWriteWithCache && ci.activeHandle(preferWritable: true) == nil {
+                let fh = try client.open(ino: ci.vfsIno, writable: true)
+                ci.pushOpenHandle(fh, writable: true)
+            } else {
+                _ = try client.getattr(ino: ci.vfsIno, fh: ci.activeHandle(preferWritable: false))
+            }
             replyHandler(FSUpgradeItemResult(grantedCoherency: .noCache), nil)
         } catch let err as CglkError {
             replyHandler(nil, fs_errorForPOSIXError(err.posixCode))

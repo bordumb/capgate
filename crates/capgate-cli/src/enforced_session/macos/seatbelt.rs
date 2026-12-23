@@ -14,9 +14,10 @@ pub(crate) struct SeatbeltProfileParams<'a> {
     pub outbound_loopback_port: Option<u16>,
 }
 
-const SYSTEM_READ_SUBPATHS: [&str; 11] = [
+const SYSTEM_READ_SUBPATHS: [&str; 12] = [
     "/System",
     "/usr",
+    "/usr/local",
     "/bin",
     "/sbin",
     "/Library",
@@ -28,9 +29,10 @@ const SYSTEM_READ_SUBPATHS: [&str; 11] = [
     "/dev",
 ];
 
-const SYSTEM_EXEC_SUBPATHS: [&str; 8] = [
+const SYSTEM_EXEC_SUBPATHS: [&str; 9] = [
     "/System",
     "/usr",
+    "/usr/local",
     "/bin",
     "/sbin",
     "/Library",
@@ -57,6 +59,7 @@ pub(crate) fn build_seatbelt_profile(p: &SeatbeltProfileParams<'_>) -> Result<St
     out.push_str("(allow signal (target same-sandbox))\n");
     out.push_str("(allow sysctl-read)\n");
     out.push_str("(allow mach-lookup)\n");
+    append_mach_deny_rules(&mut out);
     out.push_str("(allow ipc-posix-shm*)\n");
     out.push_str("(allow file-read-metadata)\n");
     out.push_str("(allow file-map-executable)\n");
@@ -69,6 +72,27 @@ pub(crate) fn build_seatbelt_profile(p: &SeatbeltProfileParams<'_>) -> Result<St
         ));
     }
     Ok(out)
+}
+
+fn append_mach_deny_rules(out: &mut String) {
+    out.push_str(
+        "(deny mach-lookup\n\
+  (global-name-prefix \"com.apple.pasteboard\")\n\
+  (global-name \"com.apple.SecurityServer\")\n\
+  (global-name-prefix \"com.apple.securityd\")\n\
+  (global-name \"com.apple.lsd.open\")\n\
+  (global-name \"com.apple.lsd.modifydb\")\n\
+  (global-name \"com.apple.coreservices.launchservicesd\")\n\
+  (global-name-prefix \"com.apple.coreservices.appleevents\")\n\
+  (global-name-prefix \"com.apple.distributed_notifications\")\n\
+  (global-name-prefix \"com.apple.usernoted\")\n\
+  (global-name-prefix \"com.apple.UNCUserNotification\")\n\
+  (global-name-prefix \"com.apple.DiskArbitration\")\n\
+  (global-name-prefix \"com.apple.ScreenSharing\")\n\
+  (global-name-prefix \"com.apple.accessibility\")\n\
+  (global-name-prefix \"com.apple.windowserver\")\n\
+)\n",
+    );
 }
 
 fn append_exec_rules(out: &mut String, mount: &str, scratch: &str, programs: &[String]) {
@@ -90,6 +114,7 @@ fn append_read_rules(out: &mut String, mount: &str, scratch: &str, programs: &[S
     for sys in SYSTEM_READ_SUBPATHS {
         out.push_str(&format!("  (subpath \"{sys}\")\n"));
     }
+    out.push_str("  (regex #\"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db$\")\n");
     out.push_str(&format!("  (subpath \"{mount}\")\n"));
     out.push_str(&format!("  (subpath \"{scratch}\")\n"));
     for dir in programs {
@@ -147,6 +172,13 @@ mod tests {
         })
         .unwrap();
         assert!(ro.contains("(deny default)"));
+        assert!(ro.contains("(deny mach-lookup"));
+        assert!(ro.contains("com.apple.pasteboard"));
+        assert!(ro.contains("com.apple.SecurityServer"));
+        assert!(ro.contains("com.apple.coreservices.launchservicesd"));
+        assert!(ro.contains("com.apple.lsd.open"));
+        assert!(ro.contains("(subpath \"/usr/local\")"));
+        assert!(ro.contains("xcrun_db"));
         assert!(ro.contains("(deny process-exec (subpath \"/private/tmp/cg-s1/ws\"))"));
         assert!(ro.contains("(subpath \"/opt/custom/bin\")"));
         assert!(!ro.contains("network-outbound"));

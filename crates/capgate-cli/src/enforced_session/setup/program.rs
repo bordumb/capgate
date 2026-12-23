@@ -12,9 +12,10 @@ pub(crate) const SYSTEM_DIRS: [&str; 7] = [
 ];
 
 #[cfg(target_os = "macos")]
-const MACOS_SYSTEM_DIRS: [&str; 4] = [
+const MACOS_SYSTEM_DIRS: [&str; 5] = [
     "/System",
     "/Library",
+    "/usr/local",
     "/Applications/Xcode.app",
     "/Applications/Xcode-beta.app",
 ];

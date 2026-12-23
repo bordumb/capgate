@@ -15,9 +15,12 @@ use super::super::vfs::EnforcedVfsEngine;
 use super::seatbelt::{SeatbeltProfileParams, build_seatbelt_profile};
 use capgate_protocol::to_hex;
 use capgate_runtime::random_object_id;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
 use std::net::SocketAddr;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -30,6 +33,8 @@ use std::time::Duration;
 
 const FSKIT_MOUNT_TIMEOUT: Duration = Duration::from_secs(15);
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(15);
+const SESSION_LOCK_NAME: &str = "session.lock";
+const CHILD_PGID_NAME: &str = "child.pgid";
 const MACOS_DEFAULT_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 const MACOS_GIT_SHIM_SCRIPT: &[u8] = b"#!/bin/sh\n\
 if [ -e .git ]; then\n\
@@ -46,20 +51,23 @@ struct MacSessionPaths {
     profile_path: PathBuf,
     git_shim_dir: Option<PathBuf>,
     mounted: bool,
+    child_pgid: u32,
+    lock_file: Option<File>,
+    reaper_keepalive: Option<UnixStream>,
+    reaper_child: Option<Child>,
 }
 
 impl MacSessionPaths {
     fn create(install_git_shim: bool) -> Result<Self, String> {
         let nonce = random_object_id().map_err(|e| e.to_string())?;
         let short_hex = &to_hex(nonce.as_bytes())[..16];
-        let base_tmp = std::env::temp_dir()
-            .canonicalize()
-            .unwrap_or_else(|_| std::env::temp_dir());
+        let base_tmp = macos_session_base_tmp();
         let root_dir = base_tmp.join(format!("cg-mac-{short_hex}"));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&root_dir)
             .map_err(|e| format!("create private macOS session root: {e}"))?;
+        let lock_file = acquire_session_lock(&root_dir)?;
         let mount_dir = root_dir.join("ws");
         let scratch_dir = root_dir.join("scratch");
         for sub in [
@@ -79,6 +87,7 @@ impl MacSessionPaths {
         } else {
             None
         };
+        let (reaper_keepalive, reaper_child) = spawn_macos_reaper(&root_dir)?;
         let profile_path = root_dir.join("session.sb");
         Ok(Self {
             root_dir,
@@ -87,7 +96,20 @@ impl MacSessionPaths {
             profile_path,
             git_shim_dir,
             mounted: false,
+            child_pgid: 0,
+            lock_file: Some(lock_file),
+            reaper_keepalive: Some(reaper_keepalive),
+            reaper_child: Some(reaper_child),
         })
+    }
+
+    fn record_child_pgid(&mut self, pgid: u32) -> Result<(), String> {
+        self.child_pgid = pgid;
+        let pgid_path = self.root_dir.join(CHILD_PGID_NAME);
+        fs::write(&pgid_path, format!("{pgid}\n"))
+            .map_err(|e| format!("record macOS child process group: {e}"))?;
+        let _ = fs::set_permissions(&pgid_path, fs::Permissions::from_mode(0o600));
+        Ok(())
     }
 
     fn unmount_if_mounted(&mut self) -> bool {
@@ -104,9 +126,18 @@ impl MacSessionPaths {
 
 impl Drop for MacSessionPaths {
     fn drop(&mut self) {
+        if self.child_pgid > 0 {
+            kill_process_group(self.child_pgid);
+            self.child_pgid = 0;
+        }
         let _ = self.unmount_if_mounted();
         if !self.mounted {
             let _ = fs::remove_dir_all(&self.root_dir);
+        }
+        self.lock_file.take();
+        self.reaper_keepalive.take();
+        if let Some(mut reaper) = self.reaper_child.take() {
+            let _ = reaper.wait();
         }
     }
 }
@@ -124,6 +155,7 @@ pub(crate) fn execute_macos_session(
     outbound_addr: Option<SocketAddr>,
     start_spec: &GuestSessionStart,
 ) -> Result<(i32, bool), String> {
+    reap_stale_macos_sessions();
     let mut paths = MacSessionPaths::create(start_spec.install_git_refusal_shim)?;
     let link = mount_capgate_fskit(engine, outbound_addr, start_spec, &mut paths)?;
     let program_dirs: Vec<PathBuf> = start_spec.program_dirs.iter().map(PathBuf::from).collect();
@@ -139,7 +171,9 @@ pub(crate) fn execute_macos_session(
     let _ = fs::set_permissions(&paths.profile_path, fs::Permissions::from_mode(0o600));
 
     let child = spawn_sandboxed_command(outbound_addr, start_spec, &paths)?;
+    paths.record_child_pgid(child.id())?;
     let child_res = wait_for_sandboxed_child(child, &link.failed);
+    paths.child_pgid = 0;
     let unmounted = paths.unmount_if_mounted();
     let link_outcome = join_link_thread(link.thread);
 
@@ -152,6 +186,111 @@ pub(crate) fn execute_macos_session(
         }
         Err(err) => Err(err),
     }
+}
+
+/// Internal crash/signal watchdog invoked as `capgate internal-macos-reaper <root_dir>`.
+///
+/// Waits for stdin EOF (delivered immediately by the kernel if the supervisor exits normally or is
+/// killed by `SIGINT`, `SIGTERM`, or `SIGKILL`), then terminates any surviving child process group,
+/// unmounts the session's FSKit volume, and removes `<root_dir>` if normal teardown did not run.
+pub(crate) fn run_macos_reaper(root_dir: &Path) -> Result<(), String> {
+    let mut sink = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut sink);
+    reap_session_root(root_dir, true);
+    Ok(())
+}
+
+fn macos_session_base_tmp() -> PathBuf {
+    std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+}
+
+fn acquire_session_lock(root_dir: &Path) -> Result<File, String> {
+    let lock_path = root_dir.join(SESSION_LOCK_NAME);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("create macOS session lock: {e}"))?;
+    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    file.try_lock()
+        .map_err(|e| format!("lock macOS session root: {e}"))?;
+    Ok(file)
+}
+
+fn spawn_macos_reaper(root_dir: &Path) -> Result<(UnixStream, Child), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("locate capgate binary: {e}"))?;
+    let (reader, writer) =
+        UnixStream::pair().map_err(|e| format!("create macOS reaper keepalive pair: {e}"))?;
+    let child = Command::new(exe)
+        .arg("internal-macos-reaper")
+        .arg(root_dir)
+        .stdin(Stdio::from(OwnedFd::from(reader)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("spawn macOS session reaper: {e}"))?;
+    Ok((writer, child))
+}
+
+fn reap_stale_macos_sessions() {
+    let Ok(entries) = fs::read_dir(macos_session_base_tmp()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("cg-mac-") {
+            continue;
+        }
+        let path = entry.path();
+        if path.join(SESSION_LOCK_NAME).exists() {
+            reap_session_root(&path, false);
+        }
+    }
+}
+
+fn reap_session_root(root_dir: &Path, blocking_lock: bool) {
+    if !root_dir.exists() {
+        return;
+    }
+    let lock_path = root_dir.join(SESSION_LOCK_NAME);
+    let Ok(lock_file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        return;
+    };
+    let locked = if blocking_lock {
+        lock_file.lock().is_ok()
+    } else {
+        lock_file.try_lock().is_ok()
+    };
+    if !locked {
+        return;
+    }
+    if let Ok(raw) = fs::read_to_string(root_dir.join(CHILD_PGID_NAME))
+        && let Ok(pgid) = raw.trim().parse::<u32>()
+        && pgid > 0
+    {
+        kill_process_group(pgid);
+    }
+    let mount_dir = root_dir.join("ws");
+    if is_mountpoint_active(root_dir, &mount_dir).unwrap_or(true) {
+        let _ = unmount_fskit_volume(&mount_dir);
+    }
+    if !is_mountpoint_active(root_dir, &mount_dir).unwrap_or(false) {
+        let _ = fs::remove_dir_all(root_dir);
+    }
+    drop(lock_file);
+}
+
+fn is_mountpoint_active(root_dir: &Path, mount_dir: &Path) -> Result<bool, String> {
+    let root_meta =
+        fs::symlink_metadata(root_dir).map_err(|e| format!("stat macOS session root: {e}"))?;
+    let mount_meta =
+        fs::symlink_metadata(mount_dir).map_err(|e| format!("stat macOS FSKit mountpoint: {e}"))?;
+    Ok(mount_meta.is_dir() && mount_meta.dev() != root_meta.dev())
 }
 
 fn mount_capgate_fskit(
@@ -177,7 +316,7 @@ fn mount_capgate_fskit(
 
     let (tcp, mount_child) = accept_fskit_mount_link(&mut link_server, mount_child)?;
     let link = spawn_fskit_link_thread(engine, outbound_addr, start_spec, tcp)?;
-    finish_fskit_mount(mount_child, &paths.mount_dir, &link)?;
+    finish_fskit_mount(mount_child, &paths.root_dir, &paths.mount_dir, &link)?;
     paths.mounted = true;
     Ok(link)
 }
@@ -229,6 +368,7 @@ fn spawn_fskit_link_thread(
 
 fn finish_fskit_mount(
     mount_child: Child,
+    root_dir: &Path,
     mount_dir: &Path,
     link: &MountedFskitLink,
 ) -> Result<(), String> {
@@ -244,6 +384,14 @@ fn finish_fskit_mount(
             mount_out.status,
             stderr.trim()
         ));
+    }
+    if !is_mountpoint_active(root_dir, mount_dir)? {
+        let _ = unmount_fskit_volume(mount_dir);
+        link.failed.store(true, Ordering::SeqCst);
+        return Err(
+            "CapgateFS mountpoint device did not change from parent directory; refusing to launch session"
+                .to_owned(),
+        );
     }
     Ok(())
 }

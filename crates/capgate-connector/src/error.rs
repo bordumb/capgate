@@ -46,6 +46,7 @@ pub enum ConnectorError {
     CredentialLeakDetected {
         encoding: &'static str,
     },
+    LoginRefused(String),
     NetworkRefused(String),
     Tls(String),
     HttpProtocol(String),
@@ -89,6 +90,7 @@ impl fmt::Display for ConnectorError {
             Self::CredentialLeakDetected { encoding } => {
                 write!(f, "refused output containing secret material ({encoding})")
             }
+            Self::LoginRefused(msg) => write!(f, "login failed: {msg}"),
             Self::NetworkRefused(msg) => write!(f, "network destination refused: {msg}"),
             Self::Tls(msg) => write!(f, "TLS error: {msg}"),
             Self::HttpProtocol(msg) => write!(f, "HTTP protocol error: {msg}"),

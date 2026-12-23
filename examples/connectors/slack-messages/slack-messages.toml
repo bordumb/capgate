@@ -1,0 +1,39 @@
+# Lets an agent post plain messages in channels its app has joined, and nothing else.
+# There is no edit, delete, upload or direct message operation here, so no grant can allow one.
+#
+# Use a bot token with only the chat:write and channels:history scopes. Limit the grant to one
+# channel ID, such as slack-messages/C0123456789.
+
+version = 1
+name = "slack-messages"
+
+[http]
+origin = "https://slack.com"
+credential = { name = "slack", send = "bearer" }
+
+[operation.post_message]
+id = 0
+resource = "{channel}"
+fields = { channel = "id", text = "text(3000)" }
+count = { fixed = 1, unit = "messages" }
+
+# Slack answers "200 OK" even when it refuses. It also warns that errors such as internal_error
+# may follow a message that was posted, so only refusals that prove nothing happened are listed.
+[operation.post_message.send]
+post = "/api/chat.postMessage"
+header = { Content-Type = "application/json; charset=utf-8" }
+no_effect_status = [429]
+require = { ok = true }
+no_effect_reply = { error = ["channel_not_found", "not_in_channel", "is_archived", "no_text", "not_authed", "invalid_auth", "missing_scope"] }
+
+# Slack rewrites some characters in the visible text. The copy in the metadata stays exact.
+[operation.post_message.send.json]
+channel = "{channel}"
+text = "{text}"
+mrkdwn = false
+metadata = { event_type = "capgate_request", event_payload = { key = "{key}", text = "{text}" } }
+
+[operation.post_message.find]
+get = "/api/conversations.history?channel={channel}&include_all_metadata=true&limit=100"
+in = "messages"
+match = { "metadata.event_payload.key" = "{key}", "metadata.event_payload.text" = "{text}" }

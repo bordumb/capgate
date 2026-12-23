@@ -73,6 +73,7 @@ jobs:
           CAPGATE_REQUIRE_LINUX_ENFORCED: "1"
       - run: node scripts/verification/check_vectors.mjs
       - run: node --check packages/mcp-proxy/src/cli.mjs
+      - run: node --test packages/sdk/test/*.test.mjs examples/connectors/*/*.test.mjs
       - run: python3 scripts/release/prepare_release.py --check
       - run: python3 scripts/release/test_release_automation.py
       - run: python3 scripts/cli/test_client_model.py

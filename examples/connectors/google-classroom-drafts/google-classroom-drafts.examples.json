@@ -1,0 +1,8 @@
+{
+  "operations": {
+    "draft_assignment": {
+      "fields": { "course": "523467890123", "title": "Fractions practice", "instructions": "Answer questions 1 to 10." },
+      "send_reply": { "id": "623467890456", "title": "Fractions practice", "state": "DRAFT" }
+    }
+  }
+}

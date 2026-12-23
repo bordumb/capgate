@@ -8,8 +8,13 @@
 mod budgets;
 mod containment;
 mod definitions;
+mod live_accounts;
+mod live_refusals;
+mod live_relay;
 mod live_stripe;
+mod logins;
 mod mcp_proxy;
+mod replies;
 mod shipped_examples;
 
 use base64ct::{Base64, Base64Url, Base64UrlUnpadded, Encoding};
@@ -22,9 +27,9 @@ use capgate_connector::{
 };
 use capgate_crypto::{KeyPair, raw_sha512};
 use capgate_protocol::{
-    CanonicalName, DecisionKind, DelegationChain, Deployment, EnforcementMode, ExecOutcome,
-    MatchMode, ProfileId, QuotaLimit, ReasonCode, ResourceScope, SCHEMA_VERSION_V2, SuiteId,
-    to_hex,
+    ActionSubmission, CanonicalName, DecisionKind, DelegationChain, Deployment, DomainId,
+    EnforcementMode, ExecOutcome, MatchMode, ProfileId, QuotaLimit, ReasonCode, ResourceScope,
+    SCHEMA_VERSION_V2, SuiteId, to_hex,
 };
 use capgate_runtime::{
     AdapterReconcileOutcome, AnchoredClock, EvaluatorBackend, Gateway, GatewayConfig, McpSession,
@@ -92,6 +97,13 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+fn fresh_key() -> [u8; 32] {
+    let id = capgate_crypto::random_object_id().expect("random id");
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&raw_sha512(id.as_bytes())[..32]);
+    key
 }
 
 fn refund_fields(charge: &str, amount: u64, note: &str) -> BTreeMap<String, FieldValue> {

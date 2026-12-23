@@ -1,0 +1,20 @@
+# Lets an agent copy a file from one listed folder to another in the same bucket.
+# It never replaces a file. There is no read, delete, upload or sharing operation here, so no
+# grant can allow one.
+#
+# List your own bucket, region and folders. Use an access key that is only allowed
+# s3:GetObject on the "from" folders, and s3:PutObject, s3:PutObjectTagging and
+# s3:GetObjectTagging on the "to" folders. Bucket names must not contain dots.
+
+version = 1
+name = "aws-s3-copies"
+
+[program]
+run = ["node", "aws-s3-copies.mjs"]
+credentials = ["aws_access_key_id", "aws_secret_access_key"]
+
+[operation.copy_file]
+id = 0
+resource = "{bucket}/{from}/{to}"
+fields = { bucket = ["acme-files"], region = ["us-east-1"], from = ["incoming"], to = ["approved"], file = "id" }
+count = { fixed = 1, unit = "files" }

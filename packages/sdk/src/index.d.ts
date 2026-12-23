@@ -22,7 +22,16 @@ export interface HttpJsonResponse {
   raw: string;
 }
 
+/** Like `HttpJsonRequest`, but sets no content type for you. */
+export type HttpTextRequest = HttpJsonRequest;
+
+export interface HttpTextResponse {
+  status: number;
+  text: string;
+}
+
 export interface ConnectorHttpClient {
+  request(req: HttpTextRequest): Promise<HttpTextResponse>;
   requestJson(req: HttpJsonRequest): Promise<HttpJsonResponse>;
 }
 

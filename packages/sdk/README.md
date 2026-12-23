@@ -59,6 +59,9 @@ connector({
 });
 ```
 
+`http.requestJson` refuses a reply that is not JSON. For a service that answers in another format, use
+`http.request`, which returns `{ status, text }` and sets no content type for you.
+
 ## Public Wire Protocol (`capgate-connector-sdk/v1`)
 
 Any language can implement a Capgate subprocess connector without this package:

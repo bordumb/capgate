@@ -1,0 +1,8 @@
+{
+  "operations": {
+    "open_issue": {
+      "fields": { "project": "SHOP", "type": "Bug", "summary": "Login redirect loses the cart", "description": "Seen on the staging site twice." },
+      "send_reply": { "id": "10000", "key": "SHOP-24" }
+    }
+  }
+}

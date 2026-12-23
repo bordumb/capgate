@@ -1,0 +1,8 @@
+{
+  "operations": {
+    "add_record": {
+      "fields": { "zone": "023e105f4ecef8ad9ca31a8372d0c353", "type": "CNAME", "name": "docs.example.com", "content": "pages.example.net" },
+      "send_reply": { "success": true, "errors": [], "result": { "id": "372e67954025e0ba6aaa6d586b9e0b59" } }
+    }
+  }
+}

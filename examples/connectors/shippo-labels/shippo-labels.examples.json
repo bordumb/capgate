@@ -1,0 +1,9 @@
+{
+  "operations": {
+    "buy_label": {
+      "fields": { "rate": "ec9f0d3adc9441449c85d315f0997fd5", "price_usd": "7.15" },
+      "check_reply": { "object_id": "ec9f0d3adc9441449c85d315f0997fd5", "amount": "7.15", "currency": "USD" },
+      "send_reply": { "object_id": "915d94940ea54c3a80cbfa328722f5a1", "status": "SUCCESS" }
+    }
+  }
+}

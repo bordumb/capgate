@@ -1,0 +1,36 @@
+# Lets an agent buy shipping labels at a price you can see, and nothing else.
+# There is no refund, address or account operation here, so no grant can allow one.
+#
+# Store the credential as "ShippoToken <your API token>". A token that starts with
+# shippo_test_ buys free test labels.
+
+version = 1
+name = "shippo-labels"
+
+[http]
+origin = "https://api.goshippo.com"
+credential = { name = "shippo", send = "header:Authorization" }
+
+[operation.buy_label]
+id = 0
+resource = "{rate}"
+fields = { rate = "id", price_usd = "text(16)" }
+count = { fixed = 1, unit = "labels" }
+
+# Send nothing unless the quoted rate still costs exactly the stated price in US dollars.
+[operation.buy_label.check]
+get = "/rates/{rate}"
+require = { object_id = "{rate}", amount = "{price_usd}", currency = "USD" }
+
+# Shippo can answer "201 Created" for a label that failed or is still waiting. Only SUCCESS
+# counts. Anything else keeps the budget on hold.
+[operation.buy_label.send]
+post = "/transactions/"
+json = { rate = "{rate}", label_file_type = "PDF", async = false, metadata = "{key}" }
+no_effect_status = [400, 401, 403, 404, 429]
+require = { status = "SUCCESS" }
+
+[operation.buy_label.find]
+get = "/transactions/?rate={rate}&results=100"
+in = "results"
+match = { metadata = "{key}", rate = "{rate}", status = "SUCCESS" }

@@ -1,0 +1,33 @@
+# Lets an agent open support tickets that start with a private note for your team.
+# There is no reply, close or delete operation here, so no grant can allow one.
+#
+# Change your-subdomain. Use an OAuth token with only the tickets:read and
+# tickets:write scopes.
+
+version = 1
+name = "zendesk-tickets"
+
+[http]
+origin = "https://your-subdomain.zendesk.com"
+credential = { name = "zendesk", send = "bearer" }
+
+[operation.open_ticket]
+id = 0
+resource = "{priority}"
+fields = { priority = ["low", "normal", "high"], subject = "text(150)", note = "text(4000)" }
+count = { fixed = 1, unit = "tickets" }
+
+[operation.open_ticket.send]
+post = "/api/v2/tickets"
+no_effect_status = [400, 401, 403, 404, 422, 429]
+
+[operation.open_ticket.send.json.ticket]
+subject = "{subject}"
+priority = "{priority}"
+external_id = "{key}"
+comment = { body = "{note}", public = false }
+
+[operation.open_ticket.find]
+get = "/api/v2/tickets?external_id={key}"
+in = "tickets"
+match = { external_id = "{key}", subject = "{subject}" }

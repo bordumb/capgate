@@ -1,0 +1,34 @@
+# Lets an agent draft assignments that students cannot see until a teacher publishes them.
+# There is no publish, grade or roster operation here, so no grant can allow one.
+#
+# Change replace-with-client-id. Create the refresh token with only the
+# classroom.coursework.students scope.
+
+version = 1
+name = "google-classroom-drafts"
+
+[http]
+origin = "https://classroom.googleapis.com"
+
+[http.login]
+post = "https://oauth2.googleapis.com/token"
+credentials = ["google_client_secret", "google_refresh_token"]
+form = { grant_type = "refresh_token", client_id = "replace-with-client-id", client_secret = "{google_client_secret}", refresh_token = "{google_refresh_token}" }
+
+[operation.draft_assignment]
+id = 0
+resource = "{course}"
+fields = { course = "id", title = "text(300)", instructions = "text(4000)" }
+count = { fixed = 1, unit = "drafts" }
+
+# Google has no hidden field for the key, so the teacher sees it below the instructions.
+[operation.draft_assignment.send]
+post = "/v1/courses/{course}/courseWork"
+json = { title = "{title}", description = "{instructions}\n\nCapgate request: {key}", workType = "ASSIGNMENT", state = "DRAFT" }
+no_effect_status = [400, 401, 403, 404, 429]
+require = { state = "DRAFT" }
+
+[operation.draft_assignment.find]
+get = "/v1/courses/{course}/courseWork?courseWorkStates=DRAFT&pageSize=100"
+in = "courseWork"
+match = { title = "{title}", description = "{instructions}\n\nCapgate request: {key}" }

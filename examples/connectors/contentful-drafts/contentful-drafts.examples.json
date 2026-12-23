@@ -1,0 +1,8 @@
+{
+  "operations": {
+    "write_draft": {
+      "fields": { "space": "yadj1kx9rmg0", "type": "article", "title": "Winter opening hours", "body": "We close at 16:00 on 24 December." },
+      "send_reply": { "sys": { "type": "Entry", "version": 1 }, "fields": { "title": { "en-US": "Winter opening hours" } } }
+    }
+  }
+}

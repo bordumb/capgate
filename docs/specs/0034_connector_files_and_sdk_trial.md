@@ -1,8 +1,8 @@
 # Spec 0034 — Connector files, a connector SDK, and a trial between them
 
-**Status** In progress. Declarative `[http]` connectors, subprocess `[program]` connectors + `@capgate/sdk`, CLI/offline-audit wiring, Stripe & Kubernetes examples, live disposable `kind` Kubernetes verification, live Stripe test-mode verification (including lost-reply multi-refund reconciliation and offline cost audit), and the two-order comparative trial are implemented and verified (selecting §5.4 Row 1: files as default, SDK kept small for imperative/non-HTTP services). Remaining human gate: human-owner afternoon validation (§5.2.3, §7 bullet 13).
+**Status** In progress. Declarative `[http]` connectors, subprocess `[program]` connectors + `@capgate/sdk`, CLI/offline-audit wiring, Stripe & Kubernetes examples, live disposable `kind` Kubernetes verification, live Stripe test-mode verification (including lost-reply multi-refund reconciliation and offline cost audit), and the two-order comparative trial are implemented and verified (selecting §5.4 Row 1: files as default, SDK kept small for imperative/non-HTTP services). Short-lived logins and reply rules were added after the trial ([§4.4](#44-additions-after-the-trial)) and are verified against the local fake service. Two connectors with reply rules have completed real actions, in Shippo test mode and a Slack test workspace, each including one whose reply was lost. Real services have refused a made-up login, but no action has yet succeeded through a real one. Remaining gates: human-owner afternoon validation (§5.2.3, §7) and a run of a short-lived login against a real service (§7).
 
-**Evidence** Verified by integration ([budgets.rs](../../crates/capgate-connector/tests/integration/budgets.rs), [containment.rs](../../crates/capgate-connector/tests/integration/containment.rs), [definitions.rs](../../crates/capgate-connector/tests/integration/definitions.rs), [live_stripe.rs](../../crates/capgate-connector/tests/integration/live_stripe.rs), [mcp_proxy.rs](../../crates/capgate-connector/tests/integration/mcp_proxy.rs) and [shipped_examples.rs](../../crates/capgate-connector/tests/integration/shipped_examples.rs)), [sdk.test.mjs](../../packages/sdk/test/sdk.test.mjs), [test_connectors_kind.py](../../scripts/verification/test_connectors_kind.py), [test_connectors_stripe.py](../../scripts/verification/test_connectors_stripe.py) (`--self-test` and live `api.stripe.com` test-mode execution), [connector_files_vs_sdk.md](../trials/connector_files_vs_sdk.md), `capgate connector test` across [stripe-refunds.toml](../../examples/connectors/stripe-refunds/stripe-refunds.toml) (16/16), [kubernetes-file/kubernetes.toml](../../examples/connectors/kubernetes-file/kubernetes.toml) (32/32), [kubernetes-sdk/kubernetes.toml](../../examples/connectors/kubernetes-sdk/kubernetes.toml) (32/32), and, against the local fake service only, [github-pull-requests.toml](../../examples/connectors/github-pull-requests/github-pull-requests.toml) (16/16) and [digitalocean-servers.toml](../../examples/connectors/digitalocean-servers/digitalocean-servers.toml) (16/16).
+**Evidence** Verified by integration ([budgets.rs](../../crates/capgate-connector/tests/integration/budgets.rs), [containment.rs](../../crates/capgate-connector/tests/integration/containment.rs), [definitions.rs](../../crates/capgate-connector/tests/integration/definitions.rs), [live_stripe.rs](../../crates/capgate-connector/tests/integration/live_stripe.rs), [live_refusals.rs](../../crates/capgate-connector/tests/integration/live_refusals.rs) (16 connectors, each refused by its real service because the secret is made up, 23 December 2026), [live_accounts.rs](../../crates/capgate-connector/tests/integration/live_accounts.rs) (real actions and a lost reply on Stripe test mode, Shippo test mode, a Notion test page, an Airtable test base and a Slack test workspace, 23 December 2026), [test_connector_limits_live.py](../../scripts/verification/test_connector_limits_live.py) (forbidden actions with real credentials on Shippo, Notion, Airtable and Slack: each service showed only the one permitted action, 23 December 2026), [logins.rs](../../crates/capgate-connector/tests/integration/logins.rs), [replies.rs](../../crates/capgate-connector/tests/integration/replies.rs), [mcp_proxy.rs](../../crates/capgate-connector/tests/integration/mcp_proxy.rs) and [shipped_examples.rs](../../crates/capgate-connector/tests/integration/shipped_examples.rs)), [sdk.test.mjs](../../packages/sdk/test/sdk.test.mjs), [sigv4.test.mjs](../../examples/connectors/aws-s3-copies/sigv4.test.mjs) (the signatures AWS publishes), [add-note.test.mjs](../../examples/connectors/notion-notes/add-note.test.mjs), [test_connectors_kind.py](../../scripts/verification/test_connectors_kind.py), [test_connectors_stripe.py](../../scripts/verification/test_connectors_stripe.py) (`--self-test` and live `api.stripe.com` test-mode execution), [connector_files_vs_sdk.md](../trials/connector_files_vs_sdk.md), `capgate connector test` across [stripe-refunds.toml](../../examples/connectors/stripe-refunds/stripe-refunds.toml) (16/16), [kubernetes-file/kubernetes.toml](../../examples/connectors/kubernetes-file/kubernetes.toml) (32/32), [kubernetes-sdk/kubernetes.toml](../../examples/connectors/kubernetes-sdk/kubernetes.toml) (32/32), and, against the local fake service, [github-pull-requests.toml](../../examples/connectors/github-pull-requests/github-pull-requests.toml) (16/16), [digitalocean-servers.toml](../../examples/connectors/digitalocean-servers/digitalocean-servers.toml) (16/16) and every check for [aws-s3-copies](../../examples/connectors/aws-s3-copies/aws-s3-copies.toml), [cloudflare-dns](../../examples/connectors/cloudflare-dns/cloudflare-dns.toml), [pagerduty-incidents](../../examples/connectors/pagerduty-incidents/pagerduty-incidents.toml), [jira-issues](../../examples/connectors/jira-issues/jira-issues.toml), [slack-messages](../../examples/connectors/slack-messages/slack-messages.toml), [notion-notes](../../examples/connectors/notion-notes/notion-notes.toml), [google-calendar-events](../../examples/connectors/google-calendar-events/google-calendar-events.toml), [microsoft-calendar-events](../../examples/connectors/microsoft-calendar-events/microsoft-calendar-events.toml), [airtable-rows](../../examples/connectors/airtable-rows/airtable-rows.toml), [bigquery-reports](../../examples/connectors/bigquery-reports/bigquery-reports.toml), [salesforce-leads](../../examples/connectors/salesforce-leads/salesforce-leads.toml), [zendesk-tickets](../../examples/connectors/zendesk-tickets/zendesk-tickets.toml), [shippo-labels](../../examples/connectors/shippo-labels/shippo-labels.toml), [contentful-drafts](../../examples/connectors/contentful-drafts/contentful-drafts.toml), [google-classroom-drafts](../../examples/connectors/google-classroom-drafts/google-classroom-drafts.toml), [medplum-tasks](../../examples/connectors/medplum-tasks/medplum-tasks.toml).
 
 A connector lets an agent use an outside service within limits its owner set. This
 specification defines two ways to build one: a short file, or a small program
@@ -151,6 +151,9 @@ since.
 2. A connector can use only the credentials its header names.
 3. Refuse to print, log, return or record a credential. Search replies for it before
    passing them on, and state which encodings were searched.
+4. A connector may exchange its credentials for a short-lived token
+   ([§4.4](#44-additions-after-the-trial)). Get a new token for each action and
+   each lookup, never store it, and treat it as a credential in rule 3.
 
 ## 4. The two methods
 
@@ -184,10 +187,12 @@ match = { amount = "{amount}", "metadata.capgate" = "{key}" }
    service needs them, use the SDK.
 3. **Place values safely.** Encode each value for where it goes: path, query, form,
    header or JSON. Never build a request by joining text.
-4. **One fixed origin.** Require TLS, refuse redirects and refuse private addresses
+4. **One fixed origin**, plus one fixed login address if the file has a login.
+   Require TLS, refuse redirects and refuse private addresses
    unless the owner allows one by name. Allow a named certificate authority for
    internal services.
-5. **Success needs a stated reply.** Treat a 2xx reply as success. Treat other
+5. **Success needs a stated reply.** Treat a 2xx reply as success if it meets the
+   file's `require` rule, or if there is no such rule. Treat other
    replies as uncertain unless the file lists that status as a refusal without
    effect.
 6. **Use fixed limits** for request size, reply size and total time.
@@ -249,6 +254,30 @@ same machine. It never uses a real credential.
 The connector's author supplies example replies. A test that only uses replies the
 author imagined can miss the real service's behavior, so §5 also uses real test
 systems.
+
+### 4.4 Additions after the trial
+
+The trial froze the format after Stripe (§5.2). Later connectors needed two
+additions. Each is optional, names no service, and helps services that have nothing
+to do with each other.
+
+| Addition | Why a file needs it | Unrelated services that need it |
+|---|---|---|
+| `[http.login]` | The service accepts only a token that expires within hours. A stored one would stop working. | A calendar, a data warehouse, a health record |
+| `require` and `no_effect_reply` in `send` | The service answers 2xx and states the real result inside the reply. | A chat service, a shipping service |
+
+1. **The login is fixed.** One HTTPS address, one form and named credentials. Field
+   values never reach it. It follows the same rules as the origin for TLS, redirects
+   and private addresses, and the owner sees its address before adding the file.
+2. **No login, no action.** If the login fails, send nothing and release the budget.
+   If it fails during a lookup, the result stays uncertain.
+3. **A reply rule can only narrow success.** A 2xx reply that misses `require` is
+   uncertain. A listed refusal releases the budget only if `require` is also unmet.
+   A reply that meets both rules contradicts itself and stays uncertain.
+4. **Still no logic.** Both are fixed tables of values, like `no_effect_status`.
+
+`http.request` in the SDK returns a reply as text, for services that do not answer in
+JSON.
 
 ## 5. The trial
 
@@ -370,6 +399,16 @@ folder, without seeing our versions.
   evaluator or stored state, and no service name in the file reader.
 - [x] **The trial was followed.** Publish the results for every measure in §5.3,
   including failed attempts, and name the row chosen from §5.4. *(Coding-agent builders per §5.2.3; results in [connector_files_vs_sdk.md](../trials/connector_files_vs_sdk.md).)*
+- [x] **A login cannot widen a connector.** Refuse the login, return a malformed or
+  foreign token, and echo the token in a reply. Require no action, then a held
+  result. Put a field, an undeclared secret or a second credential in the login and
+  require the file to be refused.
+- [x] **A 2xx reply is not proof by itself.** Return 2xx replies that report success, a
+  listed refusal, an unlisted failure, nothing, and both results at once. Require
+  budget to be spent only for the first and released only for the second.
+- [ ] **A real service agrees with both additions.** Run one connector with a login
+  and one with a reply rule against real test accounts, including a lost reply.
+  *(Open for the login. The reply rule passes: [shippo-labels.toml](../../examples/connectors/shippo-labels/shippo-labels.toml) bought two labels in Shippo test mode, [slack-messages.toml](../../examples/connectors/slack-messages/slack-messages.toml) posted two messages in a Slack test workspace, and each found the one whose reply was lost. Real refusals pass in [live_refusals.rs](../../crates/capgate-connector/tests/integration/live_refusals.rs): three login services refuse a made-up login, and a chat service answers 200 with a listed refusal. [live_accounts.rs](../../crates/capgate-connector/tests/integration/live_accounts.rs) runs the login once a test account for one exists.)*
 - [ ] **Come back to the owner.** Give someone their own API, the built-in help and an
   afternoon. Require a working connector. Record where they stopped, and whether
   they can say what happens to the budget when a reply is lost. *(Human-owner trial open.)*

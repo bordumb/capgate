@@ -103,14 +103,13 @@ test("createHttpClient rejects protocol-relative, absolute URL, backslash, and C
     "/ok\r\nX-Evil: 1",
   ];
   for (const badPath of badPaths) {
-    await assert.rejects(
-      http.requestJson({
-        origin: "https://api.example.com",
-        method: "GET",
-        path: badPath,
-      }),
-      /safe origin-relative path|origin mismatch/,
-      `expected rejection for path ${JSON.stringify(badPath)}`,
-    );
+    const req = { origin: "https://api.example.com", method: "GET", path: badPath };
+    for (const send of [http.request, http.requestJson]) {
+      await assert.rejects(
+        send(req),
+        /safe origin-relative path|origin mismatch/,
+        `expected rejection for path ${JSON.stringify(badPath)}`,
+      );
+    }
   }
 });

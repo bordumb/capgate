@@ -1,0 +1,34 @@
+# Lets an agent create leads, and nothing else.
+# There is no change, convert, export or delete operation here, so no grant can allow one.
+#
+# Change your-domain (twice) and replace-with-client-id. On the Lead object, add a text field
+# named Capgate_Request with "External ID" and "Unique" set. Run the login as a user who may
+# only create and read leads.
+
+version = 1
+name = "salesforce-leads"
+
+[http]
+origin = "https://your-domain.my.salesforce.com"
+
+[http.login]
+post = "https://your-domain.my.salesforce.com/services/oauth2/token"
+credentials = ["salesforce_client_secret"]
+form = { grant_type = "client_credentials", client_id = "replace-with-client-id", client_secret = "{salesforce_client_secret}" }
+
+[operation.create_lead]
+id = 0
+resource = "{source}"
+fields = { source = ["Web", "Partner Referral"], last_name = "text(80)", company = "text(255)", notes = "text(4000)" }
+count = { fixed = 1, unit = "leads" }
+
+# The retry key names the record, so one request can never create two leads.
+[operation.create_lead.send]
+patch = "/services/data/v62.0/sobjects/Lead/Capgate_Request__c/{key}"
+json = { LastName = "{last_name}", Company = "{company}", LeadSource = "{source}", Description = "{notes}" }
+no_effect_status = [400, 401, 403, 404]
+require = { success = true }
+
+[operation.create_lead.find]
+get = "/services/data/v62.0/sobjects/Lead/Capgate_Request__c/{key}"
+match = { Capgate_Request__c = "{key}", LastName = "{last_name}", Company = "{company}" }

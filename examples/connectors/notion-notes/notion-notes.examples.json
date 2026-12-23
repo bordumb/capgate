@@ -1,0 +1,17 @@
+{
+  "operations": {
+    "add_note": {
+      "fields": { "page": "59833787-2cf9-4fdf-8782-e53db20768a5", "note": "Ship the new price list on Monday." },
+      "send_reply": { "object": "list", "results": [{ "object": "block", "type": "paragraph" }] },
+      "find_reply_template": {
+        "object": "list",
+        "results": [
+          { "object": "block", "type": "paragraph", "paragraph": { "rich_text": [{ "type": "text", "plain_text": "{note}\n\nCapgate request: {key}" }] } }
+        ],
+        "has_more": false,
+        "next_cursor": null
+      },
+      "no_effect_status": [400, 401, 403, 404, 429]
+    }
+  }
+}

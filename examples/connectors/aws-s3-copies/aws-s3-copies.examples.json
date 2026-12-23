@@ -1,0 +1,11 @@
+{
+  "operations": {
+    "copy_file": {
+      "fields": { "bucket": "acme-files", "region": "us-east-1", "from": "incoming", "to": "approved", "file": "contract-2026-12.pdf" },
+      "send_reply": "<CopyObjectResult><ETag>\"9b2cf535f27731c974343645a3985328\"</ETag></CopyObjectResult>",
+      "key_header": "x-amz-tagging",
+      "find_reply_template": "<Tagging><TagSet><Tag><Key>capgate</Key><Value>{key}</Value></Tag><Tag><Key>capgate-source</Key><Value>{from}/{file}</Value></Tag></TagSet></Tagging>",
+      "no_effect_status": [400, 403, 404, 409, 412]
+    }
+  }
+}

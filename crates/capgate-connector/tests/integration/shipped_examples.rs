@@ -3,16 +3,19 @@
 use super::*;
 use capgate_connector::{
     ConnectorBackend, ConnectorExamples, ConnectorTestReport, RecordedRequest, load_examples_for,
-    run_connector_test_suite,
+    run_connector_test_suite, run_connector_test_suite_in_dir,
 };
 
 const REVIEWED_COMMIT: &str = "aa218f56b14c9653891f9e74264a383fa43fefbd";
 
-fn load_example(dir: &str, file: &str) -> (ConnectorSpec, ConnectorExamples) {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+fn example_dir(dir: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/connectors")
         .join(dir)
-        .join(format!("{file}.toml"));
+}
+
+fn load_example(dir: &str, file: &str) -> (ConnectorSpec, ConnectorExamples) {
+    let path = example_dir(dir).join(format!("{file}.toml"));
     let spec = ConnectorSpec::parse_file(&path).expect("parse example");
     let examples = load_examples_for(&path)
         .expect("read examples")
@@ -23,6 +26,14 @@ fn load_example(dir: &str, file: &str) -> (ConnectorSpec, ConnectorExamples) {
 fn assert_all_checks_pass(dir: &str, file: &str) {
     let (spec, examples) = load_example(dir, file);
     let report = run_connector_test_suite(&spec, Some(&examples)).expect("suite");
+    assert!(report.all_passed, "{:?}", failed_checks(&report));
+}
+
+fn assert_program_checks_pass(name: &str) {
+    let (spec, examples) = load_example(name, name);
+    let dir = example_dir(name).canonicalize().expect("example folder");
+    let report =
+        run_connector_test_suite_in_dir(&spec, Some(&examples), Some(&dir)).expect("suite");
     assert!(report.all_passed, "{:?}", failed_checks(&report));
 }
 
@@ -53,6 +64,107 @@ fn draft_pull_request_example_passes_every_safety_check() {
 #[test]
 fn test_server_example_passes_every_safety_check() {
     assert_all_checks_pass("digitalocean-servers", "digitalocean-servers");
+}
+
+#[test]
+fn shipping_label_example_passes_every_safety_check() {
+    assert_all_checks_pass("shippo-labels", "shippo-labels");
+}
+
+#[test]
+fn support_ticket_example_passes_every_safety_check() {
+    assert_all_checks_pass("zendesk-tickets", "zendesk-tickets");
+}
+
+#[test]
+fn content_draft_example_passes_every_safety_check() {
+    assert_all_checks_pass("contentful-drafts", "contentful-drafts");
+}
+
+#[test]
+fn dns_record_example_passes_every_safety_check() {
+    assert_all_checks_pass("cloudflare-dns", "cloudflare-dns");
+}
+
+#[test]
+fn incident_example_passes_every_safety_check() {
+    assert_all_checks_pass("pagerduty-incidents", "pagerduty-incidents");
+}
+
+#[test]
+fn table_row_example_passes_every_safety_check() {
+    assert_all_checks_pass("airtable-rows", "airtable-rows");
+}
+
+#[test]
+fn issue_example_passes_every_safety_check() {
+    assert_all_checks_pass("jira-issues", "jira-issues");
+}
+
+#[test]
+fn chat_message_example_passes_every_safety_check() {
+    assert_all_checks_pass("slack-messages", "slack-messages");
+}
+
+#[test]
+fn patient_task_example_passes_every_safety_check() {
+    assert_all_checks_pass("medplum-tasks", "medplum-tasks");
+}
+
+#[test]
+fn classroom_draft_example_passes_every_safety_check() {
+    assert_all_checks_pass("google-classroom-drafts", "google-classroom-drafts");
+}
+
+#[test]
+fn calendar_event_example_passes_every_safety_check() {
+    assert_all_checks_pass("google-calendar-events", "google-calendar-events");
+}
+
+#[test]
+fn saved_query_example_passes_every_safety_check() {
+    assert_all_checks_pass("bigquery-reports", "bigquery-reports");
+}
+
+#[test]
+fn sales_lead_example_passes_every_safety_check() {
+    assert_all_checks_pass("salesforce-leads", "salesforce-leads");
+}
+
+#[test]
+fn mailbox_event_example_passes_every_safety_check() {
+    assert_all_checks_pass("microsoft-calendar-events", "microsoft-calendar-events");
+}
+
+#[test]
+fn file_copy_example_passes_every_safety_check() {
+    assert_program_checks_pass("aws-s3-copies");
+}
+
+#[test]
+fn page_note_example_passes_every_safety_check() {
+    assert_program_checks_pass("notion-notes");
+}
+
+/// A new example must not ship without a test above.
+#[test]
+fn every_example_folder_is_tested() {
+    let source = include_str!("shipped_examples.rs");
+    // Checked on a real cluster by scripts/verification/test_connectors_kind.py.
+    let checked_elsewhere = ["kubernetes-sdk"];
+    for entry in std::fs::read_dir(example_dir("")).expect("examples") {
+        let name = entry
+            .expect("entry")
+            .file_name()
+            .into_string()
+            .expect("name");
+        if !checked_elsewhere.contains(&name.as_str()) {
+            assert!(
+                source.contains(&format!("checks_pass(\"{name}\"")),
+                "{name}"
+            );
+        }
+    }
 }
 
 fn note_connector(count: &str, match_rules: &str) -> ConnectorSpec {

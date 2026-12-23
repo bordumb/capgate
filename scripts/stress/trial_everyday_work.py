@@ -155,7 +155,7 @@ def materialize_short_fixture(spec: dict[str, Any], dest: Path) -> Path:
 def clone_full_project(spec: dict[str, Any], dest: Path) -> Path:
     """Clone a pinned public repository for --size full and prepare local dependencies."""
     res = run_cmd(
-        ["git", "clone", "--depth", "50", "--branch", spec["ref"], spec["repo"], str(dest)],
+        ["git", "clone", "--depth", "10", "--branch", spec["ref"], spec["repo"], str(dest)],
         timeout=300.0,
     )
     if res.returncode != 0:
@@ -213,6 +213,8 @@ def _classify_failure(stderr: str, stdout: str, rc: int) -> str:
         "disallowed character",
         "symlink",
         "requires linux",
+        "permission denied",
+        "eacces",
     )
     if rc != 0 and any(m in text for m in actionable_markers):
         return "refused"

@@ -96,7 +96,7 @@
       "id": "express",
       "language": "JavaScript",
       "repo": "https://github.com/expressjs/express.git",
-      "ref": "5.0.1",
+      "ref": "v5.0.1",
       "allow_path": "lib",
       "challenges": ["Node.js package", "installed node_modules", "> 4,096 files after install"],
       "build_cmd": ["node", "-c", "lib/express.js"],

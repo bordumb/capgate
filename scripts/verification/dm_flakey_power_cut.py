@@ -2,10 +2,12 @@
 """Linux kernel `dm-flakey` (`drop_writes`) ext4 power-cut / unsynced-write-discard harness.
 
 Provides a disposable ext4 filesystem mounted over a Linux device-mapper `flakey` target backed by
-a sparse loop image. Switching the live device-mapper table to `0 180 1 drop_writes` with
-`dmsetup suspend --nolockfs` + `dmsetup resume` followed by process `SIGKILL` and `umount -lf`
-discards every dirty kernel page-cache buffer that was not flushed via `fsync`/`fdatasync` prior
-to the power-cut instant — matching physical power loss at the block layer.
+a sparse loop image. Sending `SIGKILL` to target processes (and waiting for kernel task exit so no
+post-cut user-space instruction can observe a fake `BLK_STS_OK` `fsync` completion under
+`drop_writes`), then immediately switching the live device-mapper table to `0 180 1 drop_writes`
+with `dmsetup suspend --nolockfs` + `dmsetup resume` before `umount` discards every dirty kernel
+page-cache buffer that was not flushed via `fsync`/`fdatasync` prior to the power-cut instant —
+matching physical power loss at the block layer.
 
 Includes an executable negative control (`verify_unsynced_discard_negative_control`) proving that
 an `fsync`ed file survives while an adjacent un-`fsync`ed file is discarded on remount.
@@ -103,18 +105,42 @@ class DmFlakeyExt4Disk:
         return self.mnt_dir
 
     def cut_power_and_remount(self, pids_to_kill: list[int] | None = None) -> Path:
-        """Atomically drop all unsynced block writes, kill target processes, unmount, and remount."""
+        """Kill target processes first so no post-cut user-space instruction can observe a fake
+        `BLK_STS_OK` `fsync` completion under `drop_writes`, then immediately switch `dm-flakey`
+        to `drop_writes` (`--nolockfs`) before `umount` to discard all un-`fsync`ed page cache."""
         assert self.mnt_dir is not None
-        # Switch block device to drop_writes WITHOUT flushing filesystem (`--nolockfs`)!
-        _sudo(["dmsetup", "load", self.dm_name], input_text=self._drop_writes_table())
-        _sudo(["dmsetup", "suspend", "--nolockfs", self.dm_name])
-        _sudo(["dmsetup", "resume", self.dm_name])
+        kill_set: set[int] = set(pids_to_kill or [])
+        for pid in list(kill_set):
+            for child_file in Path(f"/proc/{pid}/task").glob("*/children"):
+                try:
+                    for tok in child_file.read_text(encoding="utf-8").split():
+                        kill_set.add(int(tok))
+                except (OSError, ValueError):
+                    pass
 
-        for pid in pids_to_kill or []:
+        for pid in kill_set:
             try:
                 os.kill(pid, 9)
             except OSError:
                 pass
+
+        deadline = time.monotonic() + 3.0
+        for pid in kill_set:
+            stat_path = Path(f"/proc/{pid}/stat")
+            while time.monotonic() < deadline:
+                try:
+                    raw_stat = stat_path.read_text(encoding="utf-8")
+                except OSError:
+                    break
+                after_comm = raw_stat.rsplit(") ", 1)
+                if len(after_comm) == 2 and after_comm[1][:1] in ("Z", "X", "x"):
+                    break
+                time.sleep(0.002)
+
+        # Switch block device to drop_writes WITHOUT flushing filesystem (`--nolockfs`)!
+        _sudo(["dmsetup", "load", self.dm_name], input_text=self._drop_writes_table())
+        _sudo(["dmsetup", "suspend", "--nolockfs", self.dm_name])
+        _sudo(["dmsetup", "resume", self.dm_name])
 
         for attempt in range(20):
             um = _sudo(["umount", "-f", str(self.mnt_dir)], check=False)

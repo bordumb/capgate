@@ -123,21 +123,7 @@ def _populate_history_via_mcp(
     Returns `(completed_reads, actual_sqlite_log_records, elapsed_seconds)`.
     """
     state_db = home / "state" / "gateway.sqlite"
-    shm_root = Path("/dev/shm")
-    staging_dir: Path | None = None
-    active_db = state_db
-    if parallel_workers > 1 and shm_root.is_dir():
-        try:
-            if shutil.disk_usage(shm_root).free >= 4 * 1024 * 1024 * 1024:
-                staging_dir = shm_root / f"cg-crowd-seed-{int(time.monotonic() * 1000)}"
-                staging_dir.mkdir(mode=0o700, exist_ok=True)
-                active_db = staging_dir / "gateway.sqlite"
-                shutil.copy2(state_db, active_db)
-        except OSError:
-            staging_dir = None
-            active_db = state_db
-
-    seed_sock = (staging_dir or home.parent) / "seed_gw.sock"
+    seed_sock = home.parent / "seed_gw.sock"
     if seed_sock.exists():
         seed_sock.unlink()
 
@@ -150,7 +136,7 @@ def _populate_history_via_mcp(
             "--workspace",
             str(meta["workspace_id"]),
             "--state",
-            str(active_db),
+            str(state_db),
             "--gateway-key",
             str(home / "keys" / "gateway.key"),
             "--workspace-dir",
@@ -230,7 +216,10 @@ def _populate_history_via_mcp(
                     raise RuntimeError(f"mcp-proxy history seeding failed: {res.stderr or res.stdout}")
                 ok_cnt = max(0, sum(1 for ln in res.stdout.splitlines() if '"result"' in ln) - 1)
                 if ok_cnt != chunk:
-                    raise RuntimeError(f"expected {chunk} seeded reads, got {ok_cnt}")
+                    err_lines = [ln for ln in res.stdout.splitlines() if '"error"' in ln][:3]
+                    raise RuntimeError(
+                        f"expected {chunk} seeded reads, got {ok_cnt}; errors={err_lines} stderr={res.stderr[:300]}"
+                    )
                 done += ok_cnt
             return done
 
@@ -245,18 +234,6 @@ def _populate_history_via_mcp(
             srv.wait(timeout=5.0)
         if seed_sock.exists():
             seed_sock.unlink()
-
-    if staging_dir is not None and active_db != state_db:
-        try:
-            for suffix in ("", "-wal", "-shm"):
-                src_p = Path(str(active_db) + suffix)
-                dst_p = Path(str(state_db) + suffix)
-                if src_p.exists():
-                    shutil.copy2(src_p, dst_p)
-                elif dst_p.exists():
-                    dst_p.unlink()
-        finally:
-            shutil.rmtree(staging_dir, ignore_errors=True)
 
     elapsed_s = time.perf_counter() - t0
     actual_records = _count_sqlite_log_records(state_db)
@@ -487,7 +464,7 @@ def run_trial(
                 "src",
                 ["--ops", "read_file,list_directory"],
                 [],
-                max_callers + 20,
+                max_callers + 24,
                 "fs_c",
                 child_ttl,
             )
@@ -757,7 +734,7 @@ def run_trial(
             # Spec 0032 §4.4 step 4: Pre-populate log history (short: ~450+ records;
             # full: >= 1,000,000 signed SQLite `log` records via 334,000 3-record actions!).
             history_reads = 150 if size == "short" else 334_000
-            seed_pool = fs_children[max_callers : max_callers + 16]
+            seed_pool = fs_children[max_callers + 4 : max_callers + 20]
             _, actual_history_records, seed_s = _populate_history_via_mcp(
                 bin_path,
                 home,
@@ -802,7 +779,7 @@ def run_trial(
                         "--home",
                         str(home),
                         "--target-chain",
-                        str(fs_children[max_callers + 18][1]),
+                        str(fs_children[max_callers + 22][1]),
                         "--index",
                         "1",
                         "--socket",

@@ -208,6 +208,7 @@ def _provision_breakage_home(
         if r.returncode != 0:
             raise RuntimeError(f"fs grant failed: {r.stderr}")
 
+    parent_ttl = "5h" if ttl == "4h" else "45m"
     parent_key, parent_pub = mk_key("conn_parent")
     parent_chain = base_dir / "conn_parent.cap"
     r = run_capgate(
@@ -232,7 +233,7 @@ def _provision_breakage_home(
             f"1:{refund_amount}:{budget_limit}",
             "--can-delegate",
             "--ttl",
-            ttl,
+            parent_ttl,
             "--out",
             str(parent_chain),
         ],

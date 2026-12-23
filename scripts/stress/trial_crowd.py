@@ -377,7 +377,8 @@ def run_trial(
     home_mode = "enforced" if host_mode == "Enforced" else "cooperative"
     caller_tiers = [1, 10, 25] if size == "short" else [1, 10, 100]
     slow_secs = 4.0 if size == "short" else 20.0
-    grant_ttl = "40m" if size == "short" else "4h"
+    parent_ttl = "40m" if size == "short" else "5h"
+    child_ttl = "25m" if size == "short" else "4h"
     shared_budget_cents = 10_000
     per_refund_cents = 2_000
 
@@ -433,7 +434,7 @@ def run_trial(
                     "read_file,list_directory,write_file",
                     "--can-delegate",
                     "--ttl",
-                    grant_ttl,
+                    parent_ttl,
                     "--out",
                     str(fs_pc),
                 ],
@@ -466,7 +467,7 @@ def run_trial(
                     f"1:{per_refund_cents}:{shared_budget_cents}",
                     "--can-delegate",
                     "--ttl",
-                    grant_ttl,
+                    parent_ttl,
                     "--out",
                     str(cn_pc),
                 ],
@@ -488,7 +489,7 @@ def run_trial(
                 [],
                 max_callers + 20,
                 "fs_c",
-                grant_ttl,
+                child_ttl,
             )
             conn_children = _mint_child_pool(
                 bin_path,
@@ -502,7 +503,7 @@ def run_trial(
                 ["0:1:200", f"1:{per_refund_cents}:{shared_budget_cents}"],
                 max(10, min(max_callers, 12)),
                 "cn_c",
-                grant_ttl,
+                child_ttl,
             )
 
             sock = tmp / "gw.sock"

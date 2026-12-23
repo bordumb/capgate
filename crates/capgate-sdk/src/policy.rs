@@ -255,6 +255,9 @@ fn format_match_mode(m: MatchMode) -> &'static str {
     match m {
         MatchMode::Exact => "exact",
         MatchMode::PrefixSubtree => "prefix",
+        MatchMode::SegmentName => "segment_name",
+        MatchMode::SegmentPrefix => "segment_prefix",
+        MatchMode::WholeTree => "whole_tree",
     }
 }
 
@@ -394,6 +397,8 @@ fn parse_format_3_excludes<'a>(
         let mode = match next_proposal_field(lines, &m_field)? {
             "exact" => MatchMode::Exact,
             "prefix" => MatchMode::PrefixSubtree,
+            "segment_name" => MatchMode::SegmentName,
+            "segment_prefix" => MatchMode::SegmentPrefix,
             _ => return Err(bad_proposal()),
         };
         let raw_path = next_proposal_field(lines, &s_field)?;
@@ -499,6 +504,7 @@ fn parse_proposal_scope<'a>(
     let mode = match next_proposal_field(lines, "match")? {
         "exact" => MatchMode::Exact,
         "prefix" => MatchMode::PrefixSubtree,
+        "whole_tree" => MatchMode::WholeTree,
         _ => return Err(bad_proposal()),
     };
     let raw_scope = next_proposal_field(lines, "scope")?;

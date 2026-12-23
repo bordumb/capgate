@@ -305,12 +305,15 @@ impl ScopeKind {
     }
 }
 
-/// Scope match mode.
+/// Scope match mode (`Spec 0001 §4.B.2`, `Spec 0037 §3.1`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MatchMode {
     Exact = 1,
     PrefixSubtree = 2,
+    SegmentName = 3,
+    SegmentPrefix = 4,
+    WholeTree = 5,
 }
 
 impl MatchMode {
@@ -318,12 +321,30 @@ impl MatchMode {
         match raw {
             1 => Some(Self::Exact),
             2 => Some(Self::PrefixSubtree),
+            3 => Some(Self::SegmentName),
+            4 => Some(Self::SegmentPrefix),
+            5 => Some(Self::WholeTree),
             _ => None,
         }
     }
+
+    pub const fn is_v1_mode(self) -> bool {
+        matches!(self, Self::Exact | Self::PrefixSubtree)
+    }
+
+    pub const fn is_valid_include(self) -> bool {
+        matches!(self, Self::Exact | Self::PrefixSubtree | Self::WholeTree)
+    }
+
+    pub const fn is_valid_exclude(self) -> bool {
+        matches!(
+            self,
+            Self::Exact | Self::PrefixSubtree | Self::SegmentName | Self::SegmentPrefix
+        )
+    }
 }
 
-/// Bounded 132-byte canonical filesystem scope (`Spec 0001 §4.B.2`).
+/// Bounded 132-byte canonical filesystem scope (`Spec 0001 §4.B.2`, `Spec 0037 §3.1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResourceScope {
     kind: ScopeKind,
@@ -340,7 +361,7 @@ impl ResourceScope {
         path: &str,
     ) -> Result<Self, ProtocolError> {
         let bytes = path.as_bytes();
-        validate_fs_path(bytes)?;
+        validate_scope_pattern(match_mode, bytes)?;
         let mut pattern = [0u8; MAX_SCOPE_LEN];
         pattern[..bytes.len()].copy_from_slice(bytes);
         Ok(Self {
@@ -349,6 +370,16 @@ impl ResourceScope {
             len: bytes.len() as u16,
             pattern,
         })
+    }
+
+    /// Construct a `WholeTree` scope (`MatchMode::WholeTree = 5`, `len = 0`, all zero pattern).
+    pub const fn whole_tree(kind: ScopeKind) -> Self {
+        Self {
+            kind,
+            match_mode: MatchMode::WholeTree,
+            len: 0,
+            pattern: [0u8; MAX_SCOPE_LEN],
+        }
     }
 
     /// Parse a canonical filesystem path string (no implicit normalization; rejects `./`, `/`, `..`, etc.).
@@ -363,6 +394,9 @@ impl ResourceScope {
 
     /// CLI convenience: strip at most one leading `./` before parsing as canonical `FsPath`.
     pub fn parse_fs_cli(match_mode: MatchMode, path: &str) -> Result<Self, ProtocolError> {
+        if match_mode == MatchMode::WholeTree {
+            return Self::parse_fs(match_mode, path);
+        }
         let stripped = path.strip_prefix("./").unwrap_or(path);
         Self::parse_fs(match_mode, stripped)
     }
@@ -380,10 +414,10 @@ impl ResourceScope {
     }
 
     pub fn path_str(&self) -> &str {
-        core::str::from_utf8(self.path_bytes()).expect("ResourceScope validates ASCII")
+        core::str::from_utf8(self.path_bytes()).expect("ResourceScope validates UTF-8")
     }
 
-    /// Check whether `self` contains `child` per Spec 0001 §4.B.2.
+    /// Check whether `self` covers `child` per Spec 0001 §4.B.2 and Spec 0037 §3.1.
     pub fn contains(&self, child: &Self) -> bool {
         if self.kind != child.kind {
             return false;
@@ -391,15 +425,28 @@ impl ResourceScope {
         let parent = self.path_bytes();
         let target = child.path_bytes();
         match self.match_mode {
+            MatchMode::WholeTree => true,
             MatchMode::Exact => child.match_mode == MatchMode::Exact && parent == target,
             MatchMode::PrefixSubtree => {
-                if parent == target {
-                    return true;
-                }
-                target.len() > parent.len()
-                    && target.starts_with(parent)
-                    && target[parent.len()] == b'/'
+                matches!(
+                    child.match_mode,
+                    MatchMode::Exact | MatchMode::PrefixSubtree
+                ) && path_prefix_contains(parent, target)
             }
+            MatchMode::SegmentName => match child.match_mode {
+                MatchMode::SegmentName => parent == target,
+                MatchMode::Exact | MatchMode::PrefixSubtree => {
+                    path_has_segment(target, parent, false)
+                }
+                MatchMode::SegmentPrefix | MatchMode::WholeTree => false,
+            },
+            MatchMode::SegmentPrefix => match child.match_mode {
+                MatchMode::SegmentName | MatchMode::SegmentPrefix => target.starts_with(parent),
+                MatchMode::Exact | MatchMode::PrefixSubtree => {
+                    path_has_segment(target, parent, true)
+                }
+                MatchMode::WholeTree => false,
+            },
         }
     }
 
@@ -416,14 +463,14 @@ impl ResourceScope {
         })?;
         let len = r.read_u16()?;
         let pattern = r.read_array::<MAX_SCOPE_LEN>()?;
-        if len == 0 || (len as usize) > MAX_SCOPE_LEN {
-            return Err(ProtocolError::InvalidScope("length must be 1..=128"));
+        if (len as usize) > MAX_SCOPE_LEN {
+            return Err(ProtocolError::InvalidScope("length exceeds 128"));
         }
         let len_usize = len as usize;
         if pattern[len_usize..].iter().any(|&b| b != 0) {
             return Err(ProtocolError::NonZeroReserved);
         }
-        validate_fs_path(&pattern[..len_usize])?;
+        validate_scope_pattern(match_mode, &pattern[..len_usize])?;
         Ok(Self {
             kind,
             match_mode,
@@ -446,6 +493,46 @@ impl ResourceScope {
         out[2..4].copy_from_slice(&self.len.to_le_bytes());
         out[4..].copy_from_slice(&self.pattern);
         out
+    }
+}
+
+fn path_prefix_contains(parent: &[u8], target: &[u8]) -> bool {
+    parent == target
+        || (target.len() > parent.len()
+            && target.starts_with(parent)
+            && target[parent.len()] == b'/')
+}
+
+fn path_has_segment(path: &[u8], needle: &[u8], prefix_only: bool) -> bool {
+    path.split(|&b| b == b'/').any(|seg| {
+        if prefix_only {
+            seg.starts_with(needle)
+        } else {
+            seg == needle
+        }
+    })
+}
+
+fn validate_scope_pattern(match_mode: MatchMode, bytes: &[u8]) -> Result<(), ProtocolError> {
+    match match_mode {
+        MatchMode::WholeTree => {
+            if !bytes.is_empty() {
+                return Err(ProtocolError::InvalidScope(
+                    "WholeTree scope must have empty pattern",
+                ));
+            }
+            Ok(())
+        }
+        MatchMode::SegmentName | MatchMode::SegmentPrefix => {
+            validate_fs_path(bytes)?;
+            if bytes.contains(&b'/') {
+                return Err(ProtocolError::InvalidScope(
+                    "segment match mode must be a single segment without '/'",
+                ));
+            }
+            Ok(())
+        }
+        MatchMode::Exact | MatchMode::PrefixSubtree => validate_fs_path(bytes),
     }
 }
 
@@ -1211,9 +1298,10 @@ pub fn carve_out_rule_matches(
     include.contains(target) && !excludes.iter().any(|ex| ex.contains(target))
 }
 
-/// Exact set-theoretic containment `(child_inc \ child_ex) ⊆ (parent_inc \ parent_ex)` on segment trees
-/// (Spec 0019 §2.B). Rejects self-contradictory empty child rules (`child_inc ⊆ c_ex`) and any child
-/// rule that drops or narrows an overlapping parent exclusion.
+/// Exact set-theoretic containment `(child_inc \ child_ex) ⊆ (parent_inc \ parent_ex)` on segment
+/// trees and bounded segment carve-outs (`Spec 0019 §2.B`, `Spec 0037 §3.1`). Rejects
+/// self-contradictory empty child rules (`child_inc ⊆ c_ex`) and any child rule that drops or
+/// weakens an overlapping parent exclusion.
 pub fn carve_out_rule_contains(
     parent_inc: &ResourceScope,
     parent_ex: &[ResourceScope],
@@ -1227,44 +1315,48 @@ pub fn carve_out_rule_contains(
         return false;
     }
     for p_ex in parent_ex {
-        let overlaps = p_ex.contains(child_inc) || child_inc.contains(p_ex);
-        if !overlaps {
-            continue;
-        }
         if p_ex.contains(child_inc) {
             return false;
         }
-        if !child_ex.iter().any(|c_ex| c_ex.contains(p_ex)) {
+        let overlaps = match p_ex.match_mode() {
+            MatchMode::Exact | MatchMode::PrefixSubtree => child_inc.contains(p_ex),
+            MatchMode::SegmentName | MatchMode::SegmentPrefix => {
+                child_inc.match_mode() != MatchMode::Exact
+            }
+            MatchMode::WholeTree => true,
+        };
+        if overlaps && !child_ex.iter().any(|c_ex| c_ex.contains(p_ex)) {
             return false;
         }
     }
     true
 }
 
-/// Validate canonical carve-out exclusions against `include_scope` (strictly contained, sorted by
-/// `(match_mode, path_bytes)`, and pairwise non-redundant).
+/// Validate canonical carve-out exclusions against `include_scope` (valid include/exclude modes,
+/// non-wiping, sorted by `(match_mode, path_bytes)`, and pairwise non-redundant; `Spec 0037 §3.1`).
 pub fn validate_canonical_excludes(
     include_scope: &ResourceScope,
     excludes: &[ResourceScope],
 ) -> Result<(), ProtocolError> {
+    if !include_scope.match_mode().is_valid_include() {
+        return Err(ProtocolError::InvalidScope(
+            "hop include scope must be Exact, PrefixSubtree, or WholeTree",
+        ));
+    }
     if excludes.len() > MAX_HOP_EXCLUDES {
         return Err(ProtocolError::LengthOutOfBounds {
             field: "hop.excludes",
             len: excludes.len(),
         });
     }
+    if include_scope.match_mode() == MatchMode::Exact && !excludes.is_empty() {
+        return Err(ProtocolError::InvalidScope(
+            "Exact include scope cannot carry excludes",
+        ));
+    }
     let mut prev_sort: Option<(u8, &[u8])> = None;
     for (idx, ex) in excludes.iter().enumerate() {
-        if ex.kind() != include_scope.kind() {
-            return Err(ProtocolError::InvalidScope(
-                "exclude scope kind must match hop include scope kind",
-            ));
-        }
-        if !include_scope.contains(ex) || include_scope == ex {
-            return Err(ProtocolError::InvalidScope(
-                "exclude scope must be a strict proper subset of hop include scope",
-            ));
-        }
+        validate_single_exclude(include_scope, ex)?;
         let sort_key = (ex.match_mode() as u8, ex.path_bytes());
         if let Some(prev) = prev_sort
             && sort_key <= prev
@@ -1274,13 +1366,44 @@ pub fn validate_canonical_excludes(
             ));
         }
         prev_sort = Some(sort_key);
-        for (other_idx, other) in excludes.iter().enumerate() {
-            if idx != other_idx && ex.contains(other) {
-                return Err(ProtocolError::InvalidScope(
-                    "redundant nested exclude scopes are forbidden",
-                ));
-            }
+        if excludes
+            .iter()
+            .enumerate()
+            .any(|(other_idx, other)| idx != other_idx && ex.contains(other))
+        {
+            return Err(ProtocolError::InvalidScope(
+                "redundant nested exclude scopes are forbidden",
+            ));
         }
+    }
+    Ok(())
+}
+
+fn validate_single_exclude(
+    include_scope: &ResourceScope,
+    ex: &ResourceScope,
+) -> Result<(), ProtocolError> {
+    if ex.kind() != include_scope.kind() {
+        return Err(ProtocolError::InvalidScope(
+            "exclude scope kind must match hop include scope kind",
+        ));
+    }
+    if !ex.match_mode().is_valid_exclude() {
+        return Err(ProtocolError::InvalidScope(
+            "exclude scope must use Exact, PrefixSubtree, SegmentName, or SegmentPrefix",
+        ));
+    }
+    if ex.contains(include_scope) {
+        return Err(ProtocolError::InvalidScope(
+            "exclude scope cannot cover or equal hop include scope",
+        ));
+    }
+    if matches!(ex.match_mode(), MatchMode::Exact | MatchMode::PrefixSubtree)
+        && !include_scope.contains(ex)
+    {
+        return Err(ProtocolError::InvalidScope(
+            "path exclude scope must be contained within hop include scope",
+        ));
     }
     Ok(())
 }
@@ -1656,8 +1779,17 @@ impl HopBody {
         let child = EncodedKey::decode(r)?;
         let deployment = Deployment::decode(r)?;
         let scope = ResourceScope::decode(r)?;
-        if !allow_v2_domains && scope.kind() != ScopeKind::FsPath {
-            return Err(ProtocolError::InvalidScope("v1 hop requires FsPath scope"));
+        if !allow_v2_domains
+            && (scope.kind() != ScopeKind::FsPath || !scope.match_mode().is_v1_mode())
+        {
+            return Err(ProtocolError::InvalidScope(
+                "v1 hop requires Exact or PrefixSubtree FsPath scope",
+            ));
+        }
+        if allow_v2_domains && !scope.match_mode().is_valid_include() {
+            return Err(ProtocolError::InvalidScope(
+                "v2 hop include scope must be Exact, PrefixSubtree, or WholeTree",
+            ));
         }
         let mask = r.read_u64()?;
         if mask == 0 || (!allow_v2_domains && (mask & !KNOWN_CAPS_MASK) != 0) {

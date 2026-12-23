@@ -417,6 +417,9 @@ fn write_scope_json(w: &mut JsonWriter, scope: &ResourceScope) {
     let mode = match scope.match_mode() {
         MatchMode::Exact => "exact",
         MatchMode::PrefixSubtree => "prefix",
+        MatchMode::SegmentName => "segment_name",
+        MatchMode::SegmentPrefix => "segment_prefix",
+        MatchMode::WholeTree => "whole_tree",
     };
     w.push_raw("{");
     w.kv_str(&mut f, "match_mode", mode);

@@ -279,6 +279,8 @@ fn held_handle_revocation_carve_out_denial_and_v1_v2_read_slice_parity() {
         })
         .unwrap(),
         base_snapshot: fx.base_snapshot.clone(),
+        backing: None,
+        delta_overlay: false,
         primary_include: scope_auth,
         primary_excludes: vec![ex_env],
         review_overlay: false,
@@ -297,6 +299,8 @@ fn held_handle_revocation_carve_out_denial_and_v1_v2_read_slice_parity() {
         })
         .unwrap(),
         base_snapshot: fx.base_snapshot.clone(),
+        backing: None,
+        delta_overlay: false,
         primary_include: scope_auth,
         primary_excludes: vec![ex_env],
         review_overlay: false,
@@ -398,6 +402,8 @@ fn held_handle_revocation_carve_out_denial_and_v1_v2_read_slice_parity() {
         })
         .unwrap(),
         base_snapshot: fx_v1.base_snapshot.clone(),
+        backing: None,
+        delta_overlay: false,
         primary_include: scope_auth,
         primary_excludes: Vec::new(),
         review_overlay: false,
@@ -457,6 +463,8 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
             })
             .unwrap(),
             base_snapshot: fx.base_snapshot.clone(),
+            backing: None,
+            delta_overlay: false,
             primary_include: scope_auth,
             primary_excludes: Vec::new(),
             review_overlay: false,
@@ -470,6 +478,7 @@ fn live_control_socket_v3_hot_reload_tether_guards_expiry_and_asymmetric_revocat
         Arc::clone(&engine),
         session_store,
         session_id,
+        ProfileId::Default,
         Arc::new(SealGuard::new(
             PassedVariables::default(),
             || unreachable!(),
@@ -819,6 +828,8 @@ fn a_running_session_cannot_be_frozen_while_a_change_holds_a_passed_value() {
         })
         .unwrap(),
         base_snapshot: fx.base_snapshot.clone(),
+        backing: None,
+        delta_overlay: false,
         primary_include: scope,
         primary_excludes: Vec::new(),
         review_overlay: true,
@@ -834,6 +845,7 @@ fn a_running_session_cannot_be_frozen_while_a_change_holds_a_passed_value() {
         Arc::clone(&engine),
         store,
         session_id,
+        ProfileId::Default,
         Arc::new(seal),
     );
 
@@ -921,6 +933,8 @@ fn private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_r
             })
             .unwrap(),
             base_snapshot: fx.base_snapshot.clone(),
+            backing: None,
+            delta_overlay: false,
             primary_include: scope_auth,
             primary_excludes: vec![ex_env],
             review_overlay: true,
@@ -934,6 +948,7 @@ fn private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_r
         Arc::clone(&engine),
         session_store.clone(),
         session_id,
+        ProfileId::Default,
         Arc::new(SealGuard::new(
             PassedVariables::default(),
             || unreachable!(),
@@ -1102,6 +1117,8 @@ fn private_review_overlay_atomic_editor_save_enospc_rollback_freeze_cutoff_and_r
         })
         .unwrap(),
         base_snapshot: fx.base_snapshot.clone(),
+        backing: None,
+        delta_overlay: false,
         primary_include: scope_auth,
         primary_excludes: Vec::new(),
         review_overlay: true,
@@ -1161,6 +1178,8 @@ fn empty_subtree_review_overlay_revokes_held_writer_over_gateway() {
         })
         .unwrap(),
         base_snapshot: fx.base_snapshot.clone(),
+        backing: None,
+        delta_overlay: false,
         primary_include: scope_new,
         primary_excludes: Vec::new(),
         review_overlay: true,
@@ -1341,6 +1360,8 @@ fn embedded_open_time_auth_cuts_ipc_and_enforces_zero_window_revocation_and_expi
     let mut vfs = EnforcedVfsEngine::new(VfsInitParams {
         source,
         base_snapshot,
+        backing: None,
+        delta_overlay: false,
         primary_include: scope_auth,
         primary_excludes: Vec::new(),
         review_overlay: false,
@@ -1453,6 +1474,8 @@ fn metered_filesystem_grant_enforces_exact_quota_on_open_handles() {
     let mut vfs = EnforcedVfsEngine::new(VfsInitParams {
         source,
         base_snapshot: fx.base_snapshot.clone(),
+        backing: None,
+        delta_overlay: false,
         primary_include: scope_auth,
         primary_excludes: Vec::new(),
         review_overlay: false,

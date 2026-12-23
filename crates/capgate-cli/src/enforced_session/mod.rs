@@ -53,16 +53,16 @@ use self::terminal::{TerminalRelay, owner_has_terminal};
 use self::types::OverlayBudgets;
 use self::vfs::{EnforcedVfsEngine, VfsInitParams};
 use capgate_protocol::{
-    CanonicalName, DelegationChain, EncodedKey, EnforcementMode, ObjectId, to_hex,
+    CanonicalName, DelegationChain, EncodedKey, EnforcementMode, ObjectId, ProfileId, to_hex,
 };
 use capgate_runtime::{
     AnchoredClock, EvaluatorBackend, Gateway, GatewayServer, HostContainmentCapabilities,
     RuntimeError, ServerExportConfig, StateStore, WorkspaceExecutor,
     in_process::{GatewayObserver, InProcessPort},
     local_session::{
-        LocalSessionLifecycle, LocalSessionStore, LocalSessionView, PrepareEnforcedParams,
-        PreparedEnforcedSession, ScrubbedEnvAllowlist, SessionChangesMode, WorkspaceTreeSnapshot,
-        verify_session_mode_with_supervisor,
+        BackingTreeReader, LocalSessionLifecycle, LocalSessionStore, LocalSessionView,
+        PrepareEnforcedParams, PreparedEnforcedSession, ScrubbedEnvAllowlist, SessionChangesMode,
+        WorkspaceTreeSnapshot, verify_session_mode_with_supervisor,
     },
     operations::ExportPaths,
     random_object_id,
@@ -84,22 +84,31 @@ const LINK_ACCEPT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Directory tree an embedded gateway serves, and how much of it must equal the session snapshot
 /// before the child starts.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum BackingTree<'a> {
     /// The session store's own managed workspace revision.
     ManagedHead,
     /// A provisioned directory whose whole tree must match (`--workspace-dir`).
     WholeDirectory(&'a Path),
-    /// A provisioned directory of which only the granted subset must match. Files outside the
-    /// grant are never scanned and stay denied by the gateway (`Spec 0029 §2.2`).
-    GrantedSubset(&'a Path),
+    /// Lazy pinned host-tree reader indexed without reading untouched file bytes (`Spec 0037 §3.2`).
+    LazyHostSubset {
+        root: &'a Path,
+        reader: Arc<dyn BackingTreeReader>,
+    },
 }
 
 impl<'a> BackingTree<'a> {
-    const fn provisioned_dir(self) -> Option<&'a Path> {
+    fn provisioned_dir(&self) -> Option<&'a Path> {
         match self {
             Self::ManagedHead => None,
-            Self::WholeDirectory(dir) | Self::GrantedSubset(dir) => Some(dir),
+            Self::WholeDirectory(dir) | Self::LazyHostSubset { root: dir, .. } => Some(dir),
+        }
+    }
+
+    fn lazy_reader(&self) -> Option<Arc<dyn BackingTreeReader>> {
+        match self {
+            Self::LazyHostSubset { reader, .. } => Some(Arc::clone(reader)),
+            Self::ManagedHead | Self::WholeDirectory(_) => None,
         }
     }
 }
@@ -287,6 +296,7 @@ fn run_enforced_on_macos(
     primary_chain: DelegationChain,
 ) -> Result<EnforcedSessionEnd, String> {
     let store = req.store;
+    let profile = req.epoch.policy().profile;
     let mut host = start_linked_host(req, primary_chain)?;
     let (exit_code, degraded_detach) = match macos::session::execute_macos_session(
         &host.engine,
@@ -307,6 +317,7 @@ fn run_enforced_on_macos(
     finalize_host_session(FinalizeSessionParams {
         store,
         session_id: host.session_id,
+        profile,
         engine: &host.engine,
         seal: &host.seal,
         ctl_srv: &mut host.ctl_srv,
@@ -334,6 +345,7 @@ pub(crate) fn run_enforced_linked_session(
     #[cfg(target_os = "linux")]
     let _signals = linux_sys::SignalHandlerGuard::install()
         .map_err(|e| format!("install host session signals: {e}"))?;
+    let profile = req.epoch.policy().profile;
     let mut host = start_linked_host(req, primary_chain)?;
     let outcome = run_link_exchange(
         attach_guest,
@@ -360,6 +372,7 @@ pub(crate) fn run_enforced_linked_session(
     finalize_host_session(FinalizeSessionParams {
         store,
         session_id: host.session_id,
+        profile,
         engine: &host.engine,
         seal: &host.seal,
         ctl_srv: &mut host.ctl_srv,
@@ -383,6 +396,29 @@ struct StartedLinkedHost {
     start_spec: GuestSessionStart,
 }
 
+fn build_seal_guard(
+    passed: setup::passed_env::PassedVariables,
+    prepared: &PreparedEnforcedSession,
+    delta_overlay: bool,
+) -> Arc<SealGuard> {
+    Arc::new(SealGuard::new(passed, || {
+        if delta_overlay {
+            WorkspaceTreeSnapshot::empty()
+        } else {
+            prepared
+                .base_snapshot
+                .project_authorized(&prepared.primary_include, &prepared.primary_excludes)
+        }
+    }))
+}
+
+fn lazy_reader_from_mode(mode: &EnforcedGatewayMode<'_>) -> Option<Arc<dyn BackingTreeReader>> {
+    match mode {
+        EnforcedGatewayMode::EmbeddedState { backing_tree, .. } => backing_tree.lazy_reader(),
+        EnforcedGatewayMode::ExternalSocket { .. } => None,
+    }
+}
+
 fn start_linked_host(
     mut req: EnforcedSessionRequest<'_>,
     primary_chain: DelegationChain,
@@ -391,19 +427,22 @@ fn start_linked_host(
     let prepared = prepare_session_state(&req, ctl_guard.socket_path())?;
     let (embedded_gw, gw_sock, gw_pub) = prepare_gateway_endpoint(&req, &prepared)?;
     publish_session_metadata(&req, &prepared, embedded_gw.is_some(), &gw_sock)?;
-    let started_channel =
-        start_linked_channel(req.channel.take(), embedded_gw.as_ref(), req.epoch, &gw_pub)?;
-    let (channel, liveness, outbound_addr) = match started_channel {
-        Some(ch) => (Some(ch.endpoint), Some(ch.liveness), Some(ch.addr)),
-        None => (None, None, None),
-    };
-    let start_spec = build_guest_start_spec(&req, &prepared, outbound_addr.is_some());
-    let seal = Arc::new(SealGuard::new(req.setup.passed.clone(), || {
-        prepared
-            .base_snapshot
-            .project_authorized(&prepared.primary_include, &prepared.primary_excludes)
-    }));
-    let session_id = prepared.session_id;
+    let (channel, liveness, outbound_addr) = unpack_started_channel(start_linked_channel(
+        req.channel.take(),
+        embedded_gw.as_ref(),
+        req.epoch,
+        &gw_pub,
+    )?);
+    let lazy_reader = lazy_reader_from_mode(&req.gateway_mode);
+    let delta_overlay = lazy_reader.is_some();
+    let start_spec = build_guest_start_spec(
+        &req,
+        &prepared,
+        lazy_reader.as_deref(),
+        outbound_addr.is_some(),
+    );
+    let seal = build_seal_guard(req.setup.passed.clone(), &prepared, delta_overlay);
+    let (session_id, profile) = (prepared.session_id, req.epoch.policy().profile);
     let (engine, embedded_running) = start_host_engine(HostEngineParams {
         leaf_key: req.leaf_key,
         primary_chain,
@@ -413,6 +452,8 @@ fn start_linked_host(
         gw_pub,
         liveness,
         prepared,
+        lazy_reader,
+        delta_overlay,
         review_overlay: req.changes == SessionChangesMode::Review,
         now: req.now,
     })?;
@@ -422,6 +463,7 @@ fn start_linked_host(
         &engine,
         req.store,
         session_id,
+        profile,
         &seal,
     )?;
     Ok(StartedLinkedHost {
@@ -437,12 +479,26 @@ fn start_linked_host(
     })
 }
 
+fn unpack_started_channel(
+    started: Option<StartedLinkedChannel>,
+) -> (
+    Option<RunningEndpoint>,
+    Option<LivenessGuard>,
+    Option<std::net::SocketAddr>,
+) {
+    match started {
+        Some(ch) => (Some(ch.endpoint), Some(ch.liveness), Some(ch.addr)),
+        None => (None, None, None),
+    }
+}
+
 fn spawn_linked_control(
     ctl_guard: ControlEndpointGuard,
     ctl_listener: std::os::unix::net::UnixListener,
     engine: &Arc<Mutex<EnforcedVfsEngine>>,
     store: &LocalSessionStore,
     session_id: ObjectId,
+    profile: ProfileId,
     seal: &Arc<SealGuard>,
 ) -> Result<(std::os::unix::net::UnixListener, RunningControlServer), String> {
     let running = ctl_listener
@@ -454,6 +510,7 @@ fn spawn_linked_control(
         Arc::clone(engine),
         store.clone(),
         session_id,
+        profile,
         Arc::clone(seal),
     );
     Ok((running, ctl_srv))
@@ -513,9 +570,10 @@ fn start_linked_channel(
 fn build_guest_start_spec(
     req: &EnforcedSessionRequest<'_>,
     prepared: &PreparedEnforcedSession,
+    lazy_reader: Option<&dyn BackingTreeReader>,
     with_endpoint: bool,
 ) -> GuestSessionStart {
-    let (env_pairs, install_git_refusal_shim) = build_guest_env(req, prepared);
+    let (env_pairs, install_git_refusal_shim) = build_guest_env(req, prepared, lazy_reader);
     GuestSessionStart {
         read_only_mount: req.changes == SessionChangesMode::ReadOnly,
         with_endpoint,
@@ -737,6 +795,7 @@ fn publish_session_metadata(
 fn build_guest_env(
     req: &EnforcedSessionRequest<'_>,
     prepared: &PreparedEnforcedSession,
+    lazy_reader: Option<&dyn BackingTreeReader>,
 ) -> (Vec<(&'static str, String)>, bool) {
     let mut env_pairs = req.env_allowlist.scrubbed_env_pairs(
         prepared.session_id,
@@ -753,11 +812,17 @@ fn build_guest_env(
                     &scope,
                 )
             });
-    let git_in_snapshot = prepared
-        .base_snapshot
-        .entries()
-        .keys()
-        .any(|p| p == ".git" || p.starts_with(".git/"));
+    let git_in_snapshot = match lazy_reader {
+        Some(reader) => reader
+            .index()
+            .keys()
+            .any(|p| p == ".git" || p.starts_with(".git/")),
+        None => prepared
+            .base_snapshot
+            .entries()
+            .keys()
+            .any(|p| p == ".git" || p.starts_with(".git/")),
+    };
     let install_git_refusal_shim = !git_in_grant && !git_in_snapshot;
     if install_git_refusal_shim {
         if let Some((_, path_val)) = env_pairs.iter_mut().find(|(k, _)| *k == "PATH") {
@@ -778,6 +843,8 @@ struct HostEngineParams<'a> {
     gw_pub: EncodedKey,
     liveness: Option<LivenessGuard>,
     prepared: PreparedEnforcedSession,
+    lazy_reader: Option<Arc<dyn BackingTreeReader>>,
+    delta_overlay: bool,
     review_overlay: bool,
     now: u64,
 }
@@ -802,11 +869,11 @@ fn start_host_engine(
     let embedded_running = p.embedded_gw.map(|gateway| {
         gateway.spawn_serve_thread(p.liveness, revocation_tracker.as_ref().map(Arc::clone))
     });
-    let engine = init_enforced_vfs_engine(
-        p.leaf_key,
-        p.primary_chain,
-        p.epoch,
-        match in_process_port {
+    let engine = init_enforced_vfs_engine(InitVfsEngineParams {
+        leaf_key: p.leaf_key,
+        primary_chain: p.primary_chain,
+        epoch: p.epoch,
+        endpoint: match in_process_port {
             Some(port) => VfsGatewayEndpoint::InProcess {
                 port,
                 revocation: revocation_tracker,
@@ -817,16 +884,19 @@ fn start_host_engine(
                 revocation: revocation_tracker,
             },
         },
-        p.prepared,
-        p.review_overlay,
-        p.now,
-    )?;
+        prepared: p.prepared,
+        lazy_reader: p.lazy_reader,
+        delta_overlay: p.delta_overlay,
+        review_overlay: p.review_overlay,
+        now: p.now,
+    })?;
     Ok((engine, embedded_running))
 }
 
 struct FinalizeSessionParams<'a> {
     store: &'a LocalSessionStore,
     session_id: ObjectId,
+    profile: ProfileId,
     engine: &'a Arc<Mutex<EnforcedVfsEngine>>,
     seal: &'a SealGuard,
     ctl_srv: &'a mut RunningControlServer,
@@ -855,19 +925,21 @@ fn finalize_host_session(mut p: FinalizeSessionParams<'_>) -> Result<EnforcedSes
         None => Ok(()),
     };
     let settled = obs_closed.and(settled);
-    let final_overlay = p
+    let final_export = p
         .engine
         .lock()
         .map_err(|_| "VFS mutex poisoned on teardown".to_owned())?
         .export_review_overlay()
         .map_err(|e| e.to_string())?;
     let seal = p.seal;
-    let (final_overlay, held_back) = match final_overlay {
-        Some(staged) => {
-            let (kept, held_back) = seal.hold_back(staged).map_err(|e| e.to_string())?;
-            (Some(kept), held_back)
+    let (final_overlay, delta_base, held_back) = match final_export {
+        Some(exp) => {
+            let (kept, held_back) = seal
+                .hold_back_with_base(exp.candidate, exp.delta_base.as_ref())
+                .map_err(|e| e.to_string())?;
+            (Some(kept), exp.delta_base, held_back)
         }
-        None => (None, Vec::new()),
+        None => (None, None, Vec::new()),
     };
     if !held_back.is_empty() {
         p.store
@@ -876,9 +948,10 @@ fn finalize_host_session(mut p: FinalizeSessionParams<'_>) -> Result<EnforcedSes
     }
     let view = p
         .store
-        .finish_enforced_session(
+        .finish_enforced_session_with_base(
             p.session_id,
             final_overlay.as_ref(),
+            delta_base.as_ref().map(|b| (b, p.profile)),
             p.exit_code,
             p.degraded_detach,
         )
@@ -921,7 +994,12 @@ fn run_enforced_on_linux(
     publish_session_metadata(&req, &prepared, embedded_gw.is_some(), &gw_sock)?;
     let (forbidden_dirs, forbidden_files) =
         collect_forbidden_host_paths(&req, &ctl_guard, embedded_gw.as_ref(), &gw_sock);
-    let (env_pairs, install_git_refusal_shim) = build_guest_env(&req, &prepared);
+    let lazy_reader = match &req.gateway_mode {
+        EnforcedGatewayMode::EmbeddedState { backing_tree, .. } => backing_tree.lazy_reader(),
+        EnforcedGatewayMode::ExternalSocket { .. } => None,
+    };
+    let (env_pairs, install_git_refusal_shim) =
+        build_guest_env(&req, &prepared, lazy_reader.as_deref());
 
     // Fork the namespace child BEFORE spawning background threads in the supervisor process!
     let spawned = linux_sys::spawn_isolated_fuse_child(linux_sys::LinuxChildSpec {
@@ -970,10 +1048,20 @@ fn run_enforced_supervisor_threads(
     };
     let (mut channel, liveness) = channel.unzip();
     let session_id = prepared.session_id;
+    let profile = req.epoch.policy().profile;
+    let lazy_reader = match &req.gateway_mode {
+        EnforcedGatewayMode::EmbeddedState { backing_tree, .. } => backing_tree.lazy_reader(),
+        EnforcedGatewayMode::ExternalSocket { .. } => None,
+    };
+    let delta_overlay = lazy_reader.is_some();
     let seal = Arc::new(SealGuard::new(req.setup.passed.clone(), || {
-        prepared
-            .base_snapshot
-            .project_authorized(&prepared.primary_include, &prepared.primary_excludes)
+        if delta_overlay {
+            WorkspaceTreeSnapshot::empty()
+        } else {
+            prepared
+                .base_snapshot
+                .project_authorized(&prepared.primary_include, &prepared.primary_excludes)
+        }
     }));
     let (engine, embedded_running) = start_host_engine(HostEngineParams {
         leaf_key: req.leaf_key,
@@ -984,6 +1072,8 @@ fn run_enforced_supervisor_threads(
         gw_pub,
         liveness,
         prepared,
+        lazy_reader,
+        delta_overlay,
         review_overlay: req.changes == SessionChangesMode::Review,
         now: req.now,
     })?;
@@ -997,6 +1087,7 @@ fn run_enforced_supervisor_threads(
         Arc::clone(&engine),
         req.store.clone(),
         session_id,
+        profile,
         Arc::clone(&seal),
     );
     let (fuse_done, fuse_join) = spawn_fuse_worker(
@@ -1017,6 +1108,7 @@ fn run_enforced_supervisor_threads(
     finalize_host_session(FinalizeSessionParams {
         store: req.store,
         session_id,
+        profile,
         engine: &engine,
         seal: &seal,
         ctl_srv: &mut ctl_srv,
@@ -1040,23 +1132,29 @@ enum VfsGatewayEndpoint {
     },
 }
 
-fn init_enforced_vfs_engine(
+struct InitVfsEngineParams<'a> {
     leaf_key: KeyPair,
     primary_chain: DelegationChain,
-    epoch: &ValidatedEpoch,
+    epoch: &'a ValidatedEpoch,
     endpoint: VfsGatewayEndpoint,
     prepared: PreparedEnforcedSession,
+    lazy_reader: Option<Arc<dyn BackingTreeReader>>,
+    delta_overlay: bool,
     review_overlay: bool,
     now: u64,
+}
+
+fn init_enforced_vfs_engine(
+    p: InitVfsEngineParams<'_>,
 ) -> Result<Arc<Mutex<EnforcedVfsEngine>>, String> {
-    let source = match endpoint {
+    let source = match p.endpoint {
         VfsGatewayEndpoint::InProcess { port, revocation } => {
             KeyringGatewaySource::connect_in_process(
-                leaf_key,
-                primary_chain,
-                epoch.clone(),
+                p.leaf_key,
+                p.primary_chain,
+                p.epoch.clone(),
                 port,
-                now,
+                p.now,
                 revocation,
             )?
         }
@@ -1066,22 +1164,24 @@ fn init_enforced_vfs_engine(
             revocation,
         } => KeyringGatewaySource::connect_primary_with_revocation(
             SourceConnectParams {
-                leaf_key,
-                primary_chain,
-                epoch: epoch.clone(),
+                leaf_key: p.leaf_key,
+                primary_chain: p.primary_chain,
+                epoch: p.epoch.clone(),
                 gateway_pub,
                 gateway_socket,
-                now,
+                now: p.now,
             },
             revocation,
         )?,
     };
     let engine = EnforcedVfsEngine::new(VfsInitParams {
         source,
-        base_snapshot: prepared.base_snapshot,
-        primary_include: prepared.primary_include,
-        primary_excludes: prepared.primary_excludes,
-        review_overlay,
+        base_snapshot: p.prepared.base_snapshot,
+        backing: p.lazy_reader,
+        delta_overlay: p.delta_overlay,
+        primary_include: p.prepared.primary_include,
+        primary_excludes: p.prepared.primary_excludes,
+        review_overlay: p.review_overlay,
         budgets: OverlayBudgets::default(),
     })?;
     Ok(Arc::new(Mutex::new(engine)))
@@ -1133,21 +1233,36 @@ fn prepare_gateway_endpoint(
             export_paths,
             ..
         } => {
-            let (bound_root, view_root) = verify_backing_tree(*backing_tree, prepared)?;
             let pub_key = gateway_key.public_key().clone();
             let gw_kp = KeyPair::from_secret_bytes(&gateway_key.to_secret_bytes())
                 .map_err(|e| e.to_string())?;
-            let prep = PreparedEmbeddedGateway::bind(
-                state_path,
-                &req.epoch.policy().deployment,
-                bound_root,
-                view_root,
-                gw_kp,
-                export_paths.map(|(j, s)| ServerExportConfig {
-                    jsonl_path: j.to_path_buf(),
-                    sidecar_path: s.to_path_buf(),
-                }),
-            )?;
+            let export_cfg = export_paths.map(|(j, s)| ServerExportConfig {
+                jsonl_path: j.to_path_buf(),
+                sidecar_path: s.to_path_buf(),
+            });
+            let prep = match backing_tree {
+                BackingTree::LazyHostSubset { root, reader } => {
+                    PreparedEmbeddedGateway::bind_with_backing(
+                        state_path,
+                        &req.epoch.policy().deployment,
+                        root,
+                        Arc::clone(reader),
+                        gw_kp,
+                        export_cfg,
+                    )?
+                }
+                _ => {
+                    let (bound_root, view_root) = verify_backing_tree(backing_tree, prepared)?;
+                    PreparedEmbeddedGateway::bind(
+                        state_path,
+                        &req.epoch.policy().deployment,
+                        bound_root,
+                        view_root,
+                        gw_kp,
+                        export_cfg,
+                    )?
+                }
+            };
             let sock = prep.socket_path().to_path_buf();
             Ok((Some(prep), sock, pub_key))
         }
@@ -1158,21 +1273,16 @@ fn prepare_gateway_endpoint(
 /// snapshot over the bound extent. Keeps `bound_root` pinned for `WorkspaceChanged` detection
 /// while serving symlink-free regular files from `prepared.head.tree_path()`.
 fn verify_backing_tree<'a>(
-    tree: BackingTree<'a>,
+    tree: &BackingTree<'a>,
     prepared: &'a PreparedEnforcedSession,
 ) -> Result<(&'a Path, &'a Path), String> {
     let head_root = prepared.head.tree_path();
     let (bound_root, live) = match tree {
         BackingTree::ManagedHead => (head_root, WorkspaceTreeSnapshot::scan_dir(head_root, false)),
-        BackingTree::WholeDirectory(root) => (root, WorkspaceTreeSnapshot::scan_dir(root, false)),
-        BackingTree::GrantedSubset(root) => (
-            root,
-            WorkspaceTreeSnapshot::scan_subset_dir(
-                root,
-                &prepared.primary_include,
-                &prepared.primary_excludes,
-            ),
-        ),
+        BackingTree::WholeDirectory(root) => (*root, WorkspaceTreeSnapshot::scan_dir(root, false)),
+        BackingTree::LazyHostSubset { root, .. } => {
+            return Ok((*root, head_root));
+        }
     };
     if live.map_err(|e| e.to_string())? != prepared.base_snapshot {
         return Err(
@@ -1269,11 +1379,45 @@ impl PreparedEmbeddedGateway {
         gateway_key: KeyPair,
         exports: Option<ServerExportConfig>,
     ) -> Result<Self, String> {
+        let exec = WorkspaceExecutor::open_with_materialized_view(
+            workspace_root,
+            materialized_view_root,
+            EnforcementMode::Enforced,
+            "enforced-session-exec",
+        )
+        .map_err(|e| e.to_string())?;
+        Self::bind_with_executor(state_path, expected_deployment, exec, gateway_key, exports)
+    }
+
+    fn bind_with_backing(
+        state_path: &Path,
+        expected_deployment: &capgate_protocol::Deployment,
+        workspace_root: &Path,
+        backing: Arc<dyn BackingTreeReader>,
+        gateway_key: KeyPair,
+        exports: Option<ServerExportConfig>,
+    ) -> Result<Self, String> {
+        let exec = WorkspaceExecutor::open_with_backing_reader(
+            workspace_root,
+            backing,
+            EnforcementMode::Enforced,
+            "enforced-session-exec",
+        )
+        .map_err(|e| e.to_string())?;
+        Self::bind_with_executor(state_path, expected_deployment, exec, gateway_key, exports)
+    }
+
+    fn bind_with_executor(
+        state_path: &Path,
+        expected_deployment: &capgate_protocol::Deployment,
+        exec: WorkspaceExecutor,
+        gateway_key: KeyPair,
+        exports: Option<ServerExportConfig>,
+    ) -> Result<Self, String> {
         let (gateway, connector) = open_embedded_gateway(
             state_path,
             expected_deployment,
-            workspace_root,
-            materialized_view_root,
+            exec,
             gateway_key,
             exports.as_ref(),
         )?;
@@ -1412,8 +1556,7 @@ impl Drop for EmbeddedGatewayGuard {
 fn open_embedded_gateway(
     state_path: &Path,
     expected_deployment: &capgate_protocol::Deployment,
-    workspace_root: &Path,
-    materialized_view_root: &Path,
+    exec: WorkspaceExecutor,
     gateway_key: KeyPair,
     exports: Option<&ServerExportConfig>,
 ) -> Result<(Gateway, Arc<OutboundConnector>), String> {
@@ -1421,13 +1564,6 @@ fn open_embedded_gateway(
         StateStore::open_existing(state_path, expected_deployment).map_err(|e| e.to_string())?;
     let hwm = store.clock_high_water().map_err(|e| e.to_string())?;
     let clock = AnchoredClock::from_system_checked(hwm).map_err(|e| e.to_string())?;
-    let exec = WorkspaceExecutor::open_with_materialized_view(
-        workspace_root,
-        materialized_view_root,
-        EnforcementMode::Enforced,
-        "enforced-session-exec",
-    )
-    .map_err(|e| e.to_string())?;
     let mut gateway = Gateway::new(
         store,
         EvaluatorBackend::ReferenceRust,

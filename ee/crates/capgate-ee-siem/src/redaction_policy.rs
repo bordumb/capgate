@@ -269,6 +269,9 @@ impl RedactionPolicy {
                     "match_mode": match r.scope.match_mode() {
                         MatchMode::Exact => "exact",
                         MatchMode::PrefixSubtree => "prefix",
+                        MatchMode::SegmentName => "segment_name",
+                        MatchMode::SegmentPrefix => "segment_prefix",
+                        MatchMode::WholeTree => "whole_tree",
                     },
                     "path": r.scope.path_str(),
                 })

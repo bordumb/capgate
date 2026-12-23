@@ -2,6 +2,7 @@
 //! isolated candidate test runner, and `LocalWorkspaceRevisionAdapter` (`namespace_id = 4`, `Spec 0023 §3.1`).
 
 mod adapter;
+mod backing_tree;
 mod manifest;
 mod runner;
 mod snapshot;
@@ -12,6 +13,10 @@ pub use adapter::{
     OP_BIT_WORKSPACE_DISCARD, SessionDecisionParams, WorkspaceRevisionCallPayload,
     WorkspaceRevisionCallSpec, derive_local_workspace_revision_cost,
     submit_reviewed_session_decision,
+};
+pub use backing_tree::{
+    BackingEntryMeta, BackingReadError, BackingTreeReader, HostFilePin, InMemoryTreeReader,
+    MAX_BACKING_INDEX_ENTRIES, MAX_OPEN_HOST_FDS, PinnedHostTreeReader,
 };
 pub use manifest::{CandidateChangeEntry, CandidateChangeOp, FrozenCandidateManifest};
 pub use runner::{

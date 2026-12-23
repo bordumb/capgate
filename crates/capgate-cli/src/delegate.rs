@@ -18,8 +18,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub(super) const GRANT_MULTI_FLAGS: &[&str] = &[
+    "--exclude",
     "--exclude-exact",
     "--exclude-prefix",
+    "--exclude-segment",
+    "--exclude-segment-prefix",
     "--quota",
     "--depends-on",
 ];

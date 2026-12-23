@@ -20,6 +20,9 @@ use capgate_sdk::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Maximum open-time cached prefix per read handle (`Spec 0037 §3.3.1`).
+const MAX_OPEN_PREFIX_CACHE_BYTES: u32 = 64 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SequenceHint {
     Ready(u64),
@@ -518,9 +521,10 @@ impl KeyringGatewaySource {
             0
         } else {
             expected_size
+                .min(u64::from(MAX_OPEN_PREFIX_CACHE_BYTES))
                 .min(u64::from(MAX_READ_SLICE_BYTES))
                 .try_into()
-                .unwrap_or(MAX_READ_SLICE_BYTES)
+                .unwrap_or(MAX_OPEN_PREFIX_CACHE_BYTES)
         };
         let slice = ReadSlice::new(0, want).map_err(|_| VfsFault::Invalid)?;
         let (total_size, bytes, evicted_now) =
@@ -560,8 +564,7 @@ impl KeyringGatewaySource {
             let (res, evicted_now) = self.submit_on_route(route_idx, call, now);
             let raw = res?;
             let (total_size, bytes) =
-                decode_read_slice_output(&raw, slice, MAX_VFS_READ_FILE_BYTES)
-                    .map_err(|_| VfsFault::Invalid)?;
+                decode_read_slice_output(&raw, slice, u64::MAX).map_err(|_| VfsFault::Invalid)?;
             return Ok((total_size, bytes.to_vec(), evicted_now));
         }
         let call = TypedToolCall::new_with_schema(

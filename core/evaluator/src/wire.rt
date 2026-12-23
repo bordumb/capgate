@@ -122,21 +122,21 @@ fn action(bytes: &[u8]) -> bool
 #[total]
 fn valid_excludes_v2(bytes: &[u8], i: usize, kind: u8) -> bool
     requires bounds { length bytes.now ≡ 6224 × i < 8 }
-    requires inc_ok { (kind ≡ 1 ⊎ kind ≡ 2) × specs.Model.scope_kind bytes.now (408 + 132 * i) kind false ≡ true }
+    requires inc_ok { (kind ≡ 1 ⊎ kind ≡ 2) × specs.Model.scope_inc_v2 bytes.now (408 + 132 * i) kind ≡ true }
     ensures { result ≡ specs.Model.excludes_ok_v2 bytes.now i kind }
 {
     let cnt = bytes[1464 + i] as usize;
-    if cnt > 4 {
+    let inc = 408 + 132 * i;
+    if cnt > 4 || (bytes[inc + 1] == 1 && cnt != 0) {
         return false;
     }
-    let inc = 408 + 132 * i;
     let base = 1472 + 528 * i;
     let mut j = 0;
     while j < cnt {
         let slot_j = base + 132 * j;
-        if !resource::valid_kind(bytes, slot_j, kind, false)
-            || !resource::contains_v2(bytes, inc, slot_j)
-            || resource::same_scope(bytes, inc, slot_j)
+        if !resource::valid_ex_v2(bytes, slot_j, kind)
+            || resource::contains_v2(bytes, slot_j, inc)
+            || (bytes[slot_j + 1] <= 2 && !resource::contains_v2(bytes, inc, slot_j))
         {
             return false;
         }
@@ -189,7 +189,7 @@ fn valid_hop_v2(bytes: &[u8], i: usize) -> bool
         return false;
     }
     let kind = resource::expected_kind(ns);
-    if !resource::valid_kind(bytes, 408 + 132 * i, kind, false) {
+    if !resource::valid_inc_v2(bytes, 408 + 132 * i, kind) {
         return false;
     }
     valid_excludes_v2(bytes, i, kind)

@@ -802,3 +802,154 @@ def cases():
     yield Case("repeated", edit(REVOKE, (7, 1), (8, 1)), 9)
     yield Case("stale-order", edit(REVOKE, (16, 0)), 1)
     yield Case("state-disagrees", edit(REVOKE, (8, 1)), 1)
+
+    # Spec 0037 §3.1: SegmentName (3), SegmentPrefix (4), WholeTree (5) differential parity
+    whole_fs = scope(b"", mode=5, kind=1)
+    seg_private = scope(b"private", mode=3, kind=1)
+    seg_env_pref = scope(b".env", mode=4, kind=1)
+    sub_messages = scope(b"apps/Messages", mode=2, kind=1)
+    seg_base = build_action_v2(
+        req_ns=1,
+        requested_caps=1,
+        req_resource=scope(b"src/api/env.rs", mode=1, kind=1),
+        hops=[
+            {
+                "ns": 1,
+                "caps": 7,
+                "nb": 900,
+                "exp": 1200,
+                "inc": whole_fs,
+                "excludes": [sub_messages, seg_private, seg_env_pref],
+                "quotas": [(0, 0, 0, 0), (0, 0, 0, 0)],
+            },
+            {
+                "ns": 1,
+                "caps": 3,
+                "nb": 950,
+                "exp": 1100,
+                "inc": scope(b"src", mode=2, kind=1),
+                "excludes": [seg_private, seg_env_pref],
+                "quotas": [(0, 0, 0, 0), (0, 0, 0, 0)],
+            },
+        ],
+    )
+    yield Case("v2-seg-allow-env-rs", seg_base, 0)
+    yield Case("v2-seg-allow-private-helpers", edit(seg_base, (64, scope(b"src/private_helpers.rs", mode=1, kind=1))), 0)
+    yield Case("v2-seg-deny-dotenv", edit(seg_base, (64, scope(b"src/.env", mode=1, kind=1))), 7)
+    yield Case("v2-seg-deny-dotenv-local", edit(seg_base, (64, scope(b"src/api/.env.local", mode=1, kind=1))), 7)
+    yield Case("v2-seg-deny-nested-private", edit(seg_base, (64, scope(b"src/billing/private/key.pem", mode=1, kind=1))), 7)
+    yield Case("v2-seg-escalate-drop-env-prefix", build_action_v2(
+        req_ns=1,
+        requested_caps=1,
+        req_resource=scope(b"src/auth/login.rs", mode=1, kind=1),
+        hops=[
+            {
+                "ns": 1, "caps": 7, "nb": 900, "exp": 1200,
+                "inc": scope(b"src", mode=2, kind=1),
+                "excludes": [seg_env_pref],
+                "quotas": [(0, 0, 0, 0), (0, 0, 0, 0)],
+            },
+            {
+                "ns": 1, "caps": 3, "nb": 950, "exp": 1100,
+                "inc": scope(b"src/auth", mode=2, kind=1),
+                "excludes": [],
+                "quotas": [(0, 0, 0, 0), (0, 0, 0, 0)],
+            },
+        ],
+    ), 8)
+    yield Case("v2-seg-escalate-weaken-prefix-to-name", build_action_v2(
+        req_ns=1,
+        requested_caps=1,
+        req_resource=scope(b"src/auth/login.rs", mode=1, kind=1),
+        hops=[
+            {
+                "ns": 1, "caps": 7, "nb": 900, "exp": 1200,
+                "inc": scope(b"src", mode=2, kind=1),
+                "excludes": [seg_env_pref],
+                "quotas": [(0, 0, 0, 0), (0, 0, 0, 0)],
+            },
+            {
+                "ns": 1, "caps": 3, "nb": 950, "exp": 1100,
+                "inc": scope(b"src/auth", mode=2, kind=1),
+                "excludes": [scope(b".env.local", mode=3, kind=1)],
+                "quotas": [(0, 0, 0, 0), (0, 0, 0, 0)],
+            },
+        ],
+    ), 8)
+    yield Case("v2-seg-allow-exact-safe-child", build_action_v2(
+        req_ns=1,
+        requested_caps=1,
+        req_resource=scope(b"src/auth/login.rs", mode=1, kind=1),
+        hops=[
+            {
+                "ns": 1, "caps": 7, "nb": 900, "exp": 1200,
+                "inc": scope(b"src", mode=2, kind=1),
+                "excludes": [seg_env_pref],
+                "quotas": [(0, 0, 0, 0), (0, 0, 0, 0)],
+            },
+            {
+                "ns": 1, "caps": 3, "nb": 950, "exp": 1100,
+                "inc": scope(b"src/auth/login.rs", mode=1, kind=1),
+                "excludes": [],
+                "quotas": [(0, 0, 0, 0), (0, 0, 0, 0)],
+            },
+        ],
+    ), 0)
+    yield Case("v2-seg-escalate-exact-excluded-child", build_action_v2(
+        req_ns=1,
+        requested_caps=1,
+        req_resource=scope(b"src/auth/.env.local", mode=1, kind=1),
+        hops=[
+            {
+                "ns": 1, "caps": 7, "nb": 900, "exp": 1200,
+                "inc": scope(b"src", mode=2, kind=1),
+                "excludes": [seg_env_pref],
+                "quotas": [(0, 0, 0, 0), (0, 0, 0, 0)],
+            },
+            {
+                "ns": 1, "caps": 3, "nb": 950, "exp": 1100,
+                "inc": scope(b"src/auth/.env.local", mode=1, kind=1),
+                "excludes": [],
+                "quotas": [(0, 0, 0, 0), (0, 0, 0, 0)],
+            },
+        ],
+    ), 8)
+    yield Case("v2-seg-malformed-slash-in-segname", edit(seg_base, (1472 + 132, scope(b"a/b", mode=3, kind=1))), 1)
+    yield Case("v2-seg-malformed-wholetree-nonempty", edit(seg_base, (408, scope(b"a", mode=5, kind=1))), 1)
+    yield Case("v2-seg-malformed-redundant-prefix-covers-name", build_action_v2(
+        req_ns=1,
+        requested_caps=1,
+        req_resource=scope(b"src/a.rs", mode=1, kind=1),
+        hops=[{
+            "ns": 1, "caps": 7, "nb": 900, "exp": 1200,
+            "inc": scope(b"src", mode=2, kind=1),
+            "excludes": [scope(b".env.local", mode=3, kind=1), seg_env_pref],
+            "quotas": [(0, 0, 0, 0), (0, 0, 0, 0)],
+        }],
+    ), 1)
+    yield Case("v2-seg-malformed-exclude-wipes-include", build_action_v2(
+        req_ns=1,
+        requested_caps=1,
+        req_resource=scope(b"src/private/a.rs", mode=1, kind=1),
+        hops=[{
+            "ns": 1, "caps": 7, "nb": 900, "exp": 1200,
+            "inc": scope(b"src/private", mode=2, kind=1),
+            "excludes": [seg_private],
+            "quotas": [(0, 0, 0, 0), (0, 0, 0, 0)],
+        }],
+    ), 1)
+    # Non-filesystem ResourcePath domain using WholeTree + SegmentName + SegmentPrefix (Spec 0037 §5)
+    res_seg = build_action_v2(
+        req_ns=2,
+        requested_caps=1,
+        req_resource=scope(b"tenants/acme/app/config", mode=1, kind=2),
+        hops=[{
+            "ns": 2, "caps": 7, "nb": 900, "exp": 1200,
+            "inc": scope(b"", mode=5, kind=2),
+            "excludes": [scope(b"private", mode=3, kind=2), scope(b"secret_", mode=4, kind=2)],
+            "quotas": [(0, 0, 0, 0), (0, 0, 0, 0)],
+        }],
+    )
+    yield Case("v2-res-seg-allow", res_seg, 0)
+    yield Case("v2-res-seg-deny-secret-prefix", edit(res_seg, (64, scope(b"tenants/acme/app/secret_token", mode=1, kind=2))), 7)
+    yield Case("v2-res-seg-deny-private-dir", edit(res_seg, (64, scope(b"tenants/acme/private/db", mode=1, kind=2))), 7)

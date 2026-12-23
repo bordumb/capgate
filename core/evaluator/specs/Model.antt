@@ -114,6 +114,10 @@ width xs i = le (slice xs (i + 2) 2)
 abbrev pub expected_kind : ℕ → ℕ
 expected_kind ns = cond (eqb ns 1) 1 2
 
+abbrev pub no_slash : Bytes → Bool
+no_slash [] = true
+no_slash (c ∷ tail) = not (eqb c 47) && no_slash tail
+
 abbrev pub scope_kind : Bytes → ℕ → ℕ → Bool → Bool
 scope_kind xs i kind exact =
     let n = width xs i in
@@ -124,6 +128,31 @@ scope_kind xs i kind exact =
     && leb n 128
     && path 0 0 (slice xs (i + 4) n)
     && blank_v2 xs (i + 4 + n) (i + 132)
+
+abbrev pub scope_whole : Bytes → ℕ → ℕ → Bool
+scope_whole xs i kind =
+    eqb (byte xs i) kind
+    && eqb (byte xs (i + 1)) 5
+    && eqb (width xs i) 0
+    && blank_v2 xs (i + 4) (i + 132)
+
+abbrev pub scope_seg : Bytes → ℕ → ℕ → Bool
+scope_seg xs i kind =
+    let n = width xs i in
+    let mode = byte xs (i + 1) in
+    eqb (byte xs i) kind
+    && (eqb mode 3 || eqb mode 4)
+    && ltb 0 n
+    && leb n 128
+    && path 0 0 (slice xs (i + 4) n)
+    && no_slash (slice xs (i + 4) n)
+    && blank_v2 xs (i + 4 + n) (i + 132)
+
+abbrev pub scope_inc_v2 : Bytes → ℕ → ℕ → Bool
+scope_inc_v2 xs i kind = scope_kind xs i kind false || scope_whole xs i kind
+
+abbrev pub scope_ex_v2 : Bytes → ℕ → ℕ → Bool
+scope_ex_v2 xs i kind = scope_kind xs i kind false || scope_seg xs i kind
 
 abbrev pub scope : Bytes → ℕ → Bool → Bool
 scope xs i exact =
@@ -138,7 +167,8 @@ scope xs i exact =
 
 abbrev pub scope_any : Bytes → ℕ → Bool
 scope_any xs i =
-    (eqb (byte xs i) 1 || eqb (byte xs i) 2) && scope_kind xs i (byte xs i) false
+    let k = byte xs i in
+    (eqb k 1 || eqb k 2) && (scope_inc_v2 xs i k || scope_ex_v2 xs i k)
 
 abbrev pub scopes_any : Bytes → ℕ → ℕ → Bool
 scopes_any xs base cnt = all_below cnt λ j. scope_any xs (base + 132 * j)
@@ -155,11 +185,45 @@ contains xs p c =
     && ((eqb n m && (tree || eqb (byte xs (c + 1)) 1))
         || (tree && ltb n m && eqb (byte xs (c + 4 + n)) 47))
 
-abbrev pub contains_v2 : Bytes → ℕ → ℕ → Bool
-contains_v2 xs p c = eqb (byte xs p) (byte xs c) && contains xs p c
+abbrev pub seg_starts_at : Bytes → ℕ → ℕ → Bool
+seg_starts_at xs c pos = eqb pos 0 || eqb (byte xs (c + 4 + (pos - 1))) 47
 
-abbrev pub same_scope : Bytes → ℕ → ℕ → Bool
-same_scope xs a b = all_below 132 λ j. eqb (byte xs (a + j)) (byte xs (b + j))
+abbrev pub seg_bytes_eq : Bytes → ℕ → ℕ → ℕ → ℕ → Bool
+seg_bytes_eq xs p c pos n =
+    all_below n λ j. eqb (byte xs (p + 4 + j)) (byte xs (c + 4 + pos + j))
+
+abbrev pub seg_match_at : Bytes → ℕ → ℕ → ℕ → Bool → Bool
+seg_match_at xs p c pos pref =
+    let n = width xs p in
+    let m = width xs c in
+    seg_starts_at xs c pos
+    && leb (pos + n) m
+    && (pref || eqb (pos + n) m || eqb (byte xs (c + 4 + pos + n)) 47)
+    && seg_bytes_eq xs p c pos n
+
+abbrev pub any_seg_match : Bytes → ℕ → ℕ → ℕ → Bool → Bool
+any_seg_match xs p c limit pref =
+    not (all_below limit λ pos. not (seg_match_at xs p c pos pref))
+
+abbrev pub covers_inner : Bytes → ℕ → ℕ → Bool
+covers_inner xs p c =
+    let mp = byte xs (p + 1) in
+    let mc = byte xs (c + 1) in
+    let n = width xs p in
+    let m = width xs c in
+    cond (eqb mp 5) true
+      (cond (eqb mp 1 || eqb mp 2)
+        ((eqb mc 1 || eqb mc 2) && contains xs p c)
+        (cond (eqb mp 3)
+          (cond (eqb mc 1 || eqb mc 2) (any_seg_match xs p c m false)
+            (eqb mc 3 && eqb n m && equal_path xs p c n))
+          (cond (eqb mp 4)
+            (cond (eqb mc 1 || eqb mc 2) (any_seg_match xs p c m true)
+              ((eqb mc 3 || eqb mc 4) && leb n m && equal_path xs p c n))
+            false)))
+
+abbrev pub contains_v2 : Bytes → ℕ → ℕ → Bool
+contains_v2 xs p c = eqb (byte xs p) (byte xs c) && covers_inner xs p c
 
 abbrev pub lex_lt : Bytes → Bytes → Bool
 lex_lt [] [] = false
@@ -182,6 +246,12 @@ abbrev pub carve_out_matches : Bytes → ℕ → ℕ → ℕ → ℕ → Bool
 carve_out_matches xs inc ex_base ex_cnt target =
     contains_v2 xs inc target && none_contain xs ex_base ex_cnt target
 
+abbrev pub exclude_overlaps : Bytes → ℕ → ℕ → Bool
+exclude_overlaps xs c_inc p_slot =
+    cond (leb (byte xs (p_slot + 1)) 2)
+      (contains_v2 xs c_inc p_slot)
+      (not (eqb (byte xs (c_inc + 1)) 1))
+
 abbrev pub carve_out_contains : Bytes → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
 carve_out_contains xs p_inc p_ex p_cnt c_inc c_ex c_cnt =
     contains_v2 xs p_inc c_inc
@@ -189,7 +259,7 @@ carve_out_contains xs p_inc p_ex p_cnt c_inc c_ex c_cnt =
     && all_below p_cnt λ p.
         let p_slot = p_ex + 132 * p in
         not (contains_v2 xs p_slot c_inc)
-        && (not (contains_v2 xs c_inc p_slot) || not (none_contain xs c_ex c_cnt p_slot))
+        && (not (exclude_overlaps xs c_inc p_slot) || not (none_contain xs c_ex c_cnt p_slot))
 
 abbrev pub digests : Bytes → ℕ → ℕ → Bool
 digests xs alg i =
@@ -302,11 +372,12 @@ excludes_ok_v2 xs i kind =
     let inc = inc_slot i in
     let base = ex_base i in
     leb cnt 4
+    && (not (eqb (byte xs (inc + 1)) 1) || eqb cnt 0)
     && all_below cnt (λ j.
         let s = base + 132 * j in
-        scope_kind xs s kind false
-        && contains_v2 xs inc s
-        && not (same_scope xs inc s))
+        scope_ex_v2 xs s kind
+        && not (contains_v2 xs s inc)
+        && (ltb 2 (byte xs (s + 1)) || contains_v2 xs inc s))
     && all_below (cnt - 1) (λ j. scope_lt xs (base + 132 * j) (base + 132 * suc j))
     && all_below cnt (λ a.
         all_below cnt (λ b. eqb a b || not (contains_v2 xs (base + 132 * a) (base + 132 * b))))
@@ -328,7 +399,7 @@ hop_v2 xs i =
     ltb 0 ns
     && mask_v2 ns (caps_v2 xs i)
     && ltb (start_v2 xs i) (end_v2 xs i)
-    && scope_kind xs (inc_slot i) kind false
+    && scope_inc_v2 xs (inc_slot i) kind
     && excludes_ok_v2 xs i kind
     && quota_def_ok_v2 xs i 0
     && quota_def_ok_v2 xs i 1

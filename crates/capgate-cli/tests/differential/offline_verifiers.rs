@@ -1106,9 +1106,12 @@ fn spec0030_native_vs_pure_rust_and_zero_import_wasm_differential_parity() {
     let b_mul = build_multidomain_adapter_v3_bundle(tmp.path());
     let b_red = build_redacted_bundle(tmp.path(), &b_mul);
     let b_obs = build_schema3_fast_observation_bundle(tmp.path());
+    let b_seg = build_segment_carve_out_bundle(tmp.path());
 
     let mut entries = Vec::new();
-    for spec in [&b_def, &b_cnsa, &b_slh, &b_thr, &b_mul, &b_red, &b_obs] {
+    for spec in [
+        &b_def, &b_cnsa, &b_slh, &b_thr, &b_mul, &b_red, &b_obs, &b_seg,
+    ] {
         let native_json = run_native_verify_json(spec);
         verify_in_pure_rust(spec, &native_json);
         entries.push(bundle_manifest_entry(tmp.path(), spec, Some(native_json)));
@@ -1118,6 +1121,149 @@ fn spec0030_native_vs_pure_rust_and_zero_import_wasm_differential_parity() {
     let doc = json!({"bundles": entries, "chains": build_chain_fixtures(tmp.path()), "negative_controls": negs});
     fs::write(&manifest_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
     run_node_wasm_parity(&manifest_path);
+}
+
+fn submit_segment_probe(
+    gw: &mut capgate_runtime::Gateway,
+    chain: &DelegationChain,
+    leaf_kp: &KeyPair,
+    epoch: &ValidatedEpoch,
+    (seq, now): (u64, u64),
+    path: &str,
+    expected: capgate_protocol::DecisionKind,
+) {
+    let call = TypedToolCall::new_with_schema(
+        SCHEMA_VERSION_V2,
+        CallOperation::ReadFile,
+        ResourceScope::parse_fs(MatchMode::Exact, path).unwrap(),
+        None,
+    )
+    .unwrap();
+    let sub = sign_typed_action(chain, leaf_kp, epoch.policy(), seq, now, call).unwrap();
+    let res = gw.submit_action(&sub).unwrap();
+    assert_eq!(
+        res.decision.decision, expected,
+        "unexpected verdict for {path}"
+    );
+}
+
+fn seed_segment_carve_out_gateway(
+    dir: &Path,
+    dep: &Deployment,
+    epoch: &ValidatedEpoch,
+    gw_kp: KeyPair,
+    now: u64,
+) -> capgate_runtime::Gateway {
+    use capgate_runtime::{
+        AnchoredClock, EvaluatorBackend, Gateway, StateStore, WorkspaceExecutor,
+    };
+    fs::create_dir_all(dir.join("ws/src/api")).unwrap();
+    fs::create_dir_all(dir.join("ws/src/private")).unwrap();
+    fs::write(dir.join("ws/src/env.rs"), b"pub fn env_helper() {}\n").unwrap();
+    fs::write(dir.join("ws/src/api/.env.local"), b"SECRET=1\n").unwrap();
+    fs::write(dir.join("ws/src/private/key.pem"), b"PRIVATE=1\n").unwrap();
+    write_epoch_custody(dir, dep, epoch, (now - 100, now + 3600));
+    let state = StateStore::provision_with_window(
+        &dir.join("state.db"),
+        epoch,
+        &dir.join("ws"),
+        now - 100,
+        now + 3600,
+    )
+    .unwrap();
+    let exec = WorkspaceExecutor::open(
+        &dir.join("ws"),
+        EnforcementMode::Cooperative,
+        "segment-parity-exec",
+    )
+    .unwrap();
+    Gateway::new(
+        state,
+        EvaluatorBackend::ReferenceRust,
+        gw_kp,
+        exec,
+        AnchoredClock::fixed_for_test(now),
+    )
+    .unwrap()
+}
+
+fn mint_segment_carve_out_chain(
+    root_kp: &KeyPair,
+    leaf_kp: &KeyPair,
+    dep: &Deployment,
+    now: u64,
+) -> DelegationChain {
+    let raw = mint_root_grant_v2(
+        root_kp,
+        &leaf_kp.public_key(),
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::WholeTree, "").unwrap(),
+            excludes: vec![
+                ResourceScope::parse_fs(MatchMode::SegmentName, "private").unwrap(),
+                ResourceScope::parse_fs(MatchMode::SegmentPrefix, ".env").unwrap(),
+            ],
+            quotas: Vec::new(),
+            mask: CallOperation::ReadFile.required_mask(),
+            can_delegate: false,
+            not_before: now - 10,
+            exp: now + 600,
+        },
+    )
+    .unwrap();
+    DelegationChain::decode_exact(&raw).unwrap()
+}
+
+fn build_segment_carve_out_bundle(root: &Path) -> BundleSpec {
+    use capgate_protocol::DecisionKind;
+    let dir = root.join("segment-carve-out");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let root_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let gw_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let leaf_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let dep = Deployment {
+        audience: CanonicalName::parse("segment-carve-out").unwrap(),
+        workspace: random_object_id().unwrap(),
+    };
+    let epoch = Provisioning {
+        deployment: dep.clone(),
+        profile: ProfileId::Default,
+        mode: EnforcementMode::Cooperative,
+        epoch: 1,
+        ttl_limit: 3600,
+        skew: 30,
+        root: root_kp.public_key(),
+        gateway: gw_kp.public_key(),
+        valid_from: now - 100,
+        valid_until: now + 3600,
+    }
+    .build_with_schema(SCHEMA_VERSION_V2)
+    .unwrap();
+    let mut gw = seed_segment_carve_out_gateway(&dir, &dep, &epoch, gw_kp, now);
+    let fs_chain = mint_segment_carve_out_chain(&root_kp, &leaf_kp, &dep, now);
+    for (seq, path, expected) in [
+        (1, "src/env.rs", DecisionKind::Allow),
+        (2, "src/api/.env.local", DecisionKind::Deny),
+        (2, "src/private/key.pem", DecisionKind::Deny),
+    ] {
+        submit_segment_probe(
+            &mut gw,
+            &fs_chain,
+            &leaf_kp,
+            &epoch,
+            (seq, now),
+            path,
+            expected,
+        );
+    }
+    let (cp_idx, cp_h) = gw.append_checkpoint().unwrap();
+    let log_bytes = gw.store().load_log_records().unwrap();
+    write_log_and_anchor(&dir, &log_bytes, cp_idx, cp_h);
+    BundleSpec::standard("segment-carve-out", dir, dep)
 }
 
 fn build_all_negative_controls(

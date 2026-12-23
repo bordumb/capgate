@@ -206,12 +206,20 @@ impl ParsedArgs {
     ) -> CliResult<ParsedGrant> {
         let ex_exact = self.multi("--exclude-exact");
         let ex_prefix = self.multi("--exclude-prefix");
+        let ex_rules = self.multi("--exclude");
+        let ex_seg = self.multi("--exclude-segment");
+        let ex_seg_prefix = self.multi("--exclude-segment-prefix");
         let quota_specs = self.multi("--quota");
         let dep_specs = self.multi("--depends-on");
+        let is_whole_tree = matches!(self.opt("--match"), Some("whole-tree" | "whole_tree"));
         if !force_v2
+            && !is_whole_tree
             && self.opt("--namespace").is_none()
             && ex_exact.is_empty()
             && ex_prefix.is_empty()
+            && ex_rules.is_empty()
+            && ex_seg.is_empty()
+            && ex_seg_prefix.is_empty()
             && quota_specs.is_empty()
             && dep_specs.is_empty()
         {
@@ -226,7 +234,14 @@ impl ParsedArgs {
             .ok_or_else(|| format!("--namespace must be in 1..=65535 (got {ns_u64})"))?;
         let mode = parse_match_mode(self.req("--match")?)?;
         let scope = parse_scope_for_ns(namespace_id, mode, self.req("--scope")?)?;
-        let excludes = parse_grant_excludes(namespace_id, ex_exact, ex_prefix)?;
+        let excludes = parse_grant_excludes(
+            namespace_id,
+            ex_exact,
+            ex_prefix,
+            ex_rules,
+            ex_seg,
+            ex_seg_prefix,
+        )?;
         let quotas = quota_specs
             .iter()
             .map(|spec| parse_quota_spec_with_catalog(spec, namespace_id, catalog))
@@ -374,6 +389,7 @@ fn parse_match_mode(s: &str) -> Result<MatchMode, String> {
     match s {
         "exact" => Ok(MatchMode::Exact),
         "prefix" | "subtree" => Ok(MatchMode::PrefixSubtree),
+        "whole-tree" | "whole_tree" => Ok(MatchMode::WholeTree),
         other => Err(format!("unknown match mode: {other}")),
     }
 }
@@ -393,11 +409,127 @@ pub(super) fn parse_scope_for_ns(
     mode: MatchMode,
     raw: &str,
 ) -> Result<ResourceScope, capgate_protocol::ProtocolError> {
-    if namespace_id == NAMESPACE_FILESYSTEM {
-        ResourceScope::parse_fs_cli(mode, raw)
+    let effective = if mode == MatchMode::WholeTree && raw == "." {
+        ""
     } else {
-        ResourceScope::parse_resource(mode, raw)
+        raw
+    };
+    if namespace_id == NAMESPACE_FILESYSTEM {
+        ResourceScope::parse_fs_cli(mode, effective)
+    } else {
+        ResourceScope::parse_resource(mode, effective)
     }
+}
+
+/// Sort carve-out exclusions into wire-canonical `(match_mode, path_bytes)` order.
+pub(super) fn sort_canonical_excludes(excludes: &mut [ResourceScope]) {
+    excludes.sort_by(|a, b| {
+        (a.match_mode() as u8)
+            .cmp(&(b.match_mode() as u8))
+            .then_with(|| a.path_bytes().cmp(b.path_bytes()))
+    });
+}
+
+const SUPPORTED_EXCLUDE_FORMS: &str = "supported exclusion forms: exact path, prefix subtree (e.g. 'apps/Messages'), segment name (e.g. 'private'), or trailing segment prefix (e.g. '.env*')";
+
+/// Parse an `--except` / `--exclude` rule into a canonical [`ResourceScope`] (`Spec 0037 §3.1.2`).
+pub(super) fn parse_exclude_rule(
+    project_root: Option<&Path>,
+    namespace_id: u16,
+    raw: &str,
+) -> Result<ResourceScope, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            CliError::new("invalid_exclude_rule", "exclusion rule cannot be empty")
+                .with_why(SUPPORTED_EXCLUDE_FORMS),
+        );
+    }
+    if trimmed.contains('?') || trimmed.contains("**") {
+        return Err(CliError::new(
+            "invalid_exclude_rule",
+            format!("unsupported wildcard syntax in exclusion '{trimmed}'"),
+        )
+        .with_why(SUPPORTED_EXCLUDE_FORMS));
+    }
+    if trimmed.contains('/') {
+        parse_path_exclude_rule(project_root, namespace_id, trimmed)
+    } else {
+        parse_segment_exclude_rule(namespace_id, trimmed)
+    }
+}
+
+fn parse_path_exclude_rule(
+    project_root: Option<&Path>,
+    namespace_id: u16,
+    trimmed: &str,
+) -> Result<ResourceScope, CliError> {
+    if trimmed.contains('*') {
+        return Err(CliError::new(
+            "invalid_exclude_rule",
+            format!("unsupported wildcard inside path exclusion '{trimmed}'"),
+        )
+        .with_why(SUPPORTED_EXCLUDE_FORMS));
+    }
+    let had_trailing_slash = trimmed.ends_with('/');
+    let norm = trimmed.trim_start_matches("./").trim_end_matches('/');
+    if norm.is_empty() || norm == "." {
+        return Err(CliError::new(
+            "invalid_exclude_rule",
+            format!("exclusion '{trimmed}' cannot target the whole root '.'"),
+        )
+        .with_why(SUPPORTED_EXCLUDE_FORMS));
+    }
+    let mode = if !had_trailing_slash
+        && namespace_id == NAMESPACE_FILESYSTEM
+        && project_root.is_some_and(|root| {
+            std::fs::symlink_metadata(root.join(norm)).is_ok_and(|m| m.is_file())
+        }) {
+        MatchMode::Exact
+    } else {
+        MatchMode::PrefixSubtree
+    };
+    parse_scope_for_ns(namespace_id, mode, norm).map_err(|e| {
+        CliError::new(
+            "invalid_exclude_rule",
+            format!("invalid path exclusion '{trimmed}': {e}"),
+        )
+        .with_why(SUPPORTED_EXCLUDE_FORMS)
+    })
+}
+
+fn parse_segment_exclude_rule(namespace_id: u16, trimmed: &str) -> Result<ResourceScope, CliError> {
+    if trimmed == "." || trimmed == ".." {
+        return Err(CliError::new(
+            "invalid_exclude_rule",
+            format!("invalid segment exclusion '{trimmed}'"),
+        )
+        .with_why(SUPPORTED_EXCLUDE_FORMS));
+    }
+    if let Some(star_pos) = trimmed.find('*') {
+        if star_pos == 0 || star_pos + 1 != trimmed.len() {
+            return Err(CliError::new(
+                "invalid_exclude_rule",
+                format!("unsupported wildcard pattern '{trimmed}'"),
+            )
+            .with_why(SUPPORTED_EXCLUDE_FORMS));
+        }
+        return parse_scope_for_ns(namespace_id, MatchMode::SegmentPrefix, &trimmed[..star_pos])
+            .map_err(|e| {
+                CliError::new(
+                    "invalid_exclude_rule",
+                    format!("invalid segment prefix exclusion '{trimmed}': {e}"),
+                )
+                .with_why(SUPPORTED_EXCLUDE_FORMS)
+            });
+    }
+    parse_scope_for_ns(namespace_id, MatchMode::SegmentName, trimmed).map_err(|e| {
+        CliError::new(
+            "invalid_exclude_rule",
+            format!("invalid segment exclusion '{trimmed}': {e}"),
+        )
+        .with_why(SUPPORTED_EXCLUDE_FORMS)
+    })
 }
 
 pub(super) fn parse_quota_spec_with_catalog(
@@ -458,8 +590,13 @@ fn parse_grant_excludes(
     namespace_id: u16,
     ex_exact: &[String],
     ex_prefix: &[String],
+    ex_rules: &[String],
+    ex_seg: &[String],
+    ex_seg_prefix: &[String],
 ) -> CliResult<Vec<ResourceScope>> {
-    let mut excludes = Vec::with_capacity(ex_exact.len() + ex_prefix.len());
+    let total =
+        ex_exact.len() + ex_prefix.len() + ex_rules.len() + ex_seg.len() + ex_seg_prefix.len();
+    let mut excludes = Vec::with_capacity(total);
     for raw in ex_exact {
         excludes.push(parse_scope_for_ns(namespace_id, MatchMode::Exact, raw)?);
     }
@@ -470,6 +607,32 @@ fn parse_grant_excludes(
             raw,
         )?);
     }
+    for raw in ex_rules {
+        excludes.push(parse_exclude_rule(None, namespace_id, raw)?);
+    }
+    for raw in ex_seg {
+        excludes.push(parse_scope_for_ns(
+            namespace_id,
+            MatchMode::SegmentName,
+            raw,
+        )?);
+    }
+    for raw in ex_seg_prefix {
+        let stripped = raw.strip_suffix('*').unwrap_or(raw);
+        if stripped.contains('*') || stripped.contains('?') {
+            return Err(CliError::new(
+                "invalid_exclude_rule",
+                format!("unsupported wildcard in --exclude-segment-prefix '{raw}'"),
+            )
+            .into());
+        }
+        excludes.push(parse_scope_for_ns(
+            namespace_id,
+            MatchMode::SegmentPrefix,
+            stripped,
+        )?);
+    }
+    sort_canonical_excludes(&mut excludes);
     Ok(excludes)
 }
 

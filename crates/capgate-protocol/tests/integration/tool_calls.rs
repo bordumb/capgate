@@ -122,6 +122,174 @@ fn schema_v2_read_slice_round_trips_and_enforces_bounds() {
 }
 
 #[test]
+fn segment_carve_outs_and_whole_tree_cover_fs_and_resource_paths_with_fixed_wire_sizes() {
+    use capgate_protocol::{ACTION_V2_BYTES, SCOPE_BYTES};
+    assert_eq!(SCOPE_BYTES, 132);
+    assert_eq!(ACTION_V2_BYTES, 6_224);
+    let whole_fs = ResourceScope::parse_fs(WholeTree, "").unwrap();
+    let ex_prefix_env = ResourceScope::parse_fs(SegmentPrefix, ".env").unwrap();
+    assert_fs_whole_tree_and_canonical_exclude_rules(whole_fs, ex_prefix_env);
+    assert_resource_path_segment_carve_outs();
+    assert_segment_carve_out_escalation_lattice(whole_fs, ex_prefix_env);
+}
+
+fn assert_fs_whole_tree_and_canonical_exclude_rules(
+    whole_fs: ResourceScope,
+    ex_prefix_env: ResourceScope,
+) {
+    use capgate_protocol::{ProtocolError, carve_out_rule_matches, validate_canonical_excludes};
+    let ex_seg_priv = ResourceScope::parse_fs(SegmentName, "private").unwrap();
+    let ex_msgs = ResourceScope::parse_fs(PrefixSubtree, "apps/Messages").unwrap();
+    let excludes = [ex_msgs, ex_seg_priv, ex_prefix_env];
+    validate_canonical_excludes(&whole_fs, &excludes).unwrap();
+    for allowed in [
+        "src/env.rs",
+        "src/private_helpers.rs",
+        "apps/Mail/inbox.txt",
+        "README.md",
+    ] {
+        assert!(carve_out_rule_matches(
+            &whole_fs,
+            &excludes,
+            &ResourceScope::parse_fs(Exact, allowed).unwrap()
+        ));
+    }
+    for denied in [
+        ".env",
+        ".env.local",
+        "src/api/.env.production",
+        "src/api/.env.swp",
+        "private/key.pem",
+        "src/billing/private/keys.pem",
+        "apps/Messages/chat.db",
+    ] {
+        assert!(!carve_out_rule_matches(
+            &whole_fs,
+            &excludes,
+            &ResourceScope::parse_fs(Exact, denied).unwrap()
+        ));
+    }
+    assert_eq!(
+        validate_canonical_excludes(&whole_fs, &[ex_prefix_env, ex_seg_priv]),
+        Err(ProtocolError::InvalidScope(
+            "hop excludes must be strictly sorted by (match_mode, pattern)"
+        ))
+    );
+    let ex_seg_env = ResourceScope::parse_fs(SegmentName, ".env").unwrap();
+    assert_eq!(
+        validate_canonical_excludes(&whole_fs, &[ex_seg_env, ex_prefix_env]),
+        Err(ProtocolError::InvalidScope(
+            "redundant nested exclude scopes are forbidden"
+        ))
+    );
+    let exact_inc = ResourceScope::parse_fs(Exact, "src/lib.rs").unwrap();
+    assert_eq!(
+        validate_canonical_excludes(&exact_inc, &[ex_prefix_env]),
+        Err(ProtocolError::InvalidScope(
+            "Exact include scope cannot carry excludes"
+        ))
+    );
+}
+
+fn assert_resource_path_segment_carve_outs() {
+    use capgate_protocol::{carve_out_rule_matches, validate_canonical_excludes};
+    let res_inc = ResourceScope::parse_resource(PrefixSubtree, "tenants/acme").unwrap();
+    let res_ex_priv = ResourceScope::parse_resource(SegmentName, "private").unwrap();
+    let res_ex_sec = ResourceScope::parse_resource(SegmentPrefix, "secret_").unwrap();
+    validate_canonical_excludes(&res_inc, &[res_ex_priv, res_ex_sec]).unwrap();
+    assert!(carve_out_rule_matches(
+        &res_inc,
+        &[res_ex_priv, res_ex_sec],
+        &ResourceScope::parse_resource(Exact, "tenants/acme/proj/public_key").unwrap()
+    ));
+    assert!(!carve_out_rule_matches(
+        &res_inc,
+        &[res_ex_priv, res_ex_sec],
+        &ResourceScope::parse_resource(Exact, "tenants/acme/proj/private/key").unwrap()
+    ));
+    assert!(!carve_out_rule_matches(
+        &res_inc,
+        &[res_ex_priv, res_ex_sec],
+        &ResourceScope::parse_resource(Exact, "tenants/acme/proj/secret_token").unwrap()
+    ));
+}
+
+fn build_two_hop_v2_request(
+    parent_scope: ResourceScope,
+    parent_ex: ResourceScope,
+    child_scope: ResourceScope,
+    child_ex: Vec<ResourceScope>,
+) -> capgate_protocol::EvaluateActionRequestV2 {
+    use capgate_protocol::{
+        CanonicalDigest64, EvaluateActionRequestV2, HashAlgId, MAX_HOP_EXCLUDES, MAX_HOPS,
+        MAX_QUOTA_SLOTS,
+    };
+    let mut hop_caps = [0u64; MAX_HOPS];
+    let (mut hop_nb, mut hop_exp, mut hop_ns) =
+        ([0u64; MAX_HOPS], [0u64; MAX_HOPS], [0u16; MAX_HOPS]);
+    let (mut hop_scopes, mut hop_ex_counts) = ([None; MAX_HOPS], [0u8; MAX_HOPS]);
+    let mut hop_excludes = [[None; MAX_HOP_EXCLUDES]; MAX_HOPS];
+    (
+        hop_caps[0],
+        hop_caps[1],
+        hop_nb[0],
+        hop_nb[1],
+        hop_exp[0],
+        hop_exp[1],
+    ) = (1, 1, 100, 100, 200, 200);
+    (hop_ns[0], hop_ns[1], hop_scopes[0], hop_scopes[1]) =
+        (1, 1, Some(parent_scope), Some(child_scope));
+    (hop_ex_counts[0], hop_ex_counts[1], hop_excludes[0][0]) =
+        (1, child_ex.len() as u8, Some(parent_ex));
+    for (i, ex) in child_ex.into_iter().enumerate() {
+        hop_excludes[1][i] = Some(ex);
+    }
+    let d = CanonicalDigest64::from_slot(HashAlgId::Sha512, [0x11; 64]).unwrap();
+    EvaluateActionRequestV2::new(capgate_protocol::ActionRequestV2Fields {
+        hop_count: 2,
+        hash_alg: HashAlgId::Sha512,
+        now_unix_s: 150,
+        state_seq: 0,
+        state_revoked: false,
+        action_seq: 1,
+        req_namespace_id: 1,
+        requested_caps: 1,
+        req_resource: ResourceScope::parse_fs(Exact, "src/main.rs").unwrap(),
+        req_cost: [0; MAX_QUOTA_SLOTS],
+        hop_namespaces: hop_ns,
+        hop_caps,
+        hop_not_before: hop_nb,
+        hop_exp_s: hop_exp,
+        hop_includes: hop_scopes,
+        hop_exclude_counts: hop_ex_counts,
+        hop_excludes,
+        hop_quota_active: [[false; MAX_QUOTA_SLOTS]; MAX_HOPS],
+        hop_quota_per_call: [[0; MAX_QUOTA_SLOTS]; MAX_HOPS],
+        hop_quota_total: [[0; MAX_QUOTA_SLOTS]; MAX_HOPS],
+        hop_quota_used: [[0; MAX_QUOTA_SLOTS]; MAX_HOPS],
+        action_digest: d,
+        chain_digest: d,
+    })
+    .unwrap()
+}
+
+fn assert_segment_carve_out_escalation_lattice(
+    whole_fs: ResourceScope,
+    ex_prefix_env: ResourceScope,
+) {
+    use capgate_protocol::{ACTION_V2_BYTES, DecisionKind, ReasonCode, evaluate_action_v2};
+    let src_sub = ResourceScope::parse_fs(PrefixSubtree, "src").unwrap();
+    let dropped = build_two_hop_v2_request(whole_fs, ex_prefix_env, src_sub, vec![]);
+    assert_eq!(dropped.encode_payload().len(), ACTION_V2_BYTES);
+    let dropped_dec = evaluate_action_v2(&dropped);
+    assert_eq!(dropped_dec.decision, DecisionKind::Deny);
+    assert_eq!(dropped_dec.reason, ReasonCode::Escalation);
+
+    let preserved = build_two_hop_v2_request(whole_fs, ex_prefix_env, src_sub, vec![ex_prefix_env]);
+    assert_eq!(evaluate_action_v2(&preserved).decision, DecisionKind::Allow);
+}
+
+#[test]
 fn schema_v2_carve_out_lattice_and_adapter_call_invertibility() {
     use capgate_protocol::{
         AdapterCallV2, HopV2Ext, NAMESPACE_FILESYSTEM, ScopeKind, carve_out_rule_contains,

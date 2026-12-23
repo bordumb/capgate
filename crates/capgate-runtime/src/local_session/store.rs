@@ -2,8 +2,8 @@
 
 use super::manifest::FrozenCandidateManifest;
 use super::snapshot::{
-    WorkspaceTreeSnapshot, create_private_dir_exact, io_err, lock_tree_read_only_in_place,
-    unlock_tree_for_cleanup,
+    MAX_SNAPSHOT_TOTAL_BYTES, WorkspaceTreeSnapshot, create_private_dir_exact, io_err,
+    lock_tree_read_only_in_place, unlock_tree_for_cleanup,
 };
 use crate::{RuntimeError, StateBackend, StateStore, random_object_id};
 use capgate_crypto::{ValidatedEpoch, compute_effect_digest, policy_digest};
@@ -22,6 +22,8 @@ const HEAD_MAGIC: &[u8; 6] = b"CGWH\x02\0";
 const SESSION_MAGIC: &[u8; 6] = b"CGSM\x02\0";
 const LEDGER_MAGIC: &[u8; 6] = b"CGWL\x01\0";
 const MAX_COMMITTED_HEAD_KEYS: usize = 65_536;
+/// Maximum serialized `.snap` artifact size (256 MiB content budget + 32 MiB framing headroom).
+const MAX_SNAPSHOT_ARTIFACT_BYTES: u64 = MAX_SNAPSHOT_TOTAL_BYTES + (32 * 1024 * 1024);
 pub(crate) type CommittedHeadKeys = Vec<(u64, [u8; 32])>;
 
 #[repr(u8)]
@@ -544,6 +546,23 @@ impl LocalSessionStore {
         session_id: ObjectId,
         staged: &WorkspaceTreeSnapshot,
     ) -> Result<(), RuntimeError> {
+        self.sync_enforced_review_overlay_with_base(session_id, staged, None)
+    }
+
+    pub fn sync_enforced_review_overlay_with_base(
+        &self,
+        session_id: ObjectId,
+        staged: &WorkspaceTreeSnapshot,
+        delta_base: Option<(&WorkspaceTreeSnapshot, ProfileId)>,
+    ) -> Result<(), RuntimeError> {
+        let _guard = self.lock_exclusive()?;
+        if let Some((base_snap, profile)) = delta_base {
+            let mut rec = self.read_session_record(session_id)?;
+            if rec.status == LocalSessionLifecycle::Active {
+                self.replace_single_session_base_snapshot(&mut rec, base_snap, profile)?;
+                self.save_session_record(&rec)?;
+            }
+        }
         let view_dir = self.session_dir(session_id).join("view");
         staged.replace_materialized_dir(&view_dir, false)
     }
@@ -552,6 +571,23 @@ impl LocalSessionStore {
         &self,
         session_id: ObjectId,
         final_overlay: Option<&WorkspaceTreeSnapshot>,
+        exit_code: i32,
+        degraded_detach: bool,
+    ) -> Result<LocalSessionView, RuntimeError> {
+        self.finish_enforced_session_with_base(
+            session_id,
+            final_overlay,
+            None,
+            exit_code,
+            degraded_detach,
+        )
+    }
+
+    pub fn finish_enforced_session_with_base(
+        &self,
+        session_id: ObjectId,
+        final_overlay: Option<&WorkspaceTreeSnapshot>,
+        delta_base: Option<(&WorkspaceTreeSnapshot, ProfileId)>,
         exit_code: i32,
         degraded_detach: bool,
     ) -> Result<LocalSessionView, RuntimeError> {
@@ -578,11 +614,31 @@ impl LocalSessionStore {
             && rec.changes == SessionChangesMode::Review
             && let Some(staged) = final_overlay
         {
+            if let Some((base_snap, profile)) = delta_base {
+                self.replace_single_session_base_snapshot(&mut rec, base_snap, profile)?;
+            }
             staged.replace_materialized_dir(&sdir.join("view"), false)?;
         }
         rec.cmd_exit_code = Some(exit_code);
         self.save_session_record(&rec)?;
         Ok(rec.to_view())
+    }
+
+    fn replace_single_session_base_snapshot(
+        &self,
+        rec: &mut StoredSessionRecord,
+        delta_base: &WorkspaceTreeSnapshot,
+        profile: ProfileId,
+    ) -> Result<(), RuntimeError> {
+        let snap_bytes = delta_base.encode_canonical();
+        let snap_sha512: [u8; 64] = Sha512::digest(&snap_bytes).into();
+        let eff = *compute_effect_digest(profile, &snap_bytes).as_bytes();
+        let snap_path = self.revision_snapshot_path(&rec.workspace_name, rec.base_revision);
+        write_atomic_private(&snap_path, &snap_bytes)?;
+        let (_, keys) = self.load_committed_apply_keys(&rec.workspace_name)?;
+        self.write_head_atomic(&rec.workspace_name, rec.base_revision, &snap_sha512, &keys)?;
+        rec.base_effect_digest = eff;
+        Ok(())
     }
 
     pub fn load_workspace_head(
@@ -594,7 +650,7 @@ impl LocalSessionStore {
         let head_raw = read_regular_bytes(&head_path)?;
         let (revision, expected_sha, _) = decode_head_bytes(&head_raw)?;
         let snap_path = self.revision_snapshot_path(name, revision);
-        let snap_bytes = read_regular_bytes(&snap_path)?;
+        let snap_bytes = read_snapshot_artifact_bytes(&snap_path)?;
         let actual_sha: [u8; 64] = Sha512::digest(&snap_bytes).into();
         if actual_sha != expected_sha {
             return Err(RuntimeError::Filesystem(
@@ -759,6 +815,20 @@ impl LocalSessionStore {
     /// Return the stored worker delegation chain bytes for a session (`Spec 0029 §3.5, §4.6`).
     pub fn read_session_chain_bytes(&self, session_id: ObjectId) -> Result<Vec<u8>, RuntimeError> {
         Ok(self.read_session_record(session_id)?.worker_chain_bytes)
+    }
+
+    /// Return the terminal `(include, excludes)` scope rule of a session's worker grant.
+    pub fn read_session_scope_rule(
+        &self,
+        session_id: ObjectId,
+    ) -> Result<(ResourceScope, Vec<ResourceScope>), RuntimeError> {
+        let chain_bytes = self.read_session_chain_bytes(session_id)?;
+        let chain = DelegationChain::decode_exact(&chain_bytes)?;
+        let leaf = chain
+            .hops()
+            .last()
+            .ok_or(RuntimeError::Conflict("empty worker grant chain"))?;
+        Ok((leaf.body().scope, leaf.excludes().to_vec()))
     }
 
     /// Load the verified base snapshot, candidate snapshot, and manifest for a frozen/applied
@@ -1006,14 +1076,14 @@ impl LocalSessionStore {
             "session has no frozen candidate digest",
         ))?;
         let sdir = self.session_dir(rec.session_id);
-        let cand_raw = read_regular_bytes(&sdir.join("candidate.snap"))?;
+        let cand_raw = read_snapshot_artifact_bytes(&sdir.join("candidate.snap"))?;
         let actual_sha: [u8; 64] = Sha512::digest(&cand_raw).into();
         if actual_sha != expected_sha {
             return Err(RuntimeError::Filesystem(
                 "frozen candidate snapshot tampered after freeze".into(),
             ));
         }
-        let expected_view_raw = read_regular_bytes(&sdir.join("view.snap"))?;
+        let expected_view_raw = read_snapshot_artifact_bytes(&sdir.join("view.snap"))?;
         let live_view = WorkspaceTreeSnapshot::scan_dir(&sdir.join("view"), false)?;
         if live_view.encode_canonical() != expected_view_raw {
             return Err(RuntimeError::Filesystem(
@@ -1040,7 +1110,7 @@ impl LocalSessionStore {
         revision: u64,
     ) -> Result<(PathBuf, WorkspaceTreeSnapshot, Vec<u8>), RuntimeError> {
         let snap_path = self.revision_snapshot_path(workspace, revision);
-        let raw = read_regular_bytes(&snap_path)?;
+        let raw = read_snapshot_artifact_bytes(&snap_path)?;
         let snap = WorkspaceTreeSnapshot::decode_canonical(&raw)?;
         Ok((snap_path, snap, raw))
     }
@@ -1269,6 +1339,13 @@ pub(crate) fn read_regular_bytes(path: &Path) -> Result<Vec<u8>, RuntimeError> {
     let file = open_regular(path)
         .map_err(|e| RuntimeError::Filesystem(format!("{}: {e}", path.display())))?;
     read_bounded(file, MAX_INPUT_BYTES)
+        .map_err(|e| RuntimeError::Filesystem(format!("{}: {e}", path.display())))
+}
+
+fn read_snapshot_artifact_bytes(path: &Path) -> Result<Vec<u8>, RuntimeError> {
+    let file = open_regular(path)
+        .map_err(|e| RuntimeError::Filesystem(format!("{}: {e}", path.display())))?;
+    read_bounded(file, MAX_SNAPSHOT_ARTIFACT_BYTES)
         .map_err(|e| RuntimeError::Filesystem(format!("{}: {e}", path.display())))
 }
 

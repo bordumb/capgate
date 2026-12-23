@@ -759,7 +759,13 @@ fn cmd_decision(flags: &[String], op_bit: u8) -> CliResult<()> {
         }
         let (manifest, base_snap, _) =
             session_store.read_session_writeback_snapshots(session_id)?;
-        preflight_project_writeback(&owned_gw.workspace, &manifest, &base_snap)?;
+        let (inc, exs) = session_store.read_session_scope_rule(session_id)?;
+        preflight_project_writeback(
+            &owned_gw.workspace,
+            &manifest,
+            &base_snap,
+            Some((&inc, &exs)),
+        )?;
     }
     execute_fresh_decision(
         &p,
@@ -849,6 +855,7 @@ fn resume_applied_writeback(
         .map_or_else(|| "unknown".to_owned(), |id| to_hex(id.as_bytes()));
     let (manifest, base_snap, cand_snap) =
         session_store.read_session_writeback_snapshots(view.session_id())?;
+    let (inc, exs) = session_store.read_session_scope_rule(view.session_id())?;
     let status = execute_journaled_writeback(
         journals_dir,
         workspace,
@@ -856,6 +863,7 @@ fn resume_applied_writeback(
         &manifest,
         &base_snap,
         &cand_snap,
+        Some((&inc, &exs)),
     )
     .map_err(|fail| {
         interrupted_writeback_error(&receipt_hex, &fail, build_apply_resume_argv(flags))
@@ -885,6 +893,7 @@ fn maybe_execute_project_writeback(
     let journals_dir = resolve_journals_dir(home, session_store);
     let (manifest, base_snap, cand_snap) =
         session_store.read_session_writeback_snapshots(session_id)?;
+    let (inc, exs) = session_store.read_session_scope_rule(session_id)?;
     let status = execute_journaled_writeback(
         &journals_dir,
         workspace,
@@ -892,6 +901,7 @@ fn maybe_execute_project_writeback(
         &manifest,
         &base_snap,
         &cand_snap,
+        Some((&inc, &exs)),
     )
     .map_err(|fail| {
         interrupted_writeback_error(receipt_hex, &fail, build_apply_resume_argv(flags))

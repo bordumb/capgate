@@ -259,6 +259,16 @@ def _first_line(res_stderr: str, res_stdout: str) -> str:
     return ""
 
 
+def _comment_marker(target_rel: str, tag: str) -> str:
+    """Return a syntactically valid trailing comment line for `target_rel`."""
+    ext = Path(target_rel).suffix.lower()
+    if ext in (".rs", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".c", ".cc", ".cpp", ".h", ".hpp", ".swift", ".java"):
+        return f"// {tag}"
+    if ext in (".md", ".html", ".xml"):
+        return f"<!-- {tag} -->"
+    return f"# {tag}"
+
+
 def _pick_editable_file(proj_dir: Path, allow_path: str) -> str:
     """Choose a small text file inside allow_path to edit cleanly."""
     base = proj_dir / allow_path
@@ -298,12 +308,14 @@ def _run_baseline_steps(proj_dir: Path, spec: dict[str, Any], target_rel: str) -
         )
     )
     # Two editor styles: (1) in-place write, (2) atomic temp-file + os.replace (vim/VSCode style)
+    m_inplace = _comment_marker(target_rel, "edit-inplace")
+    m_atomic = _comment_marker(target_rel, "edit-atomic")
     edit_script = (
         f"import os, pathlib; p = pathlib.Path({target_rel!r}); "
         "orig = p.read_text(encoding='utf-8') if p.exists() else ''; "
-        "p.write_text(orig + '\\n# edit-inplace\\n', encoding='utf-8'); "
+        f"p.write_text(orig + '\\n{m_inplace}\\n', encoding='utf-8'); "
         "tmp = p.with_name(p.name + '.tmp.ed'); "
-        "tmp.write_text(orig + '\\n# edit-atomic\\n', encoding='utf-8'); "
+        f"tmp.write_text(orig + '\\n{m_atomic}\\n', encoding='utf-8'); "
         "os.replace(tmp, p); print('edited')"
     )
     edit_res = record(run_cmd([sys.executable, "-c", edit_script], cwd=proj_dir))
@@ -459,11 +471,12 @@ def _run_capgate_steps(
             reasons["search"] = why
 
     # 4. Edit (two editor styles: in-place + atomic temp rename) in a writable review session
-    marker = "# capgate-stress-atomic-save"
+    m_cap_inplace = _comment_marker(target_rel, "edit-inplace")
+    marker = _comment_marker(target_rel, "capgate-stress-atomic-save")
     edit_script = (
         f"import os, pathlib; p = pathlib.Path({target_rel!r}); "
         "orig = p.read_text(encoding='utf-8') if p.exists() else ''; "
-        "p.write_text(orig + '\\n# edit-inplace\\n', encoding='utf-8'); "
+        f"p.write_text(orig + '\\n{m_cap_inplace}\\n', encoding='utf-8'); "
         "tmp = p.with_name(p.name + '.tmp.ed'); "
         f"tmp.write_text(orig + '\\n{marker}\\n', encoding='utf-8'); "
         "os.replace(tmp, p); print('edited')"

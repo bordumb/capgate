@@ -378,6 +378,9 @@ fn format_prefixed_scope(sc: &ResourceScope) -> String {
     let mode = match sc.match_mode() {
         MatchMode::PrefixSubtree => "prefix",
         MatchMode::Exact => "exact",
+        MatchMode::SegmentName => "segment_name",
+        MatchMode::SegmentPrefix => "segment_prefix",
+        MatchMode::WholeTree => "whole_tree",
     };
     format!("{kind}:{mode}:{}", sc.path_str())
 }

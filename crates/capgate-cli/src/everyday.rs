@@ -4,7 +4,10 @@
 
 use super::{
     CliResult,
-    args::{ParsedArgs, parse_mode, parse_read_log_mode, parse_ttl_duration},
+    args::{
+        ParsedArgs, parse_exclude_rule, parse_mode, parse_read_log_mode, parse_ttl_duration,
+        sort_canonical_excludes,
+    },
     delegate::submit_signed_revoke_order,
     enforced_session::{
         BackingTree, EnforcedGatewayMode, EnforcedSessionEnd, EnforcedSessionRequest,
@@ -33,15 +36,16 @@ use capgate_files::account_home_dir;
 use capgate_protocol::{
     CallOperation, CanonicalName, DecisionKind, DelegationChain, EnforcementMode, ExecOutcome,
     MatchMode, NAMESPACE_FILESYSTEM, ObjectId, PolicyRecord, ProfileId, ResourceScope, SuiteId,
-    to_hex,
+    to_hex, validate_canonical_excludes,
 };
 use capgate_runtime::{
     HostContainmentCapabilities, StateStore,
     local_session::{
-        CandidateChangeOp, FrozenCandidateManifest, LocalSessionLifecycle, LocalSessionStore,
-        LocalSessionView, NAMESPACE_LOCAL_WORKSPACE_REVISION, OP_BIT_WORKSPACE_APPLY,
-        OP_BIT_WORKSPACE_DISCARD, ScrubbedEnvAllowlist, SessionChangesMode, SessionDecisionParams,
-        SessionEdits, SessionRunParams, WorkspaceTreeSnapshot, run_bounded_subprocess_session,
+        BackingTreeReader, CandidateChangeOp, FrozenCandidateManifest, LocalSessionLifecycle,
+        LocalSessionStore, LocalSessionView, NAMESPACE_LOCAL_WORKSPACE_REVISION,
+        OP_BIT_WORKSPACE_APPLY, OP_BIT_WORKSPACE_DISCARD, PinnedHostTreeReader,
+        ScrubbedEnvAllowlist, SessionChangesMode, SessionDecisionParams, SessionEdits,
+        SessionRunParams, WorkspaceTreeSnapshot, run_bounded_subprocess_session,
     },
 };
 use capgate_sdk::{
@@ -51,6 +55,7 @@ use capgate_sdk::{
 use serde_json::json;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const RUN_WRAPPER_EXIT_CODE: u8 = 125;
@@ -402,19 +407,20 @@ fn run_allow_inner(rest: &[String]) -> CliResult<i32> {
     p.require_all(&["--allow"])?;
     let (link, home) = require_linked_project()?;
     require_local_root_key(&home)?;
-    let connect = parse_connect_flag(&p, &home)?;
     let allowlist = host_env_allowlist();
     let (setup, command) = parse_session_setup(&p, &home, &allowlist, command)?;
     let (include, excludes) = parse_and_validate_allow_scopes(&link.project_path, &p)?;
-    let ttl_s = parse_ttl_flag(&p, &home)?;
-    let read_only = p.has("--read-only");
-    let now = unix_now()?;
-    let epoch = home.load_epoch()?;
-    let snapshot = WorkspaceTreeSnapshot::scan_subset_dir(&link.project_path, &include, &excludes)?;
-    let (store, session_id, ws_name) = init_everyday_workspace(&home, &snapshot)?;
+    let (ttl_s, read_only, now, epoch) = (
+        parse_ttl_flag(&p, &home)?,
+        p.has("--read-only"),
+        unix_now()?,
+        home.load_epoch()?,
+    );
+    let (store, session_id, ws_name, lazy_reader) =
+        prepare_everyday_workspace(&home, &link.project_path, include, &excludes)?;
     let (leaf_key, chain_bytes) =
         mint_everyday_session_grant(&home, &include, &excludes, read_only, now, ttl_s)?;
-    let channel = connect
+    let channel = parse_connect_flag(&p, &home)?
         .map(|target| mint_everyday_channel(&home, &chain_bytes, &target, &epoch, now))
         .transpose()?;
     let target = channel.as_ref().map(|c| c.target().clone());
@@ -422,26 +428,24 @@ fn run_allow_inner(rest: &[String]) -> CliResult<i32> {
         &home,
         session_id,
         &include,
+        &excludes,
         read_only,
         (target.as_ref(), &setup.passed),
     );
-    let end = execute_everyday_session(
-        EverydayRunCtx {
-            home: &home,
-            store: &store,
-            ws_name: &ws_name,
-            session_id,
-            chain_bytes: &chain_bytes,
-            epoch: &epoch,
-            read_only,
-            now,
-            allowlist: &allowlist,
-            command: &command,
-        },
-        leaf_key,
-        channel,
-        setup,
-    )?;
+    let ctx = EverydayRunCtx {
+        home: &home,
+        store: &store,
+        ws_name: &ws_name,
+        session_id,
+        chain_bytes: &chain_bytes,
+        epoch: &epoch,
+        read_only,
+        now,
+        allowlist: &allowlist,
+        command: &command,
+        lazy_reader,
+    };
+    let end = execute_everyday_session(ctx, leaf_key, channel, setup)?;
     let changed = if read_only {
         0
     } else {
@@ -449,6 +453,35 @@ fn run_allow_inner(rest: &[String]) -> CliResult<i32> {
     };
     emit_run_footer(&home, &end, changed, target.as_ref(), p.has("--json"))?;
     Ok(end.view.cmd_exit_code().unwrap_or(0))
+}
+
+type PreparedEverydayWorkspace = (
+    LocalSessionStore,
+    ObjectId,
+    CanonicalName,
+    Option<Arc<dyn BackingTreeReader>>,
+);
+
+fn prepare_everyday_workspace(
+    home: &DeploymentHome,
+    project_path: &Path,
+    include: ResourceScope,
+    excludes: &[ResourceScope],
+) -> CliResult<PreparedEverydayWorkspace> {
+    if home.mode() == EnforcementMode::Enforced {
+        let reader: Arc<dyn BackingTreeReader> = Arc::new(PinnedHostTreeReader::index_host_tree(
+            project_path,
+            include,
+            excludes.to_vec(),
+            capgate_runtime::local_session::MAX_BACKING_INDEX_ENTRIES,
+        )?);
+        let (store, session_id, ws_name) =
+            init_everyday_workspace(home, &WorkspaceTreeSnapshot::empty())?;
+        return Ok((store, session_id, ws_name, Some(reader)));
+    }
+    let snapshot = WorkspaceTreeSnapshot::scan_subset_dir(project_path, &include, excludes)?;
+    let (store, session_id, ws_name) = init_everyday_workspace(home, &snapshot)?;
+    Ok((store, session_id, ws_name, None))
 }
 
 fn parse_ttl_flag(p: &ParsedArgs, home: &DeploymentHome) -> CliResult<u64> {
@@ -484,6 +517,7 @@ struct EverydayRunCtx<'a> {
     now: u64,
     allowlist: &'a ScrubbedEnvAllowlist,
     command: &'a [String],
+    lazy_reader: Option<Arc<dyn BackingTreeReader>>,
 }
 
 fn execute_everyday_session(
@@ -534,6 +568,13 @@ fn execute_enforced_session(
     setup: SessionSetup,
 ) -> CliResult<EnforcedSessionEnd> {
     let gateway_key = load_secret_key(&ctx.home.gateway_key_path())?;
+    let reader = ctx
+        .lazy_reader
+        .ok_or("enforced everyday session requires lazy backing-tree reader")?;
+    let backing_tree = BackingTree::LazyHostSubset {
+        root: ctx.home.workspace_dir(),
+        reader,
+    };
     Ok(run_enforced_fuse_session(EnforcedSessionRequest {
         store: ctx.store,
         workspace_name: ctx.ws_name.clone(),
@@ -546,7 +587,7 @@ fn execute_enforced_session(
             state_path: &ctx.home.state_path(),
             gateway_key: Box::new(gateway_key),
             gateway_key_path: &ctx.home.gateway_key_path(),
-            backing_tree: BackingTree::GrantedSubset(ctx.home.workspace_dir()),
+            backing_tree,
             export_paths: Some((&ctx.home.audit_jsonl_path(), &ctx.home.audit_sidecar_path())),
         },
         host_feature_paths: vec![ctx.home.policy_path(), ctx.home.trust_path()],
@@ -738,22 +779,29 @@ fn parse_and_validate_allow_scopes(
 ) -> CliResult<(ResourceScope, Vec<ResourceScope>)> {
     let raw = p.req("--allow")?.trim();
     let norm = raw.trim_start_matches("./").trim_end_matches('/');
-    if norm.is_empty() || norm == "." {
-        return Err(CliError::new(
-            "invalid_allow_path",
-            "refusing '--allow .' (granting the whole project is forbidden)",
-        )
-        .with_why("pass a specific subfolder or file, e.g. '--allow src/auth'")
-        .into());
-    }
-    let meta = stat_allow_target(project_root, norm)?;
-    let match_mode = if meta.is_dir() {
-        MatchMode::PrefixSubtree
+    let ex_raws = p.multi("--except");
+    let include = if norm.is_empty() || norm == "." {
+        if ex_raws.is_empty() {
+            return Err(CliError::new(
+                "invalid_allow_path",
+                "refusing bare '--allow .' without exclusions (pair with --except, e.g. '--allow . --except .env*')",
+            )
+            .with_why(
+                "pass a specific subfolder (e.g. '--allow src/auth') or pair '--allow .' with at least one '--except' rule",
+            )
+            .into());
+        }
+        ResourceScope::parse_fs(MatchMode::WholeTree, "")?
     } else {
-        MatchMode::Exact
+        let meta = stat_allow_target(project_root, norm)?;
+        let match_mode = if meta.is_dir() {
+            MatchMode::PrefixSubtree
+        } else {
+            MatchMode::Exact
+        };
+        ResourceScope::parse_fs_cli(match_mode, norm)?
     };
-    let include = ResourceScope::parse_fs_cli(match_mode, norm)?;
-    let excludes = parse_except_scopes(project_root, p.multi("--except"))?;
+    let excludes = parse_except_scopes(project_root, &include, ex_raws)?;
     Ok((include, excludes))
 }
 
@@ -788,19 +836,36 @@ fn stat_allow_target(project_root: &Path, norm: &str) -> CliResult<std::fs::Meta
     Ok(meta)
 }
 
-fn parse_except_scopes(project_root: &Path, ex_raws: &[String]) -> CliResult<Vec<ResourceScope>> {
+fn parse_except_scopes(
+    project_root: &Path,
+    include: &ResourceScope,
+    ex_raws: &[String],
+) -> CliResult<Vec<ResourceScope>> {
     if ex_raws.len() > capgate_protocol::MAX_HOP_EXCLUDES {
-        return Err("at most 4 --except paths are supported".into());
+        return Err(CliError::new(
+            "too_many_excludes",
+            format!(
+                "at most {} --except rules are supported per session",
+                capgate_protocol::MAX_HOP_EXCLUDES
+            ),
+        )
+        .into());
     }
     let mut excludes = Vec::with_capacity(ex_raws.len());
     for ex in ex_raws {
-        let ex_norm = ex.trim().trim_start_matches("./").trim_end_matches('/');
-        let ex_mode = match std::fs::symlink_metadata(project_root.join(ex_norm)) {
-            Ok(m) if m.is_file() => MatchMode::Exact,
-            _ => MatchMode::PrefixSubtree,
-        };
-        excludes.push(ResourceScope::parse_fs_cli(ex_mode, ex_norm)?);
+        excludes.push(parse_exclude_rule(
+            Some(project_root),
+            NAMESPACE_FILESYSTEM,
+            ex,
+        )?);
     }
+    sort_canonical_excludes(&mut excludes);
+    validate_canonical_excludes(include, &excludes).map_err(|e| {
+        CliError::new(
+            "invalid_exclude_rule",
+            format!("invalid --except rules for --allow: {e}"),
+        )
+    })?;
     Ok(excludes)
 }
 
@@ -862,21 +927,38 @@ fn mint_everyday_session_grant(
     Ok((leaf_key, chain))
 }
 
+fn format_banner_scope(scope: &ResourceScope) -> String {
+    match scope.match_mode() {
+        MatchMode::WholeTree => ".".to_owned(),
+        MatchMode::SegmentPrefix => format!("{}*", escape_terminal_text(scope.path_str())),
+        MatchMode::Exact | MatchMode::PrefixSubtree | MatchMode::SegmentName => {
+            escape_terminal_text(scope.path_str())
+        }
+    }
+}
+
 fn emit_run_banner(
     home: &DeploymentHome,
     session_id: ObjectId,
     include: &ResourceScope,
+    excludes: &[ResourceScope],
     read_only: bool,
     (connect, passed): (Option<&ChannelTarget>, &PassedVariables),
 ) {
     let short = &to_hex(session_id.as_bytes())[..8];
     let read_log = home.read_log_label();
+    let allow_label = format_banner_scope(include);
+    let except_suffix = if excludes.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = excludes.iter().map(format_banner_scope).collect();
+        format!(" except={}", items.join(","))
+    };
     let mut err = std::io::stderr().lock();
     let _ = writeln!(
         err,
-        "[capgate] project={} session={short} allow={} access={} read_log={read_log}",
+        "[capgate] project={} session={short} allow={allow_label}{except_suffix} access={} read_log={read_log}",
         home.audience().as_str(),
-        escape_terminal_text(include.path_str()),
         if read_only { "read-only" } else { "review" },
     );
     if home.mode() == EnforcementMode::Cooperative {
@@ -1346,7 +1428,13 @@ fn submit_everyday_decision(
 ) -> CliResult<()> {
     if op_bit == OP_BIT_WORKSPACE_APPLY {
         let (manifest, base_snap, _) = store.read_session_writeback_snapshots(view.session_id())?;
-        preflight_project_writeback(&link.project_path, &manifest, &base_snap)?;
+        let (inc, exs) = store.read_session_scope_rule(view.session_id())?;
+        preflight_project_writeback(
+            &link.project_path,
+            &manifest,
+            &base_snap,
+            Some((&inc, &exs)),
+        )?;
     }
     let now = unix_now()?;
     let reviewer_chain = mint_reviewer_grant(home, view.workspace_name(), op_bit, now)?;
@@ -1393,6 +1481,7 @@ fn run_everyday_writeback(
         return Ok(None);
     }
     let (manifest, base_snap, cand_snap) = store.read_session_writeback_snapshots(session_id)?;
+    let (inc, exs) = store.read_session_scope_rule(session_id)?;
     let short = to_hex(session_id.as_bytes())[..8].to_owned();
     let status = execute_journaled_writeback(
         &home.journals_dir(),
@@ -1401,6 +1490,7 @@ fn run_everyday_writeback(
         &manifest,
         &base_snap,
         &cand_snap,
+        Some((&inc, &exs)),
     )
     .map_err(|failure| {
         interrupted_writeback_error(

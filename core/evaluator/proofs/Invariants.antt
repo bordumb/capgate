@@ -6,7 +6,7 @@ use Rattle.capgate_core.crate.given as given
 use Rattle.capgate_core.specs.Model as M
 use Rattle.capgate_core.specs.Trace as T
 from Rattle.capgate_core.specs use monitor
-from native.Bool use all_below, eqb
+from native.Bool use all_below, eqb, ltb
 from native.List use drop, length, take
 from std.Bool use not, true, ◌&&◌, ◌||◌
 from std.List use []
@@ -33,9 +33,9 @@ wire-valid_excludes_v2 = record {
     (now.cnt ≤ 4) × (now.j ≤ now.cnt)
     × (all_below now.j (λ k.
         let s = now.base + 132 * k in
-        M.scope_kind xs s now.kind false
-        && M.contains_v2 xs now.inc s
-        && not (M.same_scope xs now.inc s)) ≡ true)
+        M.scope_ex_v2 xs s now.kind
+        && not (M.contains_v2 xs s now.inc)
+        && (ltb 2 (M.byte xs (s + 1)) || M.contains_v2 xs now.inc s)) ≡ true)
     × (all_below (now.j - 1) (λ k.
         M.scope_lt xs (now.base + 132 * k) (now.base + 132 * suc k)) ≡ true);
   loop-j-measure = λ now. now.cnt - now.j;
@@ -87,18 +87,38 @@ resource-valid_kind = record {
   loop-i-measure = λ now. 128 - now.i;
 }
 
-abbrev pub resource-contains_inner {𝓁} : given.resource-contains_inner-given {𝓁, _}
-resource-contains_inner = record {
-  loop-i = λ now. (now.i ≤ now.n) × (now.n ≤ now.m) × (now.m ≤ 128)
+abbrev pub resource-valid_whole {𝓁} : given.resource-valid_whole-given {𝓁, _}
+resource-valid_whole = record {
+  loop-i = λ now. (now.i ≤ 128) × (M.blank now.bytes.now (now.at + 4) (now.at + 4 + now.i) ≡ true);
+  loop-i-measure = λ now. 128 - now.i;
+}
+
+abbrev pub resource-valid_seg_bytes {𝓁} : given.resource-valid_seg_bytes-given {𝓁, _}
+resource-valid_seg_bytes = record {
+  loop-i = λ now. Progress now.bytes.now now.at now.size now.i now.component
+    × (M.no_slash (M.slice now.bytes.now (now.at + 4) (min now.size now.i)) ≡ true);
+  loop-i-measure = λ now. 128 - now.i;
+}
+
+abbrev pub resource-equal_path_bytes {𝓁} : given.resource-equal_path_bytes-given {𝓁, _}
+resource-equal_path_bytes = record {
+  loop-i = λ now. (now.i ≤ now.n) × (now.n ≤ 128)
     × (M.equal_path now.bytes.now now.parent now.child now.i ≡ true);
   loop-i-measure = λ now. now.n - now.i;
 }
 
-abbrev pub resource-same_scope {𝓁} : given.resource-same_scope-given {𝓁, _}
-resource-same_scope = record {
-  loop-i = λ now. (now.i ≤ 132)
-    × (all_below now.i (λ j. eqb (M.byte now.bytes.now (now.a + j)) (M.byte now.bytes.now (now.b + j))) ≡ true);
-  loop-i-measure = λ now. 132 - now.i;
+abbrev pub resource-seg_match_at {𝓁} : given.resource-seg_match_at-given {𝓁, _}
+resource-seg_match_at = record {
+  loop-j = λ now. (now.j ≤ now.n) × (now.n ≤ 128) × (now.pos + now.n ≤ now.m)
+    × (M.seg_bytes_eq now.bytes.now now.parent now.child now.pos now.j ≡ true);
+  loop-j-measure = λ now. now.n - now.j;
+}
+
+abbrev pub resource-any_seg_match {𝓁} : given.resource-any_seg_match-given {𝓁, _}
+resource-any_seg_match = record {
+  loop-pos = λ now. (now.pos ≤ now.m) × (now.m ≤ 128)
+    × (all_below now.pos (λ k. not (M.seg_match_at now.bytes.now now.parent now.child k now.pref)) ≡ true);
+  loop-pos-measure = λ now. now.m - now.pos;
 }
 
 abbrev pub resource-scope_lt {𝓁} : given.resource-scope_lt-given {𝓁, _}
@@ -127,7 +147,7 @@ resource-carve_out_contains = record {
     × (all_below now.p (λ p.
         let p_slot = now.p_ex + 132 * p in
         not (M.contains_v2 xs p_slot now.c_inc)
-        && (not (M.contains_v2 xs now.c_inc p_slot)
+        && (not (M.exclude_overlaps xs now.c_inc p_slot)
             || not (M.none_contain xs now.c_ex now.c_cnt p_slot))) ≡ true);
   loop-p-measure = λ now. now.p_cnt - now.p;
 }

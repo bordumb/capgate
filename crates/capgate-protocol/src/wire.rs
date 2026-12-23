@@ -375,8 +375,10 @@ fn validate_v1_hops(fields: &ActionRequestFields, active: usize) -> Result<(), P
             let Some(s) = fields.hop_scopes[i] else {
                 return Err(ProtocolError::InvalidScope("missing active hop scope"));
             };
-            if s.kind() != ScopeKind::FsPath {
-                return Err(ProtocolError::InvalidScope("v1 hop scope must be FsPath"));
+            if s.kind() != ScopeKind::FsPath || !s.match_mode().is_v1_mode() {
+                return Err(ProtocolError::InvalidScope(
+                    "v1 hop scope must be Exact or PrefixSubtree FsPath",
+                ));
             }
         } else if fields.hop_caps[i] != 0
             || fields.hop_not_before[i] != 0

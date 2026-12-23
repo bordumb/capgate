@@ -20,7 +20,10 @@ impl SessionGrant {
         let leaf = hops.last().ok_or(ReasonCode::Malformed)?.body();
         let required = match leaf.scope.match_mode() {
             MatchMode::Exact => 1,
-            MatchMode::PrefixSubtree => 3,
+            MatchMode::PrefixSubtree | MatchMode::WholeTree => 3,
+            MatchMode::SegmentName | MatchMode::SegmentPrefix => {
+                return Err(ReasonCode::Malformed);
+            }
         };
         if leaf.can_delegate || leaf.mask != required {
             return Err(ReasonCode::CapDenied);

@@ -3,7 +3,7 @@
 //! `CapabilityKeyring` hot-reload and `capgate session freeze` atomic overlay cutoff
 //! (`Spec 0026 §3.3.1–2`).
 
-use capgate_protocol::{ObjectId, to_hex};
+use capgate_protocol::{ObjectId, ProfileId, to_hex};
 use capgate_runtime::local_session::LocalSessionStore;
 use capgate_runtime::random_object_id;
 use std::io::{Read, Write};
@@ -81,6 +81,7 @@ impl RunningControlServer {
         engine: Arc<Mutex<EnforcedVfsEngine>>,
         session_store: LocalSessionStore,
         session_id: ObjectId,
+        profile: ProfileId,
         seal: Arc<SealGuard>,
     ) -> Self {
         let sock_path = guard.socket_path().to_path_buf();
@@ -90,7 +91,7 @@ impl RunningControlServer {
             serve_control_loop(
                 listener,
                 engine,
-                (session_store, session_id),
+                (session_store, session_id, profile),
                 &seal,
                 &stop_flag,
             );
@@ -138,7 +139,7 @@ pub(crate) fn send_control_freeze(socket_path: &Path) -> Result<(), String> {
 fn serve_control_loop(
     listener: UnixListener,
     engine: Arc<Mutex<EnforcedVfsEngine>>,
-    (session_store, session_id): (LocalSessionStore, ObjectId),
+    (session_store, session_id, profile): (LocalSessionStore, ObjectId, ProfileId),
     seal: &SealGuard,
     stop: &AtomicBool,
 ) {
@@ -151,8 +152,12 @@ fn serve_control_loop(
         };
         let _ = stream.set_read_timeout(Some(CONTROL_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT));
-        if handle_one_control_conn(&mut stream, &engine, (&session_store, session_id), seal)
-            || stop.load(Ordering::SeqCst)
+        if handle_one_control_conn(
+            &mut stream,
+            &engine,
+            (&session_store, session_id, profile),
+            seal,
+        ) || stop.load(Ordering::SeqCst)
         {
             break;
         }
@@ -162,7 +167,7 @@ fn serve_control_loop(
 fn handle_one_control_conn(
     stream: &mut UnixStream,
     engine: &Arc<Mutex<EnforcedVfsEngine>>,
-    session: (&LocalSessionStore, ObjectId),
+    session: (&LocalSessionStore, ObjectId, ProfileId),
     seal: &SealGuard,
 ) -> bool {
     let req = read_control_request(stream);
@@ -192,7 +197,7 @@ fn handle_one_control_conn(
 fn dispatch_control_command(
     (cmd, ts, payload): (u8, u64, &[u8]),
     engine: &Arc<Mutex<EnforcedVfsEngine>>,
-    (session_store, session_id): (&LocalSessionStore, ObjectId),
+    (session_store, session_id, profile): (&LocalSessionStore, ObjectId, ProfileId),
     seal: &SealGuard,
 ) -> Result<(), String> {
     let mut guard = engine
@@ -213,12 +218,16 @@ fn dispatch_control_command(
                 return Err("unexpected payload on freeze control command".into());
             }
             // Checked first, so that the session can still correct the file and try again.
-            if let Some(staged) = guard.export_review_overlay().map_err(|e| e.to_string())? {
-                seal.check(&staged)?;
+            if let Some(exp) = guard.export_review_overlay().map_err(|e| e.to_string())? {
+                seal.check_with_base(&exp.candidate, exp.delta_base.as_ref())?;
             }
-            let staged = guard.freeze_and_export_overlay()?;
+            let exp = guard.freeze_and_export_overlay()?;
             session_store
-                .sync_enforced_review_overlay(session_id, &staged)
+                .sync_enforced_review_overlay_with_base(
+                    session_id,
+                    &exp.candidate,
+                    exp.delta_base.as_ref().map(|b| (b, profile)),
+                )
                 .map_err(|e| format!("sync frozen enforced overlay: {e}"))?;
             Ok(())
         }

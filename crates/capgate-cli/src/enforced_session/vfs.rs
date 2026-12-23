@@ -3,7 +3,7 @@
 //! private `--changes review` staging overlays (`Spec 0026 §3.2–3.3`).
 
 use super::ipc_source::KeyringGatewaySource;
-use super::overlay::PrivateReviewOverlay;
+use super::overlay::{OverlayExport, PrivateReviewOverlay, StagedEntry, fault_from_backing_err};
 use super::types::{
     INO_ROOT, MAX_VFS_DIR_ENTRIES, MAX_VFS_NODES, MAX_VFS_OPEN_HANDLES, OverlayBudgets, VfsAttr,
     VfsDirEntry, VfsFault, VfsNodeKind,
@@ -14,7 +14,10 @@ use capgate_protocol::{
 };
 use capgate_runtime::{
     RuntimeError,
-    local_session::{SnapshotEntryKind, WorkspaceTreeSnapshot},
+    local_session::{
+        BackingReadError, BackingTreeReader, InMemoryTreeReader, SnapshotEntryKind,
+        WorkspaceTreeSnapshot,
+    },
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -54,6 +57,8 @@ enum PrimaryLivenessProbe {
 pub(crate) struct VfsInitParams {
     pub source: KeyringGatewaySource,
     pub base_snapshot: WorkspaceTreeSnapshot,
+    pub backing: Option<Arc<dyn BackingTreeReader>>,
+    pub delta_overlay: bool,
     pub primary_include: ResourceScope,
     pub primary_excludes: Vec<ResourceScope>,
     pub review_overlay: bool,
@@ -62,7 +67,7 @@ pub(crate) struct VfsInitParams {
 
 pub(crate) struct EnforcedVfsEngine {
     source: KeyringGatewaySource,
-    base_snapshot: WorkspaceTreeSnapshot,
+    backing: Arc<dyn BackingTreeReader>,
     primary_include: ResourceScope,
     primary_excludes: Vec<ResourceScope>,
     primary_probe: PrimaryLivenessProbe,
@@ -81,27 +86,34 @@ pub(crate) struct EnforcedVfsEngine {
 
 impl EnforcedVfsEngine {
     pub fn new(p: VfsInitParams) -> Result<Self, String> {
-        if p.base_snapshot.entries().len() > MAX_VFS_NODES {
-            return Err("workspace snapshot exceeds MAX_VFS_NODES (100000)".into());
+        let backing: Arc<dyn BackingTreeReader> = match p.backing {
+            Some(reader) => reader,
+            None => Arc::new(InMemoryTreeReader::from_snapshot(Arc::new(p.base_snapshot))),
+        };
+        if backing.index().len() > MAX_VFS_NODES {
+            return Err(format!(
+                "workspace snapshot exceeds MAX_VFS_NODES ({MAX_VFS_NODES})"
+            ));
         }
         let primary_probe = select_primary_liveness_probe(
-            &p.base_snapshot,
+            backing.as_ref(),
             &p.primary_include,
             &p.primary_excludes,
         )?;
         let overlay = if p.review_overlay {
-            Some(PrivateReviewOverlay::from_base_projection(
-                &p.base_snapshot,
+            Some(PrivateReviewOverlay::from_backing(
+                Arc::clone(&backing),
                 p.primary_include,
                 p.primary_excludes.clone(),
                 p.budgets,
+                p.delta_overlay,
             )?)
         } else {
             None
         };
         let mut engine = Self {
             source: p.source,
-            base_snapshot: p.base_snapshot,
+            backing,
             primary_include: p.primary_include,
             primary_excludes: p.primary_excludes,
             primary_probe,
@@ -142,14 +154,14 @@ impl EnforcedVfsEngine {
         self.handles.len()
     }
 
-    pub fn export_review_overlay(&self) -> Result<Option<WorkspaceTreeSnapshot>, RuntimeError> {
+    pub fn export_review_overlay(&self) -> Result<Option<OverlayExport>, RuntimeError> {
         self.overlay
             .as_ref()
-            .map(PrivateReviewOverlay::export_snapshot)
+            .map(PrivateReviewOverlay::export_overlay)
             .transpose()
     }
 
-    pub fn freeze_and_export_overlay(&mut self) -> Result<WorkspaceTreeSnapshot, String> {
+    pub fn freeze_and_export_overlay(&mut self) -> Result<OverlayExport, String> {
         self.source.flush_observations()?;
         let ov = self
             .overlay
@@ -180,7 +192,7 @@ impl EnforcedVfsEngine {
         let child_scope =
             ResourceScope::parse_fs(MatchMode::Exact, &child_path).map_err(|_| VfsFault::Denied)?;
 
-        if self.is_granted_list_dir(&parent_path, now) {
+        if self.is_whole_tree_root(&parent_path) || self.is_granted_list_dir(&parent_path, now) {
             if !self.is_path_potentially_authorized(&child_scope, now)
                 && !self.visible_tree.contains_key(&child_path)
             {
@@ -245,15 +257,23 @@ impl EnforcedVfsEngine {
         }
         let scope =
             ResourceScope::parse_fs(MatchMode::Exact, &path).map_err(|_| VfsFault::Invalid)?;
-        let expected_size = self
-            .base_snapshot
-            .entries()
-            .get(&path)
-            .map_or(0, |e| e.content().len() as u64);
-        let auth = self.source.authorize_file_open(scope, expected_size, now)?;
+        let expected_size = self.backing.index().get(&path).map_or(0, |meta| meta.size);
+        let auth = match self.source.authorize_file_open(scope, expected_size, now) {
+            Ok(auth) => auth,
+            Err(VfsFault::ExecutionFailed)
+                if matches!(self.backing.verify_pin(&path), Err(BackingReadError::Stale)) =>
+            {
+                return Err(VfsFault::Stale);
+            }
+            Err(err) => return Err(err),
+        };
         if auth.tree_changed {
             let _ = self.rebuild_visible_tree(now);
         }
+        let _ = self
+            .backing
+            .verify_pin(&path)
+            .map_err(fault_from_backing_err)?;
         self.alloc_handle(OpenHandle {
             ino,
             kind: VfsNodeKind::File,
@@ -295,19 +315,40 @@ impl EnforcedVfsEngine {
         }
         if self.source.has_live_tracker() && !self.source.route_has_quotas(handle.route_idx) {
             self.verify_route_live_fast(handle.route_idx, now)?;
-            if let (Some(bytes), Some(total)) = (&handle.cached_prefix, handle.cached_size)
-                && bytes.len() as u64 == total
-            {
-                let start = offset.min(total) as usize;
-                let end = offset.saturating_add(u64::from(size)).min(total) as usize;
-                return Ok(bytes[start..end].to_vec());
+            let total = self
+                .backing
+                .verify_pin(&path)
+                .map_err(fault_from_backing_err)?;
+            if offset >= total {
+                return Ok(Vec::new());
             }
+            let capped = size.min(MAX_READ_SLICE_BYTES);
+            let want_end = offset.saturating_add(u64::from(capped)).min(total);
+            if let Some(ref bytes) = handle.cached_prefix
+                && want_end <= bytes.len() as u64
+            {
+                return Ok(bytes[offset as usize..want_end as usize].to_vec());
+            }
+            let want = (want_end - offset) as usize;
+            return self
+                .backing
+                .read_at(&path, offset, want)
+                .map_err(fault_from_backing_err);
         }
         let scope =
             ResourceScope::parse_fs(MatchMode::Exact, &path).map_err(|_| VfsFault::Invalid)?;
         let capped = size.min(MAX_READ_SLICE_BYTES);
         let slice = ReadSlice::new(offset, capped).map_err(|_| VfsFault::Invalid)?;
-        let (total_size, bytes, tree_changed) = self.source.fetch_file_range(scope, slice, now)?;
+        let (total_size, bytes, tree_changed) =
+            match self.source.fetch_file_range(scope, slice, now) {
+                Ok(ok) => ok,
+                Err(VfsFault::ExecutionFailed)
+                    if matches!(self.backing.verify_pin(&path), Err(BackingReadError::Stale)) =>
+                {
+                    return Err(VfsFault::Stale);
+                }
+                Err(err) => return Err(err),
+            };
         if tree_changed {
             let _ = self.rebuild_visible_tree(now);
         }
@@ -409,8 +450,8 @@ impl EnforcedVfsEngine {
         let write_offset = if handle.append {
             self.overlay
                 .as_ref()
-                .and_then(|ov| ov.get(&path))
-                .map_or(offset, |obj| obj.content().len() as u64)
+                .and_then(|ov| ov.file_size(&path))
+                .unwrap_or(offset)
         } else {
             offset
         };
@@ -598,11 +639,11 @@ impl EnforcedVfsEngine {
     }
 
     fn check_dir_live(&mut self, dir_path: &str, now: u64) -> Result<(), VfsFault> {
+        if dir_path.is_empty() {
+            return self.verify_primary_or_fast(now);
+        }
         if !self.source.has_live_tracker() {
             return self.verify_directory_access(dir_path, now);
-        }
-        if dir_path.is_empty() {
-            return self.verify_route_live_fast(0, now);
         }
         let scope =
             ResourceScope::parse_fs(MatchMode::Exact, dir_path).map_err(|_| VfsFault::Denied)?;
@@ -637,17 +678,16 @@ impl EnforcedVfsEngine {
             return self
                 .overlay
                 .as_ref()
-                .and_then(|ov| ov.get(path))
-                .map(|obj| obj.content().len() as u64)
+                .and_then(|ov| ov.file_size(path))
                 .ok_or(VfsFault::Missing);
         }
         if let Some(sz) = cached_size {
             return Ok(sz);
         }
-        self.base_snapshot
-            .entries()
+        self.backing
+            .index()
             .get(path)
-            .map(|e| e.content().len() as u64)
+            .map(|meta| meta.size)
             .ok_or(VfsFault::Missing)
     }
 
@@ -663,7 +703,7 @@ impl EnforcedVfsEngine {
         }
         match kind {
             VfsNodeKind::Directory => {
-                if self.is_granted_list_dir(path, now) {
+                if self.is_whole_tree_root(path) || self.is_granted_list_dir(path, now) {
                     self.check_dir_live(path, now)?;
                 }
                 Ok(self.build_attr(ino, path, VfsNodeKind::Directory, 0))
@@ -679,7 +719,7 @@ impl EnforcedVfsEngine {
         now: u64,
     ) -> Result<VfsAttr, VfsFault> {
         if self.is_overlay_dirty_file(path) {
-            self.verify_route_live_fast(0, now)?;
+            self.verify_primary_or_fast(now)?;
         } else {
             let scope =
                 ResourceScope::parse_fs(MatchMode::Exact, path).map_err(|_| VfsFault::Denied)?;
@@ -712,7 +752,7 @@ impl EnforcedVfsEngine {
     ) -> Result<VfsAttr, VfsFault> {
         match kind {
             VfsNodeKind::Directory => {
-                if self.is_granted_list_dir(path, now) {
+                if self.is_whole_tree_root(path) || self.is_granted_list_dir(path, now) {
                     self.verify_directory_access(path, now)?;
                 }
                 Ok(self.build_attr(ino, path, VfsNodeKind::Directory, 0))
@@ -720,12 +760,10 @@ impl EnforcedVfsEngine {
             VfsNodeKind::File => {
                 let size = if self.is_overlay_dirty_file(path) {
                     self.probe_primary_live(now)?;
-                    let obj = self
-                        .overlay
+                    self.overlay
                         .as_ref()
-                        .and_then(|ov| ov.get(path))
-                        .ok_or(VfsFault::Missing)?;
-                    obj.content().len() as u64
+                        .and_then(|ov| ov.file_size(path))
+                        .ok_or(VfsFault::Missing)?
                 } else {
                     let scope = ResourceScope::parse_fs(MatchMode::Exact, path)
                         .map_err(|_| VfsFault::Invalid)?;
@@ -743,11 +781,11 @@ impl EnforcedVfsEngine {
 
     fn verify_directory_access(&mut self, dir_path: &str, now: u64) -> Result<(), VfsFault> {
         if dir_path.is_empty() {
-            return Ok(());
+            return self.probe_primary_live(now);
         }
         if self.overlay.is_some()
             && (self.overlay_dirty_paths.contains(dir_path)
-                || !self.base_snapshot.entries().contains_key(dir_path))
+                || !self.backing.index().contains_key(dir_path))
         {
             return self.probe_primary_live(now);
         }
@@ -800,22 +838,19 @@ impl EnforcedVfsEngine {
     }
 
     fn direct_visible_child_names(&self, dir_path: &str) -> Vec<String> {
-        let prefix = if dir_path.is_empty() {
-            String::new()
-        } else {
-            format!("{dir_path}/")
-        };
         let mut names = Vec::new();
-        for key in self.visible_tree.keys() {
-            if key.is_empty() {
-                continue;
+        if dir_path.is_empty() {
+            for key in self.visible_tree.keys() {
+                if !key.is_empty() && !key.contains('/') {
+                    names.push(key.clone());
+                }
             }
-            let Some(rest) = (if prefix.is_empty() {
-                Some(key.as_str())
-            } else {
-                key.strip_prefix(&prefix)
-            }) else {
-                continue;
+            return names;
+        }
+        let prefix = format!("{dir_path}/");
+        for (key, _) in self.visible_tree.range(prefix.clone()..) {
+            let Some(rest) = key.strip_prefix(&prefix) else {
+                break;
             };
             if !rest.is_empty() && !rest.contains('/') {
                 names.push(rest.to_owned());
@@ -849,7 +884,7 @@ impl EnforcedVfsEngine {
         let obj = self
             .overlay
             .as_ref()
-            .and_then(|ov| ov.get(path))
+            .and_then(|ov| ov.get_staged(path))
             .ok_or(VfsFault::Stale)?;
         let data = obj.content();
         let start = offset.min(data.len() as u64) as usize;
@@ -885,6 +920,10 @@ impl EnforcedVfsEngine {
         self.overlay.is_some() && self.overlay_dirty_paths.contains(path)
     }
 
+    fn is_whole_tree_root(&self, dir_path: &str) -> bool {
+        dir_path.is_empty() && self.primary_include.match_mode() == MatchMode::WholeTree
+    }
+
     fn is_granted_list_dir(&self, dir_path: &str, now: u64) -> bool {
         if dir_path.is_empty() {
             return false;
@@ -906,10 +945,15 @@ impl EnforcedVfsEngine {
 
     fn build_attr(&self, ino: u64, path: &str, kind: VfsNodeKind, size: u64) -> VfsAttr {
         let editable = self.is_writable_mount()
-            && !path.is_empty()
-            && ResourceScope::parse_fs(MatchMode::Exact, path)
-                .map(|s| carve_out_rule_matches(&self.primary_include, &self.primary_excludes, &s))
-                .unwrap_or(false);
+            && if path.is_empty() {
+                self.primary_include.match_mode() == MatchMode::WholeTree
+            } else {
+                ResourceScope::parse_fs(MatchMode::Exact, path)
+                    .map(|s| {
+                        carve_out_rule_matches(&self.primary_include, &self.primary_excludes, &s)
+                    })
+                    .unwrap_or(false)
+            };
         let perm = match (kind, editable) {
             (VfsNodeKind::Directory, true) => 0o700,
             (VfsNodeKind::Directory, false) => 0o500,
@@ -958,31 +1002,23 @@ impl EnforcedVfsEngine {
     fn rebuild_visible_tree(&mut self, now: u64) -> Result<(), String> {
         let mut visible = BTreeMap::from([(String::new(), VfsNodeKind::Directory)]);
         if let Some(ref ov) = self.overlay {
-            for (path, obj) in ov.entries() {
-                insert_synthetic_ancestors(path, &mut visible);
-                visible.insert(path.clone(), map_snapshot_kind(obj.kind()));
+            for dir in ov.synthetic_dirs() {
+                insert_synthetic_ancestors(dir, &mut visible);
+                visible.insert(dir.clone(), VfsNodeKind::Directory);
             }
         }
-        for (path, obj) in self.base_snapshot.entries() {
-            if self.overlay.is_some() && self.is_in_primary_rule(path) {
-                continue;
-            }
-            let Ok(exact) = ResourceScope::parse_fs(MatchMode::Exact, path) else {
-                continue;
-            };
-            let covered = match obj.kind() {
-                SnapshotEntryKind::File => {
-                    self.source
-                        .is_covered_for_op(&exact, CallOperation::ReadFile, now)
+        self.collect_backing_visible_entries(now, &mut visible);
+        if let Some(ref ov) = self.overlay {
+            for (path, entry) in ov.staged() {
+                match entry {
+                    StagedEntry::Present(obj) => {
+                        insert_synthetic_ancestors(path, &mut visible);
+                        visible.insert(path.clone(), map_snapshot_kind(obj.kind()));
+                    }
+                    StagedEntry::Deleted => {
+                        visible.remove(path);
+                    }
                 }
-                SnapshotEntryKind::Dir => {
-                    self.source
-                        .is_covered_for_op(&exact, CallOperation::ListDirectory, now)
-                }
-            };
-            if covered {
-                insert_synthetic_ancestors(path, &mut visible);
-                visible.insert(path.clone(), map_snapshot_kind(obj.kind()));
             }
         }
         if visible.len() > MAX_VFS_NODES {
@@ -993,6 +1029,38 @@ impl EnforcedVfsEngine {
         }
         self.visible_tree = visible;
         Ok(())
+    }
+
+    fn collect_backing_visible_entries(
+        &self,
+        now: u64,
+        visible: &mut BTreeMap<String, VfsNodeKind>,
+    ) {
+        for (path, meta) in self.backing.index() {
+            if self
+                .overlay
+                .as_ref()
+                .is_some_and(|ov| matches!(ov.staged().get(path), Some(StagedEntry::Deleted)))
+            {
+                continue;
+            }
+            if self.overlay.is_some() && self.is_in_primary_rule(path) {
+                insert_synthetic_ancestors(path, visible);
+                visible.insert(path.clone(), map_snapshot_kind(meta.kind));
+                continue;
+            }
+            let Ok(exact) = ResourceScope::parse_fs(MatchMode::Exact, path) else {
+                continue;
+            };
+            let op = match meta.kind {
+                SnapshotEntryKind::File => CallOperation::ReadFile,
+                SnapshotEntryKind::Dir => CallOperation::ListDirectory,
+            };
+            if self.source.is_covered_for_op(&exact, op, now) {
+                insert_synthetic_ancestors(path, visible);
+                visible.insert(path.clone(), map_snapshot_kind(meta.kind));
+            }
+        }
     }
 
     fn is_in_primary_rule(&self, path: &str) -> bool {
@@ -1043,29 +1111,29 @@ impl EnforcedVfsEngine {
 }
 
 fn select_primary_liveness_probe(
-    base_snapshot: &WorkspaceTreeSnapshot,
+    backing: &dyn BackingTreeReader,
     include: &ResourceScope,
     excludes: &[ResourceScope],
 ) -> Result<PrimaryLivenessProbe, String> {
-    for (path, obj) in base_snapshot.entries() {
+    for (path, meta) in backing.index() {
         let Ok(exact) = ResourceScope::parse_fs(MatchMode::Exact, path) else {
             continue;
         };
         if !carve_out_rule_matches(include, excludes, &exact) {
             continue;
         }
-        if obj.kind() == SnapshotEntryKind::File {
+        if meta.kind == SnapshotEntryKind::File {
             return Ok(PrimaryLivenessProbe::Existing(
                 CallOperation::ReadFile,
                 exact,
             ));
         }
     }
-    for (path, obj) in base_snapshot.entries() {
+    for (path, meta) in backing.index() {
         let Ok(exact) = ResourceScope::parse_fs(MatchMode::Exact, path) else {
             continue;
         };
-        if obj.kind() == SnapshotEntryKind::Dir && carve_out_rule_matches(include, excludes, &exact)
+        if meta.kind == SnapshotEntryKind::Dir && carve_out_rule_matches(include, excludes, &exact)
         {
             return Ok(PrimaryLivenessProbe::Existing(
                 CallOperation::ListDirectory,

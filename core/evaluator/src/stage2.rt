@@ -840,15 +840,18 @@ fn valid_hop_excludes(
 ) -> bool
     requires { inc_off + 132 ≤ length b.now × ex_cnt ≤ 4 }
 {
+    if b[inc_off + 1] == 1 && ex_cnt != 0 {
+        return false;
+    }
     let mut j = 0;
     while j < ex_cnt {
         let eo = ex_offs[j];
         if eo + 132 > b.len() {
             return false;
         }
-        if !resource::valid_kind(b, eo, kind, false)
-            || !resource::contains_v2(b, inc_off, eo)
-            || resource::same_scope(b, inc_off, eo)
+        if !resource::valid_ex_v2(b, eo, kind)
+            || resource::contains_v2(b, eo, inc_off)
+            || (b[eo + 1] <= 2 && !resource::contains_v2(b, inc_off, eo))
         {
             return false;
         }
@@ -1456,7 +1459,7 @@ pub fn evaluate_raw_chain_v2(payload: &[u8], out: &mut [u8]) -> usize
                 return 0;
             }
         } else if (scope_kind != 1 && scope_kind != 2)
-            || !resource::valid_kind(payload, scope_off, scope_kind, false)
+            || !resource::valid_inc_v2(payload, scope_off, scope_kind)
         {
             return 0;
         }

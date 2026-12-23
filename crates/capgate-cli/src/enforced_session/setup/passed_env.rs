@@ -121,10 +121,74 @@ impl SealGuard {
         Self { passed, base }
     }
 
-    /// Paths that must not be stored, each with a line that tells the owner why.
-    fn findings(&self, staged: &WorkspaceTreeSnapshot) -> BTreeMap<String, String> {
+    /// Refuse to freeze a running session's changes while any of them contains a passed value.
+    #[cfg(test)]
+    pub fn check(&self, staged: &WorkspaceTreeSnapshot) -> Result<(), String> {
+        self.check_against(staged, self.base.as_ref())
+    }
+
+    /// Refuse to freeze a delta overlay against its per-file pre-edit base snapshot.
+    pub fn check_with_base(
+        &self,
+        staged: &WorkspaceTreeSnapshot,
+        delta_base: Option<&WorkspaceTreeSnapshot>,
+    ) -> Result<(), String> {
+        self.check_against(staged, delta_base.or(self.base.as_ref()))
+    }
+
+    fn check_against(
+        &self,
+        staged: &WorkspaceTreeSnapshot,
+        base: Option<&WorkspaceTreeSnapshot>,
+    ) -> Result<(), String> {
+        let found: Vec<String> = self.findings_against(staged, base).into_values().collect();
+        if found.is_empty() {
+            return Ok(());
+        }
+        Err(format!("changes cannot be sealed: {}", found.join("; ")))
+    }
+
+    /// Put each offending file back as it was, and return one line for each.
+    #[cfg(test)]
+    pub fn hold_back(
+        &self,
+        staged: WorkspaceTreeSnapshot,
+    ) -> Result<(WorkspaceTreeSnapshot, Vec<String>), RuntimeError> {
+        self.hold_back_with_base(staged, None)
+    }
+
+    /// Put each offending file in a delta overlay back as it was against `delta_base`.
+    pub fn hold_back_with_base(
+        &self,
+        staged: WorkspaceTreeSnapshot,
+        delta_base: Option<&WorkspaceTreeSnapshot>,
+    ) -> Result<(WorkspaceTreeSnapshot, Vec<String>), RuntimeError> {
+        let effective_base = delta_base.or(self.base.as_ref());
+        let found = self.findings_against(&staged, effective_base);
+        let Some(base) = effective_base.filter(|_| !found.is_empty()) else {
+            return Ok((staged, Vec::new()));
+        };
+        let mut entries = staged.entries().clone();
+        for path in found.keys() {
+            match base.entries().get(path) {
+                Some(original) => entries.insert(path.clone(), original.clone()),
+                None => entries.remove(path),
+            };
+        }
+        let kept = WorkspaceTreeSnapshot::from_entries_checked(entries)?;
+        Ok((kept, found.into_values().collect()))
+    }
+
+    fn findings_against(
+        &self,
+        staged: &WorkspaceTreeSnapshot,
+        base: Option<&WorkspaceTreeSnapshot>,
+    ) -> BTreeMap<String, String> {
         let mut found = BTreeMap::new();
-        let Some(base) = &self.base else {
+        if self.passed.0.is_empty() {
+            return found;
+        }
+        let Some(base) = base else {
             return found;
         };
         for (path, object) in staged.entries() {
@@ -145,35 +209,6 @@ impl SealGuard {
             }
         }
         found
-    }
-
-    /// Refuse to freeze a running session's changes while any of them contains a passed value.
-    pub fn check(&self, staged: &WorkspaceTreeSnapshot) -> Result<(), String> {
-        let found: Vec<String> = self.findings(staged).into_values().collect();
-        if found.is_empty() {
-            return Ok(());
-        }
-        Err(format!("changes cannot be sealed: {}", found.join("; ")))
-    }
-
-    /// Put each offending file back as it was, and return one line for each.
-    pub fn hold_back(
-        &self,
-        staged: WorkspaceTreeSnapshot,
-    ) -> Result<(WorkspaceTreeSnapshot, Vec<String>), RuntimeError> {
-        let found = self.findings(&staged);
-        let Some(base) = self.base.as_ref().filter(|_| !found.is_empty()) else {
-            return Ok((staged, Vec::new()));
-        };
-        let mut entries = staged.entries().clone();
-        for path in found.keys() {
-            match base.entries().get(path) {
-                Some(original) => entries.insert(path.clone(), original.clone()),
-                None => entries.remove(path),
-            };
-        }
-        let kept = WorkspaceTreeSnapshot::from_entries_checked(entries)?;
-        Ok((kept, found.into_values().collect()))
     }
 }
 

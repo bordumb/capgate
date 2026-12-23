@@ -66,6 +66,7 @@ pub(crate) fn build_seatbelt_profile(p: &SeatbeltProfileParams<'_>) -> Result<St
     append_exec_rules(&mut out, &mount, &scratch, &programs);
     append_read_rules(&mut out, &mount, &scratch, &programs);
     append_write_rules(&mut out, &mount, &scratch, p.read_only_mount);
+    out.push_str("(deny file-link)\n");
     if let Some(port) = p.outbound_loopback_port {
         out.push_str(&format!(
             "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
@@ -180,6 +181,7 @@ mod tests {
         assert!(ro.contains("(subpath \"/usr/local\")"));
         assert!(ro.contains("xcrun_db"));
         assert!(ro.contains("(deny process-exec (subpath \"/private/tmp/cg-s1/ws\"))"));
+        assert!(ro.contains("(deny file-link)"));
         assert!(ro.contains("(subpath \"/opt/custom/bin\")"));
         assert!(!ro.contains("network-outbound"));
         assert!(!ro.contains("/Users"));

@@ -152,7 +152,7 @@ final class CapgateVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler
     var maximumNameLength: Int { 255 }
     var restrictsOwnershipChanges: Bool { true }
     var truncatesLongNames: Bool { false }
-    var maximumFileSize: UInt64 { 64 * 1024 * 1024 }
+    var maximumFileSize: UInt64 { 16 * 1024 * 1024 * 1024 * 1024 }
 
     var supportedVolumeCapabilities: FSVolume.SupportedCapabilities {
         let c = FSVolume.SupportedCapabilities()

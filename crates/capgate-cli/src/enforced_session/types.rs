@@ -2,11 +2,12 @@
 //! (`Spec 0026 §3.1–3.3`).
 
 use capgate_runtime::local_session::{
-    MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_TOTAL_BYTES,
+    MAX_BACKING_INDEX_ENTRIES, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_FILE_BYTES,
+    MAX_SNAPSHOT_TOTAL_BYTES,
 };
 
 pub(crate) const INO_ROOT: u64 = 1;
-pub(crate) const MAX_VFS_NODES: usize = 100_000;
+pub(crate) const MAX_VFS_NODES: usize = MAX_BACKING_INDEX_ENTRIES;
 pub(crate) const MAX_VFS_DIR_ENTRIES: usize = 10_000;
 pub(crate) const MAX_VFS_OPEN_HANDLES: usize = 1_024;
 pub(crate) const MAX_VFS_READ_FILE_BYTES: u64 = 16 << 20;

@@ -6,6 +6,7 @@
 
 use crate::RuntimeError;
 use crate::adapter::{AdapterExecOutcome, ResourceAdapter, derive_idempotency_key};
+use crate::local_session::{BackingReadError, BackingTreeReader, SnapshotEntryKind};
 use capgate_crypto::{compute_effect_digest, encode_directory_output};
 use capgate_protocol::{
     CallOperation, Deployment, EnforcementMode, MAX_QUOTA_SLOTS, NAMESPACE_FILESYSTEM, ObjectId,
@@ -254,6 +255,7 @@ impl From<capgate_protocol::ProtocolError> for FilesystemError {
 pub struct WorkspaceExecutor {
     root: std::path::PathBuf,
     exec_root: std::path::PathBuf,
+    backing_reader: Option<Arc<dyn BackingTreeReader>>,
     mode: EnforcementMode,
     executor_id: String,
     #[cfg(target_os = "linux")]
@@ -299,6 +301,27 @@ impl WorkspaceExecutor {
         mode: EnforcementMode,
         executor_id: &str,
     ) -> Result<Self, RuntimeError> {
+        Self::open_inner(bound_root, materialized_view_root, None, mode, executor_id)
+    }
+
+    /// Open an executor whose live identity binding stays pinned to `bound_root` while read-only
+    /// session reads and listings stream lazily through `backing` (`Spec 0037 §3.2`).
+    pub fn open_with_backing_reader(
+        bound_root: &Path,
+        backing: Arc<dyn BackingTreeReader>,
+        mode: EnforcementMode,
+        executor_id: &str,
+    ) -> Result<Self, RuntimeError> {
+        Self::open_inner(bound_root, bound_root, Some(backing), mode, executor_id)
+    }
+
+    fn open_inner(
+        bound_root: &Path,
+        materialized_view_root: &Path,
+        backing_reader: Option<Arc<dyn BackingTreeReader>>,
+        mode: EnforcementMode,
+        executor_id: &str,
+    ) -> Result<Self, RuntimeError> {
         if !bound_root.is_dir() || !materialized_view_root.is_dir() {
             return Err(RuntimeError::Executor(
                 "workspace root is not a directory".into(),
@@ -310,29 +333,11 @@ impl WorkspaceExecutor {
             .map_err(|e| RuntimeError::Executor(format!("canonicalize view root: {e}")))?;
         #[cfg(not(target_os = "linux"))]
         {
-            if mode == EnforcementMode::Enforced {
-                #[cfg(target_os = "macos")]
-                {
-                    let caps = capgate_files::HostContainmentCapabilities::probe();
-                    if !caps.enforced_ready() {
-                        return Err(RuntimeError::Executor(format!(
-                            "enforced mode on macOS requires CapgateFS and Seatbelt (missing: {})",
-                            caps.missing_enforced_prerequisites().join(", ")
-                        )));
-                    }
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    return Err(RuntimeError::Executor(
-                        "enforced mode requires Linux openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_XDEV); \
-                         select cooperative mode explicitly on non-Linux hosts"
-                            .into(),
-                    ));
-                }
-            }
+            verify_non_linux_executor_mode(mode)?;
             Ok(Self {
                 root: canon,
                 exec_root: exec_canon,
+                backing_reader,
                 mode,
                 executor_id: executor_id.to_string(),
             })
@@ -344,6 +349,7 @@ impl WorkspaceExecutor {
             Ok(Self {
                 root: canon,
                 exec_root: exec_canon,
+                backing_reader,
                 mode,
                 executor_id: executor_id.to_string(),
                 root_fd,
@@ -418,6 +424,7 @@ impl WorkspaceExecutor {
             Ok(Self {
                 root: self.root.clone(),
                 exec_root: self.exec_root.clone(),
+                backing_reader: self.backing_reader.clone(),
                 mode: self.mode,
                 executor_id: self.executor_id.clone(),
             })
@@ -435,6 +442,7 @@ impl WorkspaceExecutor {
             Ok(Self {
                 root: self.root.clone(),
                 exec_root: self.exec_root.clone(),
+                backing_reader: self.backing_reader.clone(),
                 mode: self.mode,
                 executor_id: self.executor_id.clone(),
                 root_fd: cloned,
@@ -489,6 +497,12 @@ impl WorkspaceExecutor {
             return Err(FilesystemError::PreMutation(RuntimeError::Executor(
                 "WorkspaceExecutor supports only namespace_id 1 (filesystem)".into(),
             )));
+        }
+        if let Some(ref reader) = self.backing_reader
+            && let Some(op @ (CallOperation::ReadFile | CallOperation::ListDirectory)) =
+                call.operation_opt()
+        {
+            return run_backing_read_call(reader.as_ref(), call, op);
         }
         #[cfg(target_os = "linux")]
         {
@@ -551,6 +565,112 @@ impl WorkspaceExecutor {
             }
         }
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_non_linux_executor_mode(mode: EnforcementMode) -> Result<(), RuntimeError> {
+    if mode != EnforcementMode::Enforced {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let caps = capgate_files::HostContainmentCapabilities::probe();
+        if !caps.enforced_ready() {
+            return Err(RuntimeError::Executor(format!(
+                "enforced mode on macOS requires CapgateFS and Seatbelt (missing: {})",
+                caps.missing_enforced_prerequisites().join(", ")
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(RuntimeError::Executor(
+            "enforced mode requires Linux openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_XDEV); \
+             select cooperative mode explicitly on non-Linux hosts"
+                .into(),
+        ))
+    }
+}
+
+fn run_backing_read_call(
+    reader: &dyn BackingTreeReader,
+    call: &TypedToolCall,
+    op: CallOperation,
+) -> Result<FilesystemExecOutcome, FilesystemError> {
+    let rel = call.resource().path_str();
+    match op {
+        CallOperation::ReadFile => read_backing_file(reader, rel, call.read_slice()),
+        CallOperation::ListDirectory => list_backing_dir(reader, rel),
+        CallOperation::WriteFile => Err(FilesystemError::PreMutation(RuntimeError::Executor(
+            "read-only backing reader cannot execute WriteFile".into(),
+        ))),
+    }
+}
+
+fn read_backing_file(
+    reader: &dyn BackingTreeReader,
+    rel: &str,
+    read_slice: Option<ReadSlice>,
+) -> Result<FilesystemExecOutcome, FilesystemError> {
+    let total_size = reader.verify_pin(rel).map_err(backing_err_to_fs)?;
+    let output = if let Some(slice) = read_slice {
+        let want = slice.expected_len(total_size);
+        let data = if want == 0 {
+            Vec::new()
+        } else {
+            reader
+                .read_at(rel, slice.offset(), want)
+                .map_err(backing_err_to_fs)?
+        };
+        encode_read_slice_output(total_size, &data)
+    } else {
+        if total_size > MAX_EXEC_READ_BYTES {
+            return Err(FilesystemError::PreMutation(RuntimeError::Executor(
+                format!("file exceeds MAX_EXEC_READ_BYTES ({total_size} > {MAX_EXEC_READ_BYTES})"),
+            )));
+        }
+        reader
+            .read_full_bounded(rel, MAX_EXEC_READ_BYTES)
+            .map_err(backing_err_to_fs)?
+    };
+    Ok(FilesystemExecOutcome::Succeeded {
+        output,
+        effect_digest: None,
+    })
+}
+
+fn list_backing_dir(
+    reader: &dyn BackingTreeReader,
+    rel: &str,
+) -> Result<FilesystemExecOutcome, FilesystemError> {
+    if !rel.is_empty() {
+        let meta = reader.index().get(rel).ok_or_else(|| {
+            FilesystemError::PreMutation(RuntimeError::Executor(
+                "backing directory not found".into(),
+            ))
+        })?;
+        if meta.kind != SnapshotEntryKind::Dir {
+            return Err(FilesystemError::PreMutation(RuntimeError::Executor(
+                "backing target is not a directory".into(),
+            )));
+        }
+    }
+    let names = reader.list_children(rel);
+    if names.len() > MAX_EXEC_DIR_ENTRIES {
+        return Err(FilesystemError::PreMutation(RuntimeError::Executor(
+            format!("directory exceeds MAX_EXEC_DIR_ENTRIES ({MAX_EXEC_DIR_ENTRIES})"),
+        )));
+    }
+    let raw_names: Vec<Vec<u8>> = names.into_iter().map(String::into_bytes).collect();
+    Ok(FilesystemExecOutcome::Succeeded {
+        output: encode_directory_output(raw_names)?,
+        effect_digest: None,
+    })
+}
+
+fn backing_err_to_fs(err: BackingReadError) -> FilesystemError {
+    FilesystemError::PreMutation(RuntimeError::Executor(err.to_string()))
 }
 
 impl ResourceAdapter for WorkspaceExecutor {

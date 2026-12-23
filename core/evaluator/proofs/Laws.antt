@@ -2,13 +2,15 @@
 -- Logical consequences of the independent relation. No generated definitions used.
 from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.capgate_core.specs.Model use
-    Bytes, acknowledged, action, action_seq_v2, action_v2, allowed, allowed_v2, byte, caps, caps_v2,
-    carve_out_contains, carve_out_matches, contains, contains_v2, denied, denied_v2, end, end_v2,
-    equal_path, ex_base, ex_count, excludes_ok_v2, expected_kind, hop_ns, hop_v2, inactive_v2,
-    inc_slot, le, leaf, malformed, narrows, narrows_v2, none_contain, now_v2, ordered, ordered_v2,
-    q_active, q_per_call, q_total, q_used, quota_narrows_slot, quota_slot_ok, quotas_ok, reason,
-    reason_v2, req_caps_v2, req_cost, req_ns, reply, revoke, revoked_v2, same_scope, scope_kind,
-    slice, slot, start, start_v2, state_seq_v2, subset, successor, width, word, zeros
+    Bytes, acknowledged, action, action_seq_v2, action_v2, allowed, allowed_v2, any_seg_match, byte,
+    caps, caps_v2, carve_out_contains, carve_out_matches, contains, contains_v2, covers_inner,
+    denied, denied_v2, end, end_v2, equal_path, ex_base, ex_count, exclude_overlaps,
+    excludes_ok_v2, expected_kind, hop_ns, hop_v2, inactive_v2, inc_slot, le, leaf, malformed,
+    narrows, narrows_v2, none_contain, now_v2, ordered, ordered_v2, q_active, q_per_call, q_total,
+    q_used, quota_narrows_slot, quota_slot_ok, quotas_ok, reason, reason_v2, req_caps_v2, req_cost,
+    req_ns, reply, revoke, revoked_v2, scope_ex_v2, scope_inc_v2, scope_kind,
+    scope_seg, scope_whole, seg_bytes_eq, seg_match_at, seg_starts_at, slice, slot, start,
+    start_v2, state_seq_v2, subset, successor, width, word, zeros
 from native.Bits use bit_and_assoc
 from native.Bool use
     all_below, all_below_of_forall, eqb, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff, of_all_below
@@ -191,9 +193,18 @@ carve_out_matches_sound xs inc ex_b ex_cnt target matched =
       let each = of_all_below ex_cnt (λ k. not (contains_v2 xs (ex_b + 132 * k) target)) none_hit j within in
       grind_qf each)
 
--- Prefix-tree interval transitivity and `Include \ {Excludes}` narrowing soundness.
+-- Prefix-tree & segment carve-out lattice transitivity and narrowing soundness.
 abbrev pub valid_mode : Bytes → ℕ → Bool
 valid_mode xs s = eqb (byte xs (s + 1)) 1 || eqb (byte xs (s + 1)) 2
+
+abbrev pub valid_inc_mode : Bytes → ℕ → Bool
+valid_inc_mode xs s =
+    eqb (byte xs (s + 1)) 1 || eqb (byte xs (s + 1)) 2 || eqb (byte xs (s + 1)) 5
+
+abbrev pub valid_ex_mode : Bytes → ℕ → Bool
+valid_ex_mode xs s =
+    eqb (byte xs (s + 1)) 1 || eqb (byte xs (s + 1)) 2
+    || eqb (byte xs (s + 1)) 3 || eqb (byte xs (s + 1)) 4
 
 valid_mode_of_scope_kind : (xs : Bytes) (s kind : ℕ) (exact : Bool)
     → scope_kind xs s kind exact ≡ true
@@ -207,9 +218,65 @@ valid_mode_of_scope_kind xs s kind exact ok =
       ((and-eq-true_iff _ _).0 p1).1 in
     grind_qf mode_ok
 
+valid_inc_mode_of_scope_inc_v2 : (xs : Bytes) (s kind : ℕ)
+    → scope_inc_v2 xs s kind ≡ true
+    → valid_inc_mode xs s ≡ true
+valid_inc_mode_of_scope_inc_v2 xs s kind ok =
+    elim (scope_kind xs s kind false) as (λ b. scope_kind xs s kind false ≡ b → valid_inc_mode xs s ≡ true) [
+      | true ↦ λ sk.
+          let vm = valid_mode_of_scope_kind xs s kind false sk in grind_qf vm
+      | false ↦ λ not_sk.
+          let sw : scope_whole xs s kind ≡ true = grind_qf (ok, not_sk) in
+          let (w2, _) = (and-eq-true_iff _ _).0 sw in
+          let (w1, _) = (and-eq-true_iff _ _).0 w2 in
+          let m5 : eqb (byte xs (s + 1)) 5 ≡ true = ((and-eq-true_iff _ _).0 w1).1 in
+          grind_qf m5
+    ] refl
+
+valid_ex_mode_of_scope_ex_v2 : (xs : Bytes) (s kind : ℕ)
+    → scope_ex_v2 xs s kind ≡ true
+    → valid_ex_mode xs s ≡ true
+valid_ex_mode_of_scope_ex_v2 xs s kind ok =
+    elim (scope_kind xs s kind false) as (λ b. scope_kind xs s kind false ≡ b → valid_ex_mode xs s ≡ true) [
+      | true ↦ λ sk.
+          let vm = valid_mode_of_scope_kind xs s kind false sk in grind_qf vm
+      | false ↦ λ not_sk.
+          let ss : scope_seg xs s kind ≡ true = grind_qf (ok, not_sk) in
+          let (s5, _) = (and-eq-true_iff _ _).0 ss in
+          let (s4, _) = (and-eq-true_iff _ _).0 s5 in
+          let (s3, _) = (and-eq-true_iff _ _).0 s4 in
+          let (s2, _) = (and-eq-true_iff _ _).0 s3 in
+          let (s1, _) = (and-eq-true_iff _ _).0 s2 in
+          let m34 : (eqb (byte xs (s + 1)) 3 || eqb (byte xs (s + 1)) 4) ≡ true =
+            ((and-eq-true_iff _ _).0 s1).1 in
+          grind_qf m34
+    ] refl
+
 not_true_of_imp_false : (b : Bool) → (b ≡ true → ⊥) → not b ≡ true
 not_true_of_imp_false false _ = refl
 not_true_of_imp_false true h = absurd (h refl)
+
+exists_of_not_all_below : (n : ℕ) (p : ℕ → Bool)
+    → not (all_below n (λ k. not (p k))) ≡ true
+    → (k : ℕ) × (k < n) × (p k ≡ true)
+exists_of_not_all_below zero p h = absurd (grind_qf h)
+exists_of_not_all_below (suc n) p h =
+    elim (p n) as (λ b. p n ≡ b → (k : ℕ) × (k < suc n) × (p k ≡ true)) [
+      | true ↦ λ hit. (n, omega, hit)
+      | false ↦ λ miss.
+          let prev : not (all_below n (λ k. not (p k))) ≡ true = grind_qf (h, miss) in
+          let (k, lt, pk) = exists_of_not_all_below n p prev in
+          (k, omega lt, pk)
+    ] refl
+
+not_all_below_of_witness : (n k : ℕ) (p : ℕ → Bool)
+    → k < n
+    → p k ≡ true
+    → not (all_below n (λ j. not (p j))) ≡ true
+not_all_below_of_witness n k p lt pk =
+    not_true_of_imp_false (all_below n (λ j. not (p j))) λ all_no.
+      let no_k = of_all_below n (λ j. not (p j)) all_no k lt in
+      grind_qf (no_k, pk)
 
 equal_path_trans : (xs : Bytes) (a b c na nb : ℕ)
     → na ≤ nb
@@ -257,14 +324,236 @@ contains_trans xs a b c ab bc =
           grind_qf (ab, bc, eq_ac, sep_bc)
     ]
 
+seg_match_of_contains : (xs : Bytes) (a b c pos : ℕ) (pref : Bool)
+    → pos < width xs b
+    → seg_match_at xs a b pos pref ≡ true
+    → contains xs b c ≡ true
+    → (pos < width xs c) × (seg_match_at xs a c pos pref ≡ true)
+seg_match_of_contains xs a b c pos pref pos_lt_b hit_b bc =
+    let na = width xs a in
+    let nb = width xs b in
+    let nc = width xs c in
+    let le_bc : nb ≤ nc = grind_qf bc in
+    let eq_bc : equal_path xs b c nb ≡ true = grind_qf bc in
+    let start_b : seg_starts_at xs b pos ≡ true = grind_qf hit_b in
+    let fit_b : pos + na ≤ nb = grind_qf hit_b in
+    let end_b : (pref || eqb (pos + na) nb || eqb (byte xs (b + 4 + pos + na)) 47) ≡ true =
+      grind_qf hit_b in
+    let bytes_b : seg_bytes_eq xs a b pos na ≡ true = grind_qf hit_b in
+    let start_c : seg_starts_at xs c pos ≡ true =
+      elim (eq-zero-or-pos pos) [
+        | inl z ↦ rw z refl
+        | inr pz ↦
+            let pm_lt : pos - 1 < nb = omega (pos_lt_b, pz) in
+            let prev_eq =
+              of_all_below nb (λ k. eqb (byte xs (b + 4 + k)) (byte xs (c + 4 + k))) eq_bc (pos - 1) pm_lt in
+            grind_qf (start_b, prev_eq, pz)
+      ] in
+    let end_c : (pref || eqb (pos + na) nc || eqb (byte xs (c + 4 + pos + na)) 47) ≡ true =
+      elim (eq-zero-or-pos (nb - (pos + na))) [
+        | inl at_nb ↦
+            let eq_end : pos + na ≡ nb = omega (fit_b, at_nb) in
+            let sep_or_eq : (eqb nb nc || eqb (byte xs (c + 4 + nb)) 47) ≡ true = grind_qf bc in
+            rw eq_end (grind_qf sep_or_eq)
+        | inr before_nb ↦
+            let lt_nb : pos + na < nb = omega before_nb in
+            let sep_eq =
+              of_all_below nb (λ k. eqb (byte xs (b + 4 + k)) (byte xs (c + 4 + k))) eq_bc (pos + na) lt_nb in
+            let assoc_b : b + 4 + (pos + na) ≡ b + 4 + pos + na = omega in
+            let assoc_c : c + 4 + (pos + na) ≡ c + 4 + pos + na = omega in
+            let sep_eq2 : eqb (byte xs (b + 4 + pos + na)) (byte xs (c + 4 + pos + na)) ≡ true =
+              rw (sym assoc_b, sym assoc_c) sep_eq in
+            grind_qf (end_b, lt_nb, sep_eq2)
+      ] in
+    let bytes_c : seg_bytes_eq xs a c pos na ≡ true =
+      all_below_of_forall na (λ j. eqb (byte xs (a + 4 + j)) (byte xs (c + 4 + pos + j))) λ j lt_a.
+        let pj_lt : pos + j < nb = omega (lt_a, fit_b) in
+        let e1 = of_all_below na (λ k. eqb (byte xs (a + 4 + k)) (byte xs (b + 4 + pos + k))) bytes_b j lt_a in
+        let e2 = of_all_below nb (λ k. eqb (byte xs (b + 4 + k)) (byte xs (c + 4 + k))) eq_bc (pos + j) pj_lt in
+        let assoc_b : b + 4 + (pos + j) ≡ b + 4 + pos + j = omega in
+        let assoc_c : c + 4 + (pos + j) ≡ c + 4 + pos + j = omega in
+        let e2' : eqb (byte xs (b + 4 + pos + j)) (byte xs (c + 4 + pos + j)) ≡ true =
+          rw (sym assoc_b, sym assoc_c) e2 in
+        grind_qf (e1, e2') in
+    (omega (pos_lt_b, le_bc), grind_qf (start_c, fit_b, le_bc, end_c, bytes_c))
+
+any_seg_match_of_contains : (xs : Bytes) (a b c : ℕ) (pref : Bool)
+    → any_seg_match xs a b (width xs b) pref ≡ true
+    → contains xs b c ≡ true
+    → any_seg_match xs a c (width xs c) pref ≡ true
+any_seg_match_of_contains xs a b c pref hit_b bc =
+    let (pos, pos_lt_b, at_pos) =
+      exists_of_not_all_below (width xs b) (λ k. seg_match_at xs a b k pref) hit_b in
+    let (pos_lt_c, at_c) = seg_match_of_contains xs a b c pos pref pos_lt_b at_pos bc in
+    not_all_below_of_witness (width xs c) pos (λ k. seg_match_at xs a c k pref) pos_lt_c at_c
+
+seg_match_of_equal_needle : (xs : Bytes) (a b c pos : ℕ) (pref : Bool)
+    → width xs a ≡ width xs b
+    → equal_path xs a b (width xs a) ≡ true
+    → seg_match_at xs b c pos pref ≡ true
+    → seg_match_at xs a c pos pref ≡ true
+seg_match_of_equal_needle xs a b c pos pref same_len eq_ab hit_b =
+    let na = width xs a in
+    let bytes_b : seg_bytes_eq xs b c pos (width xs b) ≡ true = grind_qf hit_b in
+    let bytes_a : seg_bytes_eq xs a c pos na ≡ true =
+      all_below_of_forall na (λ j. eqb (byte xs (a + 4 + j)) (byte xs (c + 4 + pos + j))) λ j lt_a.
+        let lt_b : j < width xs b = omega (lt_a, same_len) in
+        let e1 = of_all_below na (λ k. eqb (byte xs (a + 4 + k)) (byte xs (b + 4 + k))) eq_ab j lt_a in
+        let e2 = of_all_below (width xs b) (λ k. eqb (byte xs (b + 4 + k)) (byte xs (c + 4 + pos + k))) bytes_b j lt_b in
+        grind_qf (e1, e2) in
+    grind_qf (hit_b, same_len, bytes_a)
+
+any_seg_match_of_equal_needle : (xs : Bytes) (a b c : ℕ) (pref : Bool)
+    → width xs a ≡ width xs b
+    → equal_path xs a b (width xs a) ≡ true
+    → any_seg_match xs b c (width xs c) pref ≡ true
+    → any_seg_match xs a c (width xs c) pref ≡ true
+any_seg_match_of_equal_needle xs a b c pref same_len eq_ab hit_b =
+    let (pos, pos_lt_c, at_pos) =
+      exists_of_not_all_below (width xs c) (λ k. seg_match_at xs b c k pref) hit_b in
+    let at_a = seg_match_of_equal_needle xs a b c pos pref same_len eq_ab at_pos in
+    not_all_below_of_witness (width xs c) pos (λ k. seg_match_at xs a c k pref) pos_lt_c at_a
+
+seg_match_of_prefix_needle : (xs : Bytes) (a b c pos : ℕ) (pref_b : Bool)
+    → width xs a ≤ width xs b
+    → equal_path xs a b (width xs a) ≡ true
+    → seg_match_at xs b c pos pref_b ≡ true
+    → seg_match_at xs a c pos true ≡ true
+seg_match_of_prefix_needle xs a b c pos pref_b le_ab eq_ab hit_b =
+    let na = width xs a in
+    let nb = width xs b in
+    let bytes_b : seg_bytes_eq xs b c pos nb ≡ true = grind_qf hit_b in
+    let bytes_a : seg_bytes_eq xs a c pos na ≡ true =
+      all_below_of_forall na (λ j. eqb (byte xs (a + 4 + j)) (byte xs (c + 4 + pos + j))) λ j lt_a.
+        let lt_b : j < nb = omega (lt_a, le_ab) in
+        let e1 = of_all_below na (λ k. eqb (byte xs (a + 4 + k)) (byte xs (b + 4 + k))) eq_ab j lt_a in
+        let e2 = of_all_below nb (λ k. eqb (byte xs (b + 4 + k)) (byte xs (c + 4 + pos + k))) bytes_b j lt_b in
+        grind_qf (e1, e2) in
+    grind_qf (hit_b, le_ab, bytes_a)
+
+any_seg_match_of_prefix_needle : (xs : Bytes) (a b c : ℕ) (pref_b : Bool)
+    → width xs a ≤ width xs b
+    → equal_path xs a b (width xs a) ≡ true
+    → any_seg_match xs b c (width xs c) pref_b ≡ true
+    → any_seg_match xs a c (width xs c) true ≡ true
+any_seg_match_of_prefix_needle xs a b c pref_b le_ab eq_ab hit_b =
+    let (pos, pos_lt_c, at_pos) =
+      exists_of_not_all_below (width xs c) (λ k. seg_match_at xs b c k pref_b) hit_b in
+    let at_a = seg_match_of_prefix_needle xs a b c pos pref_b le_ab eq_ab at_pos in
+    not_all_below_of_witness (width xs c) pos (λ k. seg_match_at xs a c k true) pos_lt_c at_a
+
+covers_inner_trans : (xs : Bytes) (a b c : ℕ)
+    → covers_inner xs a b ≡ true
+    → covers_inner xs b c ≡ true
+    → covers_inner xs a c ≡ true
+covers_inner_trans xs a b c ab bc =
+    let ma = byte xs (a + 1) in
+    let mb = byte xs (b + 1) in
+    let mc = byte xs (c + 1) in
+    elim (eqb ma 5) as (λ v. eqb ma 5 ≡ v → covers_inner xs a c ≡ true) [
+      | true ↦ λ m5. grind_qf m5
+      | false ↦ λ not5.
+          elim (eqb ma 1 || eqb ma 2) as (λ v. (eqb ma 1 || eqb ma 2) ≡ v → covers_inner xs a c ≡ true) [
+            | true ↦ λ ma12.
+                let mb12 : (eqb mb 1 || eqb mb 2) ≡ true = grind_qf (ab, not5, ma12) in
+                let cab : contains xs a b ≡ true = grind_qf (ab, not5, ma12) in
+                let mc12 : (eqb mc 1 || eqb mc 2) ≡ true = grind_qf (bc, mb12) in
+                let cbc : contains xs b c ≡ true = grind_qf (bc, mb12) in
+                let cac = contains_trans xs a b c cab cbc in
+                grind_qf (not5, ma12, mc12, cac)
+            | false ↦ λ not12.
+                elim (eqb ma 3) as (λ v. eqb ma 3 ≡ v → covers_inner xs a c ≡ true) [
+                  | true ↦ λ ma3.
+                      elim (eqb mb 1 || eqb mb 2) as (λ v. (eqb mb 1 || eqb mb 2) ≡ v → covers_inner xs a c ≡ true) [
+                        | true ↦ λ mb12.
+                            let seg_b : any_seg_match xs a b (width xs b) false ≡ true =
+                              grind_qf (ab, not5, not12, ma3, mb12) in
+                            let mc12 : (eqb mc 1 || eqb mc 2) ≡ true = grind_qf (bc, mb12) in
+                            let cbc : contains xs b c ≡ true = grind_qf (bc, mb12) in
+                            let seg_c = any_seg_match_of_contains xs a b c false seg_b cbc in
+                            grind_qf (not5, not12, ma3, mc12, seg_c)
+                        | false ↦ λ not_mb12.
+                            let mb3 : eqb mb 3 ≡ true = grind_qf (ab, not5, not12, ma3, not_mb12) in
+                            let len_ab : width xs a ≡ width xs b = grind_qf (ab, not5, not12, ma3, not_mb12) in
+                            let eq_ab : equal_path xs a b (width xs a) ≡ true =
+                              grind_qf (ab, not5, not12, ma3, not_mb12) in
+                            elim (eqb mc 1 || eqb mc 2) as (λ v. (eqb mc 1 || eqb mc 2) ≡ v → covers_inner xs a c ≡ true) [
+                              | true ↦ λ mc12.
+                                  let seg_b : any_seg_match xs b c (width xs c) false ≡ true =
+                                    grind_qf (bc, mb3, mc12) in
+                                  let seg_a = any_seg_match_of_equal_needle xs a b c false len_ab eq_ab seg_b in
+                                  grind_qf (not5, not12, ma3, mc12, seg_a)
+                              | false ↦ λ not_mc12.
+                                  let mc3 : eqb mc 3 ≡ true = grind_qf (bc, mb3, not_mc12) in
+                                  let len_bc : width xs b ≡ width xs c = grind_qf (bc, mb3, not_mc12) in
+                                  let eq_bc : equal_path xs b c (width xs b) ≡ true =
+                                    grind_qf (bc, mb3, not_mc12) in
+                                  let eq_ac = equal_path_trans xs a b c (width xs a) (width xs b) (omega len_ab) eq_ab eq_bc in
+                                  grind_qf (not5, not12, ma3, not_mc12, mc3, len_ab, len_bc, eq_ac)
+                            ] refl
+                      ] refl
+                  | false ↦ λ not3.
+                      let ma4 : eqb ma 4 ≡ true = grind_qf (ab, not5, not12, not3) in
+                      elim (eqb mb 1 || eqb mb 2) as (λ v. (eqb mb 1 || eqb mb 2) ≡ v → covers_inner xs a c ≡ true) [
+                        | true ↦ λ mb12.
+                            let seg_b : any_seg_match xs a b (width xs b) true ≡ true =
+                              grind_qf (ab, not5, not12, not3, ma4, mb12) in
+                            let mc12 : (eqb mc 1 || eqb mc 2) ≡ true = grind_qf (bc, mb12) in
+                            let cbc : contains xs b c ≡ true = grind_qf (bc, mb12) in
+                            let seg_c = any_seg_match_of_contains xs a b c true seg_b cbc in
+                            grind_qf (not5, not12, not3, ma4, mc12, seg_c)
+                        | false ↦ λ not_mb12.
+                            let le_ab : width xs a ≤ width xs b =
+                              grind_qf (ab, not5, not12, not3, ma4, not_mb12) in
+                            let eq_ab : equal_path xs a b (width xs a) ≡ true =
+                              grind_qf (ab, not5, not12, not3, ma4, not_mb12) in
+                            elim (eqb mb 3) as (λ v. eqb mb 3 ≡ v → covers_inner xs a c ≡ true) [
+                              | true ↦ λ mb3.
+                                  elim (eqb mc 1 || eqb mc 2) as (λ v. (eqb mc 1 || eqb mc 2) ≡ v → covers_inner xs a c ≡ true) [
+                                    | true ↦ λ mc12.
+                                        let seg_b : any_seg_match xs b c (width xs c) false ≡ true =
+                                          grind_qf (bc, mb3, mc12) in
+                                        let seg_a = any_seg_match_of_prefix_needle xs a b c false le_ab eq_ab seg_b in
+                                        grind_qf (not5, not12, not3, ma4, mc12, seg_a)
+                                    | false ↦ λ not_mc12.
+                                        let mc3 : eqb mc 3 ≡ true = grind_qf (bc, mb3, not_mc12) in
+                                        let len_bc : width xs b ≡ width xs c = grind_qf (bc, mb3, not_mc12) in
+                                        let eq_bc : equal_path xs b c (width xs b) ≡ true =
+                                          grind_qf (bc, mb3, not_mc12) in
+                                        let eq_ac = equal_path_trans xs a b c (width xs a) (width xs b) le_ab eq_ab eq_bc in
+                                        grind_qf (not5, not12, not3, ma4, not_mc12, mc3, le_ab, len_bc, eq_ac)
+                                  ] refl
+                              | false ↦ λ not_mb3.
+                                  let mb4 : eqb mb 4 ≡ true =
+                                    grind_qf (ab, not5, not12, not3, ma4, not_mb12, not_mb3) in
+                                  elim (eqb mc 1 || eqb mc 2) as (λ v. (eqb mc 1 || eqb mc 2) ≡ v → covers_inner xs a c ≡ true) [
+                                    | true ↦ λ mc12.
+                                        let seg_b : any_seg_match xs b c (width xs c) true ≡ true =
+                                          grind_qf (bc, mb4, mc12) in
+                                        let seg_a = any_seg_match_of_prefix_needle xs a b c true le_ab eq_ab seg_b in
+                                        grind_qf (not5, not12, not3, ma4, mc12, seg_a)
+                                    | false ↦ λ not_mc12.
+                                        let mc34 : (eqb mc 3 || eqb mc 4) ≡ true = grind_qf (bc, mb4, not_mc12) in
+                                        let le_bc : width xs b ≤ width xs c = grind_qf (bc, mb4, not_mc12) in
+                                        let eq_bc : equal_path xs b c (width xs b) ≡ true =
+                                          grind_qf (bc, mb4, not_mc12) in
+                                        let eq_ac = equal_path_trans xs a b c (width xs a) (width xs b) le_ab eq_ab eq_bc in
+                                        grind_qf (not5, not12, not3, ma4, not_mc12, mc34, le_ab, le_bc, eq_ac)
+                                  ] refl
+                            ] refl
+                      ] refl
+                ] refl
+          ] refl
+    ] refl
+
 pub contains_v2_trans : (xs : Bytes) (a b c : ℕ)
     → contains_v2 xs a b ≡ true
     → contains_v2 xs b c ≡ true
     → contains_v2 xs a c ≡ true
 contains_v2_trans xs a b c ab bc =
-    let cab : contains xs a b ≡ true = grind_qf ab in
-    let cbc : contains xs b c ≡ true = grind_qf bc in
-    let cac = contains_trans xs a b c cab cbc in
+    let cab : covers_inner xs a b ≡ true = grind_qf ab in
+    let cbc : covers_inner xs b c ≡ true = grind_qf bc in
+    let cac = covers_inner_trans xs a b c cab cbc in
     grind_qf (ab, bc, cac)
 
 overlap_le_v2 : (xs : Bytes) (u v t : ℕ)
@@ -277,8 +566,8 @@ overlap_le_v2 : (xs : Bytes) (u v t : ℕ)
 overlap_le_v2 xs u v t mu mv le_uv ut vt =
     let nu = width xs u in
     let nv = width xs v in
-    let eq_ut : equal_path xs u t nu ≡ true = grind_qf ut in
-    let eq_vt : equal_path xs v t nv ≡ true = grind_qf vt in
+    let eq_ut : equal_path xs u t nu ≡ true = grind_qf (ut, mu) in
+    let eq_vt : equal_path xs v t nv ≡ true = grind_qf (vt, mv) in
     let eq_uv = equal_path_shared_target xs u v t nu nv le_uv eq_ut eq_vt in
     elim (eq-zero-or-pos (nv - nu)) [
       | inl same_len ↦
@@ -290,7 +579,7 @@ overlap_le_v2 xs u v t mu mv le_uv ut vt =
           let lt_uv : nu < nv = omega diff_len in
           let sep_vt =
             of_all_below nv (λ k. eqb (byte xs (v + 4 + k)) (byte xs (t + 4 + k))) eq_vt nu lt_uv in
-          grind_qf (ut, vt, lt_uv, eq_uv, sep_vt)
+          grind_qf (ut, vt, mu, mv, lt_uv, eq_uv, sep_vt)
     ]
 
 pub overlap_comparable_v2 : (xs : Bytes) (u v t : ℕ)
@@ -310,6 +599,24 @@ overlap_comparable_v2 xs u v t mu mv ut vt =
           grind_qf swapped
     ]
 
+exact_same_target_contains : (xs : Bytes) (p c t : ℕ)
+    → eqb (byte xs (c + 1)) 1 ≡ true
+    → contains_v2 xs c t ≡ true
+    → contains_v2 xs p t ≡ true
+    → contains_v2 xs p c ≡ true
+exact_same_target_contains xs p c t mc1 ct pt =
+    let mt1 : eqb (byte xs (t + 1)) 1 ≡ true = grind_qf (ct, mc1) in
+    let len_eq : width xs c ≡ width xs t = grind_qf (ct, mc1) in
+    let eq_ct : equal_path xs c t (width xs c) ≡ true = grind_qf (ct, mc1) in
+    let tc : contains_v2 xs t c ≡ true =
+      let eq_tc : equal_path xs t c (width xs t) ≡ true =
+        all_below_of_forall (width xs t) (λ j. eqb (byte xs (t + 4 + j)) (byte xs (c + 4 + j))) λ j lt_t.
+          let lt_c : j < width xs c = omega (lt_t, len_eq) in
+          let e = of_all_below (width xs c) (λ k. eqb (byte xs (c + 4 + k)) (byte xs (t + 4 + k))) eq_ct j lt_c in
+          grind_qf e in
+      grind_qf (ct, mc1, mt1, len_eq, eq_tc) in
+    contains_v2_trans xs p t c pt tc
+
 pub none_contain_mono : (xs : Bytes) (ex_b ex_cnt sub target : ℕ)
     → contains_v2 xs sub target ≡ true
     → none_contain xs ex_b ex_cnt target ≡ true
@@ -323,8 +630,8 @@ none_contain_mono xs ex_b ex_cnt sub target sub_t none_t =
         grind_qf (no_j, hit_t)
 
 pub carve_out_contains_sound : (xs : Bytes) (p_inc p_ex p_cnt c_inc c_ex c_cnt target : ℕ)
-    → valid_mode xs c_inc ≡ true
-    → all_below p_cnt (λ p. valid_mode xs (p_ex + 132 * p)) ≡ true
+    → valid_inc_mode xs c_inc ≡ true
+    → all_below p_cnt (λ p. valid_ex_mode xs (p_ex + 132 * p)) ≡ true
     → carve_out_contains xs p_inc p_ex p_cnt c_inc c_ex c_cnt ≡ true
     → carve_out_matches xs c_inc c_ex c_cnt target ≡ true
     → carve_out_matches xs p_inc p_ex p_cnt target ≡ true
@@ -336,24 +643,41 @@ carve_out_contains_sound xs p_inc p_ex p_cnt c_inc c_ex c_cnt target c_mode p_mo
         all_below p_cnt (λ p.
           let p_slot = p_ex + 132 * p in
           not (contains_v2 xs p_slot c_inc)
-          && (not (contains_v2 xs c_inc p_slot) || not (none_contain xs c_ex c_cnt p_slot))) ≡ true =
+          && (not (exclude_overlaps xs c_inc p_slot) || not (none_contain xs c_ex c_cnt p_slot))) ≡ true =
         grind_qf narrowed in
     let p_in_t = contains_v2_trans xs p_inc c_inc target p_in_c c_in_t in
     let p_none_t =
       all_below_of_forall p_cnt (λ p. not (contains_v2 xs (p_ex + 132 * p) target)) λ p within.
         let p_slot = p_ex + 132 * p in
-        let p_mode = of_all_below p_cnt (λ k. valid_mode xs (p_ex + 132 * k)) p_modes p within in
+        let p_mode = of_all_below p_cnt (λ k. valid_ex_mode xs (p_ex + 132 * k)) p_modes p within in
         let p_rule =
           of_all_below p_cnt
             (λ k.
               let s = p_ex + 132 * k in
               not (contains_v2 xs s c_inc)
-              && (not (contains_v2 xs c_inc s) || not (none_contain xs c_ex c_cnt s)))
+              && (not (exclude_overlaps xs c_inc s) || not (none_contain xs c_ex c_cnt s)))
             p_rules p within in
         not_true_of_imp_false (contains_v2 xs p_slot target) λ hit_p.
-          let comp = overlap_comparable_v2 xs p_slot c_inc target p_mode c_mode hit_p c_in_t in
           let c_none_p = none_contain_mono xs c_ex c_cnt p_slot target hit_p c_none_t in
-          grind_qf (comp, p_rule, c_none_p) in
+          elim (valid_mode xs p_slot) as (λ b. valid_mode xs p_slot ≡ b → ⊥) [
+            | true ↦ λ pm12.
+                elim (valid_mode xs c_inc) as (λ b2. valid_mode xs c_inc ≡ b2 → ⊥) [
+                  | true ↦ λ cm12.
+                      let comp = overlap_comparable_v2 xs p_slot c_inc target pm12 cm12 hit_p c_in_t in
+                      grind_qf (pm12, comp, p_rule, c_none_p)
+                  | false ↦ λ not_cm12.
+                      let cm5 : eqb (byte xs (c_inc + 1)) 5 ≡ true = grind_qf (c_mode, not_cm12) in
+                      grind_qf (pm12, cm5, hit_p, c_in_t, p_rule, c_none_p)
+                ] refl
+            | false ↦ λ not_pm12.
+                elim (eqb (byte xs (c_inc + 1)) 1) as (λ b2. eqb (byte xs (c_inc + 1)) 1 ≡ b2 → ⊥) [
+                  | true ↦ λ cm1.
+                      let p_hit_c = exact_same_target_contains xs p_slot c_inc target cm1 c_in_t hit_p in
+                      grind_qf (p_hit_c, p_rule)
+                  | false ↦ λ not_cm1.
+                      grind_qf (p_mode, not_pm12, not_cm1, p_rule, c_none_p)
+                ] refl
+          ] refl in
     grind_qf (p_in_t, p_none_t)
 
 -- Overflow-free subtraction bound in `policy.rt` equals unbounded `ℕ` sum bound.
@@ -437,41 +761,41 @@ active_hop_v2_of_action xs i valid within =
 
 active_hop_modes_v2 : (xs : Bytes) (i : ℕ)
     → hop_v2 xs i ≡ true
-    → (valid_mode xs (inc_slot i) ≡ true)
-      × (all_below (ex_count xs i) (λ j. valid_mode xs (ex_base i + 132 * j)) ≡ true)
+    → (valid_inc_mode xs (inc_slot i) ≡ true)
+      × (all_below (ex_count xs i) (λ j. valid_ex_mode xs (ex_base i + 132 * j)) ≡ true)
 active_hop_modes_v2 xs i hop_ok =
     let kind = expected_kind (hop_ns xs i) in
     let (p6, _) = (and-eq-true_iff _ _).0 hop_ok in
     let (p5, _) = (and-eq-true_iff _ _).0 p6 in
     let (p4, ex_raw) = (and-eq-true_iff _ _).0 p5 in
     let ex_ok : excludes_ok_v2 xs i kind ≡ true = ex_raw in
-    let inc_ok : scope_kind xs (inc_slot i) kind false ≡ true =
+    let inc_ok : scope_inc_v2 xs (inc_slot i) kind ≡ true =
       ((and-eq-true_iff _ _).0 p4).1 in
-    let (e3, _) = (and-eq-true_iff _ _).0 ex_ok in
+    let (e4, _) = (and-eq-true_iff _ _).0 ex_ok in
+    let (e3, _) = (and-eq-true_iff _ _).0 e4 in
     let (e2, _) = (and-eq-true_iff _ _).0 e3 in
-    let (e1, _) = (and-eq-true_iff _ _).0 e2 in
     let ex_each :
         (all_below (ex_count xs i) λ k.
           let sk = ex_base i + 132 * k in
-          scope_kind xs sk kind false
-          && contains_v2 xs (inc_slot i) sk
-          && not (same_scope xs (inc_slot i) sk)) ≡ true =
-      ((and-eq-true_iff _ _).0 e1).1 in
-    let inc_mode = valid_mode_of_scope_kind xs (inc_slot i) kind false inc_ok in
+          scope_ex_v2 xs sk kind
+          && not (contains_v2 xs sk (inc_slot i))
+          && (ltb 2 (byte xs (sk + 1)) || contains_v2 xs (inc_slot i) sk)) ≡ true =
+      ((and-eq-true_iff _ _).0 e2).1 in
+    let inc_mode = valid_inc_mode_of_scope_inc_v2 xs (inc_slot i) kind inc_ok in
     let ex_modes =
-      all_below_of_forall (ex_count xs i) (λ j. valid_mode xs (ex_base i + 132 * j)) λ j within.
+      all_below_of_forall (ex_count xs i) (λ j. valid_ex_mode xs (ex_base i + 132 * j)) λ j within.
         let s = ex_base i + 132 * j in
         let item =
           of_all_below (ex_count xs i)
             (λ k.
               let sk = ex_base i + 132 * k in
-              scope_kind xs sk kind false
-              && contains_v2 xs (inc_slot i) sk
-              && not (same_scope xs (inc_slot i) sk))
+              scope_ex_v2 xs sk kind
+              && not (contains_v2 xs sk (inc_slot i))
+              && (ltb 2 (byte xs (sk + 1)) || contains_v2 xs (inc_slot i) sk))
             ex_each j within in
         let (q1, _) = (and-eq-true_iff _ _).0 item in
-        let sk_ok : scope_kind xs s kind false ≡ true = ((and-eq-true_iff _ _).0 q1).0 in
-        valid_mode_of_scope_kind xs s kind false sk_ok in
+        let sk_ok : scope_ex_v2 xs s kind ≡ true = ((and-eq-true_iff _ _).0 q1).0 in
+        valid_ex_mode_of_scope_ex_v2 xs s kind sk_ok in
     (inc_mode, ex_modes)
 
 subset_trans : (req c p : ℕ) → bit_and req c ≡ req → bit_and c p ≡ c → bit_and req p ≡ req

@@ -196,6 +196,8 @@ impl HarnessSession {
         let engine = EnforcedVfsEngine::new(VfsInitParams {
             source,
             base_snapshot: fix.base_snapshot.clone(),
+            backing: None,
+            delta_overlay: false,
             primary_include: include,
             primary_excludes: vec![exclude],
             review_overlay,
@@ -359,7 +361,8 @@ fn run_shared_conformance_scenarios(session: &HarnessSession, transport: &dyn Fi
         .unwrap()
         .export_review_overlay()
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .candidate;
     let ws_name = capgate_protocol::CanonicalName::parse("conf-ws").unwrap();
     store
         .init_workspace(&ws_name, &session.fix.ws_dir, ProfileId::Default)
@@ -378,6 +381,7 @@ fn run_shared_conformance_scenarios(session: &HarnessSession, transport: &dyn Fi
         Arc::clone(&session.engine),
         store,
         session_id,
+        ProfileId::Default,
         seal,
     );
     send_control_install_chain(&ctl_sock, &supp_raw).unwrap();

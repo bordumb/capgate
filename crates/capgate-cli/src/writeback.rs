@@ -12,7 +12,7 @@ use super::{
     home::{create_private_dir_0700, write_private_file},
 };
 use capgate_files::{open_regular, read_bounded};
-use capgate_protocol::{ObjectId, to_hex};
+use capgate_protocol::{MatchMode, ObjectId, ResourceScope, carve_out_rule_matches, to_hex};
 use capgate_runtime::local_session::{
     CandidateChangeOp, FrozenCandidateManifest, SnapshotEntryKind, SnapshotObject,
     WorkspaceTreeSnapshot,
@@ -39,14 +39,19 @@ impl WritebackStatus {
     }
 }
 
-/// Phase 1 pre-check: confirm every changed path in `manifest` still matches `base_snap` on disk
-/// inside `project_dir` (and contains zero symlinks along the path) and has zero case-only path
-/// collisions before committing apply (`Spec 0029 §3.4`, `Spec 0033 §4`).
+/// Phase 1 pre-check: confirm every changed path in `manifest` satisfies `scope_rule` (if given),
+/// still matches `base_snap` on disk inside `project_dir` (with zero symlinks along the path),
+/// and has zero case-only path collisions before committing apply (`Spec 0029 §3.4`, `Spec 0033 §4`,
+/// `Spec 0037 §3.4.4`).
 pub(super) fn preflight_project_writeback(
     project_dir: &Path,
     manifest: &FrozenCandidateManifest,
     base_snap: &WorkspaceTreeSnapshot,
+    scope_rule: Option<(&ResourceScope, &[ResourceScope])>,
 ) -> CliResult<()> {
+    if let Some((include, excludes)) = scope_rule {
+        verify_manifest_within_scope(manifest, include, excludes)?;
+    }
     check_case_collisions(project_dir, manifest, base_snap)?;
     let mut conflicts = Vec::new();
     for ch in manifest.changes() {
@@ -68,6 +73,36 @@ pub(super) fn preflight_project_writeback(
             ),
         )
         .with_why("refusing to overwrite concurrent edits in the project directory")
+        .into());
+    }
+    Ok(())
+}
+
+/// Defense-in-depth scope check (`Spec 0037 §3.4.4`): reject any manifest entry targeting a path
+/// outside `include \ excludes` (such as a tampered candidate manifest touching `.env*` or
+/// `private/`) before writing anything to the host project directory.
+fn verify_manifest_within_scope(
+    manifest: &FrozenCandidateManifest,
+    include: &ResourceScope,
+    excludes: &[ResourceScope],
+) -> CliResult<()> {
+    let mut violations = Vec::new();
+    for ch in manifest.changes() {
+        let allowed = ResourceScope::parse_fs(MatchMode::Exact, ch.path())
+            .is_ok_and(|exact| carve_out_rule_matches(include, excludes, &exact));
+        if !allowed {
+            violations.push(ch.path().to_owned());
+        }
+    }
+    if !violations.is_empty() {
+        return Err(CliError::new(
+            "writeback_scope_violation",
+            format!(
+                "refusing to apply changes outside the session's granted scope ({})",
+                violations.join(", ")
+            ),
+        )
+        .with_why("every writeback target must satisfy the session's include and --except rules")
         .into());
     }
     Ok(())
@@ -263,6 +298,7 @@ pub(super) fn execute_journaled_writeback(
     manifest: &FrozenCandidateManifest,
     base_snap: &WorkspaceTreeSnapshot,
     candidate_snap: &WorkspaceTreeSnapshot,
+    scope_rule: Option<(&ResourceScope, &[ResourceScope])>,
 ) -> Result<WritebackStatus, WritebackFailure> {
     run_writeback_steps(
         journals_dir,
@@ -271,6 +307,7 @@ pub(super) fn execute_journaled_writeback(
         manifest,
         base_snap,
         candidate_snap,
+        scope_rule,
     )
     .map_err(|cause| WritebackFailure {
         files_total: manifest.changes().len(),
@@ -286,11 +323,15 @@ fn run_writeback_steps(
     manifest: &FrozenCandidateManifest,
     base_snap: &WorkspaceTreeSnapshot,
     candidate_snap: &WorkspaceTreeSnapshot,
+    scope_rule: Option<(&ResourceScope, &[ResourceScope])>,
 ) -> CliResult<WritebackStatus> {
+    if let Some((include, excludes)) = scope_rule {
+        verify_manifest_within_scope(manifest, include, excludes)?;
+    }
     create_private_dir_0700(journals_dir)?;
     let resuming = has_incomplete_journal(journals_dir, session_id);
     if !resuming {
-        preflight_project_writeback(project_dir, manifest, base_snap)?;
+        preflight_project_writeback(project_dir, manifest, base_snap, scope_rule)?;
     }
     write_journal_stage(
         journals_dir,
@@ -688,7 +729,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = preflight_project_writeback(&proj, &manifest, &base_snap)
+        let err = preflight_project_writeback(&proj, &manifest, &base_snap, None)
             .expect_err("modifying a symlink path must fail closed");
         assert!(
             err.to_string().contains("target path is a symlink"),
@@ -742,7 +783,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = preflight_project_writeback(&proj, &manifest, &base_snap)
+        let err = preflight_project_writeback(&proj, &manifest, &base_snap, None)
             .expect_err("case-only collision between src/login.rs and src/Login.rs must fail");
         let cli_err = err
             .downcast_ref::<CliError>()
@@ -793,7 +834,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = preflight_project_writeback(&proj, &manifest, &base_snap)
+        let err = preflight_project_writeback(&proj, &manifest, &base_snap, None)
             .expect_err("case-only rename src/login.rs -> src/Login.rs must fail closed");
         let cli_err = err
             .downcast_ref::<CliError>()
@@ -846,7 +887,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = preflight_project_writeback(&proj, &manifest, &base_snap)
+        let err = preflight_project_writeback(&proj, &manifest, &base_snap, None)
             .expect_err("new nested dir src/Auth colliding with on-disk src/auth must fail closed");
         let cli_err = err
             .downcast_ref::<CliError>()
@@ -854,6 +895,57 @@ mod tests {
         assert_eq!(cli_err.code, "case_collision");
         assert!(cli_err.what.contains("src/Auth"));
         assert!(cli_err.what.contains("src/auth"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn writeback_preflight_rejects_tampered_manifest_targeting_excluded_path() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cg-wb-scope-ex-{}-{}",
+            std::process::id(),
+            capgate_protocol::to_hex(capgate_runtime::random_object_id().unwrap().as_bytes())
+        ));
+        let proj = tmp.join("project");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("src/login.rs"), b"pub fn login() {}\n").unwrap();
+        std::fs::write(proj.join("src/.env"), b"SECRET=keep-me\n").unwrap();
+
+        let inc = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src").unwrap();
+        let ex_env = ResourceScope::parse_fs(MatchMode::SegmentPrefix, ".env").unwrap();
+        let base_snap = WorkspaceTreeSnapshot::scan_subset_dir(&proj, &inc, &[ex_env]).unwrap();
+
+        // Tamper candidate snapshot directly to inject an excluded `src/.env` entry.
+        let mut cand_entries = base_snap.entries().clone();
+        cand_entries.insert(
+            "src/.env".to_owned(),
+            SnapshotObject::new_file("src/.env", 0o644, b"SECRET=overwritten\n".to_vec()).unwrap(),
+        );
+        let cand_snap = WorkspaceTreeSnapshot::from_entries_checked(cand_entries).unwrap();
+        let base_raw = base_snap.encode_canonical();
+        let cand_raw = cand_snap.encode_canonical();
+        let manifest = FrozenCandidateManifest::build(
+            capgate_runtime::random_object_id().unwrap(),
+            capgate_runtime::random_object_id().unwrap(),
+            1,
+            &base_snap,
+            &base_raw,
+            &cand_snap,
+            &cand_raw,
+        )
+        .unwrap();
+
+        let err =
+            preflight_project_writeback(&proj, &manifest, &base_snap, Some((&inc, &[ex_env])))
+                .expect_err("tampered manifest touching excluded src/.env must fail closed");
+        let cli_err = err
+            .downcast_ref::<CliError>()
+            .expect("expected structured CliError");
+        assert_eq!(cli_err.code, "writeback_scope_violation");
+        assert!(cli_err.what.contains("src/.env"));
+        assert_eq!(
+            std::fs::read(proj.join("src/.env")).unwrap(),
+            b"SECRET=keep-me\n"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

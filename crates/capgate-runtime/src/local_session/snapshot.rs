@@ -96,6 +96,12 @@ pub struct WorkspaceTreeSnapshot {
 }
 
 impl WorkspaceTreeSnapshot {
+    pub fn empty() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
     pub fn entries(&self) -> &BTreeMap<String, SnapshotObject> {
         &self.entries
     }
@@ -300,6 +306,18 @@ impl WorkspaceTreeSnapshot {
             ));
         }
         let inc_rel = include.path_str();
+        let mut entries = BTreeMap::new();
+        let mut total_bytes = 0u64;
+        let ctx = SubsetScanCtx {
+            root,
+            include,
+            excludes,
+        };
+        if include.match_mode() == MatchMode::WholeTree {
+            scan_subset_children(&ctx, root, "", &mut entries, &mut total_bytes)?;
+            enforce_merged_limits(&entries)?;
+            return Ok(Self { entries });
+        }
         if inc_rel.is_empty() {
             return Err(RuntimeError::Filesystem(
                 "subset scan requires a non-empty relative path inside the project".into(),
@@ -313,14 +331,7 @@ impl WorkspaceTreeSnapshot {
                 "symlinks are forbidden in managed workspace: {inc_rel}"
             )));
         }
-        let mut entries = BTreeMap::new();
-        let mut total_bytes = 0u64;
         insert_ancestor_dirs(inc_rel, &mut entries);
-        let ctx = SubsetScanCtx {
-            root,
-            include,
-            excludes,
-        };
         scan_subset_entry(
             &ctx,
             &target,
@@ -333,7 +344,7 @@ impl WorkspaceTreeSnapshot {
     }
 }
 
-fn verify_no_symlink_ancestors(root: &Path, rel: &str) -> Result<(), RuntimeError> {
+pub(super) fn verify_no_symlink_ancestors(root: &Path, rel: &str) -> Result<(), RuntimeError> {
     let mut cur = root.to_path_buf();
     for seg in rel.split('/') {
         cur.push(seg);
@@ -419,7 +430,11 @@ fn scan_subset_children(
     }
     children.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, full_path) in children {
-        let rel = format!("{prefix}/{name}");
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
         scan_subset_entry(ctx, &full_path, rel, entries, total_bytes)?;
     }
     Ok(())
@@ -592,7 +607,7 @@ fn resolve_relative_symlink_path(
     Ok(resolved)
 }
 
-fn resolve_contained_symlink_target(
+pub(super) fn resolve_contained_symlink_target(
     root: &Path,
     start_rel: &str,
     boundary: Option<(&ResourceScope, &[ResourceScope])>,

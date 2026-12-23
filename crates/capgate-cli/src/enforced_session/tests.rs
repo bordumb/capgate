@@ -1495,3 +1495,131 @@ fn metered_filesystem_grant_enforces_exact_quota_on_open_handles() {
     assert_eq!(vfs.read(login.ino, fh, 0, 1), Err(VfsFault::Denied));
     vfs.release(login.ino, fh).unwrap();
 }
+
+#[test]
+fn whole_tree_root_lookup_and_opendir_fail_closed_after_revocation_without_live_tracker() {
+    let fx = LiveGatewayFixture::start("whole-tree-root-revoke", SCHEMA_VERSION_V2);
+    let worker = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let scope_all = ResourceScope::parse_fs(MatchMode::WholeTree, "").unwrap();
+    let mask_rl =
+        CallOperation::ReadFile.required_mask() | CallOperation::ListDirectory.required_mask();
+    let chain_raw = mint_root_grant_v2(
+        &fx.root_kp,
+        &worker.public_key(),
+        fx.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: scope_all,
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: mask_rl,
+            can_delegate: false,
+            not_before: fx.now - 60,
+            exp: fx.now + 300,
+        },
+    )
+    .unwrap();
+    let chain = DelegationChain::decode_exact(&chain_raw).unwrap();
+    let source = KeyringGatewaySource::connect_primary(SourceConnectParams {
+        leaf_key: worker,
+        primary_chain: chain.clone(),
+        epoch: fx.epoch.clone(),
+        gateway_pub: fx.gw_pub.clone(),
+        gateway_socket: fx.sock_path.clone(),
+        now: fx.now,
+    })
+    .unwrap();
+    let mut vfs = EnforcedVfsEngine::new(VfsInitParams {
+        source,
+        base_snapshot: fx.base_snapshot.clone(),
+        backing: None,
+        delta_overlay: false,
+        primary_include: scope_all,
+        primary_excludes: Vec::new(),
+        review_overlay: false,
+        budgets: OverlayBudgets::default(),
+    })
+    .unwrap();
+
+    // Before revocation: missing file under WholeTree root returns Missing, opendir succeeds.
+    assert_eq!(vfs.lookup(INO_ROOT, "absent.txt"), Err(VfsFault::Missing));
+    let dir_fh = vfs.opendir(INO_ROOT).unwrap();
+    vfs.release(INO_ROOT, dir_fh).unwrap();
+
+    // Revoke primary grant over socket.
+    fx.revoke_chain_hop(&chain, 0);
+
+    // After revocation: both lookup of an absent file and opendir/getattr on INO_ROOT MUST fail closed.
+    assert_eq!(vfs.lookup(INO_ROOT, "absent.txt"), Err(VfsFault::Denied));
+    assert_eq!(vfs.opendir(INO_ROOT), Err(VfsFault::Denied));
+    assert_eq!(vfs.getattr(INO_ROOT, None), Err(VfsFault::Denied));
+}
+
+#[test]
+fn whole_tree_root_metered_grant_fails_closed_after_revocation_with_live_tracker() {
+    use super::revocation::SessionRevocationTracker;
+    use capgate_protocol::QuotaLimit;
+
+    let tracker = Arc::new(SessionRevocationTracker::default());
+    let tracker_obs = Arc::clone(&tracker);
+    let fx = LiveGatewayFixture::start_observed(
+        "whole-tree-metered-revoke",
+        SCHEMA_VERSION_V2,
+        |_| {},
+        move |gw| tracker_obs.sync_from_store(gw.store()),
+    );
+    let worker = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let scope_all = ResourceScope::parse_fs(MatchMode::WholeTree, "").unwrap();
+    let mask_rl =
+        CallOperation::ReadFile.required_mask() | CallOperation::ListDirectory.required_mask();
+    let chain_raw = mint_root_grant_v2(
+        &fx.root_kp,
+        &worker.public_key(),
+        fx.deployment.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: scope_all,
+            excludes: Vec::new(),
+            quotas: vec![QuotaLimit::new(0, 1, 20).unwrap()],
+            mask: mask_rl,
+            can_delegate: false,
+            not_before: fx.now - 60,
+            exp: fx.now + 300,
+        },
+    )
+    .unwrap();
+    let chain = DelegationChain::decode_exact(&chain_raw).unwrap();
+    let source = KeyringGatewaySource::connect_primary_with_revocation(
+        SourceConnectParams {
+            leaf_key: worker,
+            primary_chain: chain.clone(),
+            epoch: fx.epoch.clone(),
+            gateway_pub: fx.gw_pub.clone(),
+            gateway_socket: fx.sock_path.clone(),
+            now: fx.now,
+        },
+        Some(tracker),
+    )
+    .unwrap();
+    let mut vfs = EnforcedVfsEngine::new(VfsInitParams {
+        source,
+        base_snapshot: fx.base_snapshot.clone(),
+        backing: None,
+        delta_overlay: false,
+        primary_include: scope_all,
+        primary_excludes: Vec::new(),
+        review_overlay: false,
+        budgets: OverlayBudgets::default(),
+    })
+    .unwrap();
+
+    assert_eq!(vfs.lookup(INO_ROOT, "absent.txt"), Err(VfsFault::Missing));
+    let dir_fh = vfs.opendir(INO_ROOT).unwrap();
+    vfs.release(INO_ROOT, dir_fh).unwrap();
+
+    fx.revoke_chain_hop(&chain, 0);
+
+    assert_eq!(vfs.lookup(INO_ROOT, "absent.txt"), Err(VfsFault::Denied));
+    assert_eq!(vfs.opendir(INO_ROOT), Err(VfsFault::Denied));
+    assert_eq!(vfs.getattr(INO_ROOT, None), Err(VfsFault::Denied));
+}

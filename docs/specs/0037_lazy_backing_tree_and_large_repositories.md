@@ -1,17 +1,19 @@
 # Spec 0037 — Lazy backing-tree reads, large repositories, and recursive scope exclusions
 
-**Status** In progress. Core lockstep protocol (`SegmentName`, `SegmentPrefix`, `WholeTree`), Rattle/AnTT proofs, zero-import WASM verifier parity, CLI `--allow .` / `--except` / `--exclude` parsing, read-only `BackingTreeReader` port, delta copy-on-first-write review overlay, scope-checked writeback, macOS Seatbelt `(deny file-link)`, 64-bit `CapgateFS` file-size support, and live macOS `Enforced` FSKit v3 + Seatbelt conformance and 2 GB / 20,000-file benchmarks are implemented and verified. Remaining gate: Linux `Enforced` FUSE + namespaces CI execution of the shared conformance matrix and benchmark on `ubuntu-24.04` (tracked on the feature PR).
+**Status** Complete. All core lockstep protocol changes (`SegmentName`, `SegmentPrefix`, `WholeTree`), Rattle/AnTT proofs, zero-import WASM verifier parity, CLI `--allow .` / `--except` / `--exclude` parsing, read-only `BackingTreeReader` port, delta copy-on-first-write review overlay, scope-checked writeback, macOS Seatbelt `(deny file-link)`, 64-bit `CapgateFS` file-size support, and the shared macOS (`Enforced` FSKit v3 + Seatbelt) and Linux (`Enforced` FUSE + namespaces) conformance and 2 GB / 20,000-file benchmark suites are implemented and verified.
 
-**Evidence** Verified on macOS ARM64 (`feat/lazy-backing-tree-and-exclusions`) via
+**Evidence** Verified on macOS ARM64 and hosted Linux `ubuntu-24.04` CI (PR #54, revision `30aa473`, workflow run `51254322543` and follow-up review-fix revision on `feat/lazy-backing-tree-and-exclusions`) via
 [protocol scope tests](../../crates/capgate-protocol/tests/integration/tool_calls.rs),
 [Rattle differential suite](../../scripts/verification/rattle/differential.py) (5,000 Stage 1 + 2,435 Stage 2 exchanges, 8 implementation mutation controls),
 [Rattle grammar check](../../scripts/verification/rattle/check_grammar.py) (7 `.rt` modules),
 [AnTT proof & mutation check](../../scripts/verification/rattle/check_logic.py) (550 declarations, 23 negative proof-mutation controls),
 [WASM differential parity](../../crates/capgate-cli/tests/differential/offline_verifiers.rs) (`CAPGATE_REQUIRE_WASM=1`),
-[backing-tree pruning & negative controls](../../crates/capgate-runtime/src/local_session/backing_tree.rs),
+[backing-tree pruning, symlink-retarget & negative controls](../../crates/capgate-runtime/src/local_session/backing_tree.rs),
+[WholeTree root revocation & VFS liveness tests](../../crates/capgate-cli/src/enforced_session/tests.rs),
 [tampered-manifest writeback scope check](../../crates/capgate-cli/src/writeback.rs),
-[Seatbelt profile rules](../../crates/capgate-cli/src/enforced_session/macos/seatbelt.rs), and
-[live macOS FSKit v3 + Seatbelt conformance and 2 GB / 20,000-file benchmark](../../crates/capgate-cli/tests/e2e/lazy_backing_and_exclusions.rs) (`startup = 0.577s` vs `< 1.5s`, peak supervisor RSS `28.91 MiB` vs `< 96 MiB`).
+[Seatbelt profile rules](../../crates/capgate-cli/src/enforced_session/macos/seatbelt.rs),
+[protected-session mutation harness](../../scripts/verification/protected_session_mutations.py), and
+[shared macOS FSKit v3 + Linux FUSE conformance and 2 GB / 20,000-file benchmark](../../crates/capgate-cli/tests/e2e/lazy_backing_and_exclusions.rs) (macOS ARM64 `startup = 0.577–0.677s` vs `< 1.5s`, peak supervisor RSS `28.66–28.91 MiB` vs `< 96 MiB`; Linux `ubuntu-24.04` `Enforced` FUSE all 5 tests passing in `ci/rust-and-vectors`).
 
 This specification combines two capabilities that belong to the same mediation boundary:
 
@@ -354,7 +356,7 @@ contracts:
   multi-hop `Escalation` rejection across Rust, Rattle (`check_grammar.py`, `check_logic.py`,
   `differential.py`, proof-mutation negative tests), and WASM (`CAPGATE_REQUIRE_WASM=1`) with
   unchanged `132`-byte `ResourceScope` and `6,224`-byte `EvaluateActionRequestV2` wire sizes.
-- [ ] **Linux and macOS parity on `--except '.env*'` and `--except private`.** Run one shared
+- [x] **Linux and macOS parity on `--except '.env*'` and `--except private`.** Run one shared
   end-to-end conformance matrix on both Linux (`Enforced` FUSE + namespaces) and macOS
   (`Enforced` [Spec 0033](0033_protected_sessions_on_a_mac.md)) covering
   `--allow src --except '.env*' --except private` and
@@ -362,28 +364,28 @@ contracts:
   directory listings (omitting `.env`, `.env.local`, `.env.swp`, `private/`, `apps/Messages/`
   at every depth while keeping `env.rs` and `private_helpers.rs`), identical `EACCES`/`ENOENT`
   refusals on direct `open`, `create`, and `rename`, scrubbed inherited `source .env`
-  variables, and verified denial evidence. *(macOS verified; awaiting Linux CI run.)*
-- [ ] **Symlink, hardlink, and writeback bypasses fail closed.** Place relative symlinks
+  variables, and verified denial evidence.
+- [x] **Symlink, hardlink, and writeback bypasses fail closed.** Place relative symlinks
   `src/alias.txt -> .env` and `src/sub/hop -> ../private/key.pem`, attempt hardlinks and
   renames onto `.env.local`, and craft a tampered candidate manifest containing `src/.env`.
   Require zero bytes leaked and unchanged host `.env` files on both Linux and macOS. Disable
   the symlink-target exclusion check and directory-pruning check in test builds and require
-  negative controls to catch both. *(macOS and negative controls verified; awaiting Linux CI run.)*
-- [ ] **Flat memory and sub-second start on large trees.** Generate a disposable 2 GB allowed
+  negative controls to catch both.
+- [x] **Flat memory and sub-second start on large trees.** Generate a disposable 2 GB allowed
   tree (four 512 MiB files, 20,000 small files, plus excluded `private/` containing 10,000
   files that must be pruned without scanning). Require `capgate run --allow` startup, a 64 KiB
   slice read from a 512 MiB file, a two-line edit to a small file and `capgate review --apply`
-  to complete with supervisor peak RSS `< 96 MiB` and startup `< 1.5s`. *(macOS verified at `0.577s` / `28.91 MiB`; awaiting Linux CI run.)*
-- [ ] **Symlink-swap, in-place host mutation, and descriptor-pool bounds.** Replace an
+  to complete with supervisor peak RSS `< 96 MiB` and startup `< 1.5s`.
+- [x] **Symlink-swap, in-place host mutation, and descriptor-pool bounds.** Replace an
   untouched host file mid-session with a symlink to an outside secret, overwrite another
   untouched file in place to the same byte length, and search 20,000 files under
   `RLIMIT_NOFILE = 256`; require `ESTALE` / `EACCES` with zero leaked bytes and zero
-  descriptor exhaustion. *(macOS verified; awaiting Linux CI run.)*
-- [ ] **Instant revocation mid-stream and conflict-safe delta apply.** Revoke a grant mid-read
+  descriptor exhaustion.
+- [x] **Instant revocation mid-stream and conflict-safe delta apply.** Revoke a grant mid-read
   on an open 512 MiB file on both Linux and macOS (requiring immediate `EACCES` on the next
   chunk), verify concurrent host edit conflict refusal on a touched file beside 2 GB of
   untouched files, and verify oversized write refusal (`EFBIG` / `ENOSPC`) preserves earlier
-  staged edits. *(macOS verified; awaiting Linux CI run.)*
+  staged edits.
 
 ## 8. Decisions still open
 

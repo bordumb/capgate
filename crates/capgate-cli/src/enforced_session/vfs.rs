@@ -192,9 +192,7 @@ impl EnforcedVfsEngine {
         let child_scope =
             ResourceScope::parse_fs(MatchMode::Exact, &child_path).map_err(|_| VfsFault::Denied)?;
 
-        let is_whole_tree_root =
-            parent_path.is_empty() && self.primary_include.match_mode() == MatchMode::WholeTree;
-        if is_whole_tree_root || self.is_granted_list_dir(&parent_path, now) {
+        if self.is_whole_tree_root(&parent_path) || self.is_granted_list_dir(&parent_path, now) {
             if !self.is_path_potentially_authorized(&child_scope, now)
                 && !self.visible_tree.contains_key(&child_path)
             {
@@ -641,11 +639,11 @@ impl EnforcedVfsEngine {
     }
 
     fn check_dir_live(&mut self, dir_path: &str, now: u64) -> Result<(), VfsFault> {
+        if dir_path.is_empty() {
+            return self.verify_primary_or_fast(now);
+        }
         if !self.source.has_live_tracker() {
             return self.verify_directory_access(dir_path, now);
-        }
-        if dir_path.is_empty() {
-            return self.verify_route_live_fast(0, now);
         }
         let scope =
             ResourceScope::parse_fs(MatchMode::Exact, dir_path).map_err(|_| VfsFault::Denied)?;
@@ -705,7 +703,7 @@ impl EnforcedVfsEngine {
         }
         match kind {
             VfsNodeKind::Directory => {
-                if self.is_granted_list_dir(path, now) {
+                if self.is_whole_tree_root(path) || self.is_granted_list_dir(path, now) {
                     self.check_dir_live(path, now)?;
                 }
                 Ok(self.build_attr(ino, path, VfsNodeKind::Directory, 0))
@@ -721,7 +719,7 @@ impl EnforcedVfsEngine {
         now: u64,
     ) -> Result<VfsAttr, VfsFault> {
         if self.is_overlay_dirty_file(path) {
-            self.verify_route_live_fast(0, now)?;
+            self.verify_primary_or_fast(now)?;
         } else {
             let scope =
                 ResourceScope::parse_fs(MatchMode::Exact, path).map_err(|_| VfsFault::Denied)?;
@@ -754,7 +752,7 @@ impl EnforcedVfsEngine {
     ) -> Result<VfsAttr, VfsFault> {
         match kind {
             VfsNodeKind::Directory => {
-                if self.is_granted_list_dir(path, now) {
+                if self.is_whole_tree_root(path) || self.is_granted_list_dir(path, now) {
                     self.verify_directory_access(path, now)?;
                 }
                 Ok(self.build_attr(ino, path, VfsNodeKind::Directory, 0))
@@ -783,7 +781,7 @@ impl EnforcedVfsEngine {
 
     fn verify_directory_access(&mut self, dir_path: &str, now: u64) -> Result<(), VfsFault> {
         if dir_path.is_empty() {
-            return Ok(());
+            return self.probe_primary_live(now);
         }
         if self.overlay.is_some()
             && (self.overlay_dirty_paths.contains(dir_path)
@@ -920,6 +918,10 @@ impl EnforcedVfsEngine {
 
     fn is_overlay_dirty_file(&self, path: &str) -> bool {
         self.overlay.is_some() && self.overlay_dirty_paths.contains(path)
+    }
+
+    fn is_whole_tree_root(&self, dir_path: &str) -> bool {
+        dir_path.is_empty() && self.primary_include.match_mode() == MatchMode::WholeTree
     }
 
     fn is_granted_list_dir(&self, dir_path: &str, now: u64) -> bool {

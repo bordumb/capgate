@@ -292,6 +292,7 @@ impl BoundedFdPool {
 /// - Keeps at most `MAX_OPEN_HOST_FDS` (`64`) host file descriptors open
 pub struct PinnedHostTreeReader {
     root: PathBuf,
+    root_dev_ino: (u64, u64),
     include: ResourceScope,
     excludes: Vec<ResourceScope>,
     index: BTreeMap<String, BackingEntryMeta>,
@@ -339,6 +340,13 @@ impl PinnedHostTreeReader {
             ));
         }
         let canon_root = std::fs::canonicalize(root).map_err(io_err)?;
+        let canon_meta = std::fs::symlink_metadata(&canon_root).map_err(io_err)?;
+        if canon_meta.file_type().is_symlink() || !canon_meta.is_dir() {
+            return Err(RuntimeError::Filesystem(
+                "workspace source root must be a non-symlink directory".into(),
+            ));
+        }
+        let root_dev_ino = meta_dev_ino(&canon_meta);
         let ctx = IndexWalkCtx {
             root: &canon_root,
             include: &include,
@@ -354,6 +362,7 @@ impl PinnedHostTreeReader {
         walk_root(&ctx, &mut index, &mut pruned_dirs)?;
         Ok(Self {
             root: canon_root,
+            root_dev_ino,
             include,
             excludes,
             index,
@@ -396,6 +405,17 @@ impl PinnedHostTreeReader {
         meta: &BackingEntryMeta,
         pin: HostFilePin,
     ) -> Result<PathBuf, BackingReadError> {
+        let root_meta =
+            std::fs::symlink_metadata(&self.root).map_err(|_| BackingReadError::Stale)?;
+        if root_meta.file_type().is_symlink()
+            || !root_meta.is_dir()
+            || meta_dev_ino(&root_meta) != self.root_dev_ino
+        {
+            return Err(BackingReadError::Stale);
+        }
+        if let Some(expected_target) = meta.resolved_rel.as_deref() {
+            self.verify_indexed_symlink_target(rel_path, expected_target)?;
+        }
         let target_rel = meta.resolved_rel.as_deref().unwrap_or(rel_path);
         if let Some((parent_rel, _)) = target_rel.rsplit_once('/')
             && verify_no_symlink_ancestors(&self.root, parent_rel).is_err()
@@ -408,6 +428,28 @@ impl PinnedHostTreeReader {
             return Err(BackingReadError::Stale);
         }
         Ok(full)
+    }
+
+    fn verify_indexed_symlink_target(
+        &self,
+        rel_path: &str,
+        expected_target: &str,
+    ) -> Result<(), BackingReadError> {
+        let (resolved_path, _) = resolve_contained_symlink_target(
+            &self.root,
+            rel_path,
+            Some((&self.include, &self.excludes)),
+        )
+        .map_err(|_| BackingReadError::Stale)?;
+        let resolved_rel = resolved_path
+            .strip_prefix(&self.root)
+            .ok()
+            .and_then(|p| p.to_str())
+            .ok_or(BackingReadError::Stale)?;
+        if resolved_rel != expected_target {
+            return Err(BackingReadError::Stale);
+        }
+        Ok(())
     }
 
     fn open_verified_file(
@@ -738,6 +780,17 @@ fn insert_index_ancestors(rel: &str, index: &mut BTreeMap<String, BackingEntryMe
 }
 
 #[cfg(unix)]
+fn meta_dev_ino(meta: &Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn meta_dev_ino(_meta: &Metadata) -> (u64, u64) {
+    (0, 0)
+}
+
+#[cfg(unix)]
 fn normalized_file_mode(meta: &Metadata) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     if (meta.permissions().mode() & 0o111) != 0 {
@@ -837,18 +890,29 @@ mod tests {
         std::fs::create_dir_all(dir.join("app")).unwrap();
         std::fs::write(dir.join("app/a.txt"), "AAAA1111").unwrap();
         std::fs::write(dir.join("app/b.txt"), "BBBB2222").unwrap();
+        std::fs::write(dir.join("app/c.txt"), "CCCC3333").unwrap();
+        symlink("c.txt", dir.join("app/alias.txt")).unwrap();
         std::fs::write(dir.join("outside.txt"), "OUTSIDE!").unwrap();
 
         let inc = ResourceScope::parse_fs(MatchMode::PrefixSubtree, "app").unwrap();
         let reader = PinnedHostTreeReader::index_host_tree(&dir, inc, vec![], 1024).unwrap();
         assert_eq!(reader.read_at("app/a.txt", 0, 8).unwrap(), b"AAAA1111");
         assert_eq!(reader.read_at("app/b.txt", 0, 8).unwrap(), b"BBBB2222");
+        assert_eq!(reader.read_at("app/alias.txt", 0, 8).unwrap(), b"CCCC3333");
 
         // Swap `app/a.txt` with a symlink to `../outside.txt`:
         std::fs::remove_file(dir.join("app/a.txt")).unwrap();
         symlink("../outside.txt", dir.join("app/a.txt")).unwrap();
         assert_eq!(
             reader.read_at("app/a.txt", 0, 8).unwrap_err(),
+            BackingReadError::Stale
+        );
+
+        // Retarget indexed relative symlink `app/alias.txt` mid-session while `c.txt` is unchanged:
+        std::fs::remove_file(dir.join("app/alias.txt")).unwrap();
+        symlink("../outside.txt", dir.join("app/alias.txt")).unwrap();
+        assert_eq!(
+            reader.read_at("app/alias.txt", 0, 8).unwrap_err(),
             BackingReadError::Stale
         );
 

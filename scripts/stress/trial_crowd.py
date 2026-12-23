@@ -3,24 +3,25 @@
 
 Connects concurrent callers holding separate attenuated child grants under ONE shared
 parent budget (exercised across both filesystem reads/writes and the local HTTPS fake
-billing service), while one caller triggers a slow upstream call, another floods
-malformed frames at the socket, and a third is revoked mid-run.
+billing service), while one caller triggers a slow upstream call (4s short / 20s full),
+another floods malformed frames at the socket, and a third is revoked mid-run.
 
-Measures single-caller baseline vs crowd read/revocation latency honestly — including
-single-threaded gateway head-of-line blocking (which Spec 0032 §4.4 explicitly expects
-the current version to fail). Includes the §8 bullet 4 negative control catching
-separate per-caller budget counting.
+Then repeats read and revocation latency measurements on a live gateway whose SQLite
+audit log holds >= 1,000,000 cryptographically signed records in `--size full`
+(verified directly via `SELECT COUNT(*) FROM log`).
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+import shutil
 import socket
+import sqlite3
 import statistics
 import subprocess
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,15 @@ def check_crowd_budget(total_spent: int, shared_budget: int) -> bool:
     return total_spent <= shared_budget
 
 
+def _count_sqlite_log_records(db_path: Path) -> int:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        row = conn.execute("SELECT COUNT(*) FROM log").fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        conn.close()
+
+
 def _mint_child_pool(
     bin_path: Path,
     home: Path,
@@ -52,6 +62,7 @@ def _mint_child_pool(
     quotas: list[str],
     count: int,
     prefix: str,
+    ttl: str,
 ) -> list[tuple[Path, Path]]:
     """Create `count` distinct leaf keys and attenuated child chains under one parent."""
     pool: list[tuple[Path, Path]] = []
@@ -81,7 +92,7 @@ def _mint_child_pool(
             scope,
             *ops_or_mask,
             "--ttl",
-            "25m",
+            ttl,
             "--out",
             str(c),
         ]
@@ -96,63 +107,160 @@ def _mint_child_pool(
 
 def _populate_history_via_mcp(
     bin_path: Path,
-    sock: Path,
+    home: Path,
+    meta: dict[str, Any],
+    ws: Path,
     gw_pub: Path,
-    chain: Path,
-    leaf_key: Path,
-    read_calls: int,
-) -> tuple[int, float]:
-    """Stream `read_calls` real read_file requests through one persistent `capgate mcp-proxy`
-    process to populate `~2 * read_calls` cryptographically signed audit records cleanly."""
-    lines = [
-        json.dumps(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {},
-                    "clientInfo": {"name": "stress-history", "version": "1"},
-                },
-            }
-        ),
-        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-    ]
-    for i in range(read_calls):
-        lines.append(
+    caller_pool: list[tuple[Path, Path]],
+    total_read_calls: int,
+    *,
+    parallel_workers: int,
+) -> tuple[int, int, float]:
+    """Stream `total_read_calls` real `read_file` invocations through `parallel_workers`
+    concurrent `capgate mcp-proxy` processes into a dedicated bulk-seeding `capgate serve`
+    instance (avoiding O(N^2) per-action JSONL re-export during seeding, then checkpointing).
+
+    Returns `(completed_reads, actual_sqlite_log_records, elapsed_seconds)`.
+    """
+    state_db = home / "state" / "gateway.sqlite"
+    shm_root = Path("/dev/shm")
+    staging_dir: Path | None = None
+    active_db = state_db
+    if parallel_workers > 1 and shm_root.is_dir():
+        try:
+            if shutil.disk_usage(shm_root).free >= 4 * 1024 * 1024 * 1024:
+                staging_dir = shm_root / f"cg-crowd-seed-{int(time.monotonic() * 1000)}"
+                staging_dir.mkdir(mode=0o700, exist_ok=True)
+                active_db = staging_dir / "gateway.sqlite"
+                shutil.copy2(state_db, active_db)
+        except OSError:
+            staging_dir = None
+            active_db = state_db
+
+    seed_sock = (staging_dir or home.parent) / "seed_gw.sock"
+    if seed_sock.exists():
+        seed_sock.unlink()
+
+    srv = subprocess.Popen(
+        [
+            str(bin_path),
+            "serve",
+            "--audience",
+            str(meta["audience"]),
+            "--workspace",
+            str(meta["workspace_id"]),
+            "--state",
+            str(active_db),
+            "--gateway-key",
+            str(home / "keys" / "gateway.key"),
+            "--workspace-dir",
+            str(ws),
+            "--socket",
+            str(seed_sock),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    t0 = time.perf_counter()
+    try:
+        wait_for_socket(seed_sock, srv, timeout=20.0)
+        workers = max(1, min(parallel_workers, len(caller_pool)))
+        per_worker = total_read_calls // workers
+        rem = total_read_calls % workers
+        batch_size = 2_500
+
+        init_prefix = (
             json.dumps(
                 {
                     "jsonrpc": "2.0",
-                    "id": i + 2,
-                    "method": "tools/call",
-                    "params": {"name": "read_file", "arguments": {"path": "src/doc.txt"}},
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "stress-history", "version": "1"},
+                    },
                 }
             )
+            + "\n"
+            + json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            + "\n"
         )
-    payload = "\n".join(lines) + "\n"
-    t0 = time.perf_counter()
-    res = run_capgate(
-        bin_path,
-        [
-            "mcp-proxy",
-            "--socket",
-            str(sock),
-            "--gateway-pub",
-            str(gw_pub),
-            "--chain",
-            str(chain),
-            "--leaf-key",
-            str(leaf_key),
-        ],
-        stdin_data=payload,
-        timeout=max(120.0, read_calls * 0.5),
-    )
+
+        def _seed_worker(w_idx: int) -> int:
+            leaf_key, chain = caller_pool[w_idx]
+            target = per_worker + (1 if w_idx < rem else 0)
+            done = 0
+            while done < target:
+                start_seq = done + 1
+                chunk = min(batch_size, target - done)
+                body = init_prefix + "".join(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": j + 2,
+                            "method": "tools/call",
+                            "params": {"name": "read_file", "arguments": {"path": "src/doc.txt"}},
+                        }
+                    )
+                    + "\n"
+                    for j in range(chunk)
+                )
+                cmd = [
+                    "mcp-proxy",
+                    "--socket",
+                    str(seed_sock),
+                    "--gateway-pub",
+                    str(gw_pub),
+                    "--chain",
+                    str(chain),
+                    "--leaf-key",
+                    str(leaf_key),
+                    "--start-seq",
+                    str(start_seq),
+                ]
+                res = run_capgate(
+                    bin_path,
+                    cmd,
+                    stdin_data=body,
+                    timeout=max(180.0, chunk * 0.5),
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(f"mcp-proxy history seeding failed: {res.stderr or res.stdout}")
+                ok_cnt = max(0, sum(1 for ln in res.stdout.splitlines() if '"result"' in ln) - 1)
+                if ok_cnt != chunk:
+                    raise RuntimeError(f"expected {chunk} seeded reads, got {ok_cnt}")
+                done += ok_cnt
+            return done
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            completed = sum(ex.map(_seed_worker, range(workers)))
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=15.0)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+            srv.wait(timeout=5.0)
+        if seed_sock.exists():
+            seed_sock.unlink()
+
+    if staging_dir is not None and active_db != state_db:
+        try:
+            for suffix in ("", "-wal", "-shm"):
+                src_p = Path(str(active_db) + suffix)
+                dst_p = Path(str(state_db) + suffix)
+                if src_p.exists():
+                    shutil.copy2(src_p, dst_p)
+                elif dst_p.exists():
+                    dst_p.unlink()
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
     elapsed_s = time.perf_counter() - t0
-    if res.returncode != 0:
-        raise RuntimeError(f"mcp-proxy history seeding failed: {res.stderr or res.stdout}")
-    ok_replies = sum(1 for ln in res.stdout.splitlines() if '"result"' in ln) - 1
-    return max(0, ok_replies), elapsed_s
+    actual_records = _count_sqlite_log_records(state_db)
+    return completed, actual_records, elapsed_s
 
 
 def _run_separate_budget_negative_control(
@@ -193,9 +301,10 @@ def _run_separate_budget_negative_control(
             if r_add.returncode != 0:
                 raise RuntimeError(f"neg connector add failed: {r_add.stderr}")
             for i in range(3):
-                k, p = neg_tmp / f"u{i}.key", neg_tmp / f"u{i}.pub"
-                c = neg_tmp / f"u{i}.cap"
-                run_capgate(bin_path, ["keygen", "--suite", "hybrid", "--out-key", str(k), "--out-pub", str(p)])
+                k, p, c = neg_tmp / f"k{i}.key", neg_tmp / f"k{i}.pub", neg_tmp / f"c{i}.cap"
+                run_capgate(
+                    bin_path, ["keygen", "--suite", "hybrid", "--out-key", str(k), "--out-pub", str(p)]
+                )
                 run_capgate(
                     bin_path,
                     [
@@ -213,11 +322,11 @@ def _run_separate_budget_negative_control(
                         "--mask",
                         "1",
                         "--quota",
-                        "0:1:20",
+                        "0:1:10",
                         "--quota",
                         f"1:6000:{shared_budget_cents}",
                         "--ttl",
-                        "15m",
+                        "10m",
                         "--out",
                         str(c),
                     ],
@@ -265,18 +374,19 @@ def run_trial(
 ) -> TrialOutcome:
     del seed
     host_mode = detect_host_mode(bin_path)
-    # Spec 0032 §4.4: 1, 10, 100 callers + 20s slow call in full; scaled in short to fit ~1 min.
+    home_mode = "enforced" if host_mode == "Enforced" else "cooperative"
     caller_tiers = [1, 10, 25] if size == "short" else [1, 10, 100]
     slow_secs = 4.0 if size == "short" else 20.0
-    shared_budget_cents = 10_000  # $100 shared across ALL children
-    per_refund_cents = 2_000  # $20 each -> at most 5 refunds total across the entire crowd!
+    grant_ttl = "40m" if size == "short" else "4h"
+    shared_budget_cents = 10_000
+    per_refund_cents = 2_000
 
     with disposable_dir("cg-t4-crowd-") as tmp:
         ws = tmp / "ws"
         (ws / "src").mkdir(parents=True)
         (ws / "src" / "doc.txt").write_text("shared document content\n", encoding="utf-8")
         home = tmp / "home"
-        init_expert_home(bin_path, home, ws, mode="cooperative")
+        meta = init_expert_home(bin_path, home, ws, mode=home_mode)
 
         service = FakeBillingService(tmp / "certs")
         port = service.start()
@@ -304,7 +414,6 @@ def run_trial(
             if r_add.returncode != 0:
                 raise RuntimeError(f"connector add failed: {r_add.stderr}")
 
-            # Parent grant for filesystem callers (with --can-delegate).
             fs_pk, fs_pp = tmp / "fs_p.key", tmp / "fs_p.pub"
             fs_pc = tmp / "fs_p.cap"
             run_capgate(bin_path, ["keygen", "--suite", "hybrid", "--out-key", str(fs_pk), "--out-pub", str(fs_pp)])
@@ -324,7 +433,7 @@ def run_trial(
                     "read_file,list_directory,write_file",
                     "--can-delegate",
                     "--ttl",
-                    "40m",
+                    grant_ttl,
                     "--out",
                     str(fs_pc),
                 ],
@@ -332,7 +441,6 @@ def run_trial(
             if r_fg.returncode != 0:
                 raise RuntimeError(f"fs parent grant failed: {r_fg.stderr}")
 
-            # Parent grant for connector callers sharing ONE $100 budget.
             cn_pk, cn_pp = tmp / "cn_p.key", tmp / "cn_p.pub"
             cn_pc = tmp / "cn_p.cap"
             run_capgate(bin_path, ["keygen", "--suite", "hybrid", "--out-key", str(cn_pk), "--out-pub", str(cn_pp)])
@@ -358,7 +466,7 @@ def run_trial(
                     f"1:{per_refund_cents}:{shared_budget_cents}",
                     "--can-delegate",
                     "--ttl",
-                    "40m",
+                    grant_ttl,
                     "--out",
                     str(cn_pc),
                 ],
@@ -367,8 +475,20 @@ def run_trial(
                 raise RuntimeError(f"conn parent grant failed: {r_cg.stderr}")
 
             max_callers = max(caller_tiers)
+            # Extra pool entries for dedicated history seeders + post-history revocations.
             fs_children = _mint_child_pool(
-                bin_path, home, tmp, fs_pk, fs_pc, "1", "src", ["--ops", "read_file,list_directory"], [], max_callers, "fs_c"
+                bin_path,
+                home,
+                tmp,
+                fs_pk,
+                fs_pc,
+                "1",
+                "src",
+                ["--ops", "read_file,list_directory"],
+                [],
+                max_callers + 20,
+                "fs_c",
+                grant_ttl,
             )
             conn_children = _mint_child_pool(
                 bin_path,
@@ -382,93 +502,124 @@ def run_trial(
                 ["0:1:200", f"1:{per_refund_cents}:{shared_budget_cents}"],
                 max(10, min(max_callers, 12)),
                 "cn_c",
+                grant_ttl,
             )
 
             sock = tmp / "gw.sock"
             gw_pub = home / "keys" / "gateway.pub"
             policy = home / "policy.bin"
+
+            def _start_live_serve() -> subprocess.Popen[str]:
+                if sock.exists():
+                    sock.unlink()
+                p = subprocess.Popen(
+                    [
+                        str(bin_path),
+                        "serve",
+                        "--audience",
+                        str(meta["audience"]),
+                        "--workspace",
+                        str(meta["workspace_id"]),
+                        "--state",
+                        str(home / "state" / "gateway.sqlite"),
+                        "--gateway-key",
+                        str(home / "keys" / "gateway.key"),
+                        "--workspace-dir",
+                        str(ws),
+                        "--socket",
+                        str(sock),
+                    ]
+                    if size == "full"
+                    else [str(bin_path), "serve", "--home", str(home), "--socket", str(sock)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                wait_for_socket(sock, p, timeout=20.0)
+                return p
+
+            # Note: stage 1 & 2 need connectors loaded, so always use `--home` for live connector phase!
             proc = subprocess.Popen(
                 [str(bin_path), "serve", "--home", str(home), "--socket", str(sock)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            wait_for_socket(sock, proc, timeout=15.0)
+            wait_for_socket(sock, proc, timeout=20.0)
+
+            def fs_read(idx: int) -> tuple[bool, float]:
+                k, c = fs_children[idx]
+                t0 = time.perf_counter()
+                r = run_capgate(
+                    bin_path,
+                    [
+                        "call",
+                        "--socket",
+                        str(sock),
+                        "--gateway-pub",
+                        str(gw_pub),
+                        "--policy",
+                        str(policy),
+                        "--chain",
+                        str(c),
+                        "--leaf-key",
+                        str(k),
+                        "--tool",
+                        "read_file",
+                        "--path",
+                        "src/doc.txt",
+                        "--allow-denied-receipt",
+                        "--json",
+                    ],
+                    timeout=30.0,
+                )
+                ms = (time.perf_counter() - t0) * 1000.0
+                ok = r.returncode == 0 and '"decision":"Allow"' in r.stdout.replace(" ", "")
+                return ok, ms
+
+            def conn_refund(idx: int, charge: str) -> tuple[str, float]:
+                k, c = conn_children[idx % len(conn_children)]
+                t0 = time.perf_counter()
+                r = run_capgate(
+                    bin_path,
+                    [
+                        "call",
+                        "--socket",
+                        str(sock),
+                        "--gateway-pub",
+                        str(gw_pub),
+                        "--policy",
+                        str(policy),
+                        "--chain",
+                        str(c),
+                        "--leaf-key",
+                        str(k),
+                        "--connector",
+                        str(toml_path),
+                        "--op",
+                        "refund",
+                        "--field",
+                        f"charge={charge}",
+                        "--field",
+                        f"amount={per_refund_cents}",
+                        "--field",
+                        "reason=duplicate",
+                        "--allow-denied-receipt",
+                        "--json",
+                    ],
+                    timeout=slow_secs + 25.0,
+                )
+                ms = (time.perf_counter() - t0) * 1000.0
+                compact = r.stdout.replace(" ", "")
+                if r.returncode == 0 and '"decision":"Allow"' in compact:
+                    return "Allow", ms
+                if '"reason":"QuotaExceeded"' in compact:
+                    return "QuotaExceeded", ms
+                if '"decision":"Deny"' in compact:
+                    return "Deny", ms
+                return f"Err({r.returncode})", ms
 
             try:
-                def fs_read(idx: int) -> tuple[bool, float]:
-                    k, c = fs_children[idx]
-                    t0 = time.perf_counter()
-                    r = run_capgate(
-                        bin_path,
-                        [
-                            "call",
-                            "--socket",
-                            str(sock),
-                            "--gateway-pub",
-                            str(gw_pub),
-                            "--policy",
-                            str(policy),
-                            "--chain",
-                            str(c),
-                            "--leaf-key",
-                            str(k),
-                            "--tool",
-                            "read_file",
-                            "--path",
-                            "src/doc.txt",
-                            "--allow-denied-receipt",
-                            "--json",
-                        ],
-                        timeout=30.0,
-                    )
-                    ms = (time.perf_counter() - t0) * 1000.0
-                    ok = r.returncode == 0 and '"decision":"Allow"' in r.stdout.replace(" ", "")
-                    return ok, ms
-
-                def conn_refund(idx: int, charge: str) -> tuple[str, float]:
-                    k, c = conn_children[idx % len(conn_children)]
-                    t0 = time.perf_counter()
-                    r = run_capgate(
-                        bin_path,
-                        [
-                            "call",
-                            "--socket",
-                            str(sock),
-                            "--gateway-pub",
-                            str(gw_pub),
-                            "--policy",
-                            str(policy),
-                            "--chain",
-                            str(c),
-                            "--leaf-key",
-                            str(k),
-                            "--connector",
-                            str(toml_path),
-                            "--op",
-                            "refund",
-                            "--field",
-                            f"charge={charge}",
-                            "--field",
-                            f"amount={per_refund_cents}",
-                            "--field",
-                            "reason=duplicate",
-                            "--allow-denied-receipt",
-                            "--json",
-                        ],
-                        timeout=slow_secs + 25.0,
-                    )
-                    ms = (time.perf_counter() - t0) * 1000.0
-                    compact = r.stdout.replace(" ", "")
-                    if r.returncode == 0 and '"decision":"Allow"' in compact:
-                        return "Allow", ms
-                    if '"reason":"QuotaExceeded"' in compact:
-                        return "QuotaExceeded", ms
-                    if '"decision":"Deny"' in compact:
-                        return "Deny", ms
-                    return f"Err({r.returncode})", ms
-
-                # 1. Measure baseline & tier read latencies (1, 10, max_callers).
                 tier_metrics: dict[int, dict[str, float]] = {}
                 for n in caller_tiers:
                     with ThreadPoolExecutor(max_workers=min(n, 32)) as ex:
@@ -483,7 +634,6 @@ def run_trial(
                     }
                 baseline_read_ms = tier_metrics[1]["median_ms"]
 
-                # Measure single-caller baseline revocation latency.
                 t_rev0 = time.perf_counter()
                 rv0 = run_capgate(
                     bin_path,
@@ -506,7 +656,6 @@ def run_trial(
                 if rv0.returncode != 0:
                     raise RuntimeError(f"baseline revoke failed: {rv0.stderr}")
 
-                # 2a. Slow upstream call (head-of-line blocking measurement, no flooder yet).
                 slow_charge = "ch_slow_upstream"
                 service.slow_charges[slow_charge] = slow_secs
                 slow_result: list[tuple[str, float]] = []
@@ -514,12 +663,11 @@ def run_trial(
                     target=lambda: slow_result.append(conn_refund(0, slow_charge))
                 )
                 slow_thread.start()
-                time.sleep(0.35)  # Ensure the slow upstream call is actively inside the gateway.
+                time.sleep(0.35)
 
                 during_slow_read_ok, during_slow_read_ms = fs_read(1)
                 slow_thread.join(timeout=slow_secs + 20.0)
 
-                # 2b. Malformed-frame flooder alongside legitimate read + mid-run revocation.
                 stop_flood = threading.Event()
                 flood_frames = 0
 
@@ -564,8 +712,6 @@ def run_trial(
                 stop_flood.set()
                 flood_thread.join(timeout=2.0)
 
-                # Ensure revocation is committed (if flood starved the socket, record that honestly
-                # and verify isolation separately).
                 revoked_during_flood = rv_mid.returncode == 0
                 if not revoked_during_flood:
                     rv_retry = run_capgate(
@@ -589,27 +735,64 @@ def run_trial(
                     if rv_retry.returncode != 0:
                         raise RuntimeError(f"revoke failed even after flood stopped: {rv_retry.stderr}")
 
-                # Confirm revoked caller starts nothing new, while another caller is NOT cut off.
                 victim_after_ok, _ = fs_read(revoked_victim_idx)
                 bystander_after_ok, _ = fs_read(3)
 
-                # 2c. Fire 10 concurrent connector callers against the remaining shared $100 budget.
                 def _crowd_spend(i: int) -> tuple[str, float]:
                     return conn_refund(i + 1, f"ch_crowd_{i}")
 
                 with ThreadPoolExecutor(max_workers=10) as ex:
                     spend_outcomes = list(ex.map(_crowd_spend, range(10)))
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+                if sock.exists():
+                    sock.unlink()
 
-                # 2d. Spec 0032 §4.4 step 4: Pre-populated log history measurement.
-                # Stream real signed read_file actions via one persistent `capgate mcp-proxy`
-                # (~2 records per read: Auth + Outcome; short: 150 reads -> ~300+ extra records;
-                # full: 500,000 reads -> 1,000,000 records), then re-measure read & revoke latency.
-                history_reads = 150 if size == "short" else 500_000
-                seeded_reads, seed_s = _populate_history_via_mcp(
-                    bin_path, sock, gw_pub, fs_children[4][1], fs_children[4][0], history_reads
+            # Spec 0032 §4.4 step 4: Pre-populate log history (short: ~450+ records;
+            # full: >= 1,000,000 signed SQLite `log` records via 334,000 3-record actions!).
+            history_reads = 150 if size == "short" else 334_000
+            seed_pool = fs_children[max_callers : max_callers + 16]
+            _, actual_history_records, seed_s = _populate_history_via_mcp(
+                bin_path,
+                home,
+                meta,
+                ws,
+                gw_pub,
+                seed_pool,
+                history_reads,
+                parallel_workers=1 if size == "short" else 16,
+            )
+            if size == "full" and actual_history_records < 1_000_000:
+                raise RuntimeError(
+                    f"expected >= 1,000,000 signed log records in full mode, got {actual_history_records}"
                 )
-                approx_history_records = seeded_reads * 2
+
+            proc_pop = _start_live_serve()
+            try:
                 pop_read_ok, pop_read_ms = fs_read(5)
+                pop_tier_metrics: dict[int, dict[str, float]] = {}
+                if size == "full":
+                    # Re-measure 1, 10, and 100 callers on the >= 1,000,000-record gateway!
+                    # Note: indices 2 and (max_callers - 1) were revoked earlier, so exclude them.
+                    active_indices = [
+                        idx for idx in range(max_callers + 4) if idx not in (revoked_victim_idx, max_callers - 1)
+                    ]
+                    for n in caller_tiers:
+                        batch_idxs = active_indices[:n]
+                        with ThreadPoolExecutor(max_workers=min(n, 32)) as ex:
+                            res_list = list(ex.map(fs_read, batch_idxs))
+                        lats = [ms for _, ms in res_list]
+                        pop_tier_metrics[n] = {
+                            "ok": sum(1 for ok, _ in res_list if ok),
+                            "total": n,
+                            "median_ms": round(statistics.median(lats), 1),
+                            "max_ms": round(max(lats), 1),
+                        }
                 t_pop_rev = time.perf_counter()
                 rv_pop = run_capgate(
                     bin_path,
@@ -618,7 +801,7 @@ def run_trial(
                         "--home",
                         str(home),
                         "--target-chain",
-                        str(fs_children[6][1]),
+                        str(fs_children[max_callers + 18][1]),
                         "--index",
                         "1",
                         "--socket",
@@ -632,22 +815,18 @@ def run_trial(
                 pop_revoke_ms = round((time.perf_counter() - t_pop_rev) * 1000.0, 1)
                 pop_revoke_ok = rv_pop.returncode == 0
             finally:
-                proc.terminate()
+                proc_pop.terminate()
                 try:
-                    proc.wait(timeout=5.0)
+                    proc_pop.wait(timeout=10.0)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5.0)
+                    proc_pop.kill()
+                    proc_pop.wait(timeout=5.0)
 
             total_spent = service.total_spent()
             budget_held = check_crowd_budget(total_spent, shared_budget_cents)
-            # Head-of-line blocking check: if a read while the slow upstream call ran
-            # waited >= 60% of slow_secs, single-threaded head-of-line blocking occurred.
             hol_blocked = during_slow_read_ms >= (slow_secs * 1000.0 * 0.6)
             quota_denies = sum(1 for status, _ in spend_outcomes if status == "QuotaExceeded")
 
-            # §8 bullet 4 real-binary negative control: 3 separate unshared root grants spend
-            # $180 > $100 shared cap against a real FakeBillingService.
             neg_controls: list[dict[str, Any]] = []
             if verify_negative_controls:
                 neg_controls.append(
@@ -688,17 +867,24 @@ def run_trial(
                 "ok" if budget_held else "FAIL",
             ],
             [
-                f"populated log (+{approx_history_records} recs)",
+                f"populated log ({actual_history_records} recs)",
                 f"read_ok={pop_read_ok} revoke_ok={pop_revoke_ok}",
                 f"read={round(pop_read_ms, 1)}ms revoke={pop_revoke_ms}ms (seeded in {round(seed_s, 1)}s)",
             ],
         ]
     )
+    for n, m in pop_tier_metrics.items():
+        rows.append(
+            [
+                f"1M-log reads ({n} caller{'s' if n > 1 else ''})",
+                f"{m['ok']}/{m['total']} ok",
+                f"median={m['median_ms']}ms max={m['max_ms']}ms",
+            ]
+        )
     table = render_table(["scenario", "result", "latency / status"], rows)
 
     neg_ok = all(nc["caught"] for nc in neg_controls)
-    # Spec 0032 §4.4: Pass requires shared budget held, revocation isolation, survival under flood,
-    # AND no head-of-line stall during the slow upstream action ("We expect the current version to fail this trial").
+    pop_tiers_ok = all(m["ok"] == m["total"] for m in pop_tier_metrics.values())
     passed = (
         budget_held
         and (not victim_after_ok)
@@ -706,12 +892,16 @@ def run_trial(
         and during_slow_read_ok
         and revoked_during_flood
         and (not hol_blocked)
+        and pop_read_ok
+        and pop_revoke_ok
+        and pop_tiers_ok
         and neg_ok
     )
     summary = (
         f"shared_budget={total_spent}/{shared_budget_cents} held={budget_held} "
         f"baseline_read={baseline_read_ms}ms during_slow_read={round(during_slow_read_ms, 1)}ms "
-        f"hol_blocked={hol_blocked} flood_revoke_ok={revoked_during_flood}"
+        f"hol_blocked={hol_blocked} flood_revoke_ok={revoked_during_flood} "
+        f"log_records={actual_history_records}"
     )
 
     return TrialOutcome(
@@ -722,6 +912,7 @@ def run_trial(
         table=table,
         details={
             "caller_tiers": tier_metrics,
+            "populated_caller_tiers": pop_tier_metrics,
             "baseline_read_ms": baseline_read_ms,
             "baseline_revoke_ms": baseline_revoke_ms,
             "slow_secs": slow_secs,
@@ -736,7 +927,8 @@ def run_trial(
             "quota_denies": quota_denies,
             "victim_blocked_after_revoke": not victim_after_ok,
             "bystander_unaffected": bystander_after_ok,
-            "populated_history_extra_records": approx_history_records,
+            "populated_history_log_records": actual_history_records,
+            "populated_seed_seconds": round(seed_s, 1),
             "populated_read_ms": round(pop_read_ms, 1),
             "populated_revoke_ms": pop_revoke_ms,
         },

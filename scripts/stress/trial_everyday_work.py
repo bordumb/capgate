@@ -50,7 +50,7 @@ def _git(cwd: Path, args: list[str]) -> None:
         ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
         cwd=cwd,
         env=env,
-        timeout=30.0,
+        timeout=120.0,
     )
     if res.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {res.stderr or res.stdout}")
@@ -153,13 +153,40 @@ def materialize_short_fixture(spec: dict[str, Any], dest: Path) -> Path:
 
 
 def clone_full_project(spec: dict[str, Any], dest: Path) -> Path:
-    """Clone a pinned public repository for --size full."""
+    """Clone a pinned public repository for --size full and prepare local dependencies."""
     res = run_cmd(
         ["git", "clone", "--depth", "50", "--branch", spec["ref"], spec["repo"], str(dest)],
-        timeout=180.0,
+        timeout=300.0,
     )
     if res.returncode != 0:
         raise RuntimeError(f"clone failed for {spec['id']}: {res.stderr}")
+    pid = spec["id"]
+    if pid in ("ripgrep", "serde"):
+        fetch = run_cmd(["cargo", "fetch"], cwd=dest, timeout=180.0)
+        if fetch.returncode != 0:
+            raise RuntimeError(f"cargo fetch failed for {pid}: {fetch.stderr}")
+    elif pid == "express":
+        npm_res = run_cmd(["npm", "install", "--no-audit", "--no-fund"], cwd=dest, timeout=240.0)
+        if npm_res.returncode != 0:
+            raise RuntimeError(f"npm install failed for {pid}: {npm_res.stderr}")
+    elif pid == "cobra":
+        go_res = run_cmd(["go", "mod", "download"], cwd=dest, timeout=180.0)
+        if go_res.returncode != 0:
+            raise RuntimeError(f"go mod download failed for {pid}: {go_res.stderr}")
+    elif pid in ("flask", "requests"):
+        pip_res = run_cmd(
+            [sys.executable, "-m", "pip", "install", "--quiet", "--break-system-packages", "-e", "."],
+            cwd=dest,
+            timeout=240.0,
+        )
+        if pip_res.returncode != 0:
+            pip_fallback = run_cmd(
+                [sys.executable, "-m", "pip", "install", "--quiet", "-e", "."],
+                cwd=dest,
+                timeout=240.0,
+            )
+            if pip_fallback.returncode != 0:
+                raise RuntimeError(f"pip install -e . failed for {pid}: {pip_res.stderr}")
     return dest
 
 
@@ -518,7 +545,7 @@ def _probe_whole_workspace_init(bin_path: Path, proj_dir: Path, scratch: Path) -
             "--source-dir",
             str(proj_dir),
         ],
-        timeout=30.0,
+        timeout=120.0,
     )
     return {
         "ok": res.returncode == 0,

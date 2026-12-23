@@ -10,6 +10,9 @@ use super::vfs::EnforcedVfsEngine;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
+/// Maximum single-operation file read/write payload across the delivery port (256 KiB).
+pub(crate) const MAX_PORT_FILE_IO_BYTES: usize = 256 * 1024;
+
 /// Closed set of typed filesystem mutations against a writable review overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FileMutation {
@@ -190,9 +193,12 @@ fn dispatch_file_op(
             fh,
             offset,
             size,
-        } => Ok(FileOpReply::Data {
-            bytes: engine.read(ino, fh, offset, size)?,
-        }),
+        } => {
+            let capped = size.min(MAX_PORT_FILE_IO_BYTES as u32);
+            Ok(FileOpReply::Data {
+                bytes: engine.read(ino, fh, offset, capped)?,
+            })
+        }
         FileOpRequest::ReadDir { ino, fh, offset } => Ok(FileOpReply::DirEntries {
             entries: engine.readdir(ino, fh, offset)?,
         }),

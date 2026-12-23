@@ -20,7 +20,7 @@ use super::super::terminal::TerminalRelay;
 use super::super::types::VfsFault;
 use super::wire::{
     GuestSessionStart, LINK_PROTOCOL_VERSION, LinkError, LinkFrame, MAX_ACTIVE_STREAMS,
-    MAX_IN_FLIGHT_REQUESTS, MAX_STREAM_CHUNK_BYTES, read_frame, write_frame,
+    MAX_IN_FLIGHT_REQUESTS, MAX_STREAM_CHUNK_BYTES, StreamPhase, read_frame, write_frame,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -33,13 +33,18 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+struct GuestStreamEntry {
+    peer: TcpStream,
+    phase: StreamPhase,
+}
+
 struct GuestLinkMux {
     writer: Mutex<UnixStream>,
     next_req_id: AtomicU64,
     next_stream_id: AtomicU32,
     pending_file_ops: Mutex<BTreeMap<u64, mpsc::Sender<Result<FileOpReply, VfsFault>>>>,
     pending_streams: Mutex<BTreeMap<u32, mpsc::Sender<Result<(), ()>>>>,
-    active_streams: Mutex<BTreeMap<u32, TcpStream>>,
+    active_streams: Mutex<BTreeMap<u32, GuestStreamEntry>>,
     closed: AtomicBool,
 }
 
@@ -77,8 +82,23 @@ impl GuestLinkMux {
             }
         }
         if let Ok(mut active) = self.active_streams.lock() {
-            for (_, stream) in std::mem::take(&mut *active) {
-                let _ = stream.shutdown(Shutdown::Both);
+            for (_, entry) in std::mem::take(&mut *active) {
+                let _ = entry.peer.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    fn mark_local_half_closed(&self, stream_id: u32) {
+        if let Ok(mut active) = self.active_streams.lock() {
+            let remove = match active.get_mut(&stream_id) {
+                Some(entry) => {
+                    entry.phase = entry.phase.on_local_half_close();
+                    entry.phase == StreamPhase::Closed
+                }
+                None => false,
+            };
+            if remove {
+                active.remove(&stream_id);
             }
         }
     }
@@ -103,20 +123,28 @@ impl GuestLinkMux {
             }
             LinkFrame::StreamData { stream_id, data } => {
                 if let Ok(mut active) = self.active_streams.lock()
-                    && let Some(peer) = active.get_mut(&stream_id)
-                    && peer.write_all(&data).is_err()
+                    && let Some(entry) = active.get_mut(&stream_id)
+                    && entry.peer.write_all(&data).is_err()
                 {
-                    let _ = peer.shutdown(Shutdown::Both);
+                    let _ = entry.peer.shutdown(Shutdown::Both);
                     active.remove(&stream_id);
                     let _ = self.send(0, &LinkFrame::StreamReset { stream_id });
                 }
                 true
             }
             LinkFrame::StreamHalfClose { stream_id } => {
-                if let Ok(active) = self.active_streams.lock()
-                    && let Some(peer) = active.get(&stream_id)
-                {
-                    let _ = peer.shutdown(Shutdown::Write);
+                if let Ok(mut active) = self.active_streams.lock() {
+                    let remove = match active.get_mut(&stream_id) {
+                        Some(entry) => {
+                            let _ = entry.peer.shutdown(Shutdown::Write);
+                            entry.phase = entry.phase.on_peer_half_close();
+                            entry.phase == StreamPhase::Closed
+                        }
+                        None => false,
+                    };
+                    if remove {
+                        active.remove(&stream_id);
+                    }
                 }
                 true
             }
@@ -127,13 +155,18 @@ impl GuestLinkMux {
                     let _ = tx.send(Err(()));
                 }
                 if let Ok(mut active) = self.active_streams.lock()
-                    && let Some(peer) = active.remove(&stream_id)
+                    && let Some(entry) = active.remove(&stream_id)
                 {
-                    let _ = peer.shutdown(Shutdown::Both);
+                    let _ = entry.peer.shutdown(Shutdown::Both);
                 }
                 true
             }
-            LinkFrame::HostShutdown => false,
+            LinkFrame::HostShutdown => {
+                // Ask the supervisor loop to terminate the child cleanly, while keeping the link
+                // open so final FUSE releases and `GuestExited` complete.
+                linux_sys::request_termination();
+                true
+            }
             LinkFrame::GuestReady { .. }
             | LinkFrame::SessionStart(_)
             | LinkFrame::FileRequest(_)
@@ -197,7 +230,7 @@ pub(crate) fn run_guest_helper(link_socket: &Path) -> Result<i32, String> {
     let LinkFrame::SessionStart(start) = first else {
         return Err("host did not send SessionStart after GuestReady".into());
     };
-    let child_spec = build_linux_child_spec(&start)?;
+    let child_spec = build_linux_child_spec(&start, link_socket)?;
     // Fork isolated child BEFORE spawning any background link/FUSE threads.
     let spawned = linux_sys::spawn_isolated_fuse_child(child_spec)?;
 
@@ -214,6 +247,9 @@ pub(crate) fn run_guest_helper(link_socket: &Path) -> Result<i32, String> {
                     break;
                 }
             }
+            // Shared-fate: if the host link closes or dies unexpectedly, terminate the isolated
+            // child immediately instead of letting it linger until natural exit.
+            linux_sys::request_termination();
             reader_mux.close_all();
         })
         .map_err(|e| format!("spawn guest link reader: {e}"))?;
@@ -263,6 +299,7 @@ pub(crate) fn run_guest_helper(link_socket: &Path) -> Result<i32, String> {
         &LinkFrame::GuestExited {
             exit_code,
             degraded_detach,
+            ran_startup_check: true,
         },
     );
     mux.close_all();
@@ -270,7 +307,10 @@ pub(crate) fn run_guest_helper(link_socket: &Path) -> Result<i32, String> {
     Ok(exit_code)
 }
 
-fn build_linux_child_spec(start: &GuestSessionStart) -> Result<linux_sys::LinuxChildSpec, String> {
+fn build_linux_child_spec(
+    start: &GuestSessionStart,
+    link_socket: &Path,
+) -> Result<linux_sys::LinuxChildSpec, String> {
     let protected = ProtectedDirs {
         homes: Vec::new(),
         private: Vec::new(),
@@ -298,11 +338,19 @@ fn build_linux_child_spec(start: &GuestSessionStart) -> Result<linux_sys::LinuxC
             env_pairs.push((static_key, v.clone()));
         }
     }
+    let link_canon = link_socket
+        .canonicalize()
+        .unwrap_or_else(|_| link_socket.to_path_buf());
+    let forbidden_dirs = link_canon
+        .parent()
+        .map(|p| vec![p.to_path_buf()])
+        .unwrap_or_default();
+    let forbidden_files = vec![link_canon];
 
     Ok(linux_sys::LinuxChildSpec {
         read_only_mount: start.read_only_mount,
-        forbidden_dirs: Vec::new(),
-        forbidden_files: Vec::new(),
+        forbidden_dirs,
+        forbidden_files,
         env_pairs,
         with_endpoint: start.with_endpoint,
         with_terminal: start.with_terminal,
@@ -414,7 +462,13 @@ fn bridge_one_guest_stream(mut client: TcpStream, mux: Arc<GuestLinkMux>) {
         let Ok(mut active) = mux.active_streams.lock() else {
             return;
         };
-        active.insert(stream_id, writer_peer);
+        active.insert(
+            stream_id,
+            GuestStreamEntry {
+                peer: writer_peer,
+                phase: StreamPhase::Open,
+            },
+        );
     }
     if mux.send(0, &LinkFrame::StreamOpen { stream_id }).is_err()
         || rx.recv().unwrap_or(Err(())).is_err()
@@ -431,6 +485,7 @@ fn bridge_one_guest_stream(mut client: TcpStream, mux: Arc<GuestLinkMux>) {
         match client.read(&mut buf) {
             Ok(0) => {
                 let _ = mux.send(0, &LinkFrame::StreamHalfClose { stream_id });
+                mux.mark_local_half_closed(stream_id);
                 return;
             }
             Ok(n) => {
@@ -444,12 +499,18 @@ fn bridge_one_guest_stream(mut client: TcpStream, mux: Arc<GuestLinkMux>) {
                     )
                     .is_err()
                 {
+                    if let Ok(mut active) = mux.active_streams.lock() {
+                        active.remove(&stream_id);
+                    }
                     let _ = client.shutdown(Shutdown::Both);
                     return;
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => {
+                if let Ok(mut active) = mux.active_streams.lock() {
+                    active.remove(&stream_id);
+                }
                 let _ = mux.send(0, &LinkFrame::StreamReset { stream_id });
                 return;
             }

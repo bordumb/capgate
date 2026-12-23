@@ -740,9 +740,11 @@ impl KeyringGatewaySource {
                     .map_or(SequenceHint::Stopped, SequenceHint::Ready);
                 match outcome {
                     ExecOutcome::Succeeded => Some(output.ok_or(VfsFault::ExecutionFailed)),
-                    ExecOutcome::Failed | ExecOutcome::NotExecuted | ExecOutcome::Unknown => {
-                        Some(Err(VfsFault::ExecutionFailed))
-                    }
+                    ExecOutcome::Failed
+                    | ExecOutcome::NotExecuted
+                    | ExecOutcome::Unknown
+                    | ExecOutcome::TimedOut
+                    | ExecOutcome::PreconditionFailed => Some(Err(VfsFault::ExecutionFailed)),
                 }
             }
             Ok(ObservationOutcome::FallbackIndividual) => None,

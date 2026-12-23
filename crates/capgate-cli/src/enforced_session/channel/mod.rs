@@ -23,8 +23,12 @@ mod tests;
 mod traffic;
 
 pub(crate) use self::connector::{OutboundConnector, PublicDialer};
+#[cfg(test)]
+pub(crate) use self::endpoint::ConnectionOpener;
 pub(crate) use self::endpoint::RunningEndpoint;
 pub(crate) use self::grant::{ChannelGrant, mint_channel_grant};
+#[cfg(test)]
+pub(crate) use self::lifecycle::Refusal;
 pub(crate) use self::lifecycle::{Lifecycle, LivenessGuard};
 pub(crate) use self::opener::GatewayOpener;
 pub(crate) use self::target::ChannelTarget;

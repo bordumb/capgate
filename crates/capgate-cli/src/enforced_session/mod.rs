@@ -39,7 +39,7 @@ use self::channel::{
 use self::control::{ControlEndpointGuard, RunningControlServer};
 use self::ipc_source::{KeyringGatewaySource, SourceConnectParams};
 use self::link::{
-    host::{HostLinkOutcome, SingleAcceptLinkServer, serve_host_link},
+    host::{HostLinkOutcome, SingleAcceptLinkServer, serve_host_link_with_shutdown},
     wire::GuestSessionStart,
 };
 use self::port::SessionDeliveryPort;
@@ -65,6 +65,7 @@ use capgate_runtime::{
     random_object_id,
 };
 use capgate_sdk::{KeyPair, ValidatedEpoch};
+use std::io::IsTerminal;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -220,6 +221,13 @@ pub(crate) fn run_enforced_fuse_session(
     if req.command.is_empty() {
         return Err("capgate run requires a command after '--'".into());
     }
+    if req
+        .host_feature_paths
+        .iter()
+        .any(|p| p.as_os_str().is_empty())
+    {
+        return Err("host feature probe path must not be empty".into());
+    }
     let _ = verify_session_mode_with_supervisor(
         Some(EnforcementMode::Enforced),
         req.epoch.policy().mode,
@@ -276,6 +284,9 @@ pub(crate) fn run_enforced_linked_session(
     attach_guest: impl FnOnce(&Path) -> Result<LinkedGuestChild, String>,
 ) -> Result<EnforcedSessionEnd, String> {
     let store = req.store;
+    #[cfg(target_os = "linux")]
+    let _signals = linux_sys::SignalHandlerGuard::install()
+        .map_err(|e| format!("install host session signals: {e}"))?;
     let mut host = start_linked_host(req, primary_chain)?;
     let outcome = run_link_exchange(
         attach_guest,
@@ -286,6 +297,7 @@ pub(crate) fn run_enforced_linked_session(
     let HostLinkOutcome {
         exit_code,
         degraded_detach,
+        ran_startup_check,
     } = match outcome {
         Ok(ok) => ok,
         Err(err) => {
@@ -308,6 +320,7 @@ pub(crate) fn run_enforced_linked_session(
         embedded_running: host.embedded_running.take(),
         exit_code,
         degraded_detach,
+        ran_startup_check,
     })
 }
 
@@ -331,18 +344,13 @@ fn start_linked_host(
     let prepared = prepare_session_state(&req, ctl_guard.socket_path())?;
     let (embedded_gw, gw_sock, gw_pub) = prepare_gateway_endpoint(&req, &prepared)?;
     publish_session_metadata(&req, &prepared, embedded_gw.is_some(), &gw_sock)?;
-    let (env_pairs, install_git_refusal_shim) = build_guest_env(&req, &prepared);
-    let (channel_bundle, outbound_addr) =
+    let started_channel =
         start_linked_channel(req.channel.take(), embedded_gw.as_ref(), req.epoch, &gw_pub)?;
-    let (channel, liveness) = channel_bundle.unzip();
-    let start_spec = build_guest_start_spec(
-        req.changes,
-        outbound_addr.is_some(),
-        install_git_refusal_shim,
-        env_pairs,
-        &req.setup,
-        req.command,
-    );
+    let (channel, liveness, outbound_addr) = match started_channel {
+        Some(ch) => (Some(ch.endpoint), Some(ch.liveness), Some(ch.addr)),
+        None => (None, None, None),
+    };
+    let start_spec = build_guest_start_spec(&req, &prepared, outbound_addr.is_some());
     let seal = Arc::new(SealGuard::new(req.setup.passed.clone(), || {
         prepared
             .base_snapshot
@@ -427,62 +435,66 @@ fn prepare_session_state(
     Ok(prepared)
 }
 
+struct StartedLinkedChannel {
+    endpoint: RunningEndpoint,
+    liveness: LivenessGuard,
+    addr: std::net::SocketAddr,
+}
+
 fn start_linked_channel(
     channel: Option<ChannelGrant>,
     embedded_gw: Option<&PreparedEmbeddedGateway>,
     epoch: &ValidatedEpoch,
     gw_pub: &EncodedKey,
-) -> Result<
-    (
-        Option<(RunningEndpoint, LivenessGuard)>,
-        Option<std::net::SocketAddr>,
-    ),
-    String,
-> {
+) -> Result<Option<StartedLinkedChannel>, String> {
     let (Some(grant), Some(gateway)) = (channel, embedded_gw) else {
-        return Ok((None, None));
+        return Ok(None);
     };
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("bind host channel loopback listener: {e}"))?;
     let addr = listener
         .local_addr()
         .map_err(|e| format!("read host channel loopback addr: {e}"))?;
-    let started = gateway.start_channel(grant, listener, epoch, gw_pub)?;
-    Ok((Some(started), Some(addr)))
+    let (endpoint, liveness) = gateway.start_channel(grant, listener, epoch, gw_pub)?;
+    Ok(Some(StartedLinkedChannel {
+        endpoint,
+        liveness,
+        addr,
+    }))
 }
 
 fn build_guest_start_spec(
-    changes: SessionChangesMode,
+    req: &EnforcedSessionRequest<'_>,
+    prepared: &PreparedEnforcedSession,
     with_endpoint: bool,
-    install_git_refusal_shim: bool,
-    env_pairs: Vec<(&'static str, String)>,
-    setup: &SessionSetup,
-    command: &[String],
 ) -> GuestSessionStart {
+    let (env_pairs, install_git_refusal_shim) = build_guest_env(req, prepared);
     GuestSessionStart {
-        read_only_mount: changes == SessionChangesMode::ReadOnly,
+        read_only_mount: req.changes == SessionChangesMode::ReadOnly,
         with_endpoint,
-        with_terminal: false,
+        with_terminal: host_has_terminal(),
         install_git_refusal_shim,
         env_pairs: env_pairs
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v))
             .collect(),
-        passed_env: setup
+        passed_env: req
+            .setup
             .passed
             .for_exec()
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect(),
-        program_dirs: setup
+        program_dirs: req
+            .setup
             .programs
             .iter()
             .map(|p| p.path().display().to_string())
             .collect(),
-        command: command.to_vec(),
+        command: req.command.to_vec(),
     }
 }
 
-fn run_link_exchange(
+pub(crate) fn run_link_exchange(
     attach_guest: impl FnOnce(&Path) -> Result<LinkedGuestChild, String>,
     engine: &Arc<Mutex<EnforcedVfsEngine>>,
     outbound_addr: Option<std::net::SocketAddr>,
@@ -490,11 +502,43 @@ fn run_link_exchange(
 ) -> Result<HostLinkOutcome, String> {
     let mut link_server = SingleAcceptLinkServer::bind_private()?;
     let mut guest = attach_guest(link_server.socket_path())?;
-    let link_stream = link_server.accept_one(LINK_ACCEPT_TIMEOUT)?;
+    let link_stream = match link_server.accept_one(LINK_ACCEPT_TIMEOUT, || guest.ensure_running()) {
+        Ok(stream) => stream,
+        Err(err) => {
+            guest.kill_and_reap();
+            return Err(err);
+        }
+    };
     let port = SessionDeliveryPort::new(Arc::clone(engine), outbound_addr);
-    let link_res = serve_host_link(link_stream, &port, start_spec);
-    let _ = guest.finish();
-    link_res.map_err(|err| format!("linked guest session terminated fail-closed: {err}"))
+    match serve_host_link_with_shutdown(link_stream, &port, start_spec, host_shutdown_requested) {
+        Ok(outcome) => {
+            let _ = guest.finish();
+            Ok(outcome)
+        }
+        Err(err) => {
+            guest.kill_and_reap();
+            Err(format!(
+                "linked guest session terminated fail-closed: {err}"
+            ))
+        }
+    }
+}
+
+fn host_shutdown_requested() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux_sys::has_termination_signal()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn host_has_terminal() -> bool {
+    std::io::stdin().is_terminal()
+        || std::io::stdout().is_terminal()
+        || std::io::stderr().is_terminal()
 }
 
 fn abort_host_services(
@@ -522,6 +566,22 @@ impl LinkedGuestChild {
         Self { child: Some(child) }
     }
 
+    pub(crate) fn ensure_running(&mut self) -> Result<(), String> {
+        let Some(child) = self.child.as_mut() else {
+            return Err("guest process handle was already reaped".into());
+        };
+        match child.try_wait() {
+            Ok(None) => Ok(()),
+            Ok(Some(status)) => {
+                self.child.take();
+                Err(format!(
+                    "guest process exited before connecting to session link ({status})"
+                ))
+            }
+            Err(err) => Err(format!("poll guest process status: {err}")),
+        }
+    }
+
     pub(crate) fn finish(&mut self) -> Result<(), String> {
         let Some(mut child) = self.child.take() else {
             return Ok(());
@@ -529,14 +589,18 @@ impl LinkedGuestChild {
         let _ = child.wait();
         Ok(())
     }
-}
 
-impl Drop for LinkedGuestChild {
-    fn drop(&mut self) {
+    pub(crate) fn kill_and_reap(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+impl Drop for LinkedGuestChild {
+    fn drop(&mut self) {
+        self.kill_and_reap();
     }
 }
 
@@ -718,12 +782,17 @@ struct FinalizeSessionParams<'a> {
     embedded_running: Option<EmbeddedGatewayGuard>,
     exit_code: i32,
     degraded_detach: bool,
+    ran_startup_check: bool,
 }
 
 fn finalize_host_session(mut p: FinalizeSessionParams<'_>) -> Result<EnforcedSessionEnd, String> {
     p.ctl_srv.shutdown();
     let traffic = p.channel.map(RunningEndpoint::shutdown);
-    let traffic = traffic.map(Traffic::without_startup_check);
+    let traffic = if p.ran_startup_check {
+        traffic.map(Traffic::without_startup_check)
+    } else {
+        traffic
+    };
     let obs_closed = p
         .engine
         .lock()
@@ -902,6 +971,7 @@ fn run_enforced_supervisor_threads(
         embedded_running,
         exit_code,
         degraded_detach,
+        ran_startup_check: true,
     })
 }
 

@@ -4,6 +4,7 @@
 //! page/writeback caches, and strict caller UID matching (`Spec 0005 §6`, `Spec 0026 §3.1–3.3`,
 //! `Spec 0033 §3.1`).
 
+use super::link::wire::MAX_LINK_FILE_IO_BYTES;
 use super::port::{FileMutation, FileOpReply, FileOpRequest, FileOpTransport};
 use super::types::{VfsAttr, VfsFault, VfsNodeKind};
 use fuser::{
@@ -503,6 +504,9 @@ fn configure_uncached_kernel(config: &mut KernelConfig) -> io::Result<()> {
             | InitFlags::FUSE_DO_READDIRPLUS
             | InitFlags::FUSE_READDIRPLUS_AUTO,
     );
+    config
+        .set_max_write(MAX_LINK_FILE_IO_BYTES as u32)
+        .map_err(|_| io::Error::other("set_max_write failed"))?;
     config
         .set_max_readahead(1)
         .map_err(|_| io::Error::other("set_max_readahead failed"))?;

@@ -5,7 +5,7 @@
 //! ceilings, UTF-8, enum discriminants, and exact consumed byte counts before allocating or
 //! dispatching.
 
-use super::super::port::{FileMutation, FileOpReply, FileOpRequest};
+use super::super::port::{FileMutation, FileOpReply, FileOpRequest, MAX_PORT_FILE_IO_BYTES};
 use super::super::types::{VfsAttr, VfsDirEntry, VfsFault, VfsNodeKind};
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -14,18 +14,23 @@ pub(crate) const LINK_MAGIC: &[u8; 5] = b"CGLK\x01";
 pub(crate) const LINK_PROTOCOL_VERSION: u16 = 1;
 pub(crate) const LINK_HEADER_BYTES: usize = 18;
 
-/// Hard frame payload ceiling (256 KiB): bounds host memory against hostile guest frames.
-pub(crate) const MAX_LINK_FRAME_BYTES: usize = 262_144;
+/// Maximum file read/write payload per single session-link frame (256 KiB).
+pub(crate) const MAX_LINK_FILE_IO_BYTES: usize = MAX_PORT_FILE_IO_BYTES;
+/// Hard frame payload ceiling (256 KiB file payload + 4 KiB framing/metadata headroom).
+pub(crate) const MAX_LINK_FRAME_BYTES: usize = MAX_LINK_FILE_IO_BYTES + 4_096;
 /// Maximum concurrent in-flight file operations accepted from the guest.
+#[cfg(target_os = "linux")]
 pub(crate) const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 /// Maximum concurrent outbound channel streams multiplexed over the session link.
-pub(crate) const MAX_ACTIVE_STREAMS: usize = 32;
+/// Exceeds `RunningEndpoint`'s 32-connection cap so excess connections reach the host policy
+/// endpoint and receive an explicit `HTTP/1.1 403 limit reached` refusal rather than a silent drop.
+pub(crate) const MAX_ACTIVE_STREAMS: usize = 64;
 /// Maximum bytes per `StreamData` frame.
 pub(crate) const MAX_STREAM_CHUNK_BYTES: usize = 16_384;
 /// Maximum UTF-8 string length for any single path, env key/value, or argv entry.
 pub(crate) const MAX_LINK_STRING_BYTES: usize = 4_096;
-/// Maximum argument count in `SessionStart::command`.
-pub(crate) const MAX_LINK_ARGV_COUNT: usize = 256;
+/// Maximum argument count in `SessionStart::command` (still bounded by `MAX_LINK_FRAME_BYTES`).
+pub(crate) const MAX_LINK_ARGV_COUNT: usize = 4_096;
 /// Maximum environment variable entries in `SessionStart`.
 pub(crate) const MAX_LINK_ENV_COUNT: usize = 128;
 /// Maximum directory entries returned in one `FileOpReply::DirEntries` frame.
@@ -96,6 +101,31 @@ impl fmt::Debug for GuestSessionStart {
     }
 }
 
+/// Explicit bidirectional half-close state for one multiplexed outbound channel stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamPhase {
+    Open,
+    PeerClosed,
+    LocalClosed,
+    Closed,
+}
+
+impl StreamPhase {
+    pub const fn on_peer_half_close(self) -> Self {
+        match self {
+            Self::Open | Self::PeerClosed => Self::PeerClosed,
+            Self::LocalClosed | Self::Closed => Self::Closed,
+        }
+    }
+
+    pub const fn on_local_half_close(self) -> Self {
+        match self {
+            Self::Open | Self::LocalClosed => Self::LocalClosed,
+            Self::PeerClosed | Self::Closed => Self::Closed,
+        }
+    }
+}
+
 /// Closed set of frames exchanged on the host-guest session link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LinkFrame {
@@ -126,6 +156,7 @@ pub(crate) enum LinkFrame {
     GuestExited {
         exit_code: i32,
         degraded_detach: bool,
+        ran_startup_check: bool,
     },
     HostShutdown,
 }
@@ -242,9 +273,11 @@ fn encode_frame_payload(frame: &LinkFrame) -> Result<(u8, Vec<u8>), LinkError> {
         LinkFrame::GuestExited {
             exit_code,
             degraded_detach,
+            ran_startup_check,
         } => {
             buf.extend_from_slice(&exit_code.to_le_bytes());
             buf.push(u8::from(*degraded_detach));
+            buf.push(u8::from(*ran_startup_check));
             TAG_GUEST_EXITED
         }
         LinkFrame::HostShutdown => TAG_HOST_SHUTDOWN,
@@ -328,9 +361,11 @@ fn decode_frame_payload(tag: u8, payload: &[u8]) -> Result<LinkFrame, LinkError>
         TAG_GUEST_EXITED => {
             let exit_code = rd.i32()?;
             let degraded_detach = rd.bool()?;
+            let ran_startup_check = rd.bool()?;
             LinkFrame::GuestExited {
                 exit_code,
                 degraded_detach,
+                ran_startup_check,
             }
         }
         TAG_HOST_SHUTDOWN => LinkFrame::HostShutdown,
@@ -440,6 +475,9 @@ fn encode_mutation_request(buf: &mut Vec<u8>, mutation: &FileMutation) -> Result
             offset,
             data,
         } => {
+            if data.len() > MAX_LINK_FILE_IO_BYTES {
+                return Err(LinkError::FrameTooLarge(data.len()));
+            }
             buf.push(OP_WRITE);
             put_u64_triple(buf, *ino, *fh, *offset);
             put_bytes(buf, data)
@@ -605,7 +643,7 @@ fn decode_write_file_request(op: u8, rd: &mut Cursor<'_>) -> Result<FileOpReques
             ino: rd.u64()?,
             fh: rd.u64()?,
             offset: rd.u64()?,
-            data: rd.bytes(MAX_LINK_FRAME_BYTES)?,
+            data: rd.bytes(MAX_LINK_FILE_IO_BYTES)?,
         },
         OP_SETATTR => FileMutation::SetAttr {
             ino: rd.u64()?,
@@ -730,7 +768,7 @@ fn decode_file_reply(rd: &mut Cursor<'_>) -> Result<Result<FileOpReply, VfsFault
                     generation: rd.u64()?,
                 },
                 REPLY_DATA => FileOpReply::Data {
-                    bytes: rd.bytes(MAX_LINK_FRAME_BYTES)?,
+                    bytes: rd.bytes(MAX_LINK_FILE_IO_BYTES)?,
                 },
                 REPLY_DIR_ENTRIES => {
                     let count = rd.u32()? as usize;

@@ -3,19 +3,20 @@
 **Status** In progress.
 
 **Evidence** Phase 1 (shared OS-independent session engine, typed `SessionDeliveryPort`,
-hostile-guest-safe `CGLK` host/guest IPC link, two-process Linux helper, and case-only
-writeback collision refusal) is implemented in
+hostile-guest-safe `CGLK` host/guest IPC link with stream reaping, bounded 256 KiB file I/O
+framing, and shared-fate signal/crash teardown, two-process Linux helper, and case-only
+writeback collision/rename/ancestor refusal) is implemented in
 [port.rs](../../crates/capgate-cli/src/enforced_session/port.rs),
 [link/wire.rs](../../crates/capgate-cli/src/enforced_session/link/wire.rs),
 [link/host.rs](../../crates/capgate-cli/src/enforced_session/link/host.rs),
 [link/guest.rs](../../crates/capgate-cli/src/enforced_session/link/guest.rs), and
-[writeback.rs](../../crates/capgate-cli/src/writeback.rs), verified by the shared
-conformance and hostile-guest suites in
+[writeback.rs](../../crates/capgate-cli/src/writeback.rs), verified on macOS and Linux
+(including live two-process `CAPGATE_ENFORCED_TRANSPORT=link` Linux kernel FUSE runs) by
 [delivery_conformance_tests.rs](../../crates/capgate-cli/src/enforced_session/delivery_conformance_tests.rs)
-and `writeback_preflight_rejects_case_only_path_collision`. Remaining gates: macOS
-containment delivery adapter (pending live macOS 27 FSKit v3 + Seatbelt validation vs.
-Linux VM fallback), end-to-end macOS enforced runs, hostile-agent stress harness on macOS,
-benchmarks, and clean-Mac human trials.
+and the case-collision preflight unit suite in `writeback.rs`. Remaining gates (Phase 2):
+native macOS FSKit v3 + Seatbelt containment adapter plugging into `SessionDeliveryPort`,
+end-to-end macOS enforced runs, hostile-agent stress harness on macOS, benchmarks, and
+clean-Mac human trials.
 
 > **Two existing problems had to be fixed first.** Both are now fixed on Linux. See
 > [§2.1](#21-two-problems-fixed-first).

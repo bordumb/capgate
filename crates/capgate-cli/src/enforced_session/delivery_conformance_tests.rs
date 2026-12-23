@@ -13,7 +13,7 @@ use super::link::{
     host::{HostLinkOutcome, SingleAcceptLinkServer, serve_host_link},
     wire::{
         GuestSessionStart, LINK_MAGIC, LINK_PROTOCOL_VERSION, LinkError, LinkFrame,
-        MAX_LINK_FRAME_BYTES, read_frame, write_frame,
+        MAX_ACTIVE_STREAMS, MAX_LINK_FILE_IO_BYTES, MAX_LINK_FRAME_BYTES, read_frame, write_frame,
     },
 };
 use super::port::{FileMutation, FileOpReply, FileOpRequest, FileOpTransport, SessionDeliveryPort};
@@ -22,6 +22,7 @@ use super::setup::passed_env::{PassedVariables, SealGuard};
 use super::tests::{LiveGatewayFixture, TempHarnessDir, start_review_session};
 use super::types::{INO_ROOT, OverlayBudgets, VfsFault};
 use super::vfs::{EnforcedVfsEngine, VfsInitParams};
+use super::{LinkedGuestChild, run_link_exchange};
 use capgate_protocol::{
     CallOperation, DelegationChain, MatchMode, NAMESPACE_FILESYSTEM, ProfileId, ResourceScope,
     SCHEMA_VERSION_V2, SuiteId,
@@ -35,7 +36,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn sample_start_spec(with_endpoint: bool) -> GuestSessionStart {
     GuestSessionStart {
@@ -90,6 +91,7 @@ impl LinkTestClient {
                 &LinkFrame::GuestExited {
                     exit_code,
                     degraded_detach: false,
+                    ran_startup_check: false,
                 },
             )
             .unwrap();
@@ -127,6 +129,7 @@ impl Drop for LinkTestClient {
                     &LinkFrame::GuestExited {
                         exit_code: 0,
                         degraded_detach: false,
+                        ran_startup_check: false,
                     },
                 );
             }
@@ -495,6 +498,7 @@ fn shared_conformance_passes_through_ipc_link() {
         HostLinkOutcome {
             exit_code: 0,
             degraded_detach: false,
+            ran_startup_check: false,
         }
     );
 }
@@ -644,6 +648,7 @@ fn outbound_channel_over_link_enforces_host_policy_and_live_revocation() {
         &LinkFrame::GuestExited {
             exit_code: 0,
             degraded_detach: false,
+            ran_startup_check: false,
         },
     )
     .unwrap();
@@ -662,7 +667,9 @@ fn hostile_guest_frames_and_second_connection_fail_closed() {
     let mut single = SingleAcceptLinkServer::bind_private().unwrap();
     let sock = single.socket_path().to_path_buf();
     let connector = std::thread::spawn(move || UnixStream::connect(&sock).unwrap());
-    let _accepted = single.accept_one(Duration::from_secs(2)).unwrap();
+    let _accepted = single
+        .accept_one(Duration::from_secs(2), || Ok(()))
+        .unwrap();
     let _first = connector.join().unwrap();
     let second_err = UnixStream::connect(single.socket_path()).unwrap_err();
     assert!(
@@ -772,8 +779,11 @@ fn drive_hostile_raw(
     let handle =
         std::thread::spawn(move || serve_host_link(host_end, &p_clone, sample_start_spec(false)));
     let _ = send(&mut guest_end);
+    // Keep `guest_end` open until `serve_host_link` returns so we prove immediate fail-closed
+    // rejection (without waiting for EOF) and avoid racing peer close against SO_RCVTIMEO on macOS.
+    let err = handle.join().unwrap().unwrap_err();
     drop(guest_end);
-    handle.join().unwrap().unwrap_err()
+    err
 }
 
 fn build_minimal_client_hello(host: &str) -> Vec<u8> {
@@ -811,4 +821,308 @@ fn build_minimal_client_hello(host: &str) -> Vec<u8> {
     record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
     record.extend_from_slice(&handshake);
     record
+}
+
+fn spawn_echo_endpoint(count: usize) -> (std::net::SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        for _ in 0..count {
+            let Ok((mut peer, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 16];
+            let _ = peer.read(&mut buf);
+            let _ = peer.write_all(b"ok");
+            let _ = peer.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    (addr, handle)
+}
+
+fn complete_one_echo_stream(guest: &mut UnixStream, id: u32) {
+    write_frame(
+        guest,
+        u64::from(id),
+        &LinkFrame::StreamOpen { stream_id: id },
+    )
+    .unwrap();
+    assert_eq!(
+        read_frame(guest).unwrap().1,
+        LinkFrame::StreamOpened { stream_id: id }
+    );
+    write_frame(
+        guest,
+        0,
+        &LinkFrame::StreamData {
+            stream_id: id,
+            data: b"hi".to_vec(),
+        },
+    )
+    .unwrap();
+    write_frame(guest, 0, &LinkFrame::StreamHalfClose { stream_id: id }).unwrap();
+    let mut got_data = false;
+    let mut got_half_close = false;
+    while !(got_data && got_half_close) {
+        match read_frame(guest).unwrap().1 {
+            LinkFrame::StreamData { stream_id, data } if stream_id == id => {
+                assert_eq!(data, b"ok");
+                got_data = true;
+            }
+            LinkFrame::StreamHalfClose { stream_id } if stream_id == id => {
+                got_half_close = true;
+            }
+            other => panic!("unexpected frame during stream {id}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn outbound_streams_reap_past_limit_and_tolerate_close_race() {
+    let total = MAX_ACTIVE_STREAMS + 8;
+    let (echo_addr, echo_thread) = spawn_echo_endpoint(total);
+    let session = HarnessSession::start("stream-reap", false);
+    let port = SessionDeliveryPort::new(Arc::clone(&session.engine), Some(echo_addr));
+    let (host_end, mut guest_end) = UnixStream::pair().unwrap();
+    let server =
+        std::thread::spawn(move || serve_host_link(host_end, &port, sample_start_spec(true)));
+
+    write_frame(
+        &mut guest_end,
+        0,
+        &LinkFrame::GuestReady {
+            protocol_version: LINK_PROTOCOL_VERSION,
+            helper_uid: 1000,
+            helper_gid: 1000,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        read_frame(&mut guest_end).unwrap().1,
+        LinkFrame::SessionStart(_)
+    ));
+
+    for id in 1..=(total as u32) {
+        complete_one_echo_stream(&mut guest_end, id);
+    }
+
+    // Late in-flight frames for a validly-opened recently closed stream must not kill the session.
+    let closed_id = total as u32;
+    write_frame(
+        &mut guest_end,
+        0,
+        &LinkFrame::StreamData {
+            stream_id: closed_id,
+            data: b"late".to_vec(),
+        },
+    )
+    .unwrap();
+    write_frame(
+        &mut guest_end,
+        0,
+        &LinkFrame::StreamHalfClose {
+            stream_id: closed_id,
+        },
+    )
+    .unwrap();
+    write_frame(
+        &mut guest_end,
+        0,
+        &LinkFrame::StreamReset {
+            stream_id: closed_id,
+        },
+    )
+    .unwrap();
+    write_frame(
+        &mut guest_end,
+        777,
+        &LinkFrame::FileRequest(FileOpRequest::GetAttr {
+            ino: INO_ROOT,
+            fh: None,
+        }),
+    )
+    .unwrap();
+    let (reply_id, reply_frame) = read_frame(&mut guest_end).unwrap();
+    assert_eq!(reply_id, 777);
+    assert!(matches!(
+        reply_frame,
+        LinkFrame::FileReply(Ok(FileOpReply::Attr { .. }))
+    ));
+
+    // Negative control: a never-opened stream ID must still fail closed with ProtocolViolation.
+    write_frame(
+        &mut guest_end,
+        0,
+        &LinkFrame::StreamData {
+            stream_id: 9_999,
+            data: b"forged".to_vec(),
+        },
+    )
+    .unwrap();
+    let err = server.join().unwrap().unwrap_err();
+    assert!(
+        matches!(err, LinkError::ProtocolViolation(_)),
+        "expected ProtocolViolation for unknown stream_id, got {err:?}"
+    );
+    let _ = echo_thread.join();
+}
+
+fn lookup_ino(transport: &dyn FileOpTransport, parent_ino: u64, name: &str) -> u64 {
+    match transport
+        .execute_file_op(FileOpRequest::Lookup {
+            parent_ino,
+            name: name.into(),
+        })
+        .unwrap()
+    {
+        FileOpReply::Entry { attr, .. } => attr.ino,
+        other => panic!("expected Entry for {name}, got {other:?}"),
+    }
+}
+
+#[test]
+fn large_file_write_and_clamped_read_over_ipc_link() {
+    let session = HarnessSession::start("large-io", true);
+    let port = SessionDeliveryPort::new(Arc::clone(&session.engine), None);
+    let client = LinkTestClient::connect(port, false);
+    let src_ino = lookup_ino(&client, INO_ROOT, "src");
+    let auth_ino = lookup_ino(&client, src_ino, "auth");
+    let (ino, fh) = match client
+        .execute_file_op(FileOpRequest::Mutate(FileMutation::Create {
+            parent_ino: auth_ino,
+            name: "big.bin".into(),
+            mode: 0o644,
+            append: false,
+        }))
+        .unwrap()
+    {
+        FileOpReply::Created { attr, fh, .. } => (attr.ino, fh),
+        other => panic!("expected Created, got {other:?}"),
+    };
+
+    let payload: Vec<u8> = (0usize..(600 * 1024))
+        .map(|i| ((i.wrapping_mul(31).wrapping_add(7)) & 0xFF) as u8)
+        .collect();
+    let mut offset = 0usize;
+    while offset < payload.len() {
+        let end = (offset + MAX_LINK_FILE_IO_BYTES).min(payload.len());
+        let chunk = payload[offset..end].to_vec();
+        let reply = client
+            .execute_file_op(FileOpRequest::Mutate(FileMutation::Write {
+                ino,
+                fh,
+                offset: offset as u64,
+                data: chunk,
+            }))
+            .unwrap();
+        assert_eq!(
+            reply,
+            FileOpReply::Written {
+                count: (end - offset) as u32
+            }
+        );
+        offset = end;
+    }
+
+    // Requesting > MAX_LINK_FILE_IO_BYTES must return a valid POSIX short read clamped to the wire cap.
+    let mut read_back = Vec::with_capacity(payload.len());
+    let first = match client
+        .execute_file_op(FileOpRequest::Read {
+            ino,
+            fh,
+            offset: 0,
+            size: (MAX_LINK_FILE_IO_BYTES + 65_536) as u32,
+        })
+        .unwrap()
+    {
+        FileOpReply::Data { bytes } => bytes,
+        other => panic!("expected clamped Data, got {other:?}"),
+    };
+    assert_eq!(first.len(), MAX_LINK_FILE_IO_BYTES);
+    read_back.extend_from_slice(&first);
+
+    while read_back.len() < payload.len() {
+        let chunk = match client
+            .execute_file_op(FileOpRequest::Read {
+                ino,
+                fh,
+                offset: read_back.len() as u64,
+                size: MAX_LINK_FILE_IO_BYTES as u32,
+            })
+            .unwrap()
+        {
+            FileOpReply::Data { bytes } => bytes,
+            other => panic!("expected Data, got {other:?}"),
+        };
+        assert!(!chunk.is_empty(), "unexpected EOF at {}", read_back.len());
+        read_back.extend_from_slice(&chunk);
+    }
+    assert_eq!(read_back, payload);
+    assert_eq!(client.finish_clean(0).exit_code, 0);
+}
+
+#[test]
+fn shared_fate_kills_hung_hostile_guest_and_fails_fast_on_early_exit() {
+    let session = HarnessSession::start("shared-fate", false);
+
+    // 1. A non-exiting guest that sends a malformed frame must be killed and reaped immediately.
+    let started = Instant::now();
+    let rogue_sender: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let rogue_slot = Arc::clone(&rogue_sender);
+    let err = run_link_exchange(
+        move |sock| {
+            let child = std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .spawn()
+                .expect("spawn sleep child");
+            let sock_path = sock.to_path_buf();
+            let handle = std::thread::spawn(move || {
+                let mut conn = UnixStream::connect(&sock_path).expect("connect rogue peer");
+                let _ = conn.write_all(b"NOPE\x00\x01\0\0\0\0\0\0\0\0\0\0\0\0");
+            });
+            *rogue_slot.lock().unwrap() = Some(handle);
+            Ok(LinkedGuestChild::from_child(child))
+        },
+        &session.engine,
+        None,
+        sample_start_spec(false),
+    )
+    .unwrap_err();
+    if let Some(handle) = rogue_sender.lock().unwrap().take() {
+        let _ = handle.join();
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "hung hostile guest was not killed immediately (elapsed={:?})",
+        started.elapsed()
+    );
+    assert!(
+        err.contains("linked guest session terminated fail-closed"),
+        "unexpected shared-fate error: {err}"
+    );
+
+    // 2. A guest that exits before connecting must fail fast instead of waiting 20s.
+    let started_early = Instant::now();
+    let early_err = run_link_exchange(
+        |_sock| {
+            let child = std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 42"])
+                .spawn()
+                .expect("spawn early-exit child");
+            Ok(LinkedGuestChild::from_child(child))
+        },
+        &session.engine,
+        None,
+        sample_start_spec(false),
+    )
+    .unwrap_err();
+    assert!(
+        started_early.elapsed() < Duration::from_secs(5),
+        "early guest exit stalled accept loop (elapsed={:?})",
+        started_early.elapsed()
+    );
+    assert!(
+        early_err.contains("guest process exited before connecting"),
+        "unexpected early-exit error: {early_err}"
+    );
 }

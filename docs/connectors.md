@@ -150,7 +150,7 @@ Two more settings cover services that do not answer with flat JSON objects:
 |---|---|---|---|
 | [stripe-refunds](../examples/connectors/stripe-refunds/stripe-refunds.toml) | Refund part of a charge | US cents | Stripe test mode |
 | [kubernetes-file](../examples/connectors/kubernetes-file/kubernetes.toml) | Restart or scale a Deployment | Pods | A disposable cluster |
-| [github-pull-requests](../examples/connectors/github-pull-requests/github-pull-requests.toml) | Open a draft pull request, never merge | Pull requests | Real refusals only |
+| [github-pull-requests](../examples/connectors/github-pull-requests/github-pull-requests.toml) | Open a draft pull request, never merge | Pull requests | A real test repository |
 | [digitalocean-servers](../examples/connectors/digitalocean-servers/digitalocean-servers.toml) | Start a small server from lists you choose | Servers started | Real refusals only |
 | [aws-s3-copies](../examples/connectors/aws-s3-copies/aws-s3-copies.toml) | Copy a file between two listed S3 folders, never replace one | Files | Real refusals only |
 | [cloudflare-dns](../examples/connectors/cloudflare-dns/cloudflare-dns.toml) | Add a DNS record | Records | Real refusals only |
@@ -196,7 +196,7 @@ python3 scripts/verification/test_connector_limits_live.py
 It tries a target outside the grant, an operation the grant leaves out, an expired grant, a revoked
 grant, someone else's grant, an operation the file does not have, and one action more than the limit.
 It performs one permitted action, then asks the service what arrived. It supports `airtable-rows`,
-`notion-notes`, `shippo-labels` and `slack-messages`. `stripe-refunds` has its own script.
+`github-pull-requests`, `notion-notes`, `shippo-labels` and `slack-messages`. `stripe-refunds` has its own script.
 
 Use test accounts only. The connectors cannot delete, so the results stay until you remove them:
 

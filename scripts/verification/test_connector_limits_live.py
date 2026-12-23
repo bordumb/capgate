@@ -31,6 +31,7 @@ REAL_MONEY = ("sk_live_", "rk_live_", "pk_live_", "shippo_live_")
 # Fields that the grant allows but the connector file must refuse.
 REFUSED_BY_FILE = {
     "airtable-rows": {"table": "Private"},
+    "github-pull-requests": {"commit": "0" * 40},
     "shippo-labels": {"price_usd": "0.01"},
 }
 
@@ -79,8 +80,16 @@ def shippo_items(fields, secret):
     return [json.dumps(item) for item in read_json(url, {"Authorization": secret})["results"]]
 
 
+def github_items(fields, secret):
+    headers = {"Authorization": f"Bearer {secret}", "Accept": "application/vnd.github+json"}
+    repository = f"https://api.github.com/repos/{fields['owner']}/{fields['repo']}"
+    url = f"{repository}/pulls?state=all&sort=created&direction=desc&per_page=100"
+    return [json.dumps(pull) for pull in read_json(url, headers)]
+
+
 READERS = {
     "airtable-rows": airtable_items,
+    "github-pull-requests": github_items,
     "notion-notes": notion_items,
     "shippo-labels": shippo_items,
     "slack-messages": slack_items,

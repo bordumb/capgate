@@ -23,7 +23,7 @@ use super::{
         inspect_exact_project_link, link_or_inspect_project, private_registry_root,
         refuse_inside_active_session,
     },
-    session::{host_env_allowlist, split_double_dash},
+    session::{host_env_allowlist, require_saved_edits, split_double_dash},
     writeback::{
         execute_journaled_writeback, has_incomplete_journal, interrupted_writeback_error,
         preflight_project_writeback,
@@ -41,7 +41,7 @@ use capgate_runtime::{
         CandidateChangeOp, FrozenCandidateManifest, LocalSessionLifecycle, LocalSessionStore,
         LocalSessionView, NAMESPACE_LOCAL_WORKSPACE_REVISION, OP_BIT_WORKSPACE_APPLY,
         OP_BIT_WORKSPACE_DISCARD, ScrubbedEnvAllowlist, SessionChangesMode, SessionDecisionParams,
-        SessionRunParams, WorkspaceTreeSnapshot, run_bounded_subprocess_session,
+        SessionEdits, SessionRunParams, WorkspaceTreeSnapshot, run_bounded_subprocess_session,
     },
 };
 use capgate_sdk::{
@@ -77,11 +77,12 @@ Next: capgate init",
     };
     let store = LocalSessionStore::open_or_init(&home.sessions_dir())?;
     let sessions = store.list_sessions()?;
-    let active = sessions
+    let (lost, kept) = split_lost_sessions(&store, sessions)?;
+    let active = kept
         .iter()
         .filter(|s| s.status() == LocalSessionLifecycle::Active)
         .count();
-    let pending: Vec<&LocalSessionView> = sessions
+    let pending: Vec<&LocalSessionView> = kept
         .iter()
         .filter(|s| is_pending_review(s, &home))
         .collect();
@@ -94,6 +95,13 @@ Next: capgate init",
         active,
         pending.len(),
     )?;
+    if !lost.is_empty() {
+        writeln!(
+            out,
+            "Lost:    {} (stopped before changes were saved)",
+            lost.len()
+        )?;
+    }
     if let Some(first) = pending.first() {
         let short = &to_hex(first.session_id().as_bytes())[..8];
         writeln!(out, "Next:    capgate review {short}")?;
@@ -1061,6 +1069,7 @@ pub(super) fn review(rest: &[String]) -> CliResult<()> {
     {
         return resume_interrupted_review(&link, &home, &store, &view, args.as_json);
     }
+    require_saved_edits(&store, session_id)?;
     freeze_and_handle_review(&args, &link, &home, &store, session_id)
 }
 
@@ -1581,6 +1590,21 @@ fn is_pending_review(view: &LocalSessionView, home: &DeploymentHome) -> bool {
         && has_incomplete_journal(&home.journals_dir(), view.session_id()))
 }
 
+/// Separate the sessions whose changes were lost from the rest.
+fn split_lost_sessions(
+    store: &LocalSessionStore,
+    sessions: Vec<LocalSessionView>,
+) -> CliResult<(Vec<LocalSessionView>, Vec<LocalSessionView>)> {
+    let (mut lost, mut kept) = (Vec::new(), Vec::new());
+    for view in sessions {
+        match store.session_edits(view.session_id())? {
+            SessionEdits::Lost => lost.push(view),
+            SessionEdits::Saved | SessionEdits::HeldByRunningSession => kept.push(view),
+        }
+    }
+    Ok((lost, kept))
+}
+
 fn resolve_review_target(
     store: &LocalSessionStore,
     home: &DeploymentHome,
@@ -1589,12 +1613,14 @@ fn resolve_review_target(
     if let Some(raw) = id_opt {
         return Ok(store.resolve_session_id(raw)?);
     }
-    let pending: Vec<LocalSessionView> = store
-        .list_sessions()?
+    let (lost, kept) = split_lost_sessions(store, store.list_sessions()?)?;
+    let pending: Vec<LocalSessionView> = kept
         .into_iter()
         .filter(|s| is_pending_review(s, home))
         .collect();
     match pending.len() {
+        // Say what happened to it, rather than that there is nothing to review.
+        0 if !lost.is_empty() => Ok(lost[0].session_id()),
         0 => Err(
             CliError::new("no_pending_reviews", "no pending sessions to review")
                 .with_next(vec![

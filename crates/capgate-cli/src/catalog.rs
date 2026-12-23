@@ -616,6 +616,18 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
                 "Multiple pending sessions exist; specify a session ID.",
                 "capgate review <id>",
             ),
+            err(
+                "session_changes_lost",
+                2,
+                "Capgate was killed before it could save the session's changes.",
+                "capgate run --allow <path> -- <command>",
+            ),
+            err(
+                "session_still_running",
+                2,
+                "The session's command has not ended yet.",
+                "capgate review <id>",
+            ),
         ],
         examples: &[
             ex(

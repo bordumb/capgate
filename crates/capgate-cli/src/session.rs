@@ -26,8 +26,9 @@ use capgate_runtime::{
     local_session::{
         FrozenCandidateManifest, LocalSessionStore, LocalSessionView, OP_BIT_WORKSPACE_APPLY,
         OP_BIT_WORKSPACE_DISCARD, ScrubbedEnvAllowlist, SessionChangesMode, SessionDecisionParams,
-        SessionRunParams, ensure_demo_workspace_initialized, run_bounded_subprocess_session,
-        test_frozen_candidate, verify_session_mode_preflight, verify_session_mode_with_supervisor,
+        SessionEdits, SessionRunParams, ensure_demo_workspace_initialized,
+        run_bounded_subprocess_session, test_frozen_candidate, verify_session_mode_preflight,
+        verify_session_mode_with_supervisor,
     },
 };
 use capgate_sdk::{
@@ -465,7 +466,12 @@ fn cmd_list(flags: &[String]) -> CliResult<()> {
         .collect();
     let mut out = std::io::stdout().lock();
     if p.has("--json") {
-        let arr: Vec<Value> = views.iter().map(format_session_json).collect();
+        let mut arr = Vec::with_capacity(views.len());
+        for v in &views {
+            let mut row = format_session_json(v);
+            row["changes_lost"] = json!(store.session_edits(v.session_id())? == SessionEdits::Lost);
+            arr.push(row);
+        }
         writeln!(out, "{}", serde_json::to_string(&arr)?)?;
         return Ok(());
     }
@@ -479,6 +485,10 @@ fn cmd_list(flags: &[String]) -> CliResult<()> {
             || "-".to_owned(),
             |id| to_hex(id.as_bytes())[..8].to_owned(),
         );
+        let status = match store.session_edits(v.session_id())? {
+            SessionEdits::Lost => "lost",
+            SessionEdits::Saved | SessionEdits::HeldByRunningSession => v.status().as_str(),
+        };
         writeln!(
             out,
             "{}  {:<12} r{:<4} {:<11} {:<9} {:<9} review={}",
@@ -487,7 +497,7 @@ fn cmd_list(flags: &[String]) -> CliResult<()> {
             v.base_revision(),
             mode_str(v.mode()),
             v.changes().as_str(),
-            v.status().as_str(),
+            status,
             rev,
         )?;
     }
@@ -584,6 +594,9 @@ fn cmd_freeze(flags: &[String]) -> CliResult<()> {
     let live_state = open_optional_state(&p, home.as_ref(), &epoch)?;
     let session_id = store.resolve_session_id(p.req("--session")?)?;
     let now = p.issued_at()?;
+    if store.session_edits(session_id)? == SessionEdits::Lost {
+        return Err(lost_changes_error(session_id).into());
+    }
     store.validate_freeze_preflight(session_id, &epoch, live_state.as_ref(), now)?;
     let _ = notify_live_session_freeze_if_active(&store, session_id)?;
     let (view, manifest, rendered) =
@@ -624,9 +637,40 @@ fn cmd_diff(flags: &[String]) -> CliResult<()> {
         None
     };
     let session_id = store.resolve_session_id(p.req("--session")?)?;
+    require_saved_edits(&store, session_id)?;
     let (view, manifest, rendered) =
         store.freeze_or_diff_session(session_id, epoch.as_ref(), live_state.as_ref(), now)?;
     print_manifest_diff(&view, &manifest, &rendered, p.has("--json"))
+}
+
+/// Refuse to show a diff that would leave out edits this store does not hold.
+pub(super) fn require_saved_edits(
+    store: &LocalSessionStore,
+    session_id: ObjectId,
+) -> CliResult<()> {
+    match store.session_edits(session_id)? {
+        SessionEdits::Saved => Ok(()),
+        SessionEdits::Lost => Err(lost_changes_error(session_id).into()),
+        SessionEdits::HeldByRunningSession => Err(CliError::new(
+            "session_still_running",
+            format!(
+                "Session {} is still running. Review it when its command ends.",
+                &to_hex(session_id.as_bytes())[..8]
+            ),
+        )
+        .into()),
+    }
+}
+
+fn lost_changes_error(session_id: ObjectId) -> CliError {
+    CliError::new(
+        "session_changes_lost",
+        "Capgate stopped before it could save this session's changes. They are lost.",
+    )
+    .with_why(format!(
+        "Session {} was killed or crashed while it was running. Your project files were not changed.",
+        &to_hex(session_id.as_bytes())[..8]
+    ))
 }
 
 fn cmd_test(rest: &[String]) -> CliResult<()> {

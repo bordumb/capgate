@@ -25,5 +25,5 @@ pub use snapshot::{
 };
 pub use store::{
     LocalSessionLifecycle, LocalSessionStore, LocalSessionView, PrepareEnforcedParams,
-    PreparedEnforcedSession, SessionChangesMode, WorkspaceHeadView,
+    PreparedEnforcedSession, SessionChangesMode, SessionEdits, WorkspaceHeadView,
 };

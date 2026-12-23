@@ -196,3 +196,72 @@ fn sec23_enforced_run_starts_after_the_previous_one_was_killed() {
     let (_, next) = run_ok(&proj, "cat src/auth/login.rs");
     assert_eq!(next.stdout, b"pub fn login() {}\n");
 }
+
+fn session_row(proj: &Path, sid: &str) -> (serde_json::Value, String) {
+    let link = json_out(&run_capgate(Some(proj), &["init", "--json"], &[]));
+    let home = link["home_dir"].as_str().expect("home").to_owned();
+    let list = ["session", "list", "--home", &home];
+    let text = run_capgate(Some(proj), &list, &[]);
+    let rows = json_out(&run_capgate(
+        Some(proj),
+        &[&list[..], &["--json"]].concat(),
+        &[],
+    ));
+    let mut rows = rows.as_array().expect("rows").iter();
+    let row = rows.find(|r| r["session_id"].as_str().unwrap().starts_with(sid));
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    let line = text.lines().find(|l| l.starts_with(sid)).expect("line");
+    (row.expect("row").clone(), line.to_owned())
+}
+
+/// A killed supervisor takes unsaved edits with it, and review must say so (`Spec 0039 §2.1`).
+#[test]
+fn sec21_changes_lost_when_capgate_is_killed_are_reported_and_never_reviewed() {
+    if !enforced_ready() {
+        return;
+    }
+    let _serial = lock_registry();
+    let tmp = TempDirGuard::new("enforced-lost");
+    let (proj, _cleanup) = link_enforced_project(tmp.path());
+    let (mut run, sid, mut out) = spawn_run(
+        &proj,
+        "echo work > src/auth/b.txt; echo written; exec sleep 60",
+    );
+    assert_eq!(next_line(&mut out), "written\n");
+    let early = json_err(&run_capgate(Some(&proj), &["review", &sid, "--json"], &[]));
+    assert_eq!(early["code"].as_str(), Some("session_still_running"));
+    assert_eq!(session_row(&proj, &sid).0["changes_lost"], false);
+
+    run.kill().expect("kill supervisor");
+    run.wait().expect("reap supervisor");
+    // The output closes once the kernel has ended everything in the session.
+    std::io::copy(&mut out, &mut std::io::sink()).expect("drain");
+    for args in [
+        &["review", "--json"][..],
+        &["review", &sid, "--json"],
+        &["review", &sid, "--discard", "--json"],
+    ] {
+        let refused = run_capgate(Some(&proj), args, &[]);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}");
+        let error = json_err(&refused);
+        assert_eq!(error["code"].as_str(), Some("session_changes_lost"));
+        assert_eq!(
+            error["message"].as_str(),
+            Some("Capgate stopped before it could save this session's changes. They are lost.")
+        );
+    }
+    let (row, line) = session_row(&proj, &sid);
+    assert_eq!(row["changes_lost"], true);
+    assert_eq!(row["status"], "active", "review froze a lost session");
+    assert!(row["review_id"].is_null(), "{row}");
+    assert!(line.contains(" lost "), "{line}");
+
+    // A session that ended normally still says that nothing changed, and is found without an id.
+    let (idle, _) = run_ok(&proj, "cat src/auth/login.rs");
+    let review = run_capgate(Some(&proj), &["review"], &[]);
+    let shown = String::from_utf8_lossy(&review.stdout).into_owned() + &stderr_of(&review);
+    assert!(shown.contains("0 changed path(s)"), "{shown}");
+    let (row, _) = session_row(&proj, &idle);
+    assert_eq!(row["changes_lost"], false);
+    assert_eq!(row["status"], "frozen");
+}

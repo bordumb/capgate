@@ -109,6 +109,17 @@ impl WorkspaceHeadView {
     }
 }
 
+/// Where the edits of a session are (`Spec 0039 §2.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEdits {
+    /// This store holds everything the session changed, or the session cannot change anything.
+    Saved,
+    /// The session is still running and has not handed its edits over.
+    HeldByRunningSession,
+    /// The supervisor stopped before it could save them.
+    Lost,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalSessionView {
     session_id: ObjectId,
@@ -447,6 +458,32 @@ impl LocalSessionStore {
             .ok_or_else(|| RuntimeError::Filesystem("non-UTF-8 control socket path".into()))?;
         write_atomic_private(&sdir.join(CONTROL_ENDPOINT_FILE), ctl_str.as_bytes())?;
         Ok((session_id, head, base_snap, view_dir))
+    }
+
+    /// Report whether a session's edits reached this store. An enforced session keeps them in the
+    /// supervisor's memory until it ends, so a killed supervisor takes them with it.
+    pub fn session_edits(&self, session_id: ObjectId) -> Result<SessionEdits, RuntimeError> {
+        // Ending a session saves its edits and exit code under this lock.
+        let _guard = self.lock_exclusive()?;
+        self.locate_edits(&self.read_session_record(session_id)?)
+    }
+
+    fn locate_edits(&self, rec: &StoredSessionRecord) -> Result<SessionEdits, RuntimeError> {
+        if rec.mode != EnforcementMode::Enforced
+            || rec.changes != SessionChangesMode::Review
+            || rec.status != LocalSessionLifecycle::Active
+            || rec.cmd_exit_code.is_some()
+        {
+            return Ok(SessionEdits::Saved);
+        }
+        let running = self
+            .read_live_endpoint(rec.session_id, CONTROL_ENDPOINT_FILE)?
+            .is_some_and(|socket| std::os::unix::net::UnixStream::connect(socket).is_ok());
+        Ok(if running {
+            SessionEdits::HeldByRunningSession
+        } else {
+            SessionEdits::Lost
+        })
     }
 
     pub fn read_active_enforced_control_socket(
@@ -886,6 +923,11 @@ impl LocalSessionStore {
         }
         let (_, base_snap, base_raw) =
             self.load_base_revision_snapshot(&rec.workspace_name, rec.base_revision)?;
+        if self.locate_edits(&rec)? == SessionEdits::Lost {
+            return Err(RuntimeError::Conflict(
+                "the session stopped before its changes were saved, so there is nothing to freeze",
+            ));
+        }
         if rec.status == LocalSessionLifecycle::Active {
             let (ep, ts) = epoch.zip(now).ok_or(RuntimeError::Conflict(
                 "freezing an active session requires --policy, --trust, and evaluation timestamp",

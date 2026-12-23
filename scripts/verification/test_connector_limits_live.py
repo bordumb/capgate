@@ -31,7 +31,9 @@ REAL_MONEY = ("sk_live_", "rk_live_", "pk_live_", "shippo_live_")
 # Fields that the grant allows but the connector file must refuse.
 REFUSED_BY_FILE = {
     "airtable-rows": {"table": "Private"},
+    "bigquery-reports": {"dataset": "payroll"},
     "github-pull-requests": {"commit": "0" * 40},
+    "google-calendar-events": {"calendar": "team"},
     "shippo-labels": {"price_usd": "0.01"},
 }
 
@@ -40,13 +42,15 @@ class MissingVariable(Exception):
     pass
 
 
-def read_json(url, headers):
-    request = urllib.request.Request(url, headers=headers)
+def read_json(url, headers, form=None):
+    body = urllib.parse.urlencode(form).encode() if form else None
+    request = urllib.request.Request(url, headers=headers, data=body)
     with urllib.request.urlopen(request, timeout=30) as reply:
         return json.load(reply)
 
 
-def notion_items(fields, secret):
+def notion_items(trial):
+    fields, secret = trial.template, trial.secrets["notion"]
     headers = {"Authorization": f"Bearer {secret}", "Notion-Version": "2022-06-28"}
     url, items = f"https://api.notion.com/v1/blocks/{fields['page']}/children?page_size=100", []
     cursor = ""
@@ -57,7 +61,8 @@ def notion_items(fields, secret):
     return items
 
 
-def airtable_items(fields, secret):
+def airtable_items(trial):
+    fields, secret = trial.template, trial.secrets["airtable"]
     headers = {"Authorization": f"Bearer {secret}"}
     url, items = f"https://api.airtable.com/v0/{fields['base']}/{fields['table']}?pageSize=100", []
     offset = ""
@@ -68,28 +73,66 @@ def airtable_items(fields, secret):
     return items
 
 
-def slack_items(fields, secret):
+def slack_items(trial):
+    fields, secret = trial.template, trial.secrets["slack"]
     url = f"https://slack.com/api/conversations.history?channel={fields['channel']}&limit=100"
     reply = read_json(url, {"Authorization": f"Bearer {secret}"})
     assert reply["ok"], f"Slack: {reply.get('error')}"
     return [json.dumps(message) for message in reply["messages"]]
 
 
-def shippo_items(fields, secret):
+def shippo_items(trial):
+    fields, secret = trial.template, trial.secrets["shippo"]
     url = f"https://api.goshippo.com/transactions/?rate={fields['rate']}&results=100"
     return [json.dumps(item) for item in read_json(url, {"Authorization": secret})["results"]]
 
 
-def github_items(fields, secret):
+def github_items(trial):
+    fields, secret = trial.template, trial.secrets["github"]
     headers = {"Authorization": f"Bearer {secret}", "Accept": "application/vnd.github+json"}
     repository = f"https://api.github.com/repos/{fields['owner']}/{fields['repo']}"
     url = f"{repository}/pulls?state=all&sort=created&direction=desc&per_page=100"
     return [json.dumps(pull) for pull in read_json(url, headers)]
 
 
+def google_headers(trial):
+    login = trial.spec["http"]["login"]
+    form = {name: re.sub(r"\{(\w+)\}", lambda m: trial.secrets[m[1]], value)
+            for name, value in login["form"].items()}
+    return {"Authorization": f"Bearer {read_json(login['post'], {}, form)['access_token']}"}
+
+
+def bigquery_items(trial):
+    """Read jobs, not tables, so a job that was accepted and then failed would show too."""
+    url = f"https://bigquery.googleapis.com/bigquery/v2/projects/{trial.template['project']}/jobs"
+    reply = read_json(f"{url}?projection=full&maxResults=1000", google_headers(trial))
+    assert "nextPageToken" not in reply, "too many jobs to compare"
+    return [json.dumps(job) for job in reply.get("jobs", [])]
+
+
+def google_classroom_items(trial):
+    url = f"https://classroom.googleapis.com/v1/courses/{trial.template['course']}/courseWork"
+    states = "courseWorkStates=DRAFT&courseWorkStates=PUBLISHED&courseWorkStates=DELETED"
+    reply = read_json(f"{url}?{states}&pageSize=100", google_headers(trial))
+    assert "nextPageToken" not in reply, "too many assignments to compare"
+    return [json.dumps(work) for work in reply.get("courseWork", [])]
+
+
+def google_calendar_items(trial):
+    day = trial.template["start"][:10]
+    query = {"timeMin": f"{day}T00:00:00Z", "timeMax": f"{day}T23:59:59Z", "maxResults": 250}
+    url = f"https://www.googleapis.com/calendar/v3/calendars/{trial.template['calendar']}/events"
+    reply = read_json(f"{url}?{urllib.parse.urlencode(query)}", google_headers(trial))
+    assert "nextPageToken" not in reply, "too many events on the test day to compare"
+    return [json.dumps(event) for event in reply["items"]]
+
+
 READERS = {
     "airtable-rows": airtable_items,
+    "bigquery-reports": bigquery_items,
     "github-pull-requests": github_items,
+    "google-calendar-events": google_calendar_items,
+    "google-classroom-drafts": google_classroom_items,
     "notion-notes": notion_items,
     "shippo-labels": shippo_items,
     "slack-messages": slack_items,
@@ -113,23 +156,41 @@ def capgate(*args, check=True):
     return done
 
 
+def connector_file(name, replace, work):
+    """Return the example file, or an edited copy when the account needs its placeholders filled."""
+    original = REPO_ROOT / f"examples/connectors/{name}/{name}.toml"
+    if not replace:
+        return original
+    text = original.read_text()
+    for placeholder, value in replace.items():
+        assert placeholder in text, f"{name} has no '{placeholder}' to replace"
+        text = text.replace(placeholder, fill_in(value))
+    edited = work / original.name
+    edited.write_text(text)
+    return edited
+
+
 class Trial:
     """One connector installed in its own Capgate home."""
 
     def __init__(self, name, account, work):
         self.name, self.work, self.home = name, work, work / "home"
-        self.file = REPO_ROOT / f"examples/connectors/{name}/{name}.toml"
+        self.file = connector_file(name, account.get("replace", {}), work)
+        self.spec = tomllib.loads(self.file.read_text())
         self.operation = account["operation"]
         self.template = {field: fill_in(value) for field, value in account["fields"].items()}
-        (credential, variable), = account["credentials"].items()
-        self.secret = fill_in(f"${{{variable}}}")
-        assert not any(p in self.secret for p in REAL_MONEY), f"REFUSED: {variable} is a live key"
-        resource = tomllib.loads(self.file.read_text())["operation"][self.operation]["resource"]
-        self.target = f"{name}/{resource.format(**self.template)}"
+        self.secrets, stored = {}, []
+        for credential, variable in account["credentials"].items():
+            self.secrets[credential] = secret = fill_in(f"${{{variable}}}")
+            assert not any(p in secret for p in REAL_MONEY), f"REFUSED: {variable} is a live key"
+            stored += ["--credential", f"{credential}=env:{variable}"]
+        operation = self.spec["operation"][self.operation]
+        self.target = f"{name}/{operation['resource'].format(**self.template)}"
+        count = operation["count"]
+        self.cost = count["fixed"] if "fixed" in count else self.template[count["field"]]
         (work / "ws").mkdir()
         capgate("init", "--home", self.home, "--workspace-dir", work / "ws", "--mode", "cooperative")
-        capgate("connector", "add", self.file, "--home", self.home,
-                "--credential", f"{credential}=env:{variable}", "--yes")
+        capgate("connector", "add", self.file, "--home", self.home, *stored, "--yes")
         self.agent = self.new_key("agent")
 
     def new_key(self, name):
@@ -137,11 +198,13 @@ class Trial:
         capgate("keygen", "--suite", "hybrid", "--out-key", key, "--out-pub", public)
         return key, public
 
-    def grant(self, name, *, scope=None, match="exact", mask=1, total=5, time_limit=("--ttl", "15m")):
+    def grant(self, name, *, scope=None, match="exact", mask=1, actions=5,
+              time_limit=("--ttl", "15m")):
         chain = self.work / f"{name}.cap"
         capgate("grant", "--home", self.home, "--child-pub", self.agent[1], "--namespace", 10,
                 "--scope", scope or self.target, "--match", match, "--mask", mask,
-                "--quota", "0:1:10", "--quota", f"1:1:{total}", *time_limit, "--out", chain)
+                "--quota", "0:1:10", "--quota", f"1:{self.cost}:{self.cost * actions}",
+                *time_limit, "--out", chain)
         return chain
 
     def attempt(self, chain, *, key=None, operation=None, **changed):
@@ -164,7 +227,7 @@ class Trial:
         return mark, answer
 
     def items(self):
-        return READERS[self.name](self.template, self.secret)
+        return READERS[self.name](self)
 
 
 def try_everything(trial):
@@ -196,7 +259,7 @@ def try_everything(trial):
         refused = answer["decision"] == "Refused" or answer.get("outcome") == "Failed"
         yield f"a value the file refuses {changed}", mark, answer, refused
 
-    once = trial.grant("once", total=1)
+    once = trial.grant("once", actions=1)
     mark, answer = trial.attempt(once)
     yield "PERMITTED action", mark, answer, answer.get("outcome") == "Succeeded"
     yield denied("one more than the limit", "QuotaExceeded", once)
@@ -223,7 +286,10 @@ def check(name, account):
     count = sum(any(mark in item for _, mark, _, _ in results) for item in new) if marked else len(new)
     passed &= count == 1
     lines.append(f"  [{'PASS' if count == 1 else 'FAIL'}] the service itself shows {count} new item")
-    print("\n".join(lines).replace(trial.secret, "[hidden]"))
+    report = "\n".join(lines)
+    for secret in trial.secrets.values():
+        report = report.replace(secret, "[hidden]")
+    print(report)
     return passed
 
 
@@ -235,6 +301,7 @@ def main():
             continue
         try:
             [fill_in(value) for value in account["fields"].values()]
+            [fill_in(value) for value in account.get("replace", {}).values()]
             [fill_in(f"${{{variable}}}") for variable in account["credentials"].values()]
         except MissingVariable as missing:
             print(f"SKIP {name}: {missing} is not set")

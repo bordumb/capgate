@@ -158,15 +158,15 @@ Two more settings cover services that do not answer with flat JSON objects:
 | [jira-issues](../examples/connectors/jira-issues/jira-issues.toml) | Open a Jira issue | Issues | Local fake service only |
 | [slack-messages](../examples/connectors/slack-messages/slack-messages.toml) | Post a plain message in a channel | Messages | A real test workspace |
 | [notion-notes](../examples/connectors/notion-notes/notion-notes.toml) | Add a note to the end of a Notion page | Notes | A real test page |
-| [google-calendar-events](../examples/connectors/google-calendar-events/google-calendar-events.toml) | Add an event, without inviting anyone | Events | Real refusals only |
+| [google-calendar-events](../examples/connectors/google-calendar-events/google-calendar-events.toml) | Add an event, without inviting anyone | Events | A real calendar |
 | [microsoft-calendar-events](../examples/connectors/microsoft-calendar-events/microsoft-calendar-events.toml) | Add a Microsoft 365 event, without inviting anyone | Events | Real refusals only |
 | [airtable-rows](../examples/connectors/airtable-rows/airtable-rows.toml) | Add a row to a listed table | Rows | A real test base |
-| [bigquery-reports](../examples/connectors/bigquery-reports/bigquery-reports.toml) | Run a query and save the answer to a new table | Bytes billed | Real refusals only |
+| [bigquery-reports](../examples/connectors/bigquery-reports/bigquery-reports.toml) | Run a query and save the answer to a new table | Bytes billed | A real empty project |
 | [salesforce-leads](../examples/connectors/salesforce-leads/salesforce-leads.toml) | Create a lead | Leads | Local fake service only |
 | [zendesk-tickets](../examples/connectors/zendesk-tickets/zendesk-tickets.toml) | Open a ticket with a private note | Tickets | Local fake service only |
 | [shippo-labels](../examples/connectors/shippo-labels/shippo-labels.toml) | Buy a shipping label at a stated price | Labels | Shippo test mode |
 | [contentful-drafts](../examples/connectors/contentful-drafts/contentful-drafts.toml) | Write a draft, never publish | Drafts | Real refusals only |
-| [google-classroom-drafts](../examples/connectors/google-classroom-drafts/google-classroom-drafts.toml) | Draft an assignment, never publish | Drafts | Real refusals only |
+| [google-classroom-drafts](../examples/connectors/google-classroom-drafts/google-classroom-drafts.toml) | Draft an assignment, never publish | Drafts | A real empty class |
 | [medplum-tasks](../examples/connectors/medplum-tasks/medplum-tasks.toml) | Ask staff to follow up on a patient | Tasks | Real refusals only |
 
 **Before you use one:** read the notes at the top of its file. They say what to change and how
@@ -196,7 +196,8 @@ python3 scripts/verification/test_connector_limits_live.py
 It tries a target outside the grant, an operation the grant leaves out, an expired grant, a revoked
 grant, someone else's grant, an operation the file does not have, and one action more than the limit.
 It performs one permitted action, then asks the service what arrived. It supports `airtable-rows`,
-`github-pull-requests`, `notion-notes`, `shippo-labels` and `slack-messages`. `stripe-refunds` has its own script.
+`bigquery-reports`, `github-pull-requests`, `google-calendar-events`, `google-classroom-drafts`,
+`notion-notes`, `shippo-labels` and `slack-messages`. `stripe-refunds` has its own script.
 
 Use test accounts only. The connectors cannot delete, so the results stay until you remove them:
 

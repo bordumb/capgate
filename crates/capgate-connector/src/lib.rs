@@ -3,6 +3,8 @@
 pub mod call;
 pub mod error;
 pub mod http_engine;
+mod http_transport;
+mod login;
 pub mod mcp_tools;
 pub mod pin;
 pub mod program_engine;
@@ -24,7 +26,8 @@ pub use error::{
     ConnectorError, MAX_CONNECTOR_FILE_BYTES, MAX_HTTP_REQUEST_BYTES, MAX_REPLY_BYTES,
     MAX_RESOURCE_PATH_BYTES, NAMESPACE_CONNECTOR,
 };
-pub use http_engine::{HttpResponse, encode_form_body, encode_request_target};
+pub use http_engine::{encode_form_body, encode_request_target};
+pub use http_transport::HttpResponse;
 pub use mcp_tools::ConnectorMcpTools;
 pub use pin::{ProgramRuntimePolicy, ProgramTestTransport, hash_program_dir};
 pub use program_engine::{SDK_PROTOCOL_V1, execute_program_call, reconcile_program_call};
@@ -34,8 +37,8 @@ pub use scaffold::{
 };
 pub use schema::{
     ConnectorBackend, ConnectorSpec, CountRule, FieldType, HttpCheckSpec, HttpCredentialPlacement,
-    HttpCredentialSpec, HttpFindSpec, HttpMethod, HttpOperationSteps, HttpOriginSpec, HttpSendBody,
-    HttpSendSpec, OperationSpec, ProgramSpec,
+    HttpCredentialSpec, HttpFindSpec, HttpLoginSpec, HttpMethod, HttpOperationSteps,
+    HttpOriginSpec, HttpSendBody, HttpSendSpec, OperationSpec, ProgramSpec,
 };
 pub use scrub::{CredentialStore, SCRUBBED_ENCODINGS, SecretValue, check_secret_absent};
 pub use store::{

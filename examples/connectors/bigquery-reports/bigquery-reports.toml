@@ -1,0 +1,45 @@
+# Lets an agent run queries within a data limit and save each answer to a new table.
+# There is no load, export or delete operation here. SQL can still change data, so the
+# account's roles are what protect it: give it read-only access to the source data, write
+# access to the reports dataset only, and permission to run jobs.
+#
+# Change replace-with-client-id, and list your own report datasets and where they are stored.
+
+version = 1
+name = "bigquery-reports"
+
+[http]
+origin = "https://bigquery.googleapis.com"
+
+[http.login]
+post = "https://oauth2.googleapis.com/token"
+credentials = ["google_client_secret", "google_refresh_token"]
+form = { grant_type = "refresh_token", client_id = "replace-with-client-id", client_secret = "{google_client_secret}", refresh_token = "{google_refresh_token}" }
+
+# BigQuery refuses to run a query that would bill more than max_bytes, at no charge. The grant
+# limits the total, so 10 GB is 10000000000.
+[operation.save_report]
+id = 0
+resource = "{project}/{dataset}"
+fields = { project = "id", dataset = ["agent_reports"], location = ["US"], table = "id", query = "text(4000)", max_bytes = "whole number" }
+count = { field = "max_bytes", unit = "bytes" }
+
+# A 2xx reply means the job was accepted. It can still fail later, and the budget stays spent.
+[operation.save_report.send]
+post = "/bigquery/v2/projects/{project}/jobs"
+no_effect_status = [400, 401, 403, 404, 409, 429]
+
+[operation.save_report.send.json]
+jobReference = { projectId = "{project}", jobId = "capgate-{key}", location = "{location}" }
+
+[operation.save_report.send.json.configuration.query]
+query = "{query}"
+useLegacySql = false
+maximumBytesBilled = "{max_bytes}"
+createDisposition = "CREATE_IF_NEEDED"
+writeDisposition = "WRITE_EMPTY"
+destinationTable = { projectId = "{project}", datasetId = "{dataset}", tableId = "{table}" }
+
+[operation.save_report.find]
+get = "/bigquery/v2/projects/{project}/jobs/capgate-{key}?location={location}"
+match = { "jobReference.jobId" = "capgate-{key}", "configuration.query.query" = "{query}", "configuration.query.maximumBytesBilled" = "{max_bytes}" }

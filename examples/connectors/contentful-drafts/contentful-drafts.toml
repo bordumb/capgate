@@ -1,0 +1,29 @@
+# Lets an agent write drafts that stay unpublished until a person publishes them.
+# There is no publish, edit or delete operation here, so no grant can allow one.
+#
+# List your own content types. Each needs "title" and "body" text fields. A personal access
+# token can do everything its owner can, so create it for a user with a limited role.
+
+version = 1
+name = "contentful-drafts"
+
+[http]
+origin = "https://api.contentful.com"
+credential = { name = "contentful", send = "bearer" }
+
+[operation.write_draft]
+id = 0
+resource = "{space}/{type}"
+fields = { space = "id", type = ["article"], title = "text(200)", body = "text(4000)" }
+count = { fixed = 1, unit = "drafts" }
+
+# The retry key is the entry ID, so one request can never create two drafts.
+[operation.write_draft.send]
+put = "/spaces/{space}/environments/master/entries/{key}"
+header = { Content-Type = "application/vnd.contentful.management.v1+json", X-Contentful-Content-Type = "{type}" }
+json = { fields = { title = { en-US = "{title}" }, body = { en-US = "{body}" } } }
+no_effect_status = [400, 401, 403, 404, 409, 422, 429]
+
+[operation.write_draft.find]
+get = "/spaces/{space}/environments/master/entries/{key}"
+match = { "sys.id" = "{key}", "fields.title.en-US" = "{title}", "fields.body.en-US" = "{body}" }

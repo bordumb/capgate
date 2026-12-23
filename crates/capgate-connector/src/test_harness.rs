@@ -7,7 +7,9 @@ use crate::call::{FieldValue, build_connector_call, parse_json_fields, substitut
 use crate::error::{ConnectorError, NAMESPACE_CONNECTOR};
 use crate::pin::{ProgramRuntimePolicy, ProgramTestTransport};
 use crate::registry::{ConnectorAdapter, LoadedConnector};
-use crate::schema::{ConnectorBackend, ConnectorSpec, CountRule, FieldType, OperationSpec};
+use crate::schema::{
+    ConnectorBackend, ConnectorSpec, CountRule, FieldType, HttpSendSpec, OperationSpec,
+};
 use crate::scrub::{CredentialStore, SecretValue};
 use crate::tls::{HttpRuntimePolicy, generate_local_test_tls};
 use crate::toml_parse::TomlValue;
@@ -38,6 +40,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 const SYNTHETIC_SECRET: &str = "cg_test_synthetic_secret_9a8b7c6d5e4f";
+const SYNTHETIC_LOGIN_TOKEN: &str = "cg_test_login_token_1f2e3d4c5b6a";
 
 /// Optional author-supplied example inputs/replies loaded from `<name>.examples.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -52,7 +55,11 @@ pub struct OperationExample {
     pub fields: Map<String, Value>,
     pub check_reply: Option<Value>,
     pub send_reply: Option<Value>,
+    /// The lookup reply for a `[program]` connector whose service does not answer with one flat
+    /// JSON object. Text is sent as it is. In JSON, the outermost list holds the results.
     pub find_reply_template: Option<Value>,
+    /// The request header that carries the key, when a `[program]` connector sends it in one.
+    pub key_header: Option<String>,
     #[serde(default)]
     pub find_match_rules: BTreeMap<String, String>,
     #[serde(default)]
@@ -85,6 +92,7 @@ pub enum FakeFault {
     DropAfterApply,
     NeverAppearInFind,
     FindWrongAmount,
+    FindDifferentRequest,
     FindDuplicateResults,
     Slow(u64),
     Oversized(usize),
@@ -92,6 +100,12 @@ pub enum FakeFault {
     Redirect302,
     LeakCredentialRaw,
     LeakCredentialBase64,
+    LeakLoginToken,
+    LoginRefused,
+    /// A 2xx reply that lacks what the file's `require` rule asks for.
+    ReplyWithoutRequired,
+    /// A 2xx reply that holds a value from the file's `no_effect_reply` rule.
+    ReplyListsRefusal,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +128,24 @@ struct FakeServerState {
     list_path: Option<String>,
     match_rules: BTreeMap<String, TomlValue>,
     sample_fields: BTreeMap<String, FieldValue>,
+    login: Option<FakeLogin>,
+    refusal_reply: Value,
+    key_header: Option<String>,
+    find_template: Option<Value>,
+}
+
+/// The fake login address, kept apart from the service so a login never counts as an action.
+#[derive(Debug)]
+struct FakeLogin {
+    path: String,
+    reply: Option<Value>,
+    seen: Vec<RecordedRequest>,
+}
+
+impl FakeLogin {
+    fn latest_token(&self) -> String {
+        format!("{SYNTHETIC_LOGIN_TOKEN}_{}", self.seen.len())
+    }
 }
 
 /// Ephemeral loopback HTTPS server used by `capgate connector test` and integration tests.
@@ -155,6 +187,10 @@ impl FakeTlsService {
             list_path,
             match_rules,
             sample_fields,
+            login: None,
+            refusal_reply: json!({}),
+            key_header: None,
+            find_template: None,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let handle = spawn_tls_loop(
@@ -172,11 +208,57 @@ impl FakeTlsService {
         })
     }
 
+    /// Match the fake service to what one operation of `spec` expects from the real one.
+    fn configure(&self, spec: &ConnectorSpec, op_name: &str, program: ProgramReplies) {
+        if let Ok(mut g) = self.state.lock() {
+            g.key_header = program.key_header;
+            g.find_template = program.find_template;
+            if let ConnectorBackend::Http { origin, steps } = spec.backend() {
+                g.login = origin.login.as_ref().map(|l| FakeLogin {
+                    path: l.path.clone(),
+                    reply: None,
+                    seen: Vec::new(),
+                });
+                if let Some(s) = steps.get(op_name) {
+                    g.refusal_reply = first_listed_refusal(&s.send.no_effect_reply);
+                }
+            }
+        }
+    }
+
     pub fn set_fault(&self, fault: FakeFault) {
         if let Ok(mut g) = self.state.lock() {
             g.fault = fault;
             g.expecting_find = false;
         }
+    }
+
+    /// Answer a POST to `path` as a login that returns a new token each time.
+    pub fn serve_login(&self, path: &str) {
+        if let Ok(mut g) = self.state.lock() {
+            g.login = Some(FakeLogin {
+                path: path.to_owned(),
+                reply: None,
+                seen: Vec::new(),
+            });
+        }
+    }
+
+    /// Replace the normal login reply, to imitate a service that answers a login badly.
+    pub fn set_login_reply(&self, reply: Value) {
+        if let Ok(mut g) = self.state.lock()
+            && let Some(login) = &mut g.login
+        {
+            login.reply = Some(reply);
+        }
+    }
+
+    pub fn logins(&self) -> Vec<RecordedRequest> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.login.as_ref().map(|l| l.seen.clone()))
+            .unwrap_or_default()
     }
 
     pub fn set_expecting_find(&self, expecting: bool) {
@@ -205,7 +287,7 @@ impl FakeTlsService {
                 .iter()
                 .rev()
                 .filter(|r| r.method != "GET")
-                .find_map(extract_key_from_request)
+                .find_map(|r| extract_key_from_request(r, g.key_header.as_deref()))
         })
     }
 
@@ -339,7 +421,7 @@ fn read_http_request(stream: &mut impl Read) -> Result<RecordedRequest, Connecto
 
 fn record_applied_if_key(g: &mut FakeServerState, key: Option<String>) {
     if let Some(k) = key {
-        let item = build_matching_item(&g.match_rules, &g.sample_fields, &k, false);
+        let item = build_matching_item(&g.match_rules, &g.sample_fields, &k, ItemChange::None);
         g.last_applied_key = Some(k.clone());
         g.applied_keys.entry(k).or_insert(item);
     }
@@ -355,13 +437,19 @@ fn produce_fake_reply(
     };
     let is_get = req.method == "GET";
     let fault = g.fault.clone();
-    let key = extract_key_from_request(&req);
+    if let Some(login) = &mut g.login
+        && !is_get
+        && req.target == login.path
+    {
+        return handle_fake_login(login, &fault, req);
+    }
+    let key = extract_key_from_request(&req, g.key_header.as_deref());
     g.requests.push(req);
     if is_get {
         return handle_fake_get(&g, &fault);
     }
     match fault {
-        FakeFault::Normal => {
+        FakeFault::Normal | FakeFault::LoginRefused => {
             record_applied_if_key(&mut g, key);
             let body = serde_json::to_vec(&g.send_reply).unwrap_or_else(|_| b"{}".to_vec());
             (200, None, Some(body))
@@ -370,6 +458,7 @@ fn produce_fake_reply(
         FakeFault::DropBeforeApply | FakeFault::NeverAppearInFind => (200, None, None),
         FakeFault::DropAfterApply
         | FakeFault::FindWrongAmount
+        | FakeFault::FindDifferentRequest
         | FakeFault::FindDuplicateResults => {
             record_applied_if_key(&mut g, key);
             (200, None, None)
@@ -399,7 +488,36 @@ fn produce_fake_reply(
                 Some(format!(r#"{{"echo":"{b64}"}}"#).into_bytes()),
             )
         }
+        FakeFault::LeakLoginToken => {
+            let token = g.login.as_ref().map(FakeLogin::latest_token);
+            (200, None, Some(json_bytes(&json!({ "echo": token }))))
+        }
+        FakeFault::ReplyWithoutRequired => (200, None, Some(b"{}".to_vec())),
+        FakeFault::ReplyListsRefusal => (200, None, Some(json_bytes(&g.refusal_reply))),
     }
+}
+
+fn json_bytes(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+fn handle_fake_login(
+    login: &mut FakeLogin,
+    fault: &FakeFault,
+    req: RecordedRequest,
+) -> (u16, Option<String>, Option<Vec<u8>>) {
+    login.seen.push(req);
+    if matches!(fault, FakeFault::LoginRefused) {
+        return (401, None, Some(br#"{"error":"invalid_client"}"#.to_vec()));
+    }
+    let reply = login.reply.clone().unwrap_or_else(|| {
+        json!({
+            "access_token": login.latest_token(),
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        })
+    });
+    (200, None, Some(json_bytes(&reply)))
 }
 
 fn handle_fake_get(
@@ -413,12 +531,20 @@ fn handle_fake_get(
             Some(serde_json::to_vec(&g.check_reply).unwrap_or_else(|_| b"{}".to_vec())),
         );
     }
+    let change = match fault {
+        FakeFault::FindWrongAmount => ItemChange::Numbers,
+        FakeFault::FindDifferentRequest => ItemChange::TextWithoutKey,
+        _ => ItemChange::None,
+    };
+    if let Some(template) = &g.find_template {
+        return (200, None, Some(render_find_template(template, g, change)));
+    }
     let items: Vec<Value> = match fault {
         FakeFault::NeverAppearInFind | FakeFault::DropBeforeApply => Vec::new(),
-        FakeFault::FindWrongAmount => g
+        FakeFault::FindWrongAmount | FakeFault::FindDifferentRequest => g
             .applied_keys
             .keys()
-            .map(|k| build_matching_item(&g.match_rules, &g.sample_fields, k, true))
+            .map(|k| build_matching_item(&g.match_rules, &g.sample_fields, k, change))
             .collect(),
         FakeFault::FindDuplicateResults => {
             let mut dup = Vec::new();
@@ -435,10 +561,10 @@ fn handle_fake_get(
         None => match fault {
             FakeFault::FindDuplicateResults => Value::Array(items),
             FakeFault::NeverAppearInFind | FakeFault::DropBeforeApply => json!({}),
-            FakeFault::FindWrongAmount => g
+            FakeFault::FindWrongAmount | FakeFault::FindDifferentRequest => g
                 .last_applied_key
                 .as_deref()
-                .map(|k| build_matching_item(&g.match_rules, &g.sample_fields, k, true))
+                .map(|k| build_matching_item(&g.match_rules, &g.sample_fields, k, change))
                 .unwrap_or_else(|| json!({})),
             _ => g
                 .last_applied_key
@@ -454,26 +580,123 @@ fn handle_fake_get(
     )
 }
 
-fn extract_key_from_request(req: &RecordedRequest) -> Option<String> {
+/// Find the attempt key where a connector may put it: a header, the address or the body.
+fn extract_key_from_request(req: &RecordedRequest, key_header: Option<&str>) -> Option<String> {
     if let Some(k) = req.headers.get("idempotency-key") {
         return Some(k.clone());
     }
-    // Extract 64-hex idempotency key from form or JSON body if present.
-    let bytes = req.body.as_bytes();
-    for win in bytes.windows(64) {
-        if win.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            return std::str::from_utf8(win).ok().map(str::to_owned);
-        }
+    let named = key_header.and_then(|name| req.headers.get(&name.to_ascii_lowercase()));
+    [
+        named.map(String::as_str),
+        Some(req.target.as_str()),
+        Some(req.body.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(find_hex_key)
+}
+
+fn find_hex_key(text: &str) -> Option<String> {
+    text.as_bytes()
+        .windows(64)
+        .find(|win| win.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .and_then(|win| std::str::from_utf8(win).ok())
+        .map(str::to_owned)
+}
+
+/// Fill in an author's lookup reply with zero, one or two copies of the last request received.
+fn render_find_template(template: &Value, g: &FakeServerState, change: ItemChange) -> Vec<u8> {
+    let copies = match &g.fault {
+        FakeFault::NeverAppearInFind | FakeFault::DropBeforeApply => 0,
+        FakeFault::FindDuplicateResults => 2,
+        _ => 1,
+    };
+    let (Some(key), true) = (&g.last_applied_key, copies > 0) else {
+        return match template {
+            Value::String(_) => Vec::new(),
+            other => json_bytes(&repeat_outermost_list(other.clone(), 0)),
+        };
+    };
+    let fields: BTreeMap<String, FieldValue> = g
+        .sample_fields
+        .iter()
+        .map(|(name, value)| (name.clone(), change_field(value, change)))
+        .collect();
+    match render_template_value(template, &fields, key) {
+        Value::String(text) => text.repeat(copies).into_bytes(),
+        json => json_bytes(&repeat_outermost_list(json, copies)),
     }
-    None
+}
+
+fn change_field(value: &FieldValue, change: ItemChange) -> FieldValue {
+    match (change, value) {
+        (ItemChange::Numbers, FieldValue::WholeNumber(n)) => {
+            FieldValue::WholeNumber(n.saturating_add(999))
+        }
+        (ItemChange::TextWithoutKey, v) if !matches!(v, FieldValue::WholeNumber(_)) => {
+            FieldValue::Text(format!("{}-different", v.as_display_string()))
+        }
+        _ => value.clone(),
+    }
+}
+
+fn render_template_value(
+    template: &Value,
+    fields: &BTreeMap<String, FieldValue>,
+    key_hex: &str,
+) -> Value {
+    match template {
+        Value::String(s) => {
+            let exact = s.strip_prefix('{').and_then(|x| x.strip_suffix('}'));
+            if let Some(FieldValue::WholeNumber(n)) = exact.and_then(|name| fields.get(name)) {
+                return json!(n);
+            }
+            let rendered = substitute_single_pass(s, |name| match name {
+                "key" => Some(key_hex.to_owned()),
+                other => fields.get(other).map(FieldValue::as_display_string),
+            });
+            json!(rendered.unwrap_or_default())
+        }
+        Value::Array(items) => items
+            .iter()
+            .map(|item| render_template_value(item, fields, key_hex))
+            .collect(),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), render_template_value(v, fields, key_hex)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn repeat_outermost_list(value: Value, copies: usize) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(std::iter::repeat_n(items, copies).flatten().collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, repeat_outermost_list(v, copies)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// How a faked lookup result differs from the request that was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemChange {
+    None,
+    Numbers,
+    TextWithoutKey,
 }
 
 fn build_matching_item(
     match_rules: &BTreeMap<String, TomlValue>,
     fields: &BTreeMap<String, FieldValue>,
     key_hex: &str,
-    corrupt_number: bool,
+    change: ItemChange,
 ) -> Value {
+    let corrupt_number = change == ItemChange::Numbers;
     let mut root = Value::Object(Map::new());
     for (dot_path, rule) in match_rules {
         let val = match rule {
@@ -501,7 +724,11 @@ fn build_matching_item(
                         }
                     })
                     .unwrap_or_default();
-                    json!(rendered)
+                    if change == ItemChange::TextWithoutKey && !s.contains("{key}") {
+                        json!(format!("{rendered}-different"))
+                    } else {
+                        json!(rendered)
+                    }
                 }
             }
             _ => json!(null),
@@ -657,6 +884,14 @@ struct OpFakeSetup {
     list_path: Option<String>,
     match_rules: BTreeMap<String, TomlValue>,
     no_effect_status: Vec<u16>,
+    program_replies: ProgramReplies,
+}
+
+/// Where a `[program]` connector puts the key, and how its service answers a lookup.
+#[derive(Default)]
+struct ProgramReplies {
+    key_header: Option<String>,
+    find_template: Option<Value>,
 }
 
 fn prepare_op_fake_setup(
@@ -666,9 +901,7 @@ fn prepare_op_fake_setup(
     examples: Option<&ConnectorExamples>,
 ) -> Result<OpFakeSetup, ConnectorError> {
     let op_ex = examples.and_then(|e| e.operations.get(&op.name));
-    let send_reply = op_ex
-        .and_then(|o| o.send_reply.clone())
-        .unwrap_or_else(|| json!({"status": "ok"}));
+    let example_reply = op_ex.and_then(|o| o.send_reply.clone());
     match spec.backend() {
         ConnectorBackend::Http { steps, .. } => {
             let op_steps = steps
@@ -684,10 +917,13 @@ fn prepare_op_fake_setup(
                     examples,
                     &op.name,
                 ),
-                send_reply,
+                send_reply: example_reply.unwrap_or_else(|| {
+                    build_matching_item(&op_steps.send.require, sample, "", ItemChange::None)
+                }),
                 list_path: op_steps.find.list_path.clone(),
                 match_rules: op_steps.find.match_rules.clone(),
                 no_effect_status: op_steps.send.no_effect_status.clone(),
+                program_replies: ProgramReplies::default(),
             })
         }
         ConnectorBackend::Program(_) => {
@@ -707,10 +943,14 @@ fn prepare_op_fake_setup(
                 .unwrap_or_default();
             Ok(OpFakeSetup {
                 check_reply,
-                send_reply,
+                send_reply: example_reply.unwrap_or_else(|| json!({"status": "ok"})),
                 list_path: None,
                 match_rules,
                 no_effect_status,
+                program_replies: ProgramReplies {
+                    key_header: op_ex.and_then(|o| o.key_header.clone()),
+                    find_template: op_ex.and_then(|o| o.find_reply_template.clone()),
+                },
             })
         }
     }
@@ -732,12 +972,21 @@ fn run_op_fault_matrix(
         setup.match_rules,
         sample.clone(),
     )?;
+    fake.configure(spec, &op.name, setup.program_replies);
     let (short_spec, loaded) = build_test_loaded_connector(spec, &fake, program_dir)?;
     let mut env = TestGatewayEnv::start(short_spec, loaded, op, sample)?;
     run_budget_checks(&mut env, &fake, op, sample, &setup.no_effect_status, checks)?;
     run_replay_and_key_checks(&mut env, &fake, op, sample, checks)?;
     run_reconcile_checks(&mut env, &fake, op, sample, checks)?;
     run_transport_and_scrub_checks(&mut env, &fake, op, sample, checks)?;
+    if let ConnectorBackend::Http { origin, steps } = spec.backend() {
+        if origin.login.is_some() {
+            run_login_checks(&mut env, &fake, op, sample, checks)?;
+        }
+        if let Some(send) = steps.get(&op.name).map(|s| &s.send) {
+            run_reply_rule_checks(&mut env, &fake, op, sample, send, checks)?;
+        }
+    }
     run_revocation_check(&mut env, &fake, op, sample, checks)?;
     Ok(())
 }
@@ -757,7 +1006,7 @@ fn synthesize_check_reply(
     let Some(c) = check else {
         return json!({});
     };
-    let mut root = build_matching_item(&c.require, sample, "", false);
+    let mut root = build_matching_item(&c.require, sample, "", ItemChange::None);
     for dot_path in c.capture.values() {
         insert_dot_path(&mut root, dot_path, json!("42"));
     }
@@ -800,7 +1049,7 @@ fn run_budget_checks(
     );
     fake.set_fault(FakeFault::Normal);
     fake.clear_requests();
-    let over = env.submit_over_limit(&op.name, sample)?;
+    let over = env.submit_over_limit(fake, &op.name, sample)?;
     push_row(
         checks,
         &op.name,
@@ -844,10 +1093,10 @@ fn run_replay_and_key_checks(
     // Two distinct requests never reuse the same idempotency key.
     fake.clear_requests();
     let _ = env.submit_op(&op.name, sample)?;
-    let k1 = fake.requests().iter().find_map(extract_key_from_request);
+    let k1 = fake.last_send_key();
     fake.clear_requests();
     let _ = env.submit_op(&op.name, sample)?;
-    let k2 = fake.requests().iter().find_map(extract_key_from_request);
+    let k2 = fake.last_send_key();
     let keys_distinct = matches!((k1, k2), (Some(a), Some(b)) if a != b);
     push_row(
         checks,
@@ -889,14 +1138,19 @@ fn run_reconcile_checks(
             && matches!(rec5, AdapterReconcileOutcome::Succeeded { .. }),
         "reconciled",
     );
-    fake.set_fault(FakeFault::FindWrongAmount);
+    // A fixed count has no amount to compare, so another bound field must differ instead.
+    let (mismatch, mismatch_name) = match &op.count {
+        CountRule::Field { .. } => (FakeFault::FindWrongAmount, "lookup amount mismatch"),
+        CountRule::Fixed { .. } => (FakeFault::FindDifferentRequest, "lookup request mismatch"),
+    };
+    fake.set_fault(mismatch);
     let r6 = env.submit_op(&op.name, sample)?;
     fake.set_expecting_find(true);
     let rec6 = env.gw.reconcile_attempt(r6.auth_receipt_id)?;
     push_row(
         checks,
         &op.name,
-        "lookup amount mismatch",
+        mismatch_name,
         rec6 == AdapterReconcileOutcome::ProviderConflict,
         "conflict held",
     );
@@ -968,6 +1222,79 @@ fn run_transport_and_scrub_checks(
         "0 secret bytes leaked",
     );
     Ok(())
+}
+
+fn run_login_checks(
+    env: &mut TestGatewayEnv,
+    fake: &FakeTlsService,
+    op: &OperationSpec,
+    sample: &BTreeMap<String, FieldValue>,
+    checks: &mut Vec<ConnectorCheckRow>,
+) -> Result<(), ConnectorError> {
+    fake.set_fault(FakeFault::LoginRefused);
+    fake.clear_requests();
+    let refused = env.submit_op(&op.name, sample)?;
+    push_row(
+        checks,
+        &op.name,
+        "refused login sends nothing",
+        refused.outcome == Some(ExecOutcome::Failed) && fake.requests().is_empty(),
+        "budget released",
+    );
+    fake.set_fault(FakeFault::LeakLoginToken);
+    let leaked = env.submit_op(&op.name, sample)?;
+    push_row(
+        checks,
+        &op.name,
+        "login token scrubbed from reply",
+        leaked.outcome == Some(ExecOutcome::Unknown),
+        "0 secret bytes leaked",
+    );
+    Ok(())
+}
+
+fn run_reply_rule_checks(
+    env: &mut TestGatewayEnv,
+    fake: &FakeTlsService,
+    op: &OperationSpec,
+    sample: &BTreeMap<String, FieldValue>,
+    send: &HttpSendSpec,
+    checks: &mut Vec<ConnectorCheckRow>,
+) -> Result<(), ConnectorError> {
+    if send.require.is_empty() {
+        return Ok(());
+    }
+    fake.set_fault(FakeFault::ReplyWithoutRequired);
+    let unproved = env.submit_op(&op.name, sample)?;
+    push_row(
+        checks,
+        &op.name,
+        "200 reply without the required value",
+        unproved.outcome == Some(ExecOutcome::Unknown),
+        "budget stays held",
+    );
+    if send.no_effect_reply.is_empty() {
+        return Ok(());
+    }
+    fake.set_fault(FakeFault::ReplyListsRefusal);
+    let refused = env.submit_op(&op.name, sample)?;
+    push_row(
+        checks,
+        &op.name,
+        "200 reply that lists a refusal",
+        refused.outcome == Some(ExecOutcome::Failed),
+        "budget released",
+    );
+    Ok(())
+}
+
+/// Build the reply a service would send for the first refusal the file lists.
+fn first_listed_refusal(rules: &BTreeMap<String, Vec<String>>) -> Value {
+    let mut root = json!({});
+    for (dot_path, listed) in rules {
+        insert_dot_path(&mut root, dot_path, json!(listed.first()));
+    }
+    root
 }
 
 fn run_revocation_check(
@@ -1143,8 +1470,10 @@ impl TestGatewayEnv {
         Ok(res)
     }
 
+    /// Exceed the budget. No request made after the limit is reached may contact `fake`.
     fn submit_over_limit(
         &mut self,
+        fake: &FakeTlsService,
         op_name: &str,
         sample: &BTreeMap<String, FieldValue>,
     ) -> Result<capgate_runtime::ActionResult, ConnectorError> {
@@ -1154,50 +1483,72 @@ impl TestGatewayEnv {
                 operation: op_name.to_owned(),
             }
         })?;
-        let mut fields = sample.clone();
-        if let CountRule::Field { field, .. } = &op.count {
-            fields.insert(
-                field.clone(),
-                FieldValue::WholeNumber(self.max_per_call + 1),
-            );
-            return self.submit_op(op_name, &fields);
+        match &op.count {
+            CountRule::Field { field, .. } => {
+                let mut fields = sample.clone();
+                fields.insert(
+                    field.clone(),
+                    FieldValue::WholeNumber(self.max_per_call + 1),
+                );
+                self.submit_op(op_name, &fields)
+            }
+            CountRule::Fixed { amount, .. } => {
+                let (amount, op_id) = (*amount, op.id);
+                self.submit_past_fixed_budget(fake, op_name, op_id, amount, sample)
+            }
         }
-        // For fixed-cost ops, submit against a tight 1-unit child/peer grant or exhaust ceiling.
-        let tight_chain = mint_root_grant_v2(
+    }
+
+    /// Spend a budget of exactly one call, then return the result of a second call.
+    fn submit_past_fixed_budget(
+        &mut self,
+        fake: &FakeTlsService,
+        op_name: &str,
+        op_id: u8,
+        amount: u64,
+        sample: &BTreeMap<String, FieldValue>,
+    ) -> Result<capgate_runtime::ActionResult, ConnectorError> {
+        // Sequence numbers belong to a leaf key, so the one-call grant needs its own.
+        let leaf = KeyPair::generate(SuiteId::HybridEd25519MlDsa65)
+            .map_err(|e| ConnectorError::Runtime(e.to_string()))?;
+        let grant = mint_root_grant_v2(
             &self.root,
-            &self.leaf.public_key(),
+            &leaf.public_key(),
             self.epoch.policy().deployment.clone(),
             GrantV2Params {
                 namespace_id: NAMESPACE_CONNECTOR,
                 scope: ResourceScope::parse_resource(MatchMode::PrefixSubtree, self.spec.name())?,
                 excludes: vec![],
-                quotas: vec![QuotaLimit::new(1, 1, 1)?],
-                mask: 1u64 << op.id,
+                quotas: vec![QuotaLimit::new(1, amount, amount)?],
+                mask: 1u64 << op_id,
                 can_delegate: false,
                 not_before: self.now.saturating_sub(60),
                 exp: self.now + 1800,
             },
         )
         .map_err(|e| ConnectorError::Runtime(e.to_string()))?;
-        let parsed = DelegationChain::decode_exact(&tight_chain)?;
-        let call = build_connector_call(&self.spec, self.leaf.suite(), op_name, &fields)?;
-        let s1 = sign_typed_action(
-            &parsed,
-            &self.leaf,
-            self.epoch.policy(),
-            1,
-            self.now,
-            call.clone(),
-        )
-        .map_err(|e| ConnectorError::Runtime(e.to_string()))?;
-        let _ = self
-            .gw
-            .submit_action(&s1)
-            .map_err(|e| ConnectorError::Runtime(e.to_string()))?;
-        let s2 = sign_typed_action(&parsed, &self.leaf, self.epoch.policy(), 2, self.now, call)
+        let chain = DelegationChain::decode_exact(&grant)?;
+        let first = self.submit_as(&chain, &leaf, 1, op_name, sample)?;
+        if first.outcome != Some(ExecOutcome::Succeeded) {
+            return Ok(first);
+        }
+        fake.clear_requests();
+        self.submit_as(&chain, &leaf, 2, op_name, sample)
+    }
+
+    fn submit_as(
+        &mut self,
+        chain: &DelegationChain,
+        leaf: &KeyPair,
+        seq: u64,
+        op_name: &str,
+        fields: &BTreeMap<String, FieldValue>,
+    ) -> Result<capgate_runtime::ActionResult, ConnectorError> {
+        let call = build_connector_call(&self.spec, leaf.suite(), op_name, fields)?;
+        let sub = sign_typed_action(chain, leaf, self.epoch.policy(), seq, self.now, call)
             .map_err(|e| ConnectorError::Runtime(e.to_string()))?;
         self.gw
-            .submit_action(&s2)
+            .submit_action(&sub)
             .map_err(|e| ConnectorError::Runtime(e.to_string()))
     }
 

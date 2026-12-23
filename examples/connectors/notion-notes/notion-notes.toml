@@ -1,0 +1,19 @@
+# Lets an agent add a note to the end of a Notion page.
+# There is no edit, delete or sharing operation here, so no grant can allow one.
+#
+# Use an integration with only the "Read content" and "Insert content" capabilities, and
+# connect it to the pages it may use. The note shows the request key, because Notion has no
+# hidden place for it.
+
+version = 1
+name = "notion-notes"
+
+[program]
+run = ["node", "notion-notes.mjs"]
+credentials = ["notion"]
+
+[operation.add_note]
+id = 0
+resource = "{page}"
+fields = { page = "id", note = "text(1800)" }
+count = { fixed = 1, unit = "notes" }

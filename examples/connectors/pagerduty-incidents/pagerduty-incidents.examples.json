@@ -1,0 +1,8 @@
+{
+  "operations": {
+    "open_incident": {
+      "fields": { "service": "PWIXJZS", "urgency": "low", "title": "Nightly backup did not finish", "details": "The last complete backup is from Tuesday." },
+      "send_reply": { "incident": { "id": "PT4KHLK", "status": "triggered", "title": "Nightly backup did not finish" } }
+    }
+  }
+}

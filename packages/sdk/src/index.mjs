@@ -29,98 +29,102 @@ export function conflict(reason = "provider conflict") {
 }
 
 /**
- * Create an HTTPS JSON client bound to an origin (automatically routing through
+ * Create an HTTPS client bound to an origin (automatically routing through
  * `req.test_transport` during local `capgate connector test` runs).
  */
 export function createHttpClient(testTransport, defaultTimeoutMs = 15000) {
-  return {
-    requestJson({ origin, method, path, headers = {}, body = undefined, caPem = undefined, timeoutMs = defaultTimeoutMs }) {
-      const effectiveOrigin = testTransport?.origin || origin;
-      const effectiveCa = testTransport?.ca_pem || caPem;
-      if (
-        typeof path !== "string" ||
-        !path.startsWith("/") ||
-        path.startsWith("//") ||
-        /[\x00-\x20\x7f\\]/.test(path)
-      ) {
-        return Promise.reject(new Error("request path must be a safe origin-relative path starting with '/'"));
-      }
-      let baseUrl;
-      let targetUrl;
-      try {
-        baseUrl = new URL(effectiveOrigin);
-        targetUrl = new URL(path, baseUrl);
-      } catch {
-        return Promise.reject(new Error("invalid origin or request path"));
-      }
-      if (baseUrl.protocol !== "https:" || targetUrl.protocol !== "https:" || targetUrl.origin !== baseUrl.origin) {
-        return Promise.reject(new Error("HTTPS origin mismatch or disallowed protocol"));
-      }
-      const payload =
-        body === undefined
-          ? undefined
-          : typeof body === "string"
-            ? Buffer.from(body, "utf8")
-            : Buffer.from(JSON.stringify(body), "utf8");
-      const reqHeaders = { ...headers };
-      if (payload !== undefined && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === "content-type")) {
-        reqHeaders["Content-Type"] = "application/json";
-      }
-      if (payload !== undefined) {
-        reqHeaders["Content-Length"] = String(payload.length);
-      }
+  /** Send one HTTPS request and return its reply as text, for services that do not speak JSON. */
+  async function request({ origin, method, path, headers = {}, body = undefined, caPem = undefined, timeoutMs = defaultTimeoutMs }) {
+    const targetUrl = resolveTarget(testTransport?.origin || origin, path);
+    const payload = encodeBody(body);
+    const reqHeaders = { ...headers };
+    if (payload !== undefined) {
+      reqHeaders["Content-Length"] = String(payload.length);
+    }
+    return sendHttps(targetUrl, { method, headers: reqHeaders, ca: testTransport?.ca_pem || caPem, timeout: timeoutMs }, payload);
+  }
 
-      return new Promise((resolve, reject) => {
-        const req = https.request(
-          targetUrl,
-          {
-            method,
-            headers: reqHeaders,
-            ca: effectiveCa,
-            timeout: timeoutMs,
-          },
-          (res) => {
-            if (res.statusCode >= 300 && res.statusCode <= 399) {
-              res.resume();
-              reject(new Error(`refused HTTP redirect ${res.statusCode}`));
-              return;
-            }
-            const chunks = [];
-            let total = 0;
-            res.on("data", (chunk) => {
-              total += chunk.length;
-              if (total > MAX_HTTP_REPLY_BYTES) {
-                req.destroy(new Error("HTTP reply exceeded max size"));
-                return;
-              }
-              chunks.push(chunk);
-            });
-            res.on("end", () => {
-              const raw = Buffer.concat(chunks).toString("utf8");
-              let json = null;
-              if (raw.length > 0) {
-                try {
-                  json = JSON.parse(raw);
-                } catch {
-                  reject(new Error("malformed JSON reply"));
-                  return;
-                }
-              }
-              resolve({ status: res.statusCode ?? 0, json, raw });
-            });
-          },
-        );
-        req.on("timeout", () => {
-          req.destroy(new Error("HTTP request timed out"));
-        });
-        req.on("error", reject);
-        if (payload !== undefined) {
-          req.write(payload);
+  async function requestJson(req) {
+    const headers = { ...req.headers };
+    if (req.body !== undefined && !Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
+      headers["Content-Type"] = "application/json";
+    }
+    const { status, text } = await request({ ...req, headers });
+    if (text.length === 0) {
+      return { status, json: null, raw: text };
+    }
+    try {
+      return { status, json: JSON.parse(text), raw: text };
+    } catch {
+      throw new Error("malformed JSON reply");
+    }
+  }
+
+  return { request, requestJson };
+}
+
+function resolveTarget(origin, path) {
+  if (
+    typeof path !== "string" ||
+    !path.startsWith("/") ||
+    path.startsWith("//") ||
+    /[\x00-\x20\x7f\\]/.test(path)
+  ) {
+    throw new Error("request path must be a safe origin-relative path starting with '/'");
+  }
+  let baseUrl;
+  let targetUrl;
+  try {
+    baseUrl = new URL(origin);
+    targetUrl = new URL(path, baseUrl);
+  } catch {
+    throw new Error("invalid origin or request path");
+  }
+  if (baseUrl.protocol !== "https:" || targetUrl.protocol !== "https:" || targetUrl.origin !== baseUrl.origin) {
+    throw new Error("HTTPS origin mismatch or disallowed protocol");
+  }
+  return targetUrl;
+}
+
+function encodeBody(body) {
+  if (body === undefined) {
+    return undefined;
+  }
+  return Buffer.from(typeof body === "string" ? body : JSON.stringify(body), "utf8");
+}
+
+function sendHttps(targetUrl, options, payload) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(targetUrl, options, (res) => {
+      if (res.statusCode >= 300 && res.statusCode <= 399) {
+        res.resume();
+        reject(new Error(`refused HTTP redirect ${res.statusCode}`));
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      res.on("data", (chunk) => {
+        total += chunk.length;
+        if (total > MAX_HTTP_REPLY_BYTES) {
+          req.destroy(new Error("HTTP reply exceeded max size"));
+          return;
         }
-        req.end();
+        chunks.push(chunk);
       });
-    },
-  };
+      res.on("end", () => {
+        resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") });
+      });
+      res.on("error", reject);
+    });
+    req.on("timeout", () => {
+      req.destroy(new Error("HTTP request timed out"));
+    });
+    req.on("error", reject);
+    if (payload !== undefined) {
+      req.write(payload);
+    }
+    req.end();
+  });
 }
 
 /**

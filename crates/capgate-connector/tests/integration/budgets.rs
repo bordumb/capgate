@@ -130,6 +130,36 @@ fn shared_budget_across_three_callers_with_lost_reply_hold_never_exceeds_ceiling
     );
 }
 
+/// A copied grant is useless without its key. Client tools refuse this earlier, so the forged
+/// request goes straight to the gateway.
+#[test]
+fn a_copied_grant_signed_by_another_key_never_reaches_the_service() {
+    let (_spec, fake, _creds, _policy, mut h) = make_billing_harness(1000);
+    let mut callers = mint_sibling_callers(&h, 1);
+    let (owner, chain, seq) = callers.remove(0);
+    let thief = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).expect("thief");
+    let fields = refund_fields("ch_1", 1000, "ok");
+    let call = build_connector_call(&h.spec, owner.suite(), "refund", &fields).expect("call");
+    let genuine =
+        sign_typed_action(&chain, &owner, h.epoch.policy(), seq, h.now, call).expect("sign");
+
+    let parsed = ActionSubmission::decode_exact(&genuine).expect("decode");
+    let thief_signature = thief
+        .sign_domain(DomainId::ActionPoP, parsed.action_bytes())
+        .expect("thief signs");
+    let mut forged = genuine[..genuine.len() - parsed.signature().len()].to_vec();
+    forged.extend_from_slice(&thief_signature);
+
+    let refused = h.gw.submit_action(&forged);
+    assert!(refused.is_err(), "accepted a forged request: {refused:?}");
+    assert!(
+        fake.requests().is_empty(),
+        "a forged request must never contact the service"
+    );
+    let accepted = h.gw.submit_action(&genuine).expect("genuine request");
+    assert_eq!(accepted.outcome, Some(ExecOutcome::Succeeded));
+}
+
 pub(super) fn reopen_gateway_after_crash(
     dir: &Path,
     dep: &Deployment,

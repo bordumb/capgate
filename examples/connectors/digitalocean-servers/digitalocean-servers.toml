@@ -1,0 +1,29 @@
+# Lets an agent start small test servers in regions, sizes and images you list.
+# There is no resize, delete or network operation here, so no grant can allow one.
+#
+# Edit the three lists to fit your account. Use a token with only the
+# droplet:create and droplet:read scopes.
+
+version = 1
+name = "digitalocean-servers"
+
+[http]
+origin = "https://api.digitalocean.com"
+credential = { name = "digitalocean", send = "bearer" }
+
+[operation.start_server]
+id = 0
+resource = "{region}/{name}"
+fields = { name = "id", region = ["nyc3", "sfo3", "ams3"], size = ["s-1vcpu-1gb", "s-1vcpu-2gb"], image = ["ubuntu-24-04-x64"] }
+count = { fixed = 1, unit = "servers" }
+
+# The retry key is part of the server name, so a lost reply can be traced.
+[operation.start_server.send]
+post = "/v2/droplets"
+json = { name = "{name}-{key}", region = "{region}", size = "{size}", image = "{image}" }
+no_effect_status = [401, 403, 422, 429]
+
+[operation.start_server.find]
+get = "/v2/droplets?name={name}-{key}"
+in = "droplets"
+match = { name = "{name}-{key}", "region.slug" = "{region}", size_slug = "{size}" }

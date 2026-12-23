@@ -1,0 +1,8 @@
+{
+  "operations": {
+    "add_row": {
+      "fields": { "base": "appTESTbase000001", "table": "Requests", "name": "New badge for Sam", "notes": "Starts on Monday." },
+      "send_reply": { "id": "recTESTrow0000001", "fields": { "Name": "New badge for Sam" } }
+    }
+  }
+}

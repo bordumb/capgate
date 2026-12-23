@@ -1,0 +1,8 @@
+{
+  "operations": {
+    "request_follow_up": {
+      "fields": { "patient": "1f3c2a64-0b1d-4c58-9d0e-2a7b6f5e4d3c", "priority": "routine", "description": "Call to confirm the appointment on Friday." },
+      "send_reply": { "resourceType": "Task", "id": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "status": "requested" }
+    }
+  }
+}

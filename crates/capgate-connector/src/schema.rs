@@ -49,6 +49,16 @@ pub struct HttpCredentialSpec {
     pub placement: HttpCredentialPlacement,
 }
 
+/// Where and how to exchange a long-lived secret for a short-lived token (`[http.login]`, `§3.3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpLoginSpec {
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub credentials: Vec<String>,
+    pub form: BTreeMap<String, String>,
+}
+
 /// Fixed HTTPS origin and limits for declarative `[http]` connectors (`§4.1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpOriginSpec {
@@ -56,6 +66,7 @@ pub struct HttpOriginSpec {
     pub host: String,
     pub port: u16,
     pub credential: Option<HttpCredentialSpec>,
+    pub login: Option<HttpLoginSpec>,
     pub timeout_ms: u64,
     pub max_reply_bytes: usize,
 }
@@ -106,6 +117,10 @@ pub struct HttpSendSpec {
     pub headers: BTreeMap<String, String>,
     pub body: HttpSendBody,
     pub no_effect_status: Vec<u16>,
+    /// Values a 2xx reply must hold to count as success.
+    pub require: BTreeMap<String, TomlValue>,
+    /// Values that prove a 2xx reply is a refusal without effect.
+    pub no_effect_reply: BTreeMap<String, Vec<String>>,
 }
 
 /// Required post-uncertainty lookup step (`[operation.<op>.find]`).
@@ -251,11 +266,11 @@ impl ConnectorSpec {
 
     pub fn declared_credentials(&self) -> Vec<&str> {
         match &self.backend {
-            ConnectorBackend::Http { origin, .. } => origin
-                .credential
-                .as_ref()
-                .map(|c| vec![c.name.as_str()])
-                .unwrap_or_default(),
+            ConnectorBackend::Http { origin, .. } => match (&origin.login, &origin.credential) {
+                (Some(login), _) => login.credentials.iter().map(String::as_str).collect(),
+                (None, Some(cred)) => vec![cred.name.as_str()],
+                (None, None) => Vec::new(),
+            },
             ConnectorBackend::Program(p) => p.credentials.iter().map(String::as_str).collect(),
         }
     }
@@ -473,7 +488,13 @@ fn parse_count_rule(
 fn parse_http_origin(tbl: &BTreeMap<String, TomlValue>) -> Result<HttpOriginSpec, ConnectorError> {
     reject_unknown_keys(
         tbl,
-        &["origin", "credential", "timeout_ms", "max_reply_bytes"],
+        &[
+            "origin",
+            "credential",
+            "login",
+            "timeout_ms",
+            "max_reply_bytes",
+        ],
         "http",
     )?;
     let origin = req_str(tbl, "origin", "http")?.to_owned();
@@ -485,6 +506,15 @@ fn parse_http_origin(tbl: &BTreeMap<String, TomlValue>) -> Result<HttpOriginSpec
                 schema_err("http.credential must be a table")
             })?)?)
         }
+    };
+    let login = match tbl.get("login") {
+        None => None,
+        Some(_) if credential.is_some() => {
+            return Err(schema_err(
+                "http must declare only one of 'credential' or 'login'",
+            ));
+        }
+        Some(_) => Some(parse_http_login(req_table(tbl, "login", "http")?)?),
     };
     let timeout_ms = match tbl.get("timeout_ms") {
         None => DEFAULT_TIMEOUT_MS,
@@ -510,6 +540,7 @@ fn parse_http_origin(tbl: &BTreeMap<String, TomlValue>) -> Result<HttpOriginSpec
         host,
         port,
         credential,
+        login,
         timeout_ms,
         max_reply_bytes,
     })
@@ -533,6 +564,51 @@ fn parse_http_credential(
         ));
     };
     Ok(HttpCredentialSpec { name, placement })
+}
+
+fn parse_http_login(tbl: &BTreeMap<String, TomlValue>) -> Result<HttpLoginSpec, ConnectorError> {
+    let ctx = "http.login";
+    reject_unknown_keys(tbl, &["post", "credentials", "form"], ctx)?;
+    let url = req_str(tbl, "post", ctx)?;
+    let path_at = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.find('/'))
+        .map(|i| i + "https://".len())
+        .ok_or_else(|| schema_err("http.login.post must be 'https://host/path'"))?;
+    let (origin, path) = url.split_at(path_at);
+    let (host, port) = parse_https_origin(origin)?;
+    if path
+        .bytes()
+        .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'?' | b'#' | b'{' | b'}'))
+    {
+        return Err(schema_err(
+            "http.login.post must be a fixed path without a query or placeholders",
+        ));
+    }
+    let credentials = parse_credential_names(tbl.get("credentials"), "http.login.credentials")?;
+    if credentials.is_empty() {
+        return Err(schema_err("http.login.credentials cannot be empty"));
+    }
+    let names: BTreeMap<String, FieldType> = credentials
+        .iter()
+        .map(|name| (name.clone(), FieldType::Id))
+        .collect();
+    let form = parse_string_map(tbl.get("form"), &names, false, "http.login.form")?;
+    for name in &credentials {
+        let placeholder = format!("{{{name}}}");
+        if !form.values().any(|v| v.contains(&placeholder)) {
+            return Err(schema_err(&format!(
+                "http.login.form never sends credential '{name}'"
+            )));
+        }
+    }
+    Ok(HttpLoginSpec {
+        host,
+        port,
+        path: path.to_owned(),
+        credentials,
+        form,
+    })
 }
 
 fn parse_https_origin(origin: &str) -> Result<(String, u16), ConnectorError> {
@@ -685,6 +761,8 @@ fn parse_http_send(
             "form",
             "json",
             "no_effect_status",
+            "require",
+            "no_effect_reply",
         ],
         &sctx,
     )?;
@@ -695,13 +773,67 @@ fn parse_http_send(
     }
     let body = parse_send_body(tbl, fields, &sctx)?;
     let no_effect_status = parse_status_list(tbl.get("no_effect_status"), &sctx)?;
+    let require = parse_reply_require(tbl.get("require"), fields, &sctx)?;
+    let no_effect_reply = parse_no_effect_reply(tbl.get("no_effect_reply"), &sctx)?;
+    if require.is_empty() && !no_effect_reply.is_empty() {
+        return Err(schema_err(&format!(
+            "{sctx}.no_effect_reply needs 'require', which states what success looks like"
+        )));
+    }
     Ok(HttpSendSpec {
         method,
         path,
         headers,
         body,
         no_effect_status,
+        require,
+        no_effect_reply,
     })
+}
+
+fn parse_reply_require(
+    opt: Option<&TomlValue>,
+    fields: &BTreeMap<String, FieldType>,
+    sctx: &str,
+) -> Result<BTreeMap<String, TomlValue>, ConnectorError> {
+    let Some(val) = opt else {
+        return Ok(BTreeMap::new());
+    };
+    let ctx = format!("{sctx}.require");
+    let tbl = val
+        .as_table()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| schema_err(&format!("{ctx} must be a table with at least one entry")))?;
+    validate_toml_placeholders(tbl, fields, true, &ctx)?;
+    Ok(tbl.clone())
+}
+
+fn parse_no_effect_reply(
+    opt: Option<&TomlValue>,
+    sctx: &str,
+) -> Result<BTreeMap<String, Vec<String>>, ConnectorError> {
+    let Some(val) = opt else {
+        return Ok(BTreeMap::new());
+    };
+    let ctx = format!("{sctx}.no_effect_reply");
+    let tbl = val
+        .as_table()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| schema_err(&format!("{ctx} must be a table with at least one entry")))?;
+    let mut out = BTreeMap::new();
+    for (dot_path, listed) in tbl {
+        let values: Option<Vec<String>> = listed.as_array().and_then(|items| {
+            items
+                .iter()
+                .map(|i| i.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+                .collect()
+        });
+        let values = values.filter(|v| !v.is_empty()).ok_or_else(|| {
+            schema_err(&format!("{ctx}.{dot_path} must list one or more strings"))
+        })?;
+        out.insert(dot_path.clone(), values);
+    }
+    Ok(out)
 }
 
 fn extract_send_method_path(
@@ -809,25 +941,7 @@ fn parse_program(tbl: &BTreeMap<String, TomlValue>) -> Result<ProgramSpec, Conne
             .ok_or_else(|| schema_err("program.run items must be non-empty strings"))?;
         run.push(s.to_owned());
     }
-    let mut credentials = Vec::new();
-    if let Some(cval) = tbl.get("credentials") {
-        let arr = cval
-            .as_array()
-            .ok_or_else(|| schema_err("program.credentials must be string array"))?;
-        let mut seen = BTreeSet::new();
-        for item in arr {
-            let s = item
-                .as_str()
-                .ok_or_else(|| schema_err("program.credentials items must be strings"))?;
-            validate_ident(s, "credential name")?;
-            if !seen.insert(s) {
-                return Err(schema_err(&format!(
-                    "duplicate credential '{s}' in program.credentials"
-                )));
-            }
-            credentials.push(s.to_owned());
-        }
-    }
+    let credentials = parse_credential_names(tbl.get("credentials"), "program.credentials")?;
     let timeout_ms = match tbl.get("timeout_ms") {
         None => DEFAULT_TIMEOUT_MS,
         Some(v) => v
@@ -840,6 +954,32 @@ fn parse_program(tbl: &BTreeMap<String, TomlValue>) -> Result<ProgramSpec, Conne
         credentials,
         timeout_ms,
     })
+}
+
+fn parse_credential_names(
+    opt: Option<&TomlValue>,
+    ctx: &str,
+) -> Result<Vec<String>, ConnectorError> {
+    let Some(val) = opt else {
+        return Ok(Vec::new());
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| schema_err(&format!("{ctx} must be string array")))?;
+    let mut out: Vec<String> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let name = item
+            .as_str()
+            .ok_or_else(|| schema_err(&format!("{ctx} items must be strings")))?;
+        validate_ident(name, "credential name")?;
+        if out.iter().any(|seen| seen == name) {
+            return Err(schema_err(&format!(
+                "duplicate credential '{name}' in {ctx}"
+            )));
+        }
+        out.push(name.to_owned());
+    }
+    Ok(out)
 }
 
 fn parse_status_list(opt: Option<&TomlValue>, ctx: &str) -> Result<Vec<u16>, ConnectorError> {

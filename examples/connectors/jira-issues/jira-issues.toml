@@ -1,0 +1,36 @@
+# Lets an agent open issues in a project, and nothing else.
+# There is no change, comment or delete operation here, so no grant can allow one.
+#
+# Change your-domain. Store the credential as "Basic <base64 of email:API token>". The token
+# can do everything its user can, so create it for a user with access to few projects.
+
+version = 1
+name = "jira-issues"
+
+[http]
+origin = "https://your-domain.atlassian.net"
+credential = { name = "jira", send = "header:Authorization" }
+
+[operation.open_issue]
+id = 0
+resource = "{project}/{type}"
+fields = { project = "id", type = ["Task", "Bug"], summary = "text(200)", description = "text(4000)" }
+count = { fixed = 1, unit = "issues" }
+
+[operation.open_issue.send]
+post = "/rest/api/2/issue"
+no_effect_status = [400, 401, 403, 422]
+
+[operation.open_issue.send.json.fields]
+project = { key = "{project}" }
+issuetype = { name = "{type}" }
+summary = "{summary}"
+environment = "Capgate {key}"
+description = "{description}"
+
+# The key is in the Environment field, which must be on the project's create screen. Jira needs
+# a moment to index a new issue, so an early lookup can find nothing.
+[operation.open_issue.find]
+get = "/rest/api/2/search/jql?jql=project%3D%22{project}%22%20AND%20environment~%22{key}%22&fields=summary,environment"
+in = "issues"
+match = { "fields.environment" = "Capgate {key}", "fields.summary" = "{summary}" }

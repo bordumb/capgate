@@ -1,0 +1,8 @@
+{
+  "operations": {
+    "save_report": {
+      "fields": { "project": "acme-data", "dataset": "agent_reports", "location": "US", "table": "orders_by_day", "query": "SELECT day, COUNT(*) AS orders FROM shop.orders GROUP BY day", "max_bytes": 1000000000 },
+      "send_reply": { "kind": "bigquery#job", "status": { "state": "RUNNING" } }
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "operations": {
+    "add_event": {
+      "fields": { "calendar": "primary", "title": "Review the budget", "notes": "Bring last month's numbers.", "start": "2026-12-24T10:00:00Z", "end": "2026-12-24T10:30:00Z" },
+      "send_reply": { "kind": "calendar#event", "status": "confirmed", "summary": "Review the budget" }
+    }
+  }
+}

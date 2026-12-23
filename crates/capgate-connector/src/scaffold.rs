@@ -87,7 +87,13 @@ pub fn render_owner_summary(spec: &ConnectorSpec) -> String {
     lines.push(spec.name().to_owned());
     match spec.backend() {
         ConnectorBackend::Http { origin, .. } => {
-            lines.push(format!("  can contact     {}", origin.host));
+            let mut hosts = vec![origin.host.as_str()];
+            if let Some(login) = &origin.login
+                && login.host != origin.host
+            {
+                hosts.push(&login.host);
+            }
+            lines.push(format!("  can contact     {}", hosts.join(", ")));
         }
         ConnectorBackend::Program(prog) => {
             lines.push(format!("  runs program    {}", prog.run.join(" ")));

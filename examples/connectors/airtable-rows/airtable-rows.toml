@@ -1,0 +1,29 @@
+# Lets an agent add rows to tables you list, and nothing else.
+# There is no change or delete operation here, so no grant can allow one.
+#
+# List your own tables. Each needs three text columns: Name, Notes and Capgate. Use a
+# personal access token for one base, with only the data.records:read and
+# data.records:write scopes.
+
+version = 1
+name = "airtable-rows"
+
+[http]
+origin = "https://api.airtable.com"
+credential = { name = "airtable", send = "bearer" }
+
+[operation.add_row]
+id = 0
+resource = "{base}/{table}"
+fields = { base = "id", table = ["Requests"], name = "text(200)", notes = "text(4000)" }
+count = { fixed = 1, unit = "rows" }
+
+[operation.add_row.send]
+post = "/v0/{base}/{table}"
+json = { fields = { Name = "{name}", Notes = "{notes}", Capgate = "{key}" } }
+no_effect_status = [400, 401, 403, 404, 422, 429]
+
+[operation.add_row.find]
+get = "/v0/{base}/{table}?filterByFormula=Capgate%3D%22{key}%22"
+in = "records"
+match = { "fields.Capgate" = "{key}", "fields.Name" = "{name}", "fields.Notes" = "{notes}" }

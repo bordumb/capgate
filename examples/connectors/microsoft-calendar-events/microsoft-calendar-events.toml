@@ -1,0 +1,40 @@
+# Lets an agent add events to a mailbox's calendar, without inviting anyone.
+# There is no change, delete, invite or mail operation here, so no grant can allow one.
+#
+# Change replace-with-tenant-id and replace-with-client-id. The app needs the
+# Calendars.ReadWrite application permission. That covers every mailbox until an administrator
+# limits it, so limit it first. Name the mailbox by its user ID. Write times in UTC, like
+# 2026-12-24T10:00:00.
+
+version = 1
+name = "microsoft-calendar-events"
+
+[http]
+origin = "https://graph.microsoft.com"
+
+[http.login]
+post = "https://login.microsoftonline.com/replace-with-tenant-id/oauth2/v2.0/token"
+credentials = ["microsoft_client_secret"]
+form = { grant_type = "client_credentials", client_id = "replace-with-client-id", client_secret = "{microsoft_client_secret}", scope = "https://graph.microsoft.com/.default" }
+
+[operation.add_event]
+id = 0
+resource = "{mailbox}"
+fields = { mailbox = "id", title = "text(200)", notes = "text(2000)", start = "text(19)", end = "text(19)" }
+count = { fixed = 1, unit = "events" }
+
+[operation.add_event.send]
+post = "/v1.0/users/{mailbox}/events"
+no_effect_status = [400, 401, 403, 404, 429]
+
+[operation.add_event.send.json]
+subject = "{title}"
+body = { contentType = "text", content = "{notes}" }
+start = { dateTime = "{start}", timeZone = "UTC" }
+end = { dateTime = "{end}", timeZone = "UTC" }
+transactionId = "{key}"
+
+[operation.add_event.find]
+get = "/v1.0/users/{mailbox}/calendarView?startDateTime={start}&endDateTime={end}&$top=100"
+in = "value"
+match = { transactionId = "{key}", subject = "{title}" }

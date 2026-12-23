@@ -1,0 +1,42 @@
+# Lets an agent ask staff to follow up on a patient, and nothing else.
+# There is no operation to read or change a health record here, so no grant can allow one.
+#
+# Change replace-with-client-id. Give the client an access policy that allows only Task.
+# Medplum repeats the client ID in its replies, so it is written here and not stored as a secret.
+# Task text can hold health information. The agent sees the reply, and it is kept in evidence.
+
+version = 1
+name = "medplum-tasks"
+
+[http]
+origin = "https://api.medplum.com"
+
+[http.login]
+post = "https://api.medplum.com/oauth2/token"
+credentials = ["medplum_client_secret"]
+form = { grant_type = "client_credentials", client_id = "replace-with-client-id", client_secret = "{medplum_client_secret}" }
+
+[operation.request_follow_up]
+id = 0
+resource = "{patient}"
+fields = { patient = "id", priority = ["routine", "urgent"], description = "text(1000)" }
+count = { fixed = 1, unit = "tasks" }
+
+[operation.request_follow_up.send]
+post = "/fhir/R4/Task"
+header = { Content-Type = "application/fhir+json" }
+no_effect_status = [400, 401, 403, 404, 422, 429]
+
+[operation.request_follow_up.send.json]
+resourceType = "Task"
+status = "requested"
+intent = "order"
+priority = "{priority}"
+description = "{description}"
+for = { reference = "Patient/{patient}" }
+groupIdentifier = { system = "urn:capgate:request", value = "{key}" }
+
+[operation.request_follow_up.find]
+get = "/fhir/R4/Task?group-identifier={key}"
+in = "entry"
+match = { "resource.groupIdentifier.value" = "{key}", "resource.for.reference" = "Patient/{patient}", "resource.description" = "{description}" }

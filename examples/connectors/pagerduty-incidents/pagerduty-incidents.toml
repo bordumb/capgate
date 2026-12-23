@@ -1,0 +1,36 @@
+# Lets an agent open incidents on a service, and nothing else.
+# There is no acknowledge, resolve or schedule operation here, so no grant can allow one.
+#
+# Change the From address to a user in your account. Store the credential as
+# "Token token=<your API key>".
+
+version = 1
+name = "pagerduty-incidents"
+
+[http]
+origin = "https://api.pagerduty.com"
+credential = { name = "pagerduty", send = "header:Authorization" }
+
+[operation.open_incident]
+id = 0
+resource = "{service}/{urgency}"
+fields = { service = "id", urgency = ["low", "high"], title = "text(200)", details = "text(4000)" }
+count = { fixed = 1, unit = "incidents" }
+
+[operation.open_incident.send]
+post = "/incidents"
+header = { From = "you@example.com", Accept = "application/vnd.pagerduty+json;version=2" }
+no_effect_status = [400, 401, 402, 403, 404, 429]
+
+[operation.open_incident.send.json.incident]
+type = "incident"
+title = "{title}"
+urgency = "{urgency}"
+incident_key = "{key}"
+service = { id = "{service}", type = "service_reference" }
+body = { type = "incident_body", details = "{details}" }
+
+[operation.open_incident.find]
+get = "/incidents?incident_key={key}&date_range=all"
+in = "incidents"
+match = { incident_key = "{key}", title = "{title}", "service.id" = "{service}" }

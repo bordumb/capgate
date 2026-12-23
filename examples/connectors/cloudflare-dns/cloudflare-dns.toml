@@ -1,0 +1,30 @@
+# Lets an agent add DNS records to a zone, and nothing else.
+# There is no change, delete or proxy operation here, so no grant can allow one.
+#
+# Use an API token with only "DNS Write", limited to one zone. Give the full record name in
+# lower case, such as docs.example.com, and put TXT content in double quotes. Otherwise
+# Cloudflare rewrites them, and a lost reply cannot be traced.
+
+version = 1
+name = "cloudflare-dns"
+
+[http]
+origin = "https://api.cloudflare.com"
+credential = { name = "cloudflare", send = "bearer" }
+
+[operation.add_record]
+id = 0
+resource = "{zone}/{type}"
+fields = { zone = "id", type = ["A", "AAAA", "CNAME", "TXT"], name = "id", content = "text(255)" }
+count = { fixed = 1, unit = "records" }
+
+[operation.add_record.send]
+post = "/client/v4/zones/{zone}/dns_records"
+json = { type = "{type}", name = "{name}", content = "{content}", ttl = 300, proxied = false, comment = "Capgate {key}" }
+no_effect_status = [400, 401, 403, 404, 409, 429]
+require = { success = true }
+
+[operation.add_record.find]
+get = "/client/v4/zones/{zone}/dns_records?comment.exact=Capgate%20{key}"
+in = "result"
+match = { comment = "Capgate {key}", type = "{type}", name = "{name}", content = "{content}" }

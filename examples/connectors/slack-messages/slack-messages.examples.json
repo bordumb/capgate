@@ -1,0 +1,8 @@
+{
+  "operations": {
+    "post_message": {
+      "fields": { "channel": "C0123456789", "text": "The nightly report is ready." },
+      "send_reply": { "ok": true, "channel": "C0123456789", "ts": "1766480400.000100" }
+    }
+  }
+}

@@ -6,39 +6,110 @@
 
 use crate::call::{FieldValue, VerifiedConnectorCall, substitute_single_pass};
 use crate::error::{ConnectorError, MAX_HTTP_REQUEST_BYTES};
+use crate::http_transport::{
+    HttpResponse, HttpTransport, pct_encode_rfc3986, validate_header_value,
+};
+use crate::login::fetch_access_token;
 use crate::schema::{
     HttpCheckSpec, HttpCredentialPlacement, HttpFindSpec, HttpMethod, HttpOperationSteps,
     HttpOriginSpec, HttpSendBody, HttpSendSpec,
 };
-use crate::scrub::CredentialStore;
-use crate::tls::{
-    HttpRuntimePolicy, build_client_config, parse_server_name, resolve_and_guard_addr,
-};
+use crate::scrub::{CredentialStore, SecretValue, check_secret_absent};
+use crate::tls::HttpRuntimePolicy;
 use crate::toml_parse::TomlValue;
 use capgate_protocol::to_hex;
 use capgate_runtime::{AdapterExecOutcome, AdapterReconcileOutcome, RuntimeError};
-use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-/// Raw HTTP/1.1 response returned by the strict TLS client.
-#[derive(Debug, Clone)]
-pub struct HttpResponse {
-    pub status: u16,
-    pub body: Vec<u8>,
-}
 
 struct HttpExecCtx<'a> {
     origin: &'a HttpOriginSpec,
-    tls_cfg: &'a Arc<ClientConfig>,
+    transport: HttpTransport<'a>,
     creds: &'a CredentialStore,
-    declared: &'a [&'a str],
-    policy: &'a HttpRuntimePolicy,
-    deadline: Instant,
+    auth: Option<AuthHeader>,
+}
+
+/// The header that proves who is asking, from a stored credential or a fresh login.
+struct AuthHeader {
+    name: String,
+    value: SecretValue,
+    /// Present when the secret came from a login, so replies are searched for it too.
+    login_token: Option<SecretValue>,
+}
+
+impl<'a> HttpExecCtx<'a> {
+    /// Prepare one operation. A connector with a login gets a new token here, so an expired or
+    /// withdrawn login stops the operation before the service hears about it.
+    fn open(
+        origin: &'a HttpOriginSpec,
+        creds: &'a CredentialStore,
+        policy: &'a HttpRuntimePolicy,
+    ) -> Result<Self, ConnectorError> {
+        let transport = HttpTransport::new(policy, origin.timeout_ms, origin.max_reply_bytes)?;
+        let auth = resolve_auth_header(origin, creds, &transport)?;
+        Ok(Self {
+            origin,
+            transport,
+            creds,
+            auth,
+        })
+    }
+
+    fn auth_headers(&self) -> Result<BTreeMap<String, String>, ConnectorError> {
+        let mut headers = BTreeMap::new();
+        if let Some(auth) = &self.auth {
+            headers.insert(auth.name.clone(), auth.value.as_utf8()?.to_owned());
+        }
+        Ok(headers)
+    }
+
+    fn send(
+        &self,
+        method: HttpMethod,
+        target: &str,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, ConnectorError> {
+        let origin = (self.origin.host.as_str(), self.origin.port);
+        self.transport.send(origin, method, target, headers, body)
+    }
+
+    fn check_no_leak(&self, reply: &[u8]) -> Result<(), ConnectorError> {
+        self.creds.check_no_leak(reply)?;
+        match self.auth.as_ref().and_then(|a| a.login_token.as_ref()) {
+            Some(token) => check_secret_absent(token.as_bytes(), reply),
+            None => Ok(()),
+        }
+    }
+}
+
+fn resolve_auth_header(
+    origin: &HttpOriginSpec,
+    creds: &CredentialStore,
+    transport: &HttpTransport<'_>,
+) -> Result<Option<AuthHeader>, ConnectorError> {
+    let (name, value, login_token) = if let Some(login) = &origin.login {
+        let token = fetch_access_token(login, creds, transport)?;
+        let value = format!("Bearer {}", token.as_utf8()?);
+        ("Authorization".to_owned(), value, Some(token))
+    } else if let Some(cred) = &origin.credential {
+        let secret = creds.get_declared(&[cred.name.as_str()], &cred.name)?;
+        let raw = secret.as_utf8()?;
+        match &cred.placement {
+            HttpCredentialPlacement::Bearer => {
+                ("Authorization".to_owned(), format!("Bearer {raw}"), None)
+            }
+            HttpCredentialPlacement::Header(name) => (name.clone(), raw.to_owned(), None),
+        }
+    } else {
+        return Ok(None);
+    };
+    validate_header_value(&name, &value)?;
+    Ok(Some(AuthHeader {
+        name,
+        value: SecretValue::new(value.into_bytes())?,
+        login_token,
+    }))
 }
 
 /// Execute `check` (optional) + `send` for one verified declarative `[http]` connector call.
@@ -51,18 +122,9 @@ pub fn execute_http_call(
     policy: &HttpRuntimePolicy,
 ) -> AdapterExecOutcome {
     let key_hex = to_hex(idempotency_key);
-    let tls_cfg = match build_client_config(policy.ca_pem.as_deref()) {
-        Ok(c) => c,
+    let ctx = match HttpExecCtx::open(origin, creds, policy) {
+        Ok(ctx) => ctx,
         Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e.into()),
-    };
-    let declared: Vec<&str> = origin.credential.iter().map(|c| c.name.as_str()).collect();
-    let ctx = HttpExecCtx {
-        origin,
-        tls_cfg: &tls_cfg,
-        creds,
-        declared: &declared,
-        policy,
-        deadline: Instant::now() + Duration::from_millis(origin.timeout_ms),
     };
 
     let captured = if let Some(check) = &steps.check {
@@ -95,28 +157,20 @@ pub fn reconcile_http_call(
     policy: &HttpRuntimePolicy,
 ) -> Result<AdapterReconcileOutcome, RuntimeError> {
     let key_hex = to_hex(idempotency_key);
-    let tls_cfg = build_client_config(policy.ca_pem.as_deref())?;
-    let declared: Vec<&str> = origin.credential.iter().map(|c| c.name.as_str()).collect();
-    let ctx = HttpExecCtx {
-        origin,
-        tls_cfg: &tls_cfg,
-        creds,
-        declared: &declared,
-        policy,
-        deadline: Instant::now() + Duration::from_millis(origin.timeout_ms),
+    let ctx = match HttpExecCtx::open(origin, creds, policy) {
+        Ok(ctx) => ctx,
+        Err(_) => return Ok(AdapterReconcileOutcome::StillUncertain),
     };
 
     let target = encode_request_target(&find.path, &call.fields, Some(&key_hex))?;
-    let mut headers = BTreeMap::new();
-    attach_credential_header(origin, creds, &declared, &mut headers)?;
-    let resp = match send_https_request(&ctx, HttpMethod::Get, &target, &headers, None) {
+    let resp = match ctx.send(HttpMethod::Get, &target, &ctx.auth_headers()?, None) {
         Ok(r) => r,
         Err(_) => return Ok(AdapterReconcileOutcome::StillUncertain),
     };
     if !(200..=299).contains(&resp.status) {
         return Ok(AdapterReconcileOutcome::StillUncertain);
     }
-    if creds.check_no_leak(&resp.body).is_err() {
+    if ctx.check_no_leak(&resp.body).is_err() {
         return Ok(AdapterReconcileOutcome::StillUncertain);
     }
     let json: Value = match serde_json::from_slice(&resp.body) {
@@ -132,13 +186,11 @@ fn run_check_step(
     call: &VerifiedConnectorCall,
 ) -> Result<Option<BTreeMap<String, FieldValue>>, ConnectorError> {
     let target = encode_request_target(&check.path, &call.fields, None)?;
-    let mut headers = BTreeMap::new();
-    attach_credential_header(ctx.origin, ctx.creds, ctx.declared, &mut headers)?;
-    let resp = send_https_request(ctx, HttpMethod::Get, &target, &headers, None)?;
+    let resp = ctx.send(HttpMethod::Get, &target, &ctx.auth_headers()?, None)?;
     if !(200..=299).contains(&resp.status) {
         return Ok(None);
     }
-    ctx.creds.check_no_leak(&resp.body)?;
+    ctx.check_no_leak(&resp.body)?;
     let json: Value = serde_json::from_slice(&resp.body)
         .map_err(|_| ConnectorError::HttpProtocol("check reply is not valid JSON".into()))?;
     for (dot_path, expected_toml) in &check.require {
@@ -182,24 +234,11 @@ fn run_send_step(
     for (k, v) in captured {
         effective_fields.insert(k.clone(), v.clone());
     }
-    let req = match build_send_request(
-        ctx.origin,
-        send,
-        &effective_fields,
-        key_hex,
-        ctx.creds,
-        ctx.declared,
-    ) {
+    let req = match build_send_request(ctx, send, &effective_fields, key_hex) {
         Ok(v) => v,
         Err(e) => return AdapterExecOutcome::ConfirmedNoEffect(e.into()),
     };
-    let resp = match send_https_request(
-        ctx,
-        send.method,
-        &req.target,
-        &req.headers,
-        req.body.as_deref(),
-    ) {
+    let resp = match ctx.send(send.method, &req.target, &req.headers, req.body.as_deref()) {
         Ok(r) => r,
         Err(ConnectorError::NetworkRefused(msg)) => {
             return AdapterExecOutcome::ConfirmedNoEffect(
@@ -208,26 +247,29 @@ fn run_send_step(
         }
         Err(e) => return AdapterExecOutcome::Uncertain(e.into()),
     };
-    classify_send_response(ctx, send, resp)
+    classify_send_response(ctx, send, &effective_fields, key_hex, resp)
 }
 
 fn classify_send_response(
     ctx: &HttpExecCtx<'_>,
     send: &HttpSendSpec,
+    fields: &BTreeMap<String, FieldValue>,
+    key_hex: &str,
     resp: HttpResponse,
 ) -> AdapterExecOutcome {
     if (200..=299).contains(&resp.status) {
-        if let Err(leak) = ctx.creds.check_no_leak(&resp.body) {
+        if let Err(leak) = ctx.check_no_leak(&resp.body) {
             return AdapterExecOutcome::Uncertain(leak.into());
         }
-        if !resp.body.is_empty() && serde_json::from_slice::<Value>(&resp.body).is_err() {
-            return AdapterExecOutcome::Uncertain(
-                ConnectorError::HttpProtocol("send 2xx reply is malformed JSON".into()).into(),
-            );
-        }
-        return AdapterExecOutcome::Succeeded {
-            output: resp.body,
-            effect_digest: None,
+        return match judge_accepted_reply(send, fields, key_hex, &resp.body) {
+            Ok(ReplyVerdict::Accepted) => AdapterExecOutcome::Succeeded {
+                output: resp.body,
+                effect_digest: None,
+            },
+            Ok(ReplyVerdict::Refused) => AdapterExecOutcome::ConfirmedNoEffect(
+                ConnectorError::HttpProtocol("service refused inside a 2xx reply".into()).into(),
+            ),
+            Err(e) => AdapterExecOutcome::Uncertain(e.into()),
         };
     }
     if send.no_effect_status.contains(&resp.status) {
@@ -244,17 +286,57 @@ fn classify_send_response(
     )
 }
 
-fn build_send_request(
-    origin: &HttpOriginSpec,
+enum ReplyVerdict {
+    Accepted,
+    Refused,
+}
+
+/// Read a 2xx reply under the file's `require` and `no_effect_reply` rules. A reply that meets
+/// neither rule, or both, proves nothing.
+fn judge_accepted_reply(
     send: &HttpSendSpec,
     fields: &BTreeMap<String, FieldValue>,
     key_hex: &str,
-    creds: &CredentialStore,
-    declared: &[&str],
+    body: &[u8],
+) -> Result<ReplyVerdict, ConnectorError> {
+    let json = match serde_json::from_slice::<Value>(body) {
+        Ok(json) => json,
+        Err(_) if body.is_empty() && send.require.is_empty() => return Ok(ReplyVerdict::Accepted),
+        Err(_) => {
+            return Err(ConnectorError::HttpProtocol(
+                "send 2xx reply is malformed JSON".into(),
+            ));
+        }
+    };
+    let mut accepted = true;
+    for (dot_path, rule) in &send.require {
+        let expected = render_expected_json(rule, fields, Some(key_hex))?;
+        accepted &=
+            lookup_dot_path(&json, dot_path).is_some_and(|v| json_values_equal(v, &expected));
+    }
+    let refused = !send.no_effect_reply.is_empty()
+        && send.no_effect_reply.iter().all(|(dot_path, listed)| {
+            lookup_dot_path(&json, dot_path)
+                .and_then(Value::as_str)
+                .is_some_and(|actual| listed.iter().any(|l| l == actual))
+        });
+    match (accepted, refused) {
+        (true, false) => Ok(ReplyVerdict::Accepted),
+        (false, true) => Ok(ReplyVerdict::Refused),
+        _ => Err(ConnectorError::HttpProtocol(
+            "send 2xx reply does not prove a result".into(),
+        )),
+    }
+}
+
+fn build_send_request(
+    ctx: &HttpExecCtx<'_>,
+    send: &HttpSendSpec,
+    fields: &BTreeMap<String, FieldValue>,
+    key_hex: &str,
 ) -> Result<PreparedHttpRequest, ConnectorError> {
     let target = encode_request_target(&send.path, fields, Some(key_hex))?;
-    let mut headers = BTreeMap::new();
-    attach_credential_header(origin, creds, declared, &mut headers)?;
+    let mut headers = ctx.auth_headers()?;
     for (k, tmpl) in &send.headers {
         let rendered =
             substitute_single_pass(tmpl, |name| lookup_text(name, fields, Some(key_hex)))?;
@@ -351,232 +433,6 @@ fn evaluate_find_matches(
     }
     // Absence NEVER proves no-effect (`Spec 0034 §3.2, §7 bullet 4`).
     Ok(AdapterReconcileOutcome::StillUncertain)
-}
-
-fn send_https_request(
-    ctx: &HttpExecCtx<'_>,
-    method: HttpMethod,
-    target: &str,
-    headers: &BTreeMap<String, String>,
-    body: Option<&[u8]>,
-) -> Result<HttpResponse, ConnectorError> {
-    let (host, port) = match &ctx.policy.origin_override {
-        Some((h, p)) => (h.as_str(), *p),
-        None => (ctx.origin.host.as_str(), ctx.origin.port),
-    };
-    let addr = resolve_and_guard_addr(host, port, &ctx.policy.allowed_private_hosts)?;
-    let rem = remaining_timeout(ctx.deadline)?;
-    let tcp = TcpStream::connect_timeout(&addr, rem)
-        .map_err(|e| ConnectorError::Timeout(format!("TCP connect: {e}")))?;
-    tcp.set_read_timeout(Some(rem))?;
-    tcp.set_write_timeout(Some(rem))?;
-
-    let server_name = parse_server_name(host)?;
-    let conn = ClientConnection::new(Arc::clone(ctx.tls_cfg), server_name)
-        .map_err(|e| ConnectorError::Tls(format!("TLS client init: {e}")))?;
-    let mut tls = StreamOwned::new(conn, tcp);
-
-    let req_bytes = format_http1_request(method, target, host, port, headers, body)?;
-    tls.write_all(&req_bytes)
-        .map_err(|e| ConnectorError::HttpProtocol(format!("write request: {e}")))?;
-    tls.flush()
-        .map_err(|e| ConnectorError::HttpProtocol(format!("flush request: {e}")))?;
-
-    read_bounded_http1_response(&mut tls, ctx.origin.max_reply_bytes, ctx.deadline)
-}
-
-fn format_http1_request(
-    method: HttpMethod,
-    target: &str,
-    host: &str,
-    port: u16,
-    headers: &BTreeMap<String, String>,
-    body: Option<&[u8]>,
-) -> Result<Vec<u8>, ConnectorError> {
-    if target.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return Err(ConnectorError::HttpProtocol(
-            "request target contains control/whitespace byte".into(),
-        ));
-    }
-    let host_hdr = if port == 443 {
-        host.to_owned()
-    } else {
-        format!("{host}:{port}")
-    };
-    let body_bytes = body.unwrap_or(&[]);
-    let mut out = Vec::with_capacity(256 + body_bytes.len());
-    write!(out, "{} {} HTTP/1.1\r\n", method.as_str(), target)?;
-    write!(
-        out,
-        "Host: {host_hdr}\r\nConnection: close\r\nUser-Agent: capgate-connector/1\r\n"
-    )?;
-    for (k, v) in headers {
-        validate_header_value(k, v)?;
-        write!(out, "{k}: {v}\r\n")?;
-    }
-    if !body_bytes.is_empty() {
-        write!(out, "Content-Length: {}\r\n", body_bytes.len())?;
-    }
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(body_bytes);
-    Ok(out)
-}
-
-fn read_bounded_http1_response(
-    stream: &mut impl Read,
-    max_reply_bytes: usize,
-    deadline: Instant,
-) -> Result<HttpResponse, ConnectorError> {
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let limit = max_reply_bytes.saturating_add(16 * 1024);
-    loop {
-        let _ = remaining_timeout(deadline)?;
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if raw.len().saturating_add(n) > limit {
-                    return Err(ConnectorError::HttpProtocol(
-                        "HTTP response exceeded max_reply_bytes".into(),
-                    ));
-                }
-                raw.extend_from_slice(&chunk[..n]);
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Err(ConnectorError::Timeout("HTTP response timed out".into()));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => break,
-            Err(e) => return Err(ConnectorError::HttpProtocol(format!("read response: {e}"))),
-        }
-    }
-    parse_http1_response(&raw, max_reply_bytes)
-}
-
-struct ParsedHttpHeaders {
-    status: u16,
-    is_chunked: bool,
-    content_len: Option<usize>,
-}
-
-fn parse_http1_headers(head: &str) -> Result<ParsedHttpHeaders, ConnectorError> {
-    let mut lines = head.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| ConnectorError::HttpProtocol("empty status line".into()))?;
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| ConnectorError::HttpProtocol("invalid HTTP status code".into()))?;
-    if (300..=399).contains(&status) {
-        return Err(ConnectorError::HttpProtocol(format!(
-            "refused HTTP redirect status {status}"
-        )));
-    }
-    let mut is_chunked = false;
-    let mut content_len: Option<usize> = None;
-    for line in lines {
-        let Some((k, v)) = line.split_once(':') else {
-            continue;
-        };
-        let kl = k.trim().to_ascii_lowercase();
-        let vl = v.trim().to_ascii_lowercase();
-        if kl == "transfer-encoding" && vl.contains("chunked") {
-            is_chunked = true;
-        } else if kl == "content-length" {
-            let parsed = vl
-                .parse::<usize>()
-                .map_err(|_| ConnectorError::HttpProtocol("invalid Content-Length".into()))?;
-            if content_len.is_some() {
-                return Err(ConnectorError::HttpProtocol(
-                    "duplicate Content-Length".into(),
-                ));
-            }
-            content_len = Some(parsed);
-        }
-    }
-    Ok(ParsedHttpHeaders {
-        status,
-        is_chunked,
-        content_len,
-    })
-}
-
-fn parse_http1_response(
-    raw: &[u8],
-    max_reply_bytes: usize,
-) -> Result<HttpResponse, ConnectorError> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| {
-            ConnectorError::HttpProtocol("malformed HTTP response (missing header end)".into())
-        })?;
-    let head = std::str::from_utf8(&raw[..split])
-        .map_err(|_| ConnectorError::HttpProtocol("HTTP headers not UTF-8".into()))?;
-    let parsed = parse_http1_headers(head)?;
-    let body_raw = &raw[split + 4..];
-    let body = if parsed.is_chunked {
-        decode_chunked_body(body_raw, max_reply_bytes)?
-    } else {
-        if let Some(expected) = parsed.content_len
-            && body_raw.len() != expected
-        {
-            return Err(ConnectorError::HttpProtocol(
-                "HTTP reply truncated vs Content-Length".into(),
-            ));
-        }
-        if body_raw.len() > max_reply_bytes {
-            return Err(ConnectorError::HttpProtocol(
-                "HTTP reply body exceeded max_reply_bytes".into(),
-            ));
-        }
-        body_raw.to_vec()
-    };
-    Ok(HttpResponse {
-        status: parsed.status,
-        body,
-    })
-}
-
-fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, ConnectorError> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let crlf = raw[pos..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or_else(|| ConnectorError::HttpProtocol("malformed chunked header".into()))?;
-        let size_hex = std::str::from_utf8(&raw[pos..pos + crlf])
-            .ok()
-            .and_then(|s| s.split(';').next())
-            .map(str::trim)
-            .ok_or_else(|| ConnectorError::HttpProtocol("invalid chunk size".into()))?;
-        let chunk_len = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| ConnectorError::HttpProtocol("bad chunk hex size".into()))?;
-        pos += crlf + 2;
-        if chunk_len == 0 {
-            return Ok(out);
-        }
-        if pos + chunk_len + 2 > raw.len() || &raw[pos + chunk_len..pos + chunk_len + 2] != b"\r\n"
-        {
-            return Err(ConnectorError::HttpProtocol(
-                "truncated chunked body".into(),
-            ));
-        }
-        if out.len().saturating_add(chunk_len) > max_bytes {
-            return Err(ConnectorError::HttpProtocol(
-                "chunked reply exceeded max_reply_bytes".into(),
-            ));
-        }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len + 2;
-    }
 }
 
 /// Context-aware path + query encoder: path segments encode `/ ? # %` and neutralize `.`/`..`
@@ -694,39 +550,6 @@ fn exact_placeholder(s: &str) -> Option<&str> {
     }
 }
 
-fn attach_credential_header(
-    origin: &HttpOriginSpec,
-    creds: &CredentialStore,
-    declared: &[&str],
-    headers: &mut BTreeMap<String, String>,
-) -> Result<(), ConnectorError> {
-    let Some(cred_spec) = &origin.credential else {
-        return Ok(());
-    };
-    let secret = creds.get_declared(declared, &cred_spec.name)?;
-    let s = secret.as_utf8()?;
-    let (hname, hval) = match &cred_spec.placement {
-        HttpCredentialPlacement::Bearer => ("Authorization".to_owned(), format!("Bearer {s}")),
-        HttpCredentialPlacement::Header(name) => (name.clone(), s.to_owned()),
-    };
-    validate_header_value(&hname, &hval)?;
-    headers.insert(hname, hval);
-    Ok(())
-}
-
-fn validate_header_value(name: &str, value: &str) -> Result<(), ConnectorError> {
-    if value
-        .bytes()
-        .any(|b| b == b'\r' || b == b'\n' || b == 0 || b < 0x20 || b == 0x7f)
-    {
-        return Err(ConnectorError::InvalidField {
-            field: name.to_owned(),
-            message: "HTTP header value forbids CR/LF and control characters".into(),
-        });
-    }
-    Ok(())
-}
-
 fn lookup_text(
     name: &str,
     fields: &BTreeMap<String, FieldValue>,
@@ -762,26 +585,4 @@ fn json_values_equal(a: &Value, b: &Value) -> bool {
         }
         _ => false,
     }
-}
-
-fn pct_encode_rfc3986(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            let hex = b"0123456789ABCDEF";
-            out.push('%');
-            out.push(hex[(b >> 4) as usize] as char);
-            out.push(hex[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
-fn remaining_timeout(deadline: Instant) -> Result<Duration, ConnectorError> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .ok_or_else(|| ConnectorError::Timeout("connector request deadline exceeded".into()))
 }

@@ -1,0 +1,8 @@
+{
+  "operations": {
+    "create_lead": {
+      "fields": { "source": "Web", "last_name": "Rivera", "company": "Harbor Bakery", "notes": "Asked for a price list." },
+      "send_reply": { "id": "00Q000000000001AAA", "success": true, "errors": [] }
+    }
+  }
+}

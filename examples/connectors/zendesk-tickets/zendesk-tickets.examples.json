@@ -1,0 +1,8 @@
+{
+  "operations": {
+    "open_ticket": {
+      "fields": { "priority": "normal", "subject": "Refund page shows an error", "note": "Three customers reported this today." },
+      "send_reply": { "ticket": { "id": 35436, "status": "new", "subject": "Refund page shows an error" } }
+    }
+  }
+}

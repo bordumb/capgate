@@ -607,7 +607,21 @@ def _run_spec_0038_power_loss_trials(bin_path: Path, *, fast_runs: int = 100, st
                 disk.cut_power_and_remount(pids_to_kill=[proc.pid])
                 proc.wait(timeout=5.0)
 
-                # Trigger clean gateway recovery + explain on remounted ext4 state!
+                # Trigger clean gateway recovery + checkpoint export on remounted ext4 state!
+                cp_res = run_capgate(
+                    bin_path,
+                    [
+                        "checkpoint",
+                        "--home",
+                        str(home),
+                        "--out-anchor",
+                        str(trial_dir / "post_cut_anchor.txt"),
+                    ],
+                )
+                if cp_res.returncode != 0:
+                    raise RuntimeError(
+                        f"checkpoint recovery failed after {mode} power cut #{idx}: {cp_res.stderr or cp_res.stdout}"
+                    )
                 exp_res = run_capgate(bin_path, ["audit", "explain", "--home", str(home), "--json"])
                 if exp_res.returncode != 0:
                     raise RuntimeError(
@@ -620,7 +634,9 @@ def _run_spec_0038_power_loss_trials(bin_path: Path, *, fast_runs: int = 100, st
                     if logged < acked_opens:
                         strict_missing_violations += 1
                 else:
-                    logged = int(cov.get("fast_observations", 0))
+                    logged = int(cov.get("fast_observations", 0)) + int(
+                        cov.get("recovered_observations", 0)
+                    )
                     # Fast promise: at most one batch window (<= 512 opens) can be missing after power loss!
                     if acked_opens - logged > 512:
                         fast_window_violations += 1

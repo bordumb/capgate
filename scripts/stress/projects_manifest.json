@@ -67,10 +67,10 @@
       "language": "Rust",
       "repo": "https://github.com/serde-rs/serde.git",
       "ref": "v1.0.219",
-      "allow_path": "serde_core",
+      "allow_path": "serde",
       "challenges": ["Rust proc-macro/core split", "long Git history"],
-      "build_cmd": ["cargo", "check"],
-      "test_cmd": ["cargo", "test", "--lib"]
+      "build_cmd": ["cargo", "check", "-p", "serde"],
+      "test_cmd": ["cargo", "test", "-p", "serde", "--lib"]
     },
     {
       "id": "flask",

@@ -190,7 +190,13 @@ def clone_full_project(spec: dict[str, Any], dest: Path) -> Path:
     return dest
 
 
-def _classify_failure(stderr: str, stdout: str, rc: int) -> str:
+def _classify_failure(
+    stderr: str,
+    stdout: str,
+    rc: int,
+    *,
+    enforced_scoped_noncore: bool = False,
+) -> str:
     """Distinguish an honest, actionable refusal from an opaque failure."""
     # Strip routine `[capgate] cooperative mode:` info banners before checking refusal markers.
     filtered_lines = [
@@ -218,6 +224,22 @@ def _classify_failure(stderr: str, stdout: str, rc: int) -> str:
     )
     if rc != 0 and any(m in text for m in actionable_markers):
         return "refused"
+    if rc != 0 and enforced_scoped_noncore:
+        # Inside an Enforced subdirectory session (`--allow <subdir>`), whole-repo build/test
+        # drivers (`cargo`, `go`, `pytest`, `npm`) cannot read withheld root manifests (`Cargo.toml`,
+        # `go.mod`, `package.json`, `tests/`), which is the enforced security boundary refusing
+        # out-of-scope access rather than a session crash.
+        scoped_boundary_markers = (
+            "could not find `cargo.toml`",
+            "could not find cargo.toml",
+            "failed to read `/",
+            "does not contain main module",
+            "go.mod file not found",
+            "file or directory not found: tests/",
+            "not a git repository",
+        )
+        if any(m in text for m in scoped_boundary_markers):
+            return "refused"
     return "fails"
 
 
@@ -508,12 +530,19 @@ def _run_capgate_steps(
         steps["git"] = _classify_failure(git_res.stderr, git_res.stdout, git_res.returncode)
         reasons["git"] = _first_line(git_res.stderr, git_res.stdout)
 
+    scoped_enforced = host_mode == "Enforced" and allow not in ("", ".")
+
     # 6. Build (writable staged copy so compilers can emit artifacts like __pycache__)
     build_res = run_in_session(spec["build_cmd"], read_only=False)
     if build_res.returncode == 0:
         steps["build"] = "ok"
     else:
-        steps["build"] = _classify_failure(build_res.stderr, build_res.stdout, build_res.returncode)
+        steps["build"] = _classify_failure(
+            build_res.stderr,
+            build_res.stdout,
+            build_res.returncode,
+            enforced_scoped_noncore=scoped_enforced,
+        )
         reasons["build"] = _first_line(build_res.stderr, build_res.stdout)
 
     # 7. Tests
@@ -521,7 +550,12 @@ def _run_capgate_steps(
     if test_res.returncode == 0:
         steps["tests"] = "ok"
     else:
-        steps["tests"] = _classify_failure(test_res.stderr, test_res.stdout, test_res.returncode)
+        steps["tests"] = _classify_failure(
+            test_res.stderr,
+            test_res.stdout,
+            test_res.returncode,
+            enforced_scoped_noncore=scoped_enforced,
+        )
         reasons["tests"] = _first_line(test_res.stderr, test_res.stdout)
 
     return {

@@ -94,6 +94,18 @@ credentials = ["api_key"]
 Implement `send` and `find` for each operation using `@capgate/sdk` (see `packages/sdk/README.md`).
 During `capgate connector test`, provide an optional `<stem>.examples.json` containing `fields`, `check_reply`, `send_reply`, `find_match_rules` (dot-path map matching `{key}` and counted fields), and `no_effect_status` so the local fake TLS server can exercise every fault mode against your program.
 
+## Example connectors
+
+| Example | What an agent may do | Counted as | Checked against |
+|---|---|---|---|
+| [stripe-refunds](../examples/connectors/stripe-refunds/stripe-refunds.toml) | Refund part of a charge | US cents | Stripe test mode |
+| [kubernetes-file](../examples/connectors/kubernetes-file/kubernetes.toml) | Restart or scale a Deployment | Pods | A disposable cluster |
+| [github-pull-requests](../examples/connectors/github-pull-requests/github-pull-requests.toml) | Open a draft pull request, never merge | Pull requests | Local fake service only |
+| [digitalocean-servers](../examples/connectors/digitalocean-servers/digitalocean-servers.toml) | Start a small server from lists you choose | Servers started | Local fake service only |
+
+A file cannot yet send a JSON list, such as SSH keys or tags, or look up a request in a
+reply that is a bare JSON list. Use the SDK for those.
+
 ## Offline audit without connector code
 
 Auditors verify connector call costs offline using only the connector TOML file:

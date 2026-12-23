@@ -10,6 +10,7 @@ mod containment;
 mod definitions;
 mod live_stripe;
 mod mcp_proxy;
+mod shipped_examples;
 
 use base64ct::{Base64, Base64Url, Base64UrlUnpadded, Encoding};
 use capgate_connector::{

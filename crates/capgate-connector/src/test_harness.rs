@@ -85,6 +85,7 @@ pub enum FakeFault {
     DropAfterApply,
     NeverAppearInFind,
     FindWrongAmount,
+    FindDifferentRequest,
     FindDuplicateResults,
     Slow(u64),
     Oversized(usize),
@@ -339,7 +340,7 @@ fn read_http_request(stream: &mut impl Read) -> Result<RecordedRequest, Connecto
 
 fn record_applied_if_key(g: &mut FakeServerState, key: Option<String>) {
     if let Some(k) = key {
-        let item = build_matching_item(&g.match_rules, &g.sample_fields, &k, false);
+        let item = build_matching_item(&g.match_rules, &g.sample_fields, &k, ItemChange::None);
         g.last_applied_key = Some(k.clone());
         g.applied_keys.entry(k).or_insert(item);
     }
@@ -370,6 +371,7 @@ fn produce_fake_reply(
         FakeFault::DropBeforeApply | FakeFault::NeverAppearInFind => (200, None, None),
         FakeFault::DropAfterApply
         | FakeFault::FindWrongAmount
+        | FakeFault::FindDifferentRequest
         | FakeFault::FindDuplicateResults => {
             record_applied_if_key(&mut g, key);
             (200, None, None)
@@ -413,12 +415,17 @@ fn handle_fake_get(
             Some(serde_json::to_vec(&g.check_reply).unwrap_or_else(|_| b"{}".to_vec())),
         );
     }
+    let change = match fault {
+        FakeFault::FindWrongAmount => ItemChange::Numbers,
+        FakeFault::FindDifferentRequest => ItemChange::TextWithoutKey,
+        _ => ItemChange::None,
+    };
     let items: Vec<Value> = match fault {
         FakeFault::NeverAppearInFind | FakeFault::DropBeforeApply => Vec::new(),
-        FakeFault::FindWrongAmount => g
+        FakeFault::FindWrongAmount | FakeFault::FindDifferentRequest => g
             .applied_keys
             .keys()
-            .map(|k| build_matching_item(&g.match_rules, &g.sample_fields, k, true))
+            .map(|k| build_matching_item(&g.match_rules, &g.sample_fields, k, change))
             .collect(),
         FakeFault::FindDuplicateResults => {
             let mut dup = Vec::new();
@@ -435,10 +442,10 @@ fn handle_fake_get(
         None => match fault {
             FakeFault::FindDuplicateResults => Value::Array(items),
             FakeFault::NeverAppearInFind | FakeFault::DropBeforeApply => json!({}),
-            FakeFault::FindWrongAmount => g
+            FakeFault::FindWrongAmount | FakeFault::FindDifferentRequest => g
                 .last_applied_key
                 .as_deref()
-                .map(|k| build_matching_item(&g.match_rules, &g.sample_fields, k, true))
+                .map(|k| build_matching_item(&g.match_rules, &g.sample_fields, k, change))
                 .unwrap_or_else(|| json!({})),
             _ => g
                 .last_applied_key
@@ -468,12 +475,21 @@ fn extract_key_from_request(req: &RecordedRequest) -> Option<String> {
     None
 }
 
+/// How a faked lookup result differs from the request that was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemChange {
+    None,
+    Numbers,
+    TextWithoutKey,
+}
+
 fn build_matching_item(
     match_rules: &BTreeMap<String, TomlValue>,
     fields: &BTreeMap<String, FieldValue>,
     key_hex: &str,
-    corrupt_number: bool,
+    change: ItemChange,
 ) -> Value {
+    let corrupt_number = change == ItemChange::Numbers;
     let mut root = Value::Object(Map::new());
     for (dot_path, rule) in match_rules {
         let val = match rule {
@@ -501,7 +517,11 @@ fn build_matching_item(
                         }
                     })
                     .unwrap_or_default();
-                    json!(rendered)
+                    if change == ItemChange::TextWithoutKey && !s.contains("{key}") {
+                        json!(format!("{rendered}-different"))
+                    } else {
+                        json!(rendered)
+                    }
                 }
             }
             _ => json!(null),
@@ -757,7 +777,7 @@ fn synthesize_check_reply(
     let Some(c) = check else {
         return json!({});
     };
-    let mut root = build_matching_item(&c.require, sample, "", false);
+    let mut root = build_matching_item(&c.require, sample, "", ItemChange::None);
     for dot_path in c.capture.values() {
         insert_dot_path(&mut root, dot_path, json!("42"));
     }
@@ -800,7 +820,7 @@ fn run_budget_checks(
     );
     fake.set_fault(FakeFault::Normal);
     fake.clear_requests();
-    let over = env.submit_over_limit(&op.name, sample)?;
+    let over = env.submit_over_limit(fake, &op.name, sample)?;
     push_row(
         checks,
         &op.name,
@@ -889,14 +909,19 @@ fn run_reconcile_checks(
             && matches!(rec5, AdapterReconcileOutcome::Succeeded { .. }),
         "reconciled",
     );
-    fake.set_fault(FakeFault::FindWrongAmount);
+    // A fixed count has no amount to compare, so another bound field must differ instead.
+    let (mismatch, mismatch_name) = match &op.count {
+        CountRule::Field { .. } => (FakeFault::FindWrongAmount, "lookup amount mismatch"),
+        CountRule::Fixed { .. } => (FakeFault::FindDifferentRequest, "lookup request mismatch"),
+    };
+    fake.set_fault(mismatch);
     let r6 = env.submit_op(&op.name, sample)?;
     fake.set_expecting_find(true);
     let rec6 = env.gw.reconcile_attempt(r6.auth_receipt_id)?;
     push_row(
         checks,
         &op.name,
-        "lookup amount mismatch",
+        mismatch_name,
         rec6 == AdapterReconcileOutcome::ProviderConflict,
         "conflict held",
     );
@@ -1143,8 +1168,10 @@ impl TestGatewayEnv {
         Ok(res)
     }
 
+    /// Exceed the budget. No request made after the limit is reached may contact `fake`.
     fn submit_over_limit(
         &mut self,
+        fake: &FakeTlsService,
         op_name: &str,
         sample: &BTreeMap<String, FieldValue>,
     ) -> Result<capgate_runtime::ActionResult, ConnectorError> {
@@ -1154,50 +1181,72 @@ impl TestGatewayEnv {
                 operation: op_name.to_owned(),
             }
         })?;
-        let mut fields = sample.clone();
-        if let CountRule::Field { field, .. } = &op.count {
-            fields.insert(
-                field.clone(),
-                FieldValue::WholeNumber(self.max_per_call + 1),
-            );
-            return self.submit_op(op_name, &fields);
+        match &op.count {
+            CountRule::Field { field, .. } => {
+                let mut fields = sample.clone();
+                fields.insert(
+                    field.clone(),
+                    FieldValue::WholeNumber(self.max_per_call + 1),
+                );
+                self.submit_op(op_name, &fields)
+            }
+            CountRule::Fixed { amount, .. } => {
+                let (amount, op_id) = (*amount, op.id);
+                self.submit_past_fixed_budget(fake, op_name, op_id, amount, sample)
+            }
         }
-        // For fixed-cost ops, submit against a tight 1-unit child/peer grant or exhaust ceiling.
-        let tight_chain = mint_root_grant_v2(
+    }
+
+    /// Spend a budget of exactly one call, then return the result of a second call.
+    fn submit_past_fixed_budget(
+        &mut self,
+        fake: &FakeTlsService,
+        op_name: &str,
+        op_id: u8,
+        amount: u64,
+        sample: &BTreeMap<String, FieldValue>,
+    ) -> Result<capgate_runtime::ActionResult, ConnectorError> {
+        // Sequence numbers belong to a leaf key, so the one-call grant needs its own.
+        let leaf = KeyPair::generate(SuiteId::HybridEd25519MlDsa65)
+            .map_err(|e| ConnectorError::Runtime(e.to_string()))?;
+        let grant = mint_root_grant_v2(
             &self.root,
-            &self.leaf.public_key(),
+            &leaf.public_key(),
             self.epoch.policy().deployment.clone(),
             GrantV2Params {
                 namespace_id: NAMESPACE_CONNECTOR,
                 scope: ResourceScope::parse_resource(MatchMode::PrefixSubtree, self.spec.name())?,
                 excludes: vec![],
-                quotas: vec![QuotaLimit::new(1, 1, 1)?],
-                mask: 1u64 << op.id,
+                quotas: vec![QuotaLimit::new(1, amount, amount)?],
+                mask: 1u64 << op_id,
                 can_delegate: false,
                 not_before: self.now.saturating_sub(60),
                 exp: self.now + 1800,
             },
         )
         .map_err(|e| ConnectorError::Runtime(e.to_string()))?;
-        let parsed = DelegationChain::decode_exact(&tight_chain)?;
-        let call = build_connector_call(&self.spec, self.leaf.suite(), op_name, &fields)?;
-        let s1 = sign_typed_action(
-            &parsed,
-            &self.leaf,
-            self.epoch.policy(),
-            1,
-            self.now,
-            call.clone(),
-        )
-        .map_err(|e| ConnectorError::Runtime(e.to_string()))?;
-        let _ = self
-            .gw
-            .submit_action(&s1)
-            .map_err(|e| ConnectorError::Runtime(e.to_string()))?;
-        let s2 = sign_typed_action(&parsed, &self.leaf, self.epoch.policy(), 2, self.now, call)
+        let chain = DelegationChain::decode_exact(&grant)?;
+        let first = self.submit_as(&chain, &leaf, 1, op_name, sample)?;
+        if first.outcome != Some(ExecOutcome::Succeeded) {
+            return Ok(first);
+        }
+        fake.clear_requests();
+        self.submit_as(&chain, &leaf, 2, op_name, sample)
+    }
+
+    fn submit_as(
+        &mut self,
+        chain: &DelegationChain,
+        leaf: &KeyPair,
+        seq: u64,
+        op_name: &str,
+        fields: &BTreeMap<String, FieldValue>,
+    ) -> Result<capgate_runtime::ActionResult, ConnectorError> {
+        let call = build_connector_call(&self.spec, leaf.suite(), op_name, fields)?;
+        let sub = sign_typed_action(chain, leaf, self.epoch.policy(), seq, self.now, call)
             .map_err(|e| ConnectorError::Runtime(e.to_string()))?;
         self.gw
-            .submit_action(&s2)
+            .submit_action(&sub)
             .map_err(|e| ConnectorError::Runtime(e.to_string()))
     }
 

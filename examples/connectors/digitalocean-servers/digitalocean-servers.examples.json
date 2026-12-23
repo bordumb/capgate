@@ -1,0 +1,20 @@
+{
+  "operations": {
+    "start_server": {
+      "fields": {
+        "name": "login-fix",
+        "region": "nyc3",
+        "size": "s-1vcpu-1gb",
+        "image": "ubuntu-24-04-x64"
+      },
+      "send_reply": {
+        "droplet": {
+          "id": 3164444,
+          "status": "new",
+          "size_slug": "s-1vcpu-1gb",
+          "region": { "slug": "nyc3" }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "operations": {
+    "open_draft": {
+      "fields": {
+        "owner": "octo-org",
+        "repo": "payments",
+        "branch": "fix/login-redirect",
+        "commit": "aa218f56b14c9653891f9e74264a383fa43fefbd",
+        "base": "main",
+        "title": "Fix login redirect",
+        "body": "Keeps the return path when a session expires."
+      },
+      "check_reply": {
+        "ref": "refs/heads/fix/login-redirect",
+        "object": {
+          "type": "commit",
+          "sha": "aa218f56b14c9653891f9e74264a383fa43fefbd"
+        }
+      },
+      "send_reply": {
+        "number": 214,
+        "state": "open",
+        "draft": true,
+        "title": "Fix login redirect"
+      }
+    }
+  }
+}

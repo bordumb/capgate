@@ -1,6 +1,11 @@
 # Spec 0039 — Unattended jobs
 
-**Status** Draft.
+**Status** In progress. Only §2.1, the lost-work message, is built. Every other part of
+this specification is unbuilt.
+
+**Evidence** For §2.1, [an end-to-end Linux test](../../crates/capgate-cli/tests/e2e/everyday_commands.rs)
+kills Capgate after a write, then checks `review` and `session list`. A normal session
+that changed nothing is its control.
 
 This specification makes Capgate safe to use when nobody is watching. A **job** is one
 command with fixed access, a time limit and resource limits, signed by its owner. It
@@ -117,9 +122,10 @@ This is a bug in ordinary sessions too. Fix it on its own. To reproduce it on Li
 
 1. Run `capgate run --allow src -- sh -c 'echo work > /workspace/src/b.txt; sleep 60'`.
 2. Kill the `capgate` process with `SIGKILL` while the command sleeps.
-3. Run `capgate review`. It shows `0 changed path(s)` and freezes an empty review.
+3. Run `capgate review`. It showed `0 changed path(s)` and froze an empty review.
 
-It must show the message above, freeze nothing and exit with an error. A session that
+It must show the message above, freeze nothing and exit
+with an error. A session that
 ended normally with no changes must still say so.
 
 ## 3. Normative contracts
@@ -340,8 +346,8 @@ job can wait for a slow read. It cannot be left running.
 
 ## 7. Acceptance and negative controls
 
-- [ ] **Lost work is never reported as no work (§2.1).** Turn the steps in §2.1 into a
-  test that fails today. Cover `run`, `review` and `session list`, with a normal session
+- [x] **Lost work is never reported as no work (§2.1).** Turn the steps in §2.1 into a
+  test that fails without the fix. Cover `run`, `review` and `session list`, with a normal session
   that changed nothing as the control.
 - [ ] **One real night.** An unmodified coding agent works on real bugs for at least six
   hours on a rented Linux machine. The owner is asleep. They review and apply useful

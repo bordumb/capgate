@@ -127,11 +127,13 @@ impl RunningControlServer {
     }
 
     pub fn shutdown(&mut self) {
+        // Dropping a stopped server must not ask again: nothing would answer.
+        let Some(serving) = self.join.take() else {
+            return;
+        };
         self.stop.store(true, Ordering::SeqCst);
         let _ = send_raw_control_request(&self.sock_path, CMD_SHUTDOWN, 0, &[]);
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
+        let _ = serving.join();
     }
 }
 

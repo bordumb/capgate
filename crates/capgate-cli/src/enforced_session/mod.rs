@@ -471,6 +471,10 @@ fn run_enforced_supervisor_threads(
         req.changes == SessionChangesMode::Review,
         req.now,
     )?;
+    // Keeps the session visible as running until its edits are saved or this process dies.
+    let _running = ctl_listener
+        .try_clone()
+        .map_err(|e| format!("hold session control socket: {e}"))?;
     let mut ctl_srv = RunningControlServer::spawn(
         ctl_guard,
         ctl_listener,

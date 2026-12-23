@@ -507,3 +507,11 @@ fn parse_chain_dep_spec(raw: &str) -> Result<(&str, Option<usize>), String> {
     }
     Ok((raw, None))
 }
+
+pub(super) fn parse_read_log_mode(raw: &str) -> CliResult<capgate_protocol::ObservationRelease> {
+    match raw {
+        "fast" => Ok(capgate_protocol::ObservationRelease::Fast),
+        "strict" => Ok(capgate_protocol::ObservationRelease::Strict),
+        _ => Err(format!("unknown --read-log mode {raw:?} (expected 'fast' or 'strict')").into()),
+    }
+}

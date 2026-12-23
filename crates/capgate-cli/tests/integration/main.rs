@@ -11,6 +11,7 @@ mod linked_projects;
 mod mcp_proxy;
 mod private_files;
 mod quickstart;
+mod read_log;
 
 use fixtures::*;
 

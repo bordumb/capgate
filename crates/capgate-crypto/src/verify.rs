@@ -118,7 +118,40 @@ pub struct ValidatedEpoch {
 }
 
 impl ValidatedEpoch {
+    /// Validate a policy and trust bundle under the v1 observation-namespace gate (`Spec 0038 §3.2`),
+    /// rejecting any schema 3 policy that lists operations outside filesystem `read_file` and
+    /// `list_directory`.
     pub fn validate(policy: PolicyRecord, trust: TrustBundle) -> Result<Self, CryptoError> {
+        if let Some(obs) = policy.observation.as_ref() {
+            for entry in obs.observable() {
+                if entry.namespace_id() != capgate_protocol::NAMESPACE_FILESYSTEM
+                    || (entry.op_mask() & !capgate_protocol::FILESYSTEM_OBSERVABLE_MASK) != 0
+                {
+                    return Err(CryptoError::PolicyMismatch(
+                        "v1 observation policy only permits filesystem read_file and list_directory",
+                    ));
+                }
+            }
+        }
+        Self::validate_with_observable_adapters(policy, trust)
+    }
+
+    /// Validate a policy and trust bundle while permitting explicitly registered custom
+    /// read-only observable adapter namespaces (`Spec 0038 §5`).
+    pub fn validate_with_observable_adapters(
+        policy: PolicyRecord,
+        trust: TrustBundle,
+    ) -> Result<Self, CryptoError> {
+        if policy.schema < capgate_protocol::SCHEMA_VERSION_V3 && policy.observation.is_some() {
+            return Err(CryptoError::PolicyMismatch(
+                "observation policy configuration requires schema >= 3",
+            ));
+        }
+        if policy.schema >= capgate_protocol::SCHEMA_VERSION_V3 && policy.observation.is_none() {
+            return Err(CryptoError::PolicyMismatch(
+                "schema 3 policy requires observation configuration",
+            ));
+        }
         // Re-decode canonical bytes so public struct inputs cannot bypass TTL, skew, schema,
         // entry count, key length, or validity-window checks.
         let policy_bytes = policy.to_bytes();
@@ -137,45 +170,7 @@ impl ValidatedEpoch {
             return Err(CryptoError::PolicyMismatch("trust_digest mismatch"));
         }
 
-        // Verify strict (role, kid) sort order, unique key IDs, allowed suites, role consistency
-        // across quorum custodians, and RFC 10073 §9.3 component separation.
-        let mut prev_sort_key: Option<(TrustRole, [u8; 32])> = None;
-        let mut keys_by_kid = BTreeMap::new();
-        let mut trusted_role_by_kid = BTreeMap::new();
-        let mut seen_components: BTreeMap<Vec<u8>, [u8; 32]> = BTreeMap::new();
-        for entry in &trust.entries {
-            if entry.role == TrustRole::ReceiptSigner && !entry.key.suite.is_base_suite() {
-                return Err(CryptoError::KeyRoleMismatch);
-            }
-            validate_key_for_profile(&entry.key, policy.profile)?;
-            let kid = key_id(&entry.key);
-            let sort_key = (entry.role, kid);
-            if let Some(prev) = prev_sort_key
-                && sort_key <= prev
-            {
-                return Err(CryptoError::Protocol(ProtocolError::InvalidTrustOrder));
-            }
-            if keys_by_kid.insert(kid, entry.clone()).is_some() {
-                return Err(CryptoError::AmbiguousKeyId);
-            }
-            for ekid in expand_key_kids(&entry.key) {
-                if let Some(&prev_role) = trusted_role_by_kid.get(&ekid) {
-                    if prev_role != entry.role {
-                        return Err(CryptoError::KeyRoleMismatch);
-                    }
-                } else {
-                    trusted_role_by_kid.insert(ekid, entry.role);
-                }
-            }
-            for (comp, base_kid) in owned_base_components(&entry.key) {
-                if *seen_components.entry(comp).or_insert(base_kid) != base_kid {
-                    return Err(CryptoError::InvalidKeyEncoding(
-                        "component public key reused across trust entries (RFC 10073 §9.3)",
-                    ));
-                }
-            }
-            prev_sort_key = Some(sort_key);
-        }
+        let (keys_by_kid, trusted_role_by_kid) = validate_trust_entries(&trust, policy.profile)?;
 
         let policy_digest_val = policy_digest(&policy);
         Ok(Self {
@@ -189,7 +184,52 @@ impl ValidatedEpoch {
             trusted_role_by_kid,
         })
     }
+}
 
+type ValidatedTrustMaps = (
+    BTreeMap<[u8; 32], TrustEntry>,
+    BTreeMap<[u8; 32], TrustRole>,
+);
+
+fn validate_trust_entries(
+    trust: &TrustBundle,
+    profile: ProfileId,
+) -> Result<ValidatedTrustMaps, CryptoError> {
+    let mut prev_sort_key: Option<(TrustRole, [u8; 32])> = None;
+    let mut keys_by_kid = BTreeMap::new();
+    let mut trusted_role_by_kid = BTreeMap::new();
+    let mut seen_components: BTreeMap<Vec<u8>, [u8; 32]> = BTreeMap::new();
+    for entry in &trust.entries {
+        if entry.role == TrustRole::ReceiptSigner && !entry.key.suite.is_base_suite() {
+            return Err(CryptoError::KeyRoleMismatch);
+        }
+        validate_key_for_profile(&entry.key, profile)?;
+        let kid = key_id(&entry.key);
+        let sort_key = (entry.role, kid);
+        if prev_sort_key.is_some_and(|prev| sort_key <= prev) {
+            return Err(CryptoError::Protocol(ProtocolError::InvalidTrustOrder));
+        }
+        if keys_by_kid.insert(kid, entry.clone()).is_some() {
+            return Err(CryptoError::AmbiguousKeyId);
+        }
+        for ekid in expand_key_kids(&entry.key) {
+            if *trusted_role_by_kid.entry(ekid).or_insert(entry.role) != entry.role {
+                return Err(CryptoError::KeyRoleMismatch);
+            }
+        }
+        for (comp, base_kid) in owned_base_components(&entry.key) {
+            if *seen_components.entry(comp).or_insert(base_kid) != base_kid {
+                return Err(CryptoError::InvalidKeyEncoding(
+                    "component public key reused across trust entries (RFC 10073 §9.3)",
+                ));
+            }
+        }
+        prev_sort_key = Some(sort_key);
+    }
+    Ok((keys_by_kid, trusted_role_by_kid))
+}
+
+impl ValidatedEpoch {
     pub const fn policy(&self) -> &PolicyRecord {
         &self.policy
     }
@@ -884,7 +924,7 @@ fn check_action_bindings(
     if a.policy_digest() != epoch.policy_digest.as_bytes() {
         return Err(CryptoError::PolicyMismatch("action policy_digest mismatch"));
     }
-    if a.call().schema() != epoch.policy.schema {
+    if a.call().schema() != epoch.policy.call_schema() {
         return Err(CryptoError::PolicyMismatch("action call schema mismatch"));
     }
     if let Some(adapter) = a.call().adapter_v2() {
@@ -1149,6 +1189,49 @@ pub fn sign_log_record<S: crate::DomainSigner + ?Sized>(
     Ok((raw, hash))
 }
 
+/// Sign a `RecordDomain::Observations` record (`21:u8 | Signed(gw_suite, 21, body) | openings:blob`),
+/// hashing everything before `openings` under `DomainId::RecordDigest` (`Spec 0038 §3.3`).
+pub fn sign_observations_record<S: crate::DomainSigner + ?Sized>(
+    gateway_key: &S,
+    body: &capgate_protocol::ObservationsRecordBody,
+    openings: &[u8],
+) -> Result<(Vec<u8>, CanonicalDigest64), CryptoError> {
+    let body_bytes = body.to_bytes();
+    let sig = crate::sign_domain_verified(gateway_key, DomainId::Observations, &body_bytes)?;
+    let (raw, prefix_len) = ParsedRecord::encode_observations_raw(&body_bytes, &sig, openings)?;
+    let hash = digest_slot(
+        gateway_key.suite(),
+        DomainId::RecordDigest,
+        &raw[..prefix_len],
+    );
+    Ok((raw, hash))
+}
+
+/// Compute the canonical `DomainId::RecordDigest` hash for any signed log record (`raw`),
+/// covering the full record for domains `6..=20` and everything before `openings` for
+/// `RecordDomain::Observations` (`Spec 0038 §3.3`).
+pub fn compute_record_hash(suite: SuiteId, raw: &[u8]) -> Result<CanonicalDigest64, CryptoError> {
+    let parsed = ParsedRecord::finish_with_suite(raw, suite)?;
+    Ok(digest_slot(
+        suite,
+        DomainId::RecordDigest,
+        parsed.hash_input(),
+    ))
+}
+
+/// Compute the salted observation part digest `D(suite, 23, part_bytes)` (`Spec 0038 §3.3`).
+pub fn compute_observation_part_digest(suite: SuiteId, part_bytes: &[u8]) -> CanonicalDigest64 {
+    digest_slot(suite, DomainId::ObservationPart, part_bytes)
+}
+
+/// Sign an [`ObservationBatch`](capgate_protocol::ObservationBatch) under `DomainId::ObservationPoP`.
+pub fn sign_observation_batch<S: crate::DomainSigner + ?Sized>(
+    leaf_key: &S,
+    batch: &capgate_protocol::ObservationBatch,
+) -> Result<Vec<u8>, CryptoError> {
+    crate::sign_domain_verified(leaf_key, DomainId::ObservationPoP, &batch.to_bytes())
+}
+
 /// Compute `D(suite, 13, output)` for a `Succeeded` Exec record.
 pub fn compute_output_digest(suite: SuiteId, output_bytes: &[u8]) -> CanonicalDigest64 {
     digest_slot(suite, DomainId::Output, output_bytes)
@@ -1214,6 +1297,7 @@ fn validate_directory_output_bytes(bytes: &[u8]) -> Result<(), ProtocolError> {
 }
 
 mod history;
+mod observations;
 mod redacted;
 mod replay;
 mod tail;
@@ -1312,6 +1396,12 @@ pub struct AuditVerificationReport {
     pub unanchored_suffix_records: u64,
     pub backends_seen: BTreeSet<u8>,
     pub host_assertions: Vec<String>,
+    pub strict_observations: u64,
+    pub fast_observations: u64,
+    pub recovered_observations: u64,
+    pub recovered_after_revocation_observations: u64,
+    pub unclosed_observation_sessions: u64,
+    pub any_policy_permitted_fast: bool,
 }
 
 /// Externally pinned half-open `[valid_from, valid_until)` activation window for a policy epoch (§4.A.2).
@@ -1345,6 +1435,13 @@ pub struct VerifyOptions {
     /// offline replay recomputes `cost` directly from `TypedToolCall` and rejects gateway cost
     /// tampering; when absent, `req_cost` is classified explicitly under `host_assertions`.
     pub adapter_cost_verifiers: BTreeMap<u16, AdapterCostVerifier>,
+    /// Fail closed if any observation was not strict or if any policy in the bundle permitted fast
+    /// (`Spec 0038 §3.6`).
+    pub require_strict_read_log: bool,
+    /// Optional per-namespace (`namespace_id >= 2`) permitted observable operation bitmasks
+    /// declared by local read-only adapters (`Spec 0038 §5`). Empty by default so only built-in
+    /// filesystem `ReadFile | ListDirectory` observations are permitted.
+    pub observable_adapters: BTreeMap<u16, u64>,
 }
 
 impl core::fmt::Debug for VerifyOptions {
@@ -1362,6 +1459,11 @@ impl core::fmt::Debug for VerifyOptions {
             .field(
                 "adapter_cost_verifier_namespaces",
                 &self.adapter_cost_verifiers.keys().collect::<Vec<_>>(),
+            )
+            .field("require_strict_read_log", &self.require_strict_read_log)
+            .field(
+                "observable_adapter_namespaces",
+                &self.observable_adapters.keys().collect::<Vec<_>>(),
             )
             .finish()
     }

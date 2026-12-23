@@ -6,10 +6,13 @@ use super::revocation::SessionRevocationTracker;
 use super::types::{MAX_VFS_READ_FILE_BYTES, VfsFault};
 use capgate_protocol::{
     CallOperation, DecisionKind, DelegationChain, EncodedKey, ExecOutcome, MAX_READ_SLICE_BYTES,
-    MatchMode, NAMESPACE_FILESYSTEM, PolicyRecord, ReadSlice, Reader, ReasonCode, ResourceScope,
-    SCHEMA_VERSION_V2, TombstoneDependency, TypedToolCall, decode_read_slice_output,
+    MatchMode, NAMESPACE_FILESYSTEM, ObservationRelease, PolicyRecord, ReadSlice, Reader,
+    ReasonCode, ResourceScope, SCHEMA_VERSION_V2, SCHEMA_VERSION_V3, TombstoneDependency,
+    TypedToolCall, decode_read_slice_output,
 };
-use capgate_runtime::{GatewayClient, PublishedSubmission, RuntimeError};
+use capgate_runtime::{
+    GatewayClient, ObservationOutcome, PublishedSubmission, RuntimeError, in_process::InProcessPort,
+};
 use capgate_sdk::{
     KeyPair, MAX_KEYRING_CHAINS, ValidatedEpoch, extract_chain_dependencies,
     select_unambiguous_chain_at, sign_typed_action, terminal_hop_digest, verify_chain,
@@ -62,13 +65,115 @@ pub(crate) struct AuthorizedFileOpen {
     pub tree_changed: bool,
 }
 
-/// Out-of-namespace caller IPC adapter mediating every non-synthetic VFS operation through
-/// `GatewayServer` and supporting live `CapabilityKeyring` route hot-reload.
+enum GatewayTransport {
+    ExternalSocket {
+        gateway_pub: EncodedKey,
+        gateway_socket: PathBuf,
+    },
+    InProcess(InProcessPort),
+}
+
+impl GatewayTransport {
+    fn query_initial_seq(
+        &self,
+        leaf_key: &KeyPair,
+        expected_policy: &PolicyRecord,
+        chain_raw: &[u8],
+    ) -> Result<u64, String> {
+        match self {
+            Self::ExternalSocket {
+                gateway_pub,
+                gateway_socket,
+            } => connect_and_query_seq(
+                gateway_socket,
+                gateway_pub,
+                leaf_key,
+                expected_policy,
+                chain_raw,
+            ),
+            Self::InProcess(port) => {
+                let live_policy = port
+                    .policy()
+                    .map_err(|e| format!("in-process gateway policy check failed: {e}"))?;
+                if &live_policy != expected_policy {
+                    return Err("gateway server policy disagrees with session policy".into());
+                }
+                port.next_seq(chain_raw)
+                    .map_err(|e| format!("in-process gateway next_seq failed: {e}"))
+            }
+        }
+    }
+
+    fn next_seq(
+        &self,
+        leaf_key: &KeyPair,
+        expected_policy: &PolicyRecord,
+        chain_raw: &[u8],
+    ) -> Result<u64, RuntimeError> {
+        match self {
+            Self::ExternalSocket {
+                gateway_pub,
+                gateway_socket,
+            } => {
+                let mut client = GatewayClient::with_pinned_policy(
+                    gateway_socket,
+                    gateway_pub,
+                    leaf_key,
+                    expected_policy.clone(),
+                )?;
+                client.next_seq(chain_raw)
+            }
+            Self::InProcess(port) => {
+                let live_policy = port.policy()?;
+                if &live_policy != expected_policy {
+                    return Err(RuntimeError::Conflict(
+                        "gateway server policy disagrees with pinned session policy",
+                    ));
+                }
+                port.next_seq(chain_raw)
+            }
+        }
+    }
+
+    fn submit_action_report(
+        &self,
+        leaf_key: &KeyPair,
+        expected_policy: &PolicyRecord,
+        signed: &[u8],
+    ) -> Result<PublishedSubmission, RuntimeError> {
+        match self {
+            Self::ExternalSocket {
+                gateway_pub,
+                gateway_socket,
+            } => {
+                let mut client = GatewayClient::with_pinned_policy(
+                    gateway_socket,
+                    gateway_pub,
+                    leaf_key,
+                    expected_policy.clone(),
+                )?;
+                client.submit_action_report(signed)
+            }
+            Self::InProcess(port) => {
+                let live_policy = port.policy()?;
+                if &live_policy != expected_policy {
+                    return Err(RuntimeError::Conflict(
+                        "gateway server policy disagrees with pinned session policy",
+                    ));
+                }
+                port.submit_action_report(signed)
+            }
+        }
+    }
+}
+
+/// Out-of-namespace caller adapter mediating every non-synthetic VFS operation through either
+/// an embedded [`InProcessPort`] (`Spec 0038 §3.1`) or an authenticated `GatewayServer` Unix
+/// socket, and supporting live `CapabilityKeyring` route hot-reload.
 pub(crate) struct KeyringGatewaySource {
     leaf_key: KeyPair,
     epoch: ValidatedEpoch,
-    gateway_pub: EncodedKey,
-    gateway_socket: PathBuf,
+    transport: GatewayTransport,
     primary_required_deps: Vec<TombstoneDependency>,
     primary_min_exp: u64,
     routes: Vec<KeyringRoute>,
@@ -94,49 +199,82 @@ impl KeyringGatewaySource {
         p: SourceConnectParams,
         revocation: Option<Arc<SessionRevocationTracker>>,
     ) -> Result<Self, String> {
-        let verified = verify_chain(&p.primary_chain, &p.epoch, p.now)
+        Self::connect_with_transport(
+            p.leaf_key,
+            p.primary_chain,
+            p.epoch,
+            GatewayTransport::ExternalSocket {
+                gateway_pub: p.gateway_pub,
+                gateway_socket: p.gateway_socket,
+            },
+            p.now,
+            revocation,
+        )
+    }
+
+    /// Connect an embedded session directly via its verified [`InProcessPort`] (`Spec 0038 §3.1`).
+    #[cfg(any(target_os = "linux", test))]
+    pub fn connect_in_process(
+        leaf_key: KeyPair,
+        primary_chain: DelegationChain,
+        epoch: ValidatedEpoch,
+        port: InProcessPort,
+        now: u64,
+        revocation: Option<Arc<SessionRevocationTracker>>,
+    ) -> Result<Self, String> {
+        Self::connect_with_transport(
+            leaf_key,
+            primary_chain,
+            epoch,
+            GatewayTransport::InProcess(port),
+            now,
+            revocation,
+        )
+    }
+
+    fn connect_with_transport(
+        leaf_key: KeyPair,
+        primary_chain: DelegationChain,
+        epoch: ValidatedEpoch,
+        transport: GatewayTransport,
+        now: u64,
+        revocation: Option<Arc<SessionRevocationTracker>>,
+    ) -> Result<Self, String> {
+        let verified = verify_chain(&primary_chain, &epoch, now)
             .map_err(|e| format!("primary session grant rejected: {e}"))?;
-        if verified.leaf_key != p.leaf_key.public_key() {
+        if verified.leaf_key != leaf_key.public_key() {
             return Err("supplied --leaf-key does not match primary session grant leaf".into());
         }
         let primary_tombstones = verified.revocation_tombstones().to_vec();
-        let (req_deps, min_exp) = extract_chain_dependencies(
-            &[(p.primary_chain.raw(), None)],
-            &p.epoch.policy().deployment,
-        )
-        .map_err(|e| format!("extract primary dependencies: {e}"))?;
+        let (req_deps, min_exp) =
+            extract_chain_dependencies(&[(primary_chain.raw(), None)], &epoch.policy().deployment)
+                .map_err(|e| format!("extract primary dependencies: {e}"))?;
         if let Some(ref tracker) = revocation {
             tracker.watch_route(0, primary_tombstones);
         }
-        let next_seq = match connect_and_query_seq(
-            &p.gateway_socket,
-            &p.gateway_pub,
-            &p.leaf_key,
-            p.epoch.policy(),
-            p.primary_chain.raw(),
-        ) {
-            Ok(seq) => seq,
-            Err(err) => {
-                if let Some(ref tracker) = revocation {
-                    tracker.unwatch_route(0);
+        let next_seq =
+            match transport.query_initial_seq(&leaf_key, epoch.policy(), primary_chain.raw()) {
+                Ok(seq) => seq,
+                Err(err) => {
+                    if let Some(ref tracker) = revocation {
+                        tracker.unwatch_route(0);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
-        };
-        let primary_has_quotas = chain_has_quotas(&p.primary_chain);
+            };
+        let primary_has_quotas = chain_has_quotas(&primary_chain);
         let primary_route = KeyringRoute {
-            hop_digest: terminal_hop_digest(&p.primary_chain),
-            chain: p.primary_chain,
+            hop_digest: terminal_hop_digest(&primary_chain),
+            chain: primary_chain,
             min_exp,
             has_quotas: primary_has_quotas,
             sequence: SequenceHint::Ready(next_seq),
             evicted: false,
         };
         Ok(Self {
-            leaf_key: p.leaf_key,
-            epoch: p.epoch,
-            gateway_pub: p.gateway_pub,
-            gateway_socket: p.gateway_socket,
+            leaf_key,
+            epoch,
+            transport,
             primary_required_deps: req_deps,
             primary_min_exp: min_exp,
             routes: vec![primary_route],
@@ -228,6 +366,22 @@ impl KeyringGatewaySource {
         target: &ResourceScope,
         now: u64,
     ) -> Option<usize> {
+        if self.routes.len() == 1 {
+            let r = &self.routes[0];
+            if r.evicted {
+                return None;
+            }
+            return select_unambiguous_chain_at(
+                std::slice::from_ref(&r.chain),
+                &[],
+                NAMESPACE_FILESYSTEM,
+                op.required_mask(),
+                target,
+                Some(now),
+            )
+            .ok()
+            .map(|_| 0);
+        }
         let active_indices: Vec<usize> = self
             .routes
             .iter()
@@ -271,16 +425,7 @@ impl KeyringGatewaySource {
     }
 
     pub fn is_covered_for_op(&self, target: &ResourceScope, op: CallOperation, now: u64) -> bool {
-        let chains = self.active_chains();
-        select_unambiguous_chain_at(
-            &chains,
-            &[],
-            NAMESPACE_FILESYSTEM,
-            op.required_mask(),
-            target,
-            Some(now),
-        )
-        .is_ok()
+        self.select_active_route(op, target, now).is_some()
     }
 
     /// Verify and hot-install a `Hop.version = 3` supplemental `.cap` chain tethered to the
@@ -311,21 +456,19 @@ impl KeyringGatewaySource {
         if let Some(ref tracker) = self.revocation {
             tracker.watch_route(route_idx, supp_tombstones);
         }
-        let start_seq = match connect_and_query_seq(
-            &self.gateway_socket,
-            &self.gateway_pub,
-            &self.leaf_key,
-            self.epoch.policy(),
-            chain.raw(),
-        ) {
-            Ok(seq) => seq,
-            Err(err) => {
-                if let Some(ref tracker) = self.revocation {
-                    tracker.unwatch_route(route_idx);
+        let start_seq =
+            match self
+                .transport
+                .query_initial_seq(&self.leaf_key, self.epoch.policy(), chain.raw())
+            {
+                Ok(seq) => seq,
+                Err(err) => {
+                    if let Some(ref tracker) = self.revocation {
+                        tracker.unwatch_route(route_idx);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
-        };
+            };
         let min_exp = chain_min_exp(&chain);
         let has_quotas = chain_has_quotas(&chain);
         self.routes.push(KeyringRoute {
@@ -348,7 +491,7 @@ impl KeyringGatewaySource {
         let route_idx =
             self.select_route_or_primary(CallOperation::ListDirectory, &dir_scope, now)?;
         let call = TypedToolCall::new_with_schema(
-            self.epoch.policy().schema,
+            self.epoch.policy().call_schema(),
             CallOperation::ListDirectory,
             dir_scope,
             None,
@@ -412,7 +555,7 @@ impl KeyringGatewaySource {
         slice: ReadSlice,
         now: u64,
     ) -> Result<(u64, Vec<u8>, bool), VfsFault> {
-        if self.epoch.policy().schema == SCHEMA_VERSION_V2 {
+        if self.epoch.policy().schema >= SCHEMA_VERSION_V2 {
             let call =
                 TypedToolCall::new_read_slice(file_scope, slice).map_err(|_| VfsFault::Invalid)?;
             let (res, evicted_now) = self.submit_on_route(route_idx, call, now);
@@ -423,7 +566,7 @@ impl KeyringGatewaySource {
             return Ok((total_size, bytes.to_vec(), evicted_now));
         }
         let call = TypedToolCall::new_with_schema(
-            self.epoch.policy().schema,
+            self.epoch.policy().call_schema(),
             CallOperation::ReadFile,
             file_scope,
             None,
@@ -457,12 +600,17 @@ impl KeyringGatewaySource {
         now: u64,
     ) -> Result<(), VfsFault> {
         let call = match op {
-            CallOperation::ReadFile if self.epoch.policy().schema == SCHEMA_VERSION_V2 => {
+            CallOperation::ReadFile if self.epoch.policy().schema >= SCHEMA_VERSION_V2 => {
                 let probe = ReadSlice::new(0, 0).map_err(|_| VfsFault::Invalid)?;
                 TypedToolCall::new_read_slice(scope, probe).map_err(|_| VfsFault::Invalid)?
             }
-            other => TypedToolCall::new_with_schema(self.epoch.policy().schema, other, scope, None)
-                .map_err(|_| VfsFault::Invalid)?,
+            other => TypedToolCall::new_with_schema(
+                self.epoch.policy().call_schema(),
+                other,
+                scope,
+                None,
+            )
+            .map_err(|_| VfsFault::Invalid)?,
         };
         let (res, _) = self.submit_on_route(0, call, now);
         match res {
@@ -478,29 +626,9 @@ impl KeyringGatewaySource {
         target: &ResourceScope,
         now: u64,
     ) -> Result<usize, VfsFault> {
-        let active_indices: Vec<usize> = self
-            .routes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| (!r.evicted).then_some(i))
-            .collect();
-        let active_chains: Vec<DelegationChain> = active_indices
-            .iter()
-            .map(|&i| self.routes[i].chain.clone())
-            .collect();
-        match select_unambiguous_chain_at(
-            &active_chains,
-            &[],
-            NAMESPACE_FILESYSTEM,
-            op.required_mask(),
-            target,
-            Some(now),
-        ) {
-            Ok(pos) => Ok(active_indices[pos]),
-            // Fall back to primary route 0 so out-of-scope / carved-out probes record a signed
-            // gateway `Deny` receipt and return `EACCES`.
-            Err(_) => Ok(0),
-        }
+        // Fall back to primary route 0 so out-of-scope / carved-out probes record a signed
+        // gateway `Deny` receipt and return `EACCES`.
+        Ok(self.select_active_route(op, target, now).unwrap_or(0))
     }
 
     fn submit_on_route(
@@ -509,23 +637,21 @@ impl KeyringGatewaySource {
         call: TypedToolCall,
         now: u64,
     ) -> (Result<Vec<u8>, VfsFault>, bool) {
+        if let Some(obs_res) = self.try_observation(route_idx, &call) {
+            return (obs_res, false);
+        }
         let mut evicted_supplemental = false;
         let next_hint = match self.routes[route_idx].sequence.begin() {
             Ok(h) => h,
             Err(f) => return (Err(f), false),
         };
-        let mut client = match GatewayClient::with_pinned_policy(
-            &self.gateway_socket,
-            &self.gateway_pub,
-            &self.leaf_key,
-            self.epoch.policy().clone(),
-        ) {
-            Ok(c) => c,
-            Err(_) => return (Err(VfsFault::Unavailable), false),
-        };
         let seq = match next_hint {
             Some(s) => s,
-            None => match client.next_seq(self.routes[route_idx].chain.raw()) {
+            None => match self.transport.next_seq(
+                &self.leaf_key,
+                self.epoch.policy(),
+                self.routes[route_idx].chain.raw(),
+            ) {
                 Ok(s) => s,
                 Err(err) => return (Err(fault_from_gateway_error(&err)), false),
             },
@@ -541,13 +667,103 @@ impl KeyringGatewaySource {
             Ok(b) => b,
             Err(_) => return (Err(VfsFault::Denied), false),
         };
-        let report = client.submit_action_report(&signed);
+        let report =
+            self.transport
+                .submit_action_report(&self.leaf_key, self.epoch.policy(), &signed);
         let outcome = evaluate_gateway_report(report, seq, &mut evicted_supplemental, route_idx);
         if evicted_supplemental && route_idx > 0 {
             self.routes[route_idx].evicted = true;
         }
         self.routes[route_idx].sequence = SequenceHint::after(seq, &outcome);
         (outcome, evicted_supplemental)
+    }
+
+    /// Flush pending fast observations before freezing a review overlay (`Spec 0038 §3.4`).
+    pub fn flush_observations(&self) -> Result<(), String> {
+        if let GatewayTransport::InProcess(port) = &self.transport {
+            port.flush_observations()
+                .map_err(|e| format!("flush pending observations: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Cleanly close any fast observation stream on session shutdown (`Spec 0038 §3.4 item 6`).
+    #[cfg(any(target_os = "linux", test))]
+    pub fn close_observations(&self) -> Result<(), String> {
+        if let GatewayTransport::InProcess(port) = &self.transport {
+            port.close_observations()
+                .map_err(|e| format!("close observation log: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn try_observation(
+        &mut self,
+        route_idx: usize,
+        call: &TypedToolCall,
+    ) -> Option<Result<Vec<u8>, VfsFault>> {
+        let GatewayTransport::InProcess(port) = &self.transport else {
+            return None;
+        };
+        let policy = self.epoch.policy();
+        let obs = policy.observation.as_ref()?;
+        if policy.schema < SCHEMA_VERSION_V3
+            || self.routes[route_idx].has_quotas
+            || !policy.is_observable(call.namespace_id(), call.requested_caps())
+        {
+            return None;
+        }
+        let expected_digest = *self.epoch.policy_digest().as_bytes();
+        let attempt = match obs.release() {
+            ObservationRelease::Strict => {
+                match port.active_policy_matches(&expected_digest) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.routes[route_idx].sequence = SequenceHint::Stopped;
+                        return Some(Err(VfsFault::Denied));
+                    }
+                    Err(err) => {
+                        self.routes[route_idx].sequence = SequenceHint::Refresh;
+                        return Some(Err(fault_from_gateway_error(&err)));
+                    }
+                }
+                port.submit_strict_observation(
+                    &self.leaf_key,
+                    &self.routes[route_idx].chain,
+                    call.clone(),
+                )
+            }
+            ObservationRelease::Fast => port.submit_fast_observation_for_policy(
+                &expected_digest,
+                &self.routes[route_idx].chain,
+                call.clone(),
+            ),
+        };
+        match attempt {
+            Ok(ObservationOutcome::Recorded {
+                seq,
+                outcome,
+                output,
+                ..
+            }) => {
+                self.routes[route_idx].sequence = seq
+                    .checked_add(1)
+                    .map_or(SequenceHint::Stopped, SequenceHint::Ready);
+                match outcome {
+                    ExecOutcome::Succeeded => Some(output.ok_or(VfsFault::ExecutionFailed)),
+                    _ => Some(Err(VfsFault::ExecutionFailed)),
+                }
+            }
+            Ok(ObservationOutcome::FallbackIndividual) => None,
+            Err(RuntimeError::Conflict(_)) => {
+                self.routes[route_idx].sequence = SequenceHint::Stopped;
+                Some(Err(VfsFault::Denied))
+            }
+            Err(err) => {
+                self.routes[route_idx].sequence = SequenceHint::Refresh;
+                Some(Err(fault_from_gateway_error(&err)))
+            }
+        }
     }
 }
 

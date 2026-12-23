@@ -82,12 +82,183 @@ impl<S: StateBackend> Gateway<S> {
         let gw_key = Arc::clone(&self.gateway_key);
         let clock = self.clock.clone();
         let backend = self.backend.clone();
+        // Verify authentication, trust cutoffs, and replay BEFORE stopping any fast streams or
+        // stealing unsaved entries (`Spec 0038 §3.4` + anti-DoS).
+        if let Some(ctx) = self
+            .store
+            .read_head_context(gw_key.kid(), Some(input.submission.target_chain()))?
+        {
+            let now = sample_and_verify_head(&clock, &ctx, gw_key.kid())?;
+            if let Some(replayed) = self.store.lookup_replayed_revoke(
+                &ctx.epoch.policy().deployment,
+                &input.submission,
+                input.original,
+            )? {
+                return Ok(replayed);
+            }
+            let _ = verify_revoke_against_snapshot(&input.submission, &ctx, now)?;
+        }
+        let prepared = self.stop_and_prepare_fast_batches_for_revoke(input)?;
         let inflight_worker = &mut self.inflight_worker;
 
-        self.store.with_write_tx(TxCommitKind::Event, |tx| {
+        let tx_res = self.store.with_write_tx(TxCommitKind::Event, |tx| {
+            for item in &prepared.to_commit {
+                for signed in &item.batches {
+                    let ctx = tx.head_context(gw_key.kid(), Some(&item.handle.chain))?;
+                    let now = sample_and_verify_head(&clock, &ctx, gw_key.kid())?;
+                    let _ = crate::observations::session::commit_presigned_batch_in_tx(
+                        tx,
+                        gw_key.as_ref(),
+                        &ctx,
+                        &item.handle,
+                        signed,
+                        now,
+                    )?;
+                }
+            }
             submit_revoke_in_tx(tx, &gw_key, &clock, backend, inflight_worker, input)
-        })
+        });
+        let res = match tx_res {
+            Ok(res) => res,
+            Err(err) => {
+                // Never leave a live stream running with stolen entries and an advanced next_seq;
+                // halt affected streams and preserve their pending journals on disk for recovery.
+                for item in &prepared.to_commit {
+                    item.handle.mark_halted(err.to_string());
+                }
+                self.fast_observations.invalidate_write_caches();
+                return Err(err);
+            }
+        };
+        self.finalize_fast_batches_after_revoke(prepared);
+        self.fast_observations.invalidate_write_caches();
+        Ok(res)
     }
+
+    fn stop_and_prepare_fast_batches_for_revoke(
+        &mut self,
+        input: &ParsedRevoke<'_>,
+    ) -> Result<PreparedRevokeBatches, RuntimeError> {
+        let epoch = self.store.current_epoch()?;
+        let target_tk = revoke_target_tombstone(&epoch.policy().deployment, &input.submission);
+        #[cfg(test)]
+        let skip_stop = self
+            .fast_observations
+            .fault_knobs
+            .skip_in_memory_revoke_stop;
+        #[cfg(not(test))]
+        let skip_stop = false;
+        if !skip_stop && let Some(ref tk) = target_tk {
+            let _ = self.fast_observations.stop_matching_tombstone(tk);
+        }
+        let mut to_commit = Vec::new();
+        let gw_suite = self.gateway_key.suite();
+        #[cfg(test)]
+        let fail_sign = self.fast_observations.fault_knobs.fail_leaf_batch_signing;
+        for handle in self.fast_observations.all_handles() {
+            let is_target = target_tk
+                .as_ref()
+                .is_some_and(|tk| handle.matches_tombstone(tk));
+            if let Some(item) = prepare_single_stream_for_revoke(
+                &epoch,
+                gw_suite,
+                handle,
+                is_target,
+                #[cfg(test)]
+                fail_sign,
+            ) {
+                to_commit.push(item);
+            }
+        }
+        Ok(PreparedRevokeBatches { to_commit })
+    }
+
+    fn finalize_fast_batches_after_revoke(&self, prepared: PreparedRevokeBatches) {
+        for item in prepared.to_commit {
+            for p in item.journals {
+                let _ = std::fs::remove_file(p);
+            }
+            if item.close_stream {
+                item.handle.mark_closed_and_stop_worker();
+            } else {
+                item.handle.cvar.notify_all();
+            }
+        }
+    }
+}
+
+struct RevokeStreamCommit {
+    handle: Arc<crate::observations::session::FastStreamHandle>,
+    batches: Vec<crate::observations::session::PreSignedBatch>,
+    journals: Vec<std::path::PathBuf>,
+    close_stream: bool,
+}
+
+struct PreparedRevokeBatches {
+    to_commit: Vec<RevokeStreamCommit>,
+}
+
+fn prepare_single_stream_for_revoke(
+    epoch: &capgate_crypto::ValidatedEpoch,
+    gw_suite: capgate_protocol::SuiteId,
+    handle: Arc<crate::observations::session::FastStreamHandle>,
+    is_target: bool,
+    #[cfg(test)] fail_sign: bool,
+) -> Option<RevokeStreamCommit> {
+    let (entries, journals, first_seq) = handle.steal_all_unsaved();
+    if entries.is_empty() && (!is_target || handle.is_halted()) {
+        return None;
+    }
+    let chunks = crate::observations::session::split_fast_chunks(&handle.chain, &entries, gw_suite);
+    let total = chunks.len();
+    let mut seq_cursor = first_seq;
+    let mut batches = Vec::with_capacity(total);
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        let flags = if is_target && i + 1 == total {
+            capgate_protocol::OBSERVATION_FLAG_CLOSED
+        } else {
+            0
+        };
+        let chunk_len = chunk.len() as u64;
+        match crate::observations::session::pre_sign_batch(
+            epoch,
+            &handle,
+            chunk.to_vec(),
+            seq_cursor,
+            flags,
+            #[cfg(test)]
+            fail_sign,
+        ) {
+            Ok(signed) => {
+                batches.push(signed);
+                seq_cursor += chunk_len;
+            }
+            Err(e) => {
+                handle.mark_halted(e.to_string());
+                return None;
+            }
+        }
+    }
+    Some(RevokeStreamCommit {
+        handle,
+        batches,
+        journals,
+        close_stream: is_target,
+    })
+}
+
+fn revoke_target_tombstone(
+    dep: &Deployment,
+    sub: &RevokeSubmission,
+) -> Option<capgate_crypto::TombstoneKey> {
+    let hops = sub.target_chain().hops();
+    let hop0 = hops.first()?;
+    let target = hops.get(sub.order().index as usize)?;
+    Some(capgate_crypto::TombstoneKey::from_hop(
+        dep,
+        hop0.body().parent_kid,
+        target.body(),
+    ))
 }
 
 fn submit_revoke_in_tx(

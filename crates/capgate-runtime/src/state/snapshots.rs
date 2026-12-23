@@ -4,7 +4,7 @@
 use super::*;
 use capgate_crypto::snapshot::{
     CheckpointStateSnapshot, RawCheckpointSnapshot, SignedCheckpointSnapshot, SnapshotAttempt,
-    SnapshotAttemptFields, SnapshotAttemptPhase, SnapshotFields,
+    SnapshotAttemptFields, SnapshotAttemptPhase, SnapshotFields, SnapshotObservationState,
 };
 use capgate_crypto::{DomainSigner, verify_log_tail_from_snapshot};
 use capgate_protocol::{CanonicalName, ExecOutcome, ParsedRecord, ReconcileRecordBody};
@@ -24,6 +24,16 @@ CREATE TABLE IF NOT EXISTS attempt_log_refs (
     auth_receipt_id BLOB PRIMARY KEY,
     exec_log_index INTEGER NOT NULL,
     reconcile_log_index INTEGER
+);
+CREATE TABLE IF NOT EXISTS observation_sessions (
+    stream_key BLOB PRIMARY KEY,
+    state INTEGER NOT NULL CHECK(state IN (1, 2, 3)),
+    unclean_closes INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS observation_action_ids (
+    log_index INTEGER PRIMARY KEY,
+    stream_key BLOB NOT NULL,
+    action_ids BLOB NOT NULL
 );
 "#;
 
@@ -71,6 +81,7 @@ fn capture_snapshot_state(
     let component_owners = ownership::snapshot_all(tx)?;
     let (quota_pools, quota_receipts) = quotas::snapshot_all(tx)?;
     let active_attempts = collect_active_attempts(tx)?;
+    let (observation_sessions, unclosed_completed_sessions) = read_observation_sessions(tx)?;
 
     Ok(CheckpointStateSnapshot::new(SnapshotFields {
         checkpoint_log_index,
@@ -86,6 +97,8 @@ fn capture_snapshot_state(
         quota_pools,
         quota_receipts,
         active_attempts,
+        observation_sessions,
+        unclosed_completed_sessions,
     })?)
 }
 
@@ -384,11 +397,7 @@ fn verify_tail_cached_columns(
             TrustRole::ReceiptSigner,
             common.recorded_at,
         )?;
-        let digest = digest_slot(
-            signer.key.suite,
-            capgate_protocol::DomainId::RecordDigest,
-            raw,
-        );
+        let digest = capgate_crypto::compute_record_hash(signer.key.suite, raw)?;
         if digest.as_bytes() != cached_hash {
             return Err(RuntimeError::State(format!(
                 "cached tail log.record_hash disagrees at index {}",
@@ -427,7 +436,7 @@ fn seed_temp_tables_from_snapshot(
                 let rec = ReconcileRecordBody::decode_exact(&body)?;
                 attempts::record_reconciled(conn, rec.auth_receipt_id(), rec.resolved_outcome())?;
             }
-            RecordDomain::Dispatch | RecordDomain::Checkpoint => {}
+            RecordDomain::Dispatch | RecordDomain::Checkpoint | RecordDomain::Observations => {}
         }
     }
     ownership::init_from_snapshot(conn, snapshot.component_owners(), tail_records)?;
@@ -460,7 +469,10 @@ struct TailDelta {
     roots: BTreeMap<Vec<u8>, Vec<u8>>,
     streams: BTreeMap<Vec<u8>, u64>,
     tombstones: BTreeSet<Vec<u8>>,
+    obs_sessions: BTreeMap<Vec<u8>, SnapshotObservationState>,
+    unclosed_completed_sessions: u64,
     tail_actions: TailActionMap,
+    tail_obs_actions: BTreeMap<u64, (Vec<u8>, Vec<u8>)>,
     tail_orders: TailOrderMap,
     active_and_tail_attempts: BTreeMap<ObjectId, TailAttemptState>,
     touched_attempts: BTreeSet<ObjectId>,
@@ -476,7 +488,10 @@ fn reconcile_durable_state(
         roots: snapshot.root_bindings().clone(),
         streams: snapshot.leaf_streams().clone(),
         tombstones: snapshot.tombstones().clone(),
+        obs_sessions: snapshot.observation_sessions().clone(),
+        unclosed_completed_sessions: snapshot.unclosed_completed_sessions(),
         tail_actions: BTreeMap::new(),
+        tail_obs_actions: BTreeMap::new(),
         tail_orders: BTreeMap::new(),
         active_and_tail_attempts: seed_delta_attempts(snapshot),
         touched_attempts: BTreeSet::new(),
@@ -484,6 +499,7 @@ fn reconcile_durable_state(
     apply_tail_records_to_delta(deployment, tail_records, &mut delta)?;
     check_durable_lineages(conn, &delta)?;
     check_tail_submissions(conn, deployment, &delta)?;
+    check_tail_obs_actions(conn, snapshot.checkpoint_log_index(), &delta)?;
     check_attempts_and_incomplete_index(conn, &delta)
 }
 
@@ -544,7 +560,62 @@ fn apply_tail_records_to_delta(
                 delta.touched_attempts.insert(rec.auth_receipt_id());
             }
             RecordDomain::Checkpoint => {}
+            RecordDomain::Observations => {
+                apply_tail_observations(
+                    deployment,
+                    &capgate_protocol::ObservationsRecordBody::decode_exact(&body)?,
+                    delta,
+                )?;
+            }
         }
+    }
+    Ok(())
+}
+
+fn apply_tail_observations(
+    deployment: &Deployment,
+    obs: &capgate_protocol::ObservationsRecordBody,
+    delta: &mut TailDelta,
+) -> Result<(), RuntimeError> {
+    let chain = capgate_protocol::DelegationChain::decode_exact(obs.chain_bytes())?;
+    let root = &chain.hops()[0];
+    let batch = obs.batch();
+    let root_key =
+        crate::root_binding_key(deployment, &root.body().parent_kid, root.body().chain_id);
+    delta
+        .roots
+        .entry(root_key)
+        .or_insert_with(|| root.raw_signed().to_vec());
+    let stream = stream_db_key(&StreamKey {
+        deployment_bytes: deployment.to_bytes(),
+        root_kid: root.body().parent_kid,
+        chain_id: root.body().chain_id,
+        terminal_hop_digest: capgate_crypto::terminal_hop_digest(&chain),
+        leaf_kid: *batch.leaf_kid(),
+    });
+    if batch.count() > 0 {
+        let mut packed = Vec::with_capacity(batch.request_digests().len() * 16);
+        for req_digest in batch.request_digests() {
+            packed.extend_from_slice(&req_digest[..16]);
+        }
+        delta
+            .tail_obs_actions
+            .insert(obs.common().log_index, (stream.clone(), packed));
+        let final_seq = batch.first_seq() + (batch.count() as u64 - 1);
+        delta.streams.insert(stream.clone(), final_seq);
+    }
+    if batch.is_opened() || batch.is_closed() {
+        let next_state = if batch.is_opened() && batch.is_closed() {
+            SnapshotObservationState::CleanlyClosed
+        } else if batch.is_opened() {
+            SnapshotObservationState::Open
+        } else if batch.is_recovered() {
+            delta.unclosed_completed_sessions = delta.unclosed_completed_sessions.saturating_add(1);
+            SnapshotObservationState::UncleanlyClosed
+        } else {
+            SnapshotObservationState::CleanlyClosed
+        };
+        delta.obs_sessions.insert(stream, next_state);
     }
     Ok(())
 }
@@ -733,6 +804,108 @@ fn check_durable_lineages(conn: &Connection, delta: &TailDelta) -> Result<(), Ru
     if actual_tombstones != delta.tombstones {
         return Err(RuntimeError::State(
             "tombstones disagrees with verified checkpoint snapshot + tail".into(),
+        ));
+    }
+    let (actual_obs, actual_unclean) = read_observation_sessions(conn)?;
+    if actual_obs != delta.obs_sessions || actual_unclean != delta.unclosed_completed_sessions {
+        return Err(RuntimeError::State(
+            "observation_sessions disagrees with verified checkpoint snapshot + tail".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_observation_sessions(
+    conn: &Connection,
+) -> Result<(BTreeMap<Vec<u8>, SnapshotObservationState>, u64), RuntimeError> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observation_sessions')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    if !exists {
+        return Ok((BTreeMap::new(), 0));
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT stream_key, state, unclean_closes FROM observation_sessions \
+             WHERE stream_key >= X'' ORDER BY stream_key",
+        )
+        .map_err(storage)?;
+    let mut rows = stmt.query([]).map_err(storage)?;
+    let mut map = BTreeMap::new();
+    let mut total_unclean = 0u64;
+    while let Some(row) = rows.next().map_err(storage)? {
+        let sk: Vec<u8> = row.get(0).map_err(storage)?;
+        let st_raw: i64 = row.get(1).map_err(storage)?;
+        let unclean_raw: i64 = row.get(2).map_err(storage)?;
+        let st = u8::try_from(st_raw)
+            .ok()
+            .and_then(SnapshotObservationState::from_u8)
+            .ok_or_else(|| {
+                RuntimeError::State("invalid state in observation_sessions table".into())
+            })?;
+        let unclean = u64::try_from(unclean_raw).map_err(|_| {
+            RuntimeError::State("negative unclean_closes in observation_sessions table".into())
+        })?;
+        total_unclean = total_unclean.saturating_add(unclean);
+        map.insert(sk, st);
+    }
+    Ok((map, total_unclean))
+}
+
+fn check_tail_obs_actions(
+    conn: &Connection,
+    checkpoint_log_index: u64,
+    delta: &TailDelta,
+) -> Result<(), RuntimeError> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observation_action_ids')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    if !exists {
+        if delta.tail_obs_actions.is_empty() {
+            return Ok(());
+        }
+        return Err(RuntimeError::State(
+            "tail observation_action_ids table missing".into(),
+        ));
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT log_index, stream_key, action_ids FROM observation_action_ids \
+             WHERE log_index > ?1 ORDER BY log_index ASC",
+        )
+        .map_err(storage)?;
+    let mut rows = stmt
+        .query(params![checkpoint_log_index as i64])
+        .map_err(storage)?;
+    let mut expected = delta.tail_obs_actions.iter();
+    while let Some(row) = rows.next().map_err(storage)? {
+        let idx = u64::try_from(row.get::<_, i64>(0).map_err(storage)?).map_err(|_| {
+            RuntimeError::State("invalid log_index in tail observation_action_ids".into())
+        })?;
+        let actual_stream: Vec<u8> = row.get(1).map_err(storage)?;
+        let actual_ids: Vec<u8> = row.get(2).map_err(storage)?;
+        let Some((&exp_idx, (exp_stream, exp_ids))) = expected.next() else {
+            return Err(RuntimeError::State(
+                "unexpected tail observation_action_ids row missing from signed log".into(),
+            ));
+        };
+        if idx != exp_idx || &actual_stream != exp_stream || &actual_ids != exp_ids {
+            return Err(RuntimeError::State(
+                "tail observation_action_ids bytes disagree with signed log".into(),
+            ));
+        }
+    }
+    if expected.next().is_some() {
+        return Err(RuntimeError::State(
+            "tail observation_action_ids row missing".into(),
         ));
     }
     Ok(())

@@ -748,6 +748,7 @@ fn verify_exported_demo_bundle(
             strict_verdict: false,
             require_anchor: true,
             require_final_anchor: true,
+            require_strict_read_log: false,
         },
         effects,
         demo_cost_verifiers(),
@@ -843,7 +844,12 @@ impl WorkerStream {
             gw,
             policy,
             now,
-            TypedToolCall::new_with_schema(policy.schema, CallOperation::ReadFile, scope, None)?,
+            TypedToolCall::new_with_schema(
+                policy.call_schema(),
+                CallOperation::ReadFile,
+                scope,
+                None,
+            )?,
         )
     }
 

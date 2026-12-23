@@ -418,6 +418,7 @@ fn gate1_redacted_bundle_verification_and_tamper_negative_controls() {
         stream_key_bytes: None,
         stream_seq_after: None,
         reserved_quotas: vec![],
+        omitted_positions: vec![],
     });
     assert!(
         bad_rev_entry.is_err(),

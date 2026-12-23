@@ -212,6 +212,19 @@ fn write_report_counts(w: &mut JsonWriter, first: &mut bool, r: &AuditVerificati
     w.kv_u64(first, "checkpoints", r.checkpoints_verified);
     w.kv_bool(first, "anchored", r.anchored);
     w.kv_u64(first, "unanchored_suffix", r.unanchored_suffix_records);
+    w.kv_u64(first, "strict_observations", r.strict_observations);
+    w.kv_u64(first, "fast_observations", r.fast_observations);
+    w.kv_u64(first, "recovered_observations", r.recovered_observations);
+    w.kv_u64(
+        first,
+        "recovered_after_revocation_observations",
+        r.recovered_after_revocation_observations,
+    );
+    w.kv_u64(
+        first,
+        "unclosed_observation_sessions",
+        r.unclosed_observation_sessions,
+    );
 }
 
 fn write_host_assertions_json(w: &mut JsonWriter, outcome: &VerifiedBundleOutcome) {

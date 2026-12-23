@@ -70,6 +70,7 @@ pub(super) struct LiveGatewayFixture {
     pub(super) gw_pub: capgate_protocol::EncodedKey,
     pub(super) epoch: ValidatedEpoch,
     pub(super) sock_path: PathBuf,
+    pub(super) shared_gateway: Arc<Mutex<Gateway>>,
     base_snapshot: WorkspaceTreeSnapshot,
     ws_dir: PathBuf,
     pub(super) now: u64,
@@ -165,8 +166,10 @@ impl LiveGatewayFixture {
         let server = GatewayServer::bind(&gw, &sock_path, 0o600, None).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let shared_gateway = Arc::new(Mutex::new(gw));
+        let gw_bg = Arc::clone(&shared_gateway);
         let join = std::thread::spawn(move || {
-            let _ = server.serve_observed(&mut gw, u64::MAX, &stop_flag, observe);
+            let _ = server.serve_shared_observed(gw_bg, u64::MAX, &stop_flag, observe);
         });
 
         Self {
@@ -176,6 +179,7 @@ impl LiveGatewayFixture {
             gw_pub,
             epoch,
             sock_path,
+            shared_gateway,
             base_snapshot,
             ws_dir,
             now,

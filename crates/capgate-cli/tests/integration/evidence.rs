@@ -966,7 +966,7 @@ fn strict_verdict_cli_verifies_signed_release_manifest_and_fails_closed_on_fault
                 cp.head_record_hash = prev_hash;
                 cp.to_bytes()
             }
-            RecordDomain::Reconcile => unreachable!(),
+            RecordDomain::Reconcile | RecordDomain::Observations => unreachable!(),
         };
         let (signed_rec, rec_hash) = sign_log_record(&gw_kp, domain, &new_body).unwrap();
         prev_hash = rec_hash.into_bytes();

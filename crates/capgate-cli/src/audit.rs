@@ -251,29 +251,29 @@ pub(super) fn fingerprints(a: &Investigation) -> Value {
 }
 
 fn event_row(a: &Investigation, e: &Event, paths: bool, units: &UnitCatalog) -> Value {
-    let mut row = match e.kind {
+    let mut row = match &e.kind {
         EventKind::Checkpoint => json!({"kind":"checkpoint","summary":"Signed checkpoint"}),
-        EventKind::Authorization(receipt) => format_authorization_row(a, receipt, paths, units),
-        EventKind::RedactedAuthorization { receipt, .. } => {
+        &EventKind::Authorization(receipt) => format_authorization_row(a, receipt, paths, units),
+        &EventKind::RedactedAuthorization { receipt, .. } => {
             format_redacted_authorization_row(a, receipt)
         }
-        EventKind::Dispatch { receipt, attempt } => {
+        &EventKind::Dispatch { receipt, attempt } => {
             json!({"kind":"dispatch","receipt":id(receipt),"attempt":id(attempt),
             "summary":format!("Dispatch claimed · attempt {} · receipt {}",id(attempt),id(receipt))})
         }
-        EventKind::Outcome {
+        &EventKind::Outcome {
             receipt,
             attempt,
             outcome,
             output_verified,
         } => format_outcome_row(a, receipt, attempt, outcome, output_verified),
-        EventKind::Reconcile {
+        &EventKind::Reconcile {
             receipt,
             attempt,
             resolved_outcome,
             output_verified,
         } => format_reconcile_row(a, receipt, attempt, resolved_outcome, output_verified),
-        EventKind::Revocation {
+        &EventKind::Revocation {
             receipt,
             order,
             grant,
@@ -281,12 +281,111 @@ fn event_row(a: &Investigation, e: &Event, paths: bool, units: &UnitCatalog) -> 
             json!({"kind":"revocation","grant":to_hex(&grant),"receipt":id(receipt),"order":id(order),
             "summary":format!("Revocation applied · grant {} · receipt {}",to_hex(&grant),id(receipt))})
         }
+        EventKind::Observation { .. } => format_observation_row(&e.kind, paths),
+        &EventKind::ObservationSessionMarker {
+            batch_id,
+            chain,
+            leaf,
+            flags,
+        } => format_observation_marker_row(batch_id, chain, leaf, flags),
     };
     row["index"] = json!(e.index);
     row["recorded_at"] = json!(e.recorded_at);
     row["covered"] = json!(e.covered);
     row["record_sha512"] = json!(to_hex(&e.record_sha512));
     row
+}
+
+fn format_observation_row(kind: &EventKind, paths: bool) -> Value {
+    let EventKind::Observation {
+        batch_id,
+        entry_index,
+        seq,
+        chain,
+        leaf,
+        operation_label,
+        resource,
+        decided_at,
+        outcome,
+        recovered,
+        withheld,
+    } = kind
+    else {
+        unreachable!("format_observation_row requires EventKind::Observation");
+    };
+    let location = if *withheld {
+        " [withheld]".to_owned()
+    } else if paths {
+        resource
+            .as_ref()
+            .map(|r| format!(" {}", r.path_str()))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let source_label = if *recovered {
+        "recovered (gateway-only, unconfirmed by session)"
+    } else {
+        "signed"
+    };
+    let out_label = outcome
+        .map(|o| format!("{o:?}"))
+        .unwrap_or_else(|| "Withheld".to_owned());
+    let summary = format!(
+        "{operation_label}{location} Allow {out_label} · observation {source_label} · seq {seq} · batch {}[{entry_index}]",
+        id(*batch_id)
+    );
+    json!({
+        "kind":"observation",
+        "summary":summary,
+        "batch_id":id(*batch_id),
+        "entry_index":entry_index,
+        "seq":seq,
+        "chain":id(*chain),
+        "leaf":to_hex(leaf),
+        "operation":operation_label,
+        "path":paths.then(|| resource.as_ref().map(|r| r.path_str())).flatten(),
+        "decided_at":decided_at,
+        "outcome":out_label,
+        "recovered":recovered,
+        "withheld":withheld,
+    })
+}
+
+fn format_observation_marker_row(
+    batch_id: ObjectId,
+    chain: ObjectId,
+    leaf: [u8; 32],
+    flags: u8,
+) -> Value {
+    let recovered = (flags & capgate_protocol::OBSERVATION_FLAG_RECOVERED) != 0;
+    let closed = (flags & capgate_protocol::OBSERVATION_FLAG_CLOSED) != 0;
+    let opened = (flags & capgate_protocol::OBSERVATION_FLAG_OPENED) != 0;
+    let summary = if recovered && closed {
+        format!(
+            "Observation session recovered (unclean end) · batch {} · Up to 512 opens or 1 second may be missing here.",
+            id(batch_id)
+        )
+    } else if opened && closed {
+        format!(
+            "Observation session opened and closed · batch {}",
+            id(batch_id)
+        )
+    } else if opened {
+        format!("Observation session opened · batch {}", id(batch_id))
+    } else if closed {
+        format!("Observation session closed · batch {}", id(batch_id))
+    } else {
+        format!("Observation session recovered · batch {}", id(batch_id))
+    };
+    json!({
+        "kind":"observation_session",
+        "summary":summary,
+        "batch_id":id(batch_id),
+        "chain":id(chain),
+        "leaf":to_hex(&leaf),
+        "flags":flags,
+    })
 }
 
 fn format_authorization_row(
@@ -570,7 +669,12 @@ fn explain(
         "pending":a.actions().filter(|x|x.progress==Progress::Pending).count(),
         "claimed_without_outcome":a.actions().filter(|x|matches!(x.progress,Progress::Claimed{..})).count(),
         "unknown":r.unknown_count,"reconciled":r.reconciled_count,"precondition_failed":r.precondition_failed_count,"timed_out":a.actions().filter(|x|matches!(x.progress,Progress::Reported{outcome:ExecOutcome::TimedOut,..})).count(),"outputs_verified":r.verified_output_ids.len(),"inputs_verified":a.verified_input_ids().len(),"effects_verified":a.verified_effect_ids().len(),
-        "successful_reads_or_lists_without_output":a.actions().filter(|x|x.namespace_id==NAMESPACE_FILESYSTEM && x.operation!=Some(CallOperation::WriteFile) && matches!(x.progress,Progress::Reported{outcome:ExecOutcome::Succeeded,output_verified:false,..}|Progress::Reconciled{outcome:ExecOutcome::Succeeded,output_verified:false,..})).count()},
+        "successful_reads_or_lists_without_output":a.actions().filter(|x|x.namespace_id==NAMESPACE_FILESYSTEM && x.operation!=Some(CallOperation::WriteFile) && matches!(x.progress,Progress::Reported{outcome:ExecOutcome::Succeeded,output_verified:false,..}|Progress::Reconciled{outcome:ExecOutcome::Succeeded,output_verified:false,..})).count(),
+        "strict_observations":r.strict_observations,
+        "fast_observations":r.fast_observations,
+        "recovered_observations":r.recovered_observations,
+        "recovered_after_revocation_observations":r.recovered_after_revocation_observations,
+        "unclosed_observation_sessions":r.unclosed_observation_sessions},
         "limits":"An earlier dispatch may complete after revocation. Storage, delivery, identity and effects outside this log remain unverified. Empty results are inconclusive.",
         "timeline":timeline});
     if let Some(rm) = a.redacted() {
@@ -624,6 +728,13 @@ fn print_report(report: Value, machine: bool) -> CliResult<()> {
             } else {
                 " [unanchored]"
             }
+        )?;
+    }
+    if c["unclosed_observation_sessions"].as_u64().unwrap_or(0) > 0 {
+        writeln!(
+            out,
+            "Unclosed read log session(s): {}. Up to 512 opens or 1 second may be missing here.",
+            c["unclosed_observation_sessions"]
         )?;
     }
     writeln!(

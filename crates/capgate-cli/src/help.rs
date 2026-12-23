@@ -99,6 +99,7 @@ fn format_top_level_short() -> String {
         "Capgate {} — signed scoped grants, reviewable changes, and offline verification\n\n\
 Everyday commands (inside a project):\n\
   init       Link this project to a private Capgate home outside the repo\n\
+  read-log   Switch this project's read log mode between fast and strict\n\
   run        Run a command with access to one file or folder (--allow PATH)\n\
   review     Inspect the escaped diff and apply or discard staged changes\n\
   revoke     Immediately end an active session\n\

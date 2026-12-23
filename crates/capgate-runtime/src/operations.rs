@@ -95,6 +95,13 @@ pub struct ExportPaths<'a> {
     pub sidecar: &'a Path,
 }
 
+/// Owned JSONL/sidecar export destination shared by `GatewayServer` and `InProcessPort`.
+#[derive(Debug, Clone)]
+pub struct ServerExportConfig {
+    pub jsonl_path: std::path::PathBuf,
+    pub sidecar_path: std::path::PathBuf,
+}
+
 /// A long-lived gateway publishes after submission and checkpoints independently.
 #[derive(Debug)]
 #[must_use]
@@ -236,6 +243,7 @@ impl Gateway {
     ) -> Result<(), RuntimeError> {
         preflight_full(self, paths)?;
         self.recover_incomplete()?;
+        let _ = self.recover_pending_observations()?;
         admit_requests(self, paths, Startup::Listener)
     }
 
@@ -314,6 +322,7 @@ impl GatewayConfig<'_> {
         // A bad destination must never trigger recovery that mutates the log.
         preflight_full(&mut gateway, self.exports)?;
         gateway.recover_incomplete()?;
+        let _ = gateway.recover_pending_observations()?;
         Ok(gateway)
     }
 
@@ -742,6 +751,7 @@ mod tests {
             skew: 30,
             schema: SCHEMA_VERSION,
             trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust),
+            observation: None,
         };
         let epoch1 = ValidatedEpoch::validate(policy, trust).unwrap();
         let store = StateStore::provision_with_root(&db, &epoch1, &ws).unwrap();

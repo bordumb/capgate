@@ -8,6 +8,8 @@ impl StateStore {
         let mut reserved = database_paths(&self.db_path);
         reserved.push(self.lock_path.clone());
         reserved
+            .push(crate::observations::pending_journal::pending_observations_dir(&self.db_path));
+        reserved
     }
 
     pub(crate) fn ensure_not_store_path(&self, candidate: &Path) -> Result<(), RuntimeError> {

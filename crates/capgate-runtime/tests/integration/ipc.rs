@@ -54,6 +54,7 @@ fn principal_bound_ipc_separates_principals_and_blocks_captured_replay() {
         skew: 30,
         schema: SCHEMA_VERSION,
         trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &trust),
+        observation: None,
     };
     let epoch = ValidatedEpoch::validate(policy, trust).unwrap();
     let pol_digest = *epoch.policy_digest().as_bytes();

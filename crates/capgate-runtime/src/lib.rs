@@ -12,6 +12,7 @@ mod checkpoint;
 pub mod cursor_line;
 mod dispatch;
 mod error;
+pub mod observations;
 mod publication;
 mod recovery;
 mod revocation;
@@ -19,7 +20,8 @@ mod worker;
 
 use authorization::ParsedAction;
 use checkpoint::{
-    maybe_auto_checkpoint_in_tx, next_record_common_from_head, sample_and_verify_head,
+    maybe_auto_checkpoint_head_in_tx, maybe_auto_checkpoint_in_tx, next_record_common_from_head,
+    sample_and_verify_head,
 };
 pub use error::{AttemptError, EpochError, ErrorCode, RuntimeError, SidecarError};
 use worker::{AuthJob, run_auth_job};
@@ -27,6 +29,8 @@ pub mod adapter;
 pub mod classifier;
 pub mod executor;
 mod files;
+#[cfg(unix)]
+pub mod in_process;
 pub mod ipc;
 pub mod local_session;
 pub mod mcp;
@@ -37,9 +41,10 @@ pub mod transport;
 
 pub use adapter::{
     ActionTxCommit, ActionTxPrep, AdapterExecOutcome, AdapterReconcileOutcome, AttemptTxCommit,
-    BackendAdmissionState, LogRecordVisitor, QuotaPoolCounts, ResourceAdapter, RevokePrep,
-    RevokeStage, RevokeTxCommit, StateBackend, StateWriteTx, StoredAttempt, StoredAttemptState,
-    TrustSnapshot, TxCommitKind, TxHeadContext, derive_idempotency_key,
+    BackendAdmissionState, LogRecordVisitor, ObservationsTxCommit, QuotaPoolCounts,
+    ResourceAdapter, RevokePrep, RevokeStage, RevokeTxCommit, StateBackend, StateWriteTx,
+    StoredAttempt, StoredAttemptState, TrustSnapshot, TxCommitKind, TxHeadContext,
+    derive_idempotency_key,
 };
 pub use capgate_files::HostContainmentCapabilities;
 pub use classifier::*;
@@ -47,6 +52,9 @@ pub use executor::*;
 pub use ipc::*;
 pub use mcp::{
     MAX_MULTIPLEXED_PRINCIPALS, McpSession, MultiplexedMcpSession, MultiplexedPrincipal,
+};
+pub use observations::{
+    ObservationOutcome, PendingRecoveryReport, pending_journal, pending_observations_dir,
 };
 pub use operations::*;
 pub use state::*;
@@ -157,6 +165,11 @@ pub struct Gateway<S: StateBackend = StateStore> {
     /// Live Phase 2 non-filesystem adapter attempts currently executing outside the gateway mutex.
     /// Strictly in-memory; never persisted so crash recovery remains fail-closed (`Spec 0035 §3.3`).
     inflight_attempts: std::collections::BTreeSet<ObjectId>,
+    /// Pending observation journal files preserved intact because they did not follow from the
+    /// last saved log record during startup recovery (`Spec 0038 §3.5`).
+    mismatched_observation_journals: Vec<std::path::PathBuf>,
+    /// Embedded fast-mode observation streams and causal/revocation flush state (`Spec 0038 §3.4`).
+    pub(crate) fast_observations: observations::session::FastObservationCoordinator,
 }
 
 impl Gateway<StateStore> {
@@ -243,6 +256,8 @@ impl<S: StateBackend> Gateway<S> {
             checkpoint_required_for_admission,
             inflight_worker: None,
             inflight_attempts: std::collections::BTreeSet::new(),
+            mismatched_observation_journals: Vec::new(),
+            fast_observations: observations::session::FastObservationCoordinator::default(),
         })
     }
 

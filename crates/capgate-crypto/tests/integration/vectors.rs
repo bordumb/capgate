@@ -240,6 +240,7 @@ fn mixed_suite_cnsa2_to_hybrid_allowed_in_default_only() {
         skew: 30,
         schema: 1,
         trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &trust),
+        observation: None,
     };
     let epoch = ValidatedEpoch::validate(policy, trust).unwrap();
     let _ = policy_digest(epoch.policy());
@@ -292,6 +293,7 @@ fn mixed_suite_cnsa2_to_hybrid_allowed_in_default_only() {
         skew: 30,
         schema: 1,
         trust_digest: trust_digest(ProfileId::Cnsa2.commitment_suite(), &cnsa_trust),
+        observation: None,
     };
     let cnsa_epoch = ValidatedEpoch::validate(cnsa_policy, cnsa_trust).unwrap();
     assert!(verify_chain(&chain, &cnsa_epoch, 1000).is_err());
@@ -690,6 +692,7 @@ fn threshold_v1_quorum_enforces_k_of_n_anti_transplant_and_rfc10073_separation()
         skew: 30,
         schema: capgate_protocol::SCHEMA_VERSION,
         trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &bad_trust),
+        observation: None,
     };
     assert_eq!(
         ValidatedEpoch::validate(bad_pol, bad_trust).unwrap_err(),
@@ -727,6 +730,7 @@ fn threshold_v1_quorum_enforces_k_of_n_anti_transplant_and_rfc10073_separation()
         skew: 30,
         schema: capgate_protocol::SCHEMA_VERSION,
         trust_digest: trust_digest(ProfileId::Default.commitment_suite(), &ok_trust),
+        observation: None,
     };
     let ok_epoch = ValidatedEpoch::validate(ok_pol, ok_trust).unwrap();
 

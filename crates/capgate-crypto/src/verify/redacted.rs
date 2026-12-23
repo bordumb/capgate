@@ -1,7 +1,9 @@
 //! Pure zero-I/O genesis-to-head verifier for redacted audit bundles (`Spec 0027 §3.1`).
 
 use super::history::ReplayHistory;
-use super::replay::{AuthenticatedRecord, DispatchClaim, RecordChain, Replay};
+use super::replay::{
+    AuthenticatedRecord, DispatchClaim, RecordChain, Replay, validate_history_observation_policies,
+};
 use super::*;
 use crate::redaction::{
     JournalEntry, OmissionEntry, OmissionKind, OmissionManifest, RedactedRecordStub,
@@ -26,8 +28,10 @@ struct RedactedState<'a> {
     dep_bytes: Vec<u8>,
     action_omissions: BTreeMap<u64, &'a OmissionEntry>,
     output_omissions: BTreeMap<u64, &'a OmissionEntry>,
+    observation_omissions: BTreeMap<u64, &'a OmissionEntry>,
     consumed_actions: BTreeSet<u64>,
     consumed_outputs: BTreeSet<u64>,
+    consumed_observations: BTreeSet<u64>,
     pending: BTreeMap<ObjectId, RedactedPending>,
     unresolved: BTreeMap<ObjectId, RedactedUnresolved>,
     disclosed_actions_replayed: u64,
@@ -43,6 +47,7 @@ pub(super) fn verify_redacted_log_inner(
     options: &VerifyOptions,
 ) -> Result<RedactedVerificationReport, CryptoError> {
     validate_redacted_inputs(entries, manifest, deployment, options)?;
+    let any_fast = validate_history_observation_policies(history, options)?;
     let mut trust =
         ReplayHistory::new(deployment, history, options.effective_intervals.as_deref())?;
     let mut chain = RecordChain {
@@ -50,7 +55,10 @@ pub(super) fn verify_redacted_log_inner(
         last_recorded_at: 0,
         last_epoch: None,
     };
-    let mut replay = Replay::default();
+    let mut replay = Replay {
+        any_policy_permitted_fast: any_fast,
+        ..Default::default()
+    };
     let mut rstate = build_redacted_state(deployment, manifest)?;
 
     for (i, entry) in entries.iter().enumerate() {
@@ -118,6 +126,7 @@ fn build_redacted_state<'a>(
 ) -> Result<RedactedState<'a>, CryptoError> {
     let mut action_omissions = BTreeMap::new();
     let mut output_omissions = BTreeMap::new();
+    let mut observation_omissions = BTreeMap::new();
     for entry in manifest.omissions() {
         match entry.kind() {
             OmissionKind::ActionSubmission => {
@@ -134,14 +143,26 @@ fn build_redacted_state<'a>(
                     ));
                 }
             }
+            OmissionKind::ObservationOpening => {
+                if observation_omissions
+                    .insert(entry.log_index(), entry)
+                    .is_some()
+                {
+                    return Err(CryptoError::LogVerificationFailed(
+                        "duplicate observation_opening omission".into(),
+                    ));
+                }
+            }
         }
     }
     Ok(RedactedState {
         dep_bytes: deployment.to_bytes(),
         action_omissions,
         output_omissions,
+        observation_omissions,
         consumed_actions: BTreeSet::new(),
         consumed_outputs: BTreeSet::new(),
+        consumed_observations: BTreeSet::new(),
         pending: BTreeMap::new(),
         unresolved: BTreeMap::new(),
         disclosed_actions_replayed: 0,
@@ -195,7 +216,43 @@ fn process_verbatim_entry(
         RecordDomain::Checkpoint => {
             ctx.replay.checkpoint(&record, ctx.options)?;
         }
+        RecordDomain::Observations => {
+            process_verbatim_observations(&record, index, ctx)?;
+        }
     }
+    Ok(())
+}
+
+fn process_verbatim_observations(
+    record: &AuthenticatedRecord<'_>,
+    index: u64,
+    ctx: &mut RedactedRunCtx<'_, '_, '_>,
+) -> Result<(), CryptoError> {
+    let omitted = if let Some(&om) = ctx.rstate.observation_omissions.get(&index) {
+        let obs_body = capgate_protocol::ObservationsRecordBody::decode_exact(&record.body)?;
+        if om.record_hash() != &record.hash || om.receipt_id() != obs_body.batch().batch_id() {
+            return Err(CryptoError::LogVerificationFailed(format!(
+                "record {index}: observation_opening omission disagrees with signed Observations record"
+            )));
+        }
+        ctx.rstate.consumed_observations.insert(index);
+        Some(
+            om.omitted_positions()
+                .iter()
+                .copied()
+                .collect::<BTreeSet<u16>>(),
+        )
+    } else {
+        None
+    };
+    let outcome =
+        ctx.replay
+            .verify_observations(record, ctx.trust, ctx.options, omitted.as_ref())?;
+    ctx.rstate.disclosed_actions_replayed += outcome.disclosed_entries;
+    ctx.rstate.withheld_actions_commitment_checked += outcome.withheld_entries;
+    ctx.rstate
+        .withheld_verifications
+        .extend(outcome.withheld_notes);
     Ok(())
 }
 
@@ -701,6 +758,11 @@ fn finalize_redacted_report(
     if rstate.consumed_outputs.len() != rstate.output_omissions.len() {
         return Err(CryptoError::LogVerificationFailed(
             "omission manifest contains unmatched output_bytes entry".into(),
+        ));
+    }
+    if rstate.consumed_observations.len() != rstate.observation_omissions.len() {
+        return Err(CryptoError::LogVerificationFailed(
+            "omission manifest contains unmatched observation_opening entry".into(),
         ));
     }
     if &chain.prev_hash != manifest.source_head_record_hash() {

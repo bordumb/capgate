@@ -152,11 +152,17 @@ impl EnforcedVfsEngine {
     }
 
     pub fn freeze_and_export_overlay(&mut self) -> Result<WorkspaceTreeSnapshot, String> {
+        self.source.flush_observations()?;
         let ov = self
             .overlay
             .as_mut()
             .ok_or_else(|| "read-only enforced session cannot be frozen".to_owned())?;
         ov.freeze().map_err(|e| e.to_string())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn close_observations(&self) -> Result<(), String> {
+        self.source.close_observations()
     }
 
     pub fn install_supplemental_chain(&mut self, chain_bytes: &[u8]) -> Result<usize, String> {

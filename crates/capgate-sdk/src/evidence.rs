@@ -250,6 +250,7 @@ pub struct VerificationRequirements {
     pub strict_verdict: bool,
     pub require_anchor: bool,
     pub require_final_anchor: bool,
+    pub require_strict_read_log: bool,
 }
 
 impl ReceiptBundle<'_> {
@@ -406,6 +407,7 @@ impl ReceiptBundle<'_> {
             strict_manifest,
             require_anchor: requirements.require_anchor,
             require_final_anchor: requirements.require_final_anchor,
+            require_strict_read_log: requirements.require_strict_read_log,
             effective_intervals: Some(core.intervals),
             supplied_outputs: extra.supplied_outputs,
             supplied_effects: extra.supplied_effects,
@@ -524,6 +526,7 @@ impl ReceiptBundle<'_> {
             strict_manifest,
             require_anchor: requirements.require_anchor,
             require_final_anchor: requirements.require_final_anchor,
+            require_strict_read_log: requirements.require_strict_read_log,
             effective_intervals: Some(src.intervals),
             supplied_outputs: extra.supplied_outputs,
             supplied_effects: extra.supplied_effects,
@@ -855,7 +858,7 @@ pub fn verify_event_stream_continuity(
             .ok_or_else(|| SdkError::Evidence(format!("events line {line_no}: missing kind")))?;
         if !matches!(
             kind,
-            "action" | "revoke" | "dispatch" | "exec" | "reconcile" | "checkpoint"
+            "action" | "revoke" | "dispatch" | "exec" | "reconcile" | "checkpoint" | "observations"
         ) {
             return Err(SdkError::Evidence(format!(
                 "events line {line_no}: unknown kind {kind:?}"
@@ -1120,6 +1123,10 @@ fn parse_flat_event_json(line: &str) -> Result<BTreeMap<String, FlatVal>, String
                 let s = core::str::from_utf8(&bytes[start..pos]).map_err(|_| "invalid digits")?;
                 FlatVal::U64(s.parse::<u64>().map_err(|_| "integer overflow")?)
             }
+            b'[' if key == "entries" => {
+                skip_json_nested(bytes, &mut pos, end)?;
+                FlatVal::Bool
+            }
             _ => return Err("unsupported JSON value in flat event".into()),
         };
         if map.insert(key, val).is_some() {
@@ -1134,6 +1141,33 @@ fn parse_flat_event_json(line: &str) -> Result<BTreeMap<String, FlatVal>, String
         pos += 1;
     }
     Ok(map)
+}
+
+fn skip_json_nested(bytes: &[u8], pos: &mut usize, end: usize) -> Result<(), String> {
+    let mut depth = 0usize;
+    while *pos < end {
+        match bytes[*pos] {
+            b'"' => {
+                let _ = parse_json_str_at(bytes, pos, end)?;
+            }
+            b'[' | b'{' => {
+                depth += 1;
+                *pos += 1;
+            }
+            b']' | b'}' => {
+                if depth == 0 {
+                    return Err("unbalanced closing delimiter in event JSON".into());
+                }
+                depth -= 1;
+                *pos += 1;
+                if depth == 0 {
+                    return Ok(());
+                }
+            }
+            _ => *pos += 1,
+        }
+    }
+    Err("unterminated nested array in event JSON".into())
 }
 
 fn parse_json_str_at(bytes: &[u8], pos: &mut usize, end: usize) -> Result<String, String> {

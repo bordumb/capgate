@@ -58,6 +58,7 @@ fn run(args: &[String]) -> CliResult<()> {
 fn dispatch_command(cmd: &str, rest: &[String]) -> CliResult<()> {
     match cmd {
         "init" => everyday::init_dispatch(rest),
+        "read-log" => everyday::read_log(rest),
         "review" => everyday::review(rest),
         "completion" => run_completion(rest),
         "call" => caller::call(rest),

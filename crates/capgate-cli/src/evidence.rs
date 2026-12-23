@@ -28,6 +28,7 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
             "--strict-verdict",
             "--require-anchor",
             "--require-final-anchor",
+            "--require-strict-read-log",
             "--check-host-claim",
             "--redacted",
             "--json",
@@ -80,6 +81,7 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
         strict_verdict: p.has("--strict-verdict"),
         require_anchor: p.has("--require-anchor"),
         require_final_anchor: p.has("--require-final-anchor"),
+        require_strict_read_log: p.has("--require-strict-read-log"),
     };
     if p.has("--redacted") {
         let default_manifest = jsonl_path
@@ -115,8 +117,9 @@ pub(super) fn verify_receipt(rest: &[String]) -> CliResult<()> {
             return Ok(());
         }
         let report = &redacted.report;
+        let obs_suffix = format_observations_text_suffix(report);
         println!(
-            "DERIVED REDACTED REPORT VERIFIED records={} allowed={} denied={} revoked={} succeeded={} failed={} not_executed={} unknown={} pending={} verified_outputs={} checkpoints={} anchored={} unanchored_suffix={} disclosed_actions={} withheld_actions={} effective_intervals=verified backends={:?} head={}",
+            "DERIVED REDACTED REPORT VERIFIED records={} allowed={} denied={} revoked={} succeeded={} failed={} not_executed={} unknown={} pending={} verified_outputs={} checkpoints={} anchored={} unanchored_suffix={} disclosed_actions={} withheld_actions={}{obs_suffix} effective_intervals=verified backends={:?} head={}",
             report.record_count,
             report.allowed_count,
             report.denied_count,
@@ -173,8 +176,9 @@ fn emit_verified_report(
         println!("{out}");
         return;
     }
+    let obs_suffix = format_observations_text_suffix(report);
     println!(
-        "VERIFIED records={} allowed={} denied={} revoked={} succeeded={} failed={} not_executed={} unknown={} pending={} verified_outputs={} checkpoints={} anchored={} unanchored_suffix={} effective_intervals=verified backends={:?} head={}",
+        "VERIFIED records={} allowed={} denied={} revoked={} succeeded={} failed={} not_executed={} unknown={} pending={} verified_outputs={} checkpoints={} anchored={} unanchored_suffix={}{obs_suffix} effective_intervals=verified backends={:?} head={}",
         report.record_count,
         report.allowed_count,
         report.denied_count,
@@ -191,6 +195,32 @@ fn emit_verified_report(
         report.backends_seen,
         to_hex(&report.head_hash)
     );
+}
+
+fn format_observations_text_suffix(report: &capgate_sdk::AuditVerificationReport) -> String {
+    let any_obs = report.strict_observations > 0
+        || report.fast_observations > 0
+        || report.recovered_observations > 0
+        || report.unclosed_observation_sessions > 0
+        || report.any_policy_permitted_fast;
+    if !any_obs {
+        return String::new();
+    }
+    let rev_note = if report.recovered_after_revocation_observations > 0 {
+        format!(
+            " recovered_after_revocation={}",
+            report.recovered_after_revocation_observations
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        " observations_strict={} observations_fast={} observations_recovered={}{rev_note} unclosed_sessions={}",
+        report.strict_observations,
+        report.fast_observations,
+        report.recovered_observations,
+        report.unclosed_observation_sessions
+    )
 }
 
 fn build_quota_pools_json(
@@ -250,6 +280,11 @@ fn format_verify_receipt_json(
         "checkpoints": report.checkpoints_verified,
         "anchored": report.anchored,
         "unanchored_suffix": report.unanchored_suffix_records,
+        "strict_observations": report.strict_observations,
+        "fast_observations": report.fast_observations,
+        "recovered_observations": report.recovered_observations,
+        "recovered_after_revocation_observations": report.recovered_after_revocation_observations,
+        "unclosed_observation_sessions": report.unclosed_observation_sessions,
         "quota_completeness_certified": require_final_anchor
             && report.anchored
             && report.unanchored_suffix_records == 0,

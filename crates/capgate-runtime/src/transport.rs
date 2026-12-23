@@ -14,10 +14,11 @@
 //!   and unlinks only its own `(dev, ino)` socket on drop.
 
 use crate::{
-    ActionResult, DomainSigner, ExportPaths, Gateway, PublishedSubmission, RuntimeError,
-    StateBackend,
+    ActionResult, DomainSigner, Gateway, RuntimeError, StateBackend,
     authorization::PreparedAction,
-    operations::{export, preflight, submit_and_publish},
+    operations::{
+        ExportPaths, PublishedSubmission, ServerExportConfig, export, preflight, submit_and_publish,
+    },
 };
 use capgate_crypto::ipc_wire::{
     ExpectedPolicy, IPC_HANDSHAKE_TIMEOUT as HANDSHAKE_TIMEOUT, IPC_MAGIC,
@@ -116,13 +117,6 @@ impl WorkerTestFlags {
             }
         }
     }
-}
-
-/// Optional paired JSONL + sidecar export targets synchronized by `GatewayServer` after commits.
-#[derive(Debug, Clone)]
-pub struct ServerExportConfig {
-    pub jsonl_path: PathBuf,
-    pub sidecar_path: PathBuf,
 }
 
 /// Standalone principal-bound gateway daemon serving authenticated clients over a Unix socket.
@@ -551,6 +545,119 @@ impl GatewayServer {
         Ok(handled)
     }
 
+    /// As [`Self::serve_observed`], sharing `gateway` behind an `Arc<Mutex<Gateway>>` so an
+    /// embedded session's [`crate::InProcessPort`] can submit directly under the exact same
+    /// gateway lock while external socket callers (`capgate revoke`, etc.) keep full mutual
+    /// channel authentication (`Spec 0038 §3.1`).
+    pub fn serve_shared_observed(
+        &self,
+        gateway: Arc<Mutex<Gateway>>,
+        max_requests: u64,
+        stop: &std::sync::atomic::AtomicBool,
+        mut observe: impl FnMut(&Gateway),
+    ) -> Result<u64, RuntimeError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.listener.set_nonblocking(true).map_err(ipc_io)?;
+        let signer = {
+            let gw = gateway
+                .lock()
+                .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+            gw.gateway_signer()
+        };
+        let mut handled = 0;
+        while handled < max_requests && !stop.load(Relaxed) {
+            {
+                let gw = gateway
+                    .lock()
+                    .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+                observe(&gw);
+            }
+            if !poll_listener_readable(&self.listener, 20)? {
+                continue;
+            }
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    if let Ok(true) = self.exchange_shared_observed(
+                        &mut stream,
+                        &gateway,
+                        signer.as_ref(),
+                        &mut observe,
+                    ) {
+                        handled += 1;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => {
+                    return Err(RuntimeError::State(format!("accept unix connection: {e}")));
+                }
+            }
+        }
+        Ok(handled)
+    }
+
+    fn exchange_shared_observed(
+        &self,
+        stream: &mut UnixStream,
+        gateway: &Arc<Mutex<Gateway>>,
+        signer: &dyn DomainSigner,
+        observe: &mut impl FnMut(&Gateway),
+    ) -> Result<bool, RuntimeError> {
+        let paths = self.export.as_ref().map(|exp| ExportPaths {
+            jsonl: &exp.jsonl_path,
+            sidecar: &exp.sidecar_path,
+        });
+        let HandshakeResult {
+            mut transcript,
+            peer_kid,
+            request,
+        } = run_authenticated_handshake(stream, signer, || {
+            let gw = gateway
+                .lock()
+                .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+            Ok(gw.verify_channel_epoch()?.0)
+        })?;
+        let response = if request.is_empty() {
+            header(KIND_AUTH_OK).into_bytes()
+        } else {
+            let mut gw = gateway
+                .lock()
+                .map_err(|_| RuntimeError::State("gateway mutex poisoned".into()))?;
+            let resp = match self.handle_request_frame_with(
+                &request,
+                &mut gw,
+                &peer_kid,
+                |gw, is_action, peer_kid, payload| {
+                    submit_and_publish(gw, paths, |gw| {
+                        if is_action {
+                            gw.submit_action_as(peer_kid, payload)
+                        } else {
+                            gw.submit_revoke_as(peer_kid, payload)
+                        }
+                    })
+                },
+            ) {
+                Ok(response) => response,
+                Err(err) => {
+                    let mut error = header(KIND_ERROR);
+                    error.write_blob(err.to_string().as_bytes());
+                    error.into_bytes()
+                }
+            };
+            observe(&gw);
+            resp
+        };
+        #[cfg(test)]
+        if !request.is_empty() && crate::recovery_tests::publication::DROP_REPLY.get() {
+            return Ok(true);
+        }
+        sign_and_write_reply(stream, signer, &mut transcript, &response)?;
+        Ok(!request.is_empty())
+    }
+
     fn exchange_observed(
         &self,
         stream: &mut UnixStream,
@@ -644,7 +751,7 @@ impl GatewayServer {
                 if &verified.leaf_kid != peer_kid {
                     return Err(RuntimeError::WrongPrincipal);
                 }
-                let next_seq = gw.store().next_seq_for_stream(chain.raw(), peer_kid)?;
+                let next_seq = gw.next_seq_for_stream(chain.raw(), peer_kid)?;
                 let mut w = Writer::new();
                 w.write_bytes(IPC_MAGIC);
                 w.write_u16(IPC_VERSION);
@@ -1762,6 +1869,7 @@ mod tests {
             skew: 30,
             schema: SCHEMA_VERSION,
             trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust),
+            observation: None,
         };
         let epoch1 = ValidatedEpoch::validate(policy, trust).unwrap();
         let store = StateStore::provision_with_root(&db, &epoch1, &ws).unwrap();

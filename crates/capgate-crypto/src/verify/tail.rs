@@ -2,11 +2,14 @@
 //! (`Spec 0027 §3.3`). Reuses the exact `RecordChain` and `Replay` state machine from genesis replay.
 
 use super::history::ReplayHistory;
-use super::replay::{DispatchClaim, PendingAllow, RecordChain, Replay, UnresolvedAttempt};
+use super::replay::{
+    DispatchClaim, ObservationSessionState, PendingAllow, RecordChain, Replay, UnresolvedAttempt,
+    validate_history_observation_policies,
+};
 use super::*;
 use crate::snapshot::{
-    CheckpointStateSnapshot, SnapshotAttempt, SnapshotAttemptPhase, TailReplayReport,
-    decode_root_binding_key, decode_stream_db_key, decode_tombstone_db_key,
+    CheckpointStateSnapshot, SnapshotAttempt, SnapshotAttemptPhase, SnapshotObservationState,
+    TailReplayReport, decode_root_binding_key, decode_stream_db_key, decode_tombstone_db_key,
 };
 
 /// Verify `checkpoint_record` at `snapshot.checkpoint_log_index()` and cryptographically replay
@@ -22,6 +25,7 @@ pub(super) fn verify_log_tail_inner(
     if options.effective_intervals.is_none() {
         return Err(CryptoError::MissingIntervals);
     }
+    let any_fast_epoch = validate_history_observation_policies(history, options)?;
     let mut trust =
         ReplayHistory::new(deployment, history, options.effective_intervals.as_deref())?;
     trust.merge_component_owners(snapshot.component_owners())?;
@@ -39,28 +43,89 @@ pub(super) fn verify_log_tail_inner(
             .checkpoint_log_index()
             .checked_add(offset as u64 + 1)
             .ok_or_else(|| CryptoError::LogVerificationFailed("log index overflow".into()))?;
-        let record = chain.authenticate(raw, index, deployment, &trust)?;
-        match record.domain {
-            RecordDomain::Auth => replay.authorize(&record, &mut trust, options)?,
-            RecordDomain::Dispatch => replay.dispatch(&record, &mut trust)?,
-            RecordDomain::Exec => replay.execute(&record, options)?,
-            RecordDomain::Reconcile => replay.reconcile(&record, options)?,
-            RecordDomain::Checkpoint => replay.checkpoint(&record, options)?,
-        }
+        replay_single_tail_record(
+            &mut chain,
+            &mut replay,
+            raw,
+            index,
+            deployment,
+            &mut trust,
+            options,
+        )?;
     }
 
+    finish_tail_report(
+        &chain,
+        &replay,
+        snapshot,
+        tail_records.len() as u64,
+        any_fast_epoch,
+        options,
+    )
+}
+
+fn finish_tail_report(
+    chain: &RecordChain,
+    replay: &Replay,
+    snapshot: &CheckpointStateSnapshot,
+    tail_count: u64,
+    any_fast_epoch: bool,
+    options: &VerifyOptions,
+) -> Result<TailReplayReport, CryptoError> {
     let head_log_index = snapshot
         .checkpoint_log_index()
-        .checked_add(tail_records.len() as u64)
+        .checked_add(tail_count)
         .ok_or_else(|| CryptoError::LogVerificationFailed("log index overflow".into()))?;
+    let unclosed_open = replay
+        .observation_sessions
+        .values()
+        .filter(|s| **s == ObservationSessionState::Open)
+        .count() as u64;
+    let unclosed_observation_sessions = replay
+        .unclosed_completed_sessions
+        .saturating_add(unclosed_open);
+    if options.require_strict_read_log
+        && (any_fast_epoch
+            || replay.fast_observations > 0
+            || replay.recovered_observations > 0
+            || unclosed_observation_sessions > 0)
+    {
+        return Err(CryptoError::LogVerificationFailed(
+            "strict read log required, but policy history or tail contains fast, recovered, or unclosed observations".into(),
+        ));
+    }
     Ok(TailReplayReport {
         checkpoint_log_index: snapshot.checkpoint_log_index(),
-        tail_records_replayed: tail_records.len() as u64,
+        tail_records_replayed: tail_count,
         head_log_index,
         head_hash: chain.prev_hash,
         last_recorded_at: chain.last_recorded_at,
         last_epoch: chain.last_epoch.unwrap_or(snapshot.epoch_num()),
+        unclosed_observation_sessions,
     })
+}
+
+fn replay_single_tail_record(
+    chain: &mut RecordChain,
+    replay: &mut Replay,
+    raw: &[u8],
+    index: u64,
+    deployment: &Deployment,
+    trust: &mut ReplayHistory<'_>,
+    options: &VerifyOptions,
+) -> Result<(), CryptoError> {
+    let record = chain.authenticate(raw, index, deployment, trust)?;
+    match record.domain {
+        RecordDomain::Auth => replay.authorize(&record, trust, options),
+        RecordDomain::Dispatch => replay.dispatch(&record, trust),
+        RecordDomain::Exec => replay.execute(&record, options),
+        RecordDomain::Reconcile => replay.reconcile(&record, options),
+        RecordDomain::Checkpoint => replay.checkpoint(&record, options),
+        RecordDomain::Observations => {
+            let _ = replay.verify_observations(&record, trust, options, None)?;
+            Ok(())
+        }
+    }
 }
 
 fn verify_checkpoint_anchor_record(
@@ -137,7 +202,7 @@ fn seed_replay_from_snapshot(
     }
     for tk in snapshot.tombstones() {
         let key = decode_tombstone_db_key(tk, &dep_bytes)?;
-        replay.tombstones.insert(key);
+        replay.tombstone_times.insert(key, 0);
     }
     for pool in snapshot.quota_pools() {
         let key = decode_tombstone_db_key(pool.tombstone_key(), &dep_bytes)?;
@@ -145,6 +210,16 @@ fn seed_replay_from_snapshot(
         replay.quota_reserved.insert(key.clone(), pool.reserved());
         replay.quota_released.insert(key, pool.released());
     }
+    for (sk, &st) in snapshot.observation_sessions() {
+        let stream = decode_stream_db_key(sk, &dep_bytes)?;
+        let mapped = match st {
+            SnapshotObservationState::Open => ObservationSessionState::Open,
+            SnapshotObservationState::CleanlyClosed => ObservationSessionState::CleanlyClosed,
+            SnapshotObservationState::UncleanlyClosed => ObservationSessionState::UncleanlyClosed,
+        };
+        replay.observation_sessions.insert(stream, mapped);
+    }
+    replay.unclosed_completed_sessions = snapshot.unclosed_completed_sessions();
     seed_active_attempts(&mut replay, snapshot, trust)?;
     Ok(replay)
 }

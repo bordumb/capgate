@@ -169,9 +169,21 @@ impl<'a> ReplayHistory<'a> {
         verified: &VerifiedAction,
         epoch: &ValidatedEpoch,
     ) -> Result<(), CryptoError> {
-        let chain = verified.chain();
-        let hops = verified.submission().chain().hops();
-        let at = verified.evaluated_at();
+        self.check_chain_at(
+            verified.chain(),
+            verified.submission().chain().hops(),
+            epoch,
+            verified.evaluated_at(),
+        )
+    }
+
+    pub(super) fn check_chain_at(
+        &mut self,
+        chain: &VerifiedChain,
+        hops: &[ParsedSignedHop],
+        epoch: &ValidatedEpoch,
+        at: u64,
+    ) -> Result<(), CryptoError> {
         let root_entry = epoch.lookup_key(&chain.root_kid, TrustRole::Root, at)?;
         for rkid in expand_key_kids(&root_entry.key) {
             self.check_cutoff(&rkid, at)?;

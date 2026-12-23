@@ -219,7 +219,7 @@ pub(crate) fn tombstone_db_key(t: &TombstoneKey) -> Vec<u8> {
 
 const HEAD_POLICY: &str = "SELECT policy_bytes, trust_bytes FROM epochs WHERE policy_digest = ?1";
 
-pub(crate) fn log_head(tx: &rusqlite::Transaction<'_>) -> Result<(u64, [u8; 64]), RuntimeError> {
+pub(crate) fn log_head(tx: &rusqlite::Connection) -> Result<(u64, [u8; 64]), RuntimeError> {
     let row: Option<(i64, i64, Vec<u8>, Vec<u8>)> = tx
         .query_row(
             "SELECT log_index, domain, record_bytes, record_hash FROM log ORDER BY log_index DESC LIMIT 1",
@@ -246,7 +246,7 @@ pub(crate) fn log_head(tx: &rusqlite::Transaction<'_>) -> Result<(u64, [u8; 64])
                     Ok((r.get(0)?, r.get(1)?))
                 })
                 .map_err(|e| RuntimeError::State(format!("lookup log head epoch: {e}")))?;
-            let ep = ValidatedEpoch::validate(
+            let ep = ValidatedEpoch::validate_with_observable_adapters(
                 PolicyRecord::decode_exact(&p_bytes)?,
                 TrustBundle::decode_exact(&t_bytes)?,
             )?;
@@ -255,12 +255,8 @@ pub(crate) fn log_head(tx: &rusqlite::Transaction<'_>) -> Result<(u64, [u8; 64])
                 TrustRole::ReceiptSigner,
                 common.recorded_at,
             )?;
-            let expected = digest_slot(
-                signer.key.suite,
-                capgate_protocol::DomainId::RecordDigest,
-                &raw,
-            )
-            .into_bytes();
+            let expected =
+                capgate_crypto::compute_record_hash(signer.key.suite, &raw)?.into_bytes();
             if hash != expected {
                 return Err(RuntimeError::State(
                     "cached log head hash disagrees with signed record".into(),
@@ -271,9 +267,7 @@ pub(crate) fn log_head(tx: &rusqlite::Transaction<'_>) -> Result<(u64, [u8; 64])
     }
 }
 
-pub(crate) fn non_checkpoint_since_last_tx(
-    tx: &rusqlite::Transaction<'_>,
-) -> Result<u64, RuntimeError> {
+pub(crate) fn non_checkpoint_since_last_tx(tx: &rusqlite::Connection) -> Result<u64, RuntimeError> {
     let count: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM log WHERE log_index > COALESCE((SELECT MAX(log_index) FROM log WHERE domain = 8), 0)",

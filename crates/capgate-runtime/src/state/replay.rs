@@ -93,7 +93,19 @@ impl Metadata {
                 |r| r.get(0),
             )
             .map_err(storage)?;
-        if populated {
+        let obs_populated: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observation_action_ids')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(storage)?
+            && conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM observation_action_ids)", [], |r| {
+                    r.get(0)
+                })
+                .map_err(storage)?;
+        if populated || obs_populated {
             return Err(RuntimeError::State(
                 "state rows exist but signed log is empty (possible log loss)".into(),
             ));
@@ -163,11 +175,7 @@ impl StoredLog {
                 TrustRole::ReceiptSigner,
                 common.recorded_at,
             )?;
-            let digest = digest_slot(
-                signer.key.suite,
-                capgate_protocol::DomainId::RecordDigest,
-                raw,
-            );
+            let digest = capgate_crypto::compute_record_hash(signer.key.suite, raw)?;
             if digest.as_bytes() != cached_hash {
                 return Err(RuntimeError::State(format!(
                     "cached log.record_hash disagrees with signed record at index {index}"
@@ -207,6 +215,10 @@ impl StoredLog {
                     )?;
                 }
                 RecordDomain::Checkpoint => {}
+                RecordDomain::Observations => {
+                    let obs = capgate_protocol::ObservationsRecordBody::decode_exact(&body)?;
+                    expected.observations(deployment, &obs)?;
+                }
             }
         }
         Ok(expected)

@@ -2238,6 +2238,7 @@ fn kms_cli_pinning_tls_prevalidation_and_v1_v3_sdk_signers() {
         skew: 30,
         schema: SCHEMA_VERSION_V2,
         trust_digest: capgate_crypto::trust_digest(SuiteId::HybridEd25519MlDsa65, &trust),
+        observation: None,
     };
     let multi_epoch = capgate_crypto::ValidatedEpoch::validate(policy, trust).unwrap();
     let _ = PostgresStateBackend::provision(pg_url, &multi_epoch, now - 120, now + 3_600).unwrap();

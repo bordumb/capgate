@@ -3,9 +3,10 @@
 use crate::classifier::json_str;
 use crate::error::RuntimeError;
 use capgate_protocol::{
-    ActionSubmission, AuthRecordBody, CheckpointRecordBody, DecisionFrameV1, DispatchRecordBody,
-    ExecRecordBody, ParsedRecord, ReconcileRecordBody, RecordDomain, RequestKind, RevokeSubmission,
-    decode_envelope, to_hex,
+    ActionSubmission, AuthRecordBody, CheckpointRecordBody, DecisionFrameV1, DelegationChain,
+    DispatchRecordBody, ExecRecordBody, ObservationsRecordBody, ParsedRecord, ReconcileRecordBody,
+    RecordDomain, RequestKind, RevokeSubmission, SuiteId, decode_envelope,
+    decode_observation_openings, to_hex,
 };
 
 /// Render one committed binary log record at `expected_idx` into a single LF-terminated
@@ -34,6 +35,9 @@ pub(crate) fn format_committed_log_event(
         RecordDomain::Reconcile => render_reconcile_cursor_line(expected_idx, &body, &hash_hex),
         RecordDomain::Checkpoint => {
             render_checkpoint_cursor_line(expected_idx, raw, &body, &hash_hex)
+        }
+        RecordDomain::Observations => {
+            render_observations_cursor_line(expected_idx, raw, &body, &hash_hex)
         }
     }
 }
@@ -169,4 +173,76 @@ fn render_checkpoint_cursor_line(
         json_str(&anchor_line),
         to_hex(raw),
     ))
+}
+
+fn render_observations_cursor_line(
+    expected_idx: u64,
+    raw: &[u8],
+    body: &[u8],
+    hash_hex: &str,
+) -> Option<String> {
+    let obs = ObservationsRecordBody::decode_exact(body).ok()?;
+    let c = obs.common();
+    if c.log_index != expected_idx {
+        return None;
+    }
+    let batch = obs.batch();
+    let chain = DelegationChain::decode_exact(obs.chain_bytes()).ok()?;
+    let hop0 = chain.hops().first()?;
+    let term_hop = to_hex(&capgate_crypto::terminal_hop_digest(&chain));
+    let prev_hex = to_hex(&c.previous_record_hash);
+    let openings = extract_committed_observation_openings(raw, batch.count())?;
+
+    let mut entries_json = String::from("[");
+    for (i, opening) in openings.iter().enumerate() {
+        if i > 0 {
+            entries_json.push(',');
+        }
+        let call = opening.request().call();
+        let res = opening.result();
+        entries_json.push_str(&format!(
+            "{{\"seq\":{},\"operation\":{},\"path\":{},\"issued_at\":{},\"decided_at\":{},\"outcome\":\"{:?}\",\"output_digest\":\"{}\"}}",
+            batch.first_seq() + i as u64,
+            json_str(&call.operation_label()),
+            json_str(call.resource().path_str()),
+            opening.request().issued_at(),
+            res.decided_at(),
+            res.outcome(),
+            to_hex(res.output_digest()),
+        ));
+    }
+    entries_json.push(']');
+
+    Some(format!(
+        "{{\"kind\":\"observations\",\"log_index\":{},\"recorded_at\":{},\"record_hash\":\"{hash_hex}\",\"previous_record_hash\":\"{prev_hex}\",\"batch_id\":\"{}\",\"chain_id\":\"{}\",\"terminal_hop_digest\":\"{term_hop}\",\"leaf_kid\":\"{}\",\"first_seq\":{},\"flags\":{},\"count\":{},\"entries\":{entries_json}}}\n",
+        c.log_index,
+        c.recorded_at,
+        to_hex(batch.batch_id().as_bytes()),
+        to_hex(hop0.body().chain_id.as_bytes()),
+        to_hex(batch.leaf_kid()),
+        batch.first_seq(),
+        batch.flags(),
+        batch.count(),
+    ))
+}
+
+fn extract_committed_observation_openings(
+    raw: &[u8],
+    count: usize,
+) -> Option<Vec<capgate_protocol::ObservationOpening>> {
+    const RECEIPT_SUITES: [SuiteId; 4] = [
+        SuiteId::HybridEd25519MlDsa65,
+        SuiteId::Cnsa2MlDsa87,
+        SuiteId::Ed25519Compat,
+        SuiteId::SlhDsaShake256f,
+    ];
+    for suite in RECEIPT_SUITES {
+        if let Ok(parsed) = ParsedRecord::finish_with_suite(raw, suite)
+            && let Some(openings_bytes) = parsed.openings
+            && let Ok(openings) = decode_observation_openings(&openings_bytes, count)
+        {
+            return Some(openings);
+        }
+    }
+    None
 }

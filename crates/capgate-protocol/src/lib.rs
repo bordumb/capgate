@@ -40,6 +40,9 @@ pub const KNOWN_CAPS_MASK: u64 = 0x07;
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const SCHEMA_VERSION: u16 = 1;
 pub const SCHEMA_VERSION_V2: u16 = 2;
+pub const SCHEMA_VERSION_V3: u16 = 3;
+pub const MAX_OBSERVABLE_ENTRIES: usize = 8;
+pub const FILESYSTEM_OBSERVABLE_MASK: u64 = 0x03;
 pub const MAX_READ_SLICE_BYTES: u32 = 16 * 1024 * 1024;
 pub const MIN_TTL_LIMIT_S: u64 = 1;
 pub const MAX_TTL_LIMIT_S: u64 = 86_400;
@@ -373,6 +376,9 @@ pub enum DomainId {
     EffectDigest = 18,
     CallArgs = 19,
     Reconcile = 20,
+    Observations = 21,
+    ObservationPoP = 22,
+    ObservationPart = 23,
 }
 
 impl DomainId {
@@ -398,6 +404,9 @@ impl DomainId {
             18 => Some(Self::EffectDigest),
             19 => Some(Self::CallArgs),
             20 => Some(Self::Reconcile),
+            21 => Some(Self::Observations),
+            22 => Some(Self::ObservationPoP),
+            23 => Some(Self::ObservationPart),
             _ => None,
         }
     }
@@ -583,6 +592,7 @@ pub enum RecordDomain {
     Checkpoint = 8,
     Dispatch = 14,
     Reconcile = 20,
+    Observations = 21,
 }
 
 impl RecordDomain {
@@ -593,6 +603,7 @@ impl RecordDomain {
             8 => Some(Self::Checkpoint),
             14 => Some(Self::Dispatch),
             20 => Some(Self::Reconcile),
+            21 => Some(Self::Observations),
             _ => None,
         }
     }
@@ -604,6 +615,7 @@ impl RecordDomain {
             Self::Checkpoint => DomainId::AuditCheckpoint,
             Self::Dispatch => DomainId::Dispatch,
             Self::Reconcile => DomainId::Reconcile,
+            Self::Observations => DomainId::Observations,
         }
     }
 }
@@ -750,10 +762,10 @@ mod tests {
             assert_eq!(HashAlgId::from_u8(id).is_some(), matches!(id, 1..=2));
             assert_eq!(SuiteId::from_u8(id).is_some(), matches!(id, 1..=5));
             assert_eq!(ProfileId::from_u8(id).is_some(), matches!(id, 1..=4));
-            assert_eq!(DomainId::from_u8(id).is_some(), matches!(id, 1..=20));
+            assert_eq!(DomainId::from_u8(id).is_some(), matches!(id, 1..=23));
             assert_eq!(
                 RecordDomain::from_u8(id).is_some(),
-                matches!(id, 6..=8 | 14 | 20)
+                matches!(id, 6..=8 | 14 | 20..=21)
             );
             assert_eq!(EnvelopeKind::from_u8(id).is_some(), matches!(id, 1..=6));
             assert_eq!(DecisionKind::from_u8(id).is_some(), matches!(id, 0..=2));

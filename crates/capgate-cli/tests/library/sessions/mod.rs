@@ -153,6 +153,7 @@ fn build_epoch(
         skew: 30,
         schema: SCHEMA_VERSION_V2,
         trust_digest: trust_digest(profile.commitment_suite(), &trust),
+        observation: None,
     };
     ValidatedEpoch::validate(policy, trust).unwrap()
 }

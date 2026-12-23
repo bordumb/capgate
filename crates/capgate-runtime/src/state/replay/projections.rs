@@ -39,6 +39,9 @@ pub(super) struct Projections<'a> {
     roots: BTreeMap<Vec<u8>, Vec<u8>>,
     streams: BTreeMap<Vec<u8>, u64>,
     tombstones: BTreeSet<Vec<u8>>,
+    obs_sessions: BTreeMap<Vec<u8>, (u8, u64)>,
+    obs_actions: BTreeMap<u64, (Vec<u8>, Vec<u8>)>,
+    seen_obs_actions: BTreeSet<(Vec<u8>, ObjectId)>,
     actions: BTreeMap<(Vec<u8>, ObjectId), Evidence<'a>>,
     orders: BTreeMap<([u8; 32], ObjectId), Evidence<'a>>,
     attempts: BTreeMap<ObjectId, ExpectedAttempt>,
@@ -120,6 +123,80 @@ impl<'a> Projections<'a> {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn observations(
+        &mut self,
+        deployment: &Deployment,
+        obs: &capgate_protocol::ObservationsRecordBody,
+    ) -> Result<(), RuntimeError> {
+        let chain = capgate_protocol::DelegationChain::decode_exact(obs.chain_bytes())?;
+        let root = &chain.hops()[0];
+        let batch = obs.batch();
+        let root_key =
+            crate::root_binding_key(deployment, &root.body().parent_kid, root.body().chain_id);
+        self.roots
+            .entry(root_key)
+            .or_insert_with(|| root.raw_signed().to_vec());
+        let stream = stream_db_key(&StreamKey {
+            deployment_bytes: deployment.to_bytes(),
+            root_kid: root.body().parent_kid,
+            chain_id: root.body().chain_id,
+            terminal_hop_digest: capgate_crypto::terminal_hop_digest(&chain),
+            leaf_kid: *batch.leaf_kid(),
+        });
+        if batch.count() > 0 {
+            self.record_observation_actions(obs.common().log_index, &stream, batch)?;
+            let final_seq = batch.first_seq() + (batch.count() as u64 - 1);
+            self.streams.insert(stream.clone(), final_seq);
+        }
+        self.record_observation_session_state(stream, batch);
+        Ok(())
+    }
+
+    fn record_observation_actions(
+        &mut self,
+        log_index: u64,
+        stream: &[u8],
+        batch: &capgate_protocol::ObservationBatch,
+    ) -> Result<(), RuntimeError> {
+        let mut packed = Vec::with_capacity(batch.request_digests().len() * 16);
+        for req_digest in batch.request_digests() {
+            let mut raw_id = [0u8; 16];
+            raw_id.copy_from_slice(&req_digest[..16]);
+            let action_id = ObjectId::from_bytes(raw_id)?;
+            if !self.seen_obs_actions.insert((stream.to_vec(), action_id)) {
+                return Err(RuntimeError::State(
+                    "duplicate observation action_id in signed log".into(),
+                ));
+            }
+            packed.extend_from_slice(action_id.as_bytes());
+        }
+        self.obs_actions
+            .insert(log_index, (stream.to_vec(), packed));
+        Ok(())
+    }
+
+    fn record_observation_session_state(
+        &mut self,
+        stream: Vec<u8>,
+        batch: &capgate_protocol::ObservationBatch,
+    ) {
+        if !batch.is_opened() && !batch.is_closed() {
+            return;
+        }
+        let (next_st, inc_unclean): (u8, u64) = if batch.is_opened() && batch.is_closed() {
+            (2, 0)
+        } else if batch.is_opened() {
+            (1, 0)
+        } else if batch.is_recovered() {
+            (3, 1)
+        } else {
+            (2, 0)
+        };
+        let entry = self.obs_sessions.entry(stream).or_insert((0, 0));
+        entry.0 = next_st;
+        entry.1 = entry.1.saturating_add(inc_unclean);
     }
 
     pub(super) fn dispatch(&mut self, dispatch: DispatchRecordBody) -> Result<(), RuntimeError> {
@@ -218,9 +295,26 @@ impl<'a> Projections<'a> {
         deployment: &Deployment,
         report: &AuditVerificationReport,
     ) -> Result<(), RuntimeError> {
-        if self.actions.len() as u64 != report.allowed_count + report.denied_count {
+        let obs_total =
+            report.strict_observations + report.fast_observations + report.recovered_observations;
+        let expected_attempts = report.allowed_count.saturating_sub(obs_total);
+        if self.actions.len() as u64 != expected_attempts + report.denied_count {
             return Err(RuntimeError::State(
                 "action_ids count disagrees with signed log".into(),
+            ));
+        }
+        if self.seen_obs_actions.len() as u64 != obs_total {
+            return Err(RuntimeError::State(
+                "observation_action_ids count disagrees with signed log".into(),
+            ));
+        }
+        if self
+            .seen_obs_actions
+            .iter()
+            .any(|k| self.actions.contains_key(k))
+        {
+            return Err(RuntimeError::State(
+                "observation action_id collides with action_ids in signed log".into(),
             ));
         }
         if self.orders.len() as u64 != report.revoked_count {
@@ -228,13 +322,14 @@ impl<'a> Projections<'a> {
                 "order_ids count disagrees with signed log".into(),
             ));
         }
-        if self.attempts.len() as u64 != report.allowed_count {
+        if self.attempts.len() as u64 != expected_attempts {
             return Err(RuntimeError::State(
                 "attempts count disagrees with signed log ALLOW records".into(),
             ));
         }
         self.check_lineages(conn)?;
         self.check_submissions(conn, deployment)?;
+        self.check_observation_action_ids(conn)?;
         self.check_attempts(conn)
     }
 
@@ -289,6 +384,90 @@ impl<'a> Projections<'a> {
         if !self.tombstones.is_empty() {
             return Err(RuntimeError::State(
                 "tombstones count disagrees with signed log".into(),
+            ));
+        }
+        self.check_observation_sessions(conn)
+    }
+
+    fn check_observation_sessions(&mut self, conn: &Connection) -> Result<(), RuntimeError> {
+        let obs_table_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observation_sessions')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        if obs_table_exists {
+            for_rows(
+                conn,
+                "SELECT stream_key, state, unclean_closes FROM observation_sessions",
+                |row| {
+                    let key: Vec<u8> = row.get(0).map_err(storage)?;
+                    let st =
+                        u8::try_from(row.get::<_, i64>(1).map_err(storage)?).map_err(|_| {
+                            RuntimeError::State("invalid state in observation_sessions".into())
+                        })?;
+                    let unc =
+                        u64::try_from(row.get::<_, i64>(2).map_err(storage)?).map_err(|_| {
+                            RuntimeError::State(
+                                "invalid unclean_closes in observation_sessions".into(),
+                            )
+                        })?;
+                    if self.obs_sessions.remove(&key) != Some((st, unc)) {
+                        return Err(RuntimeError::State(
+                            "observation_sessions disagrees with signed log".into(),
+                        ));
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        if !self.obs_sessions.is_empty() {
+            return Err(RuntimeError::State(
+                "observation_sessions count disagrees with signed log".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_observation_action_ids(&mut self, conn: &Connection) -> Result<(), RuntimeError> {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observation_action_ids')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        if exists {
+            for_rows(
+                conn,
+                "SELECT log_index, stream_key, action_ids FROM observation_action_ids",
+                |row| {
+                    let idx =
+                        u64::try_from(row.get::<_, i64>(0).map_err(storage)?).map_err(|_| {
+                            RuntimeError::State(
+                                "invalid log_index in observation_action_ids".into(),
+                            )
+                        })?;
+                    let (exp_stream, exp_ids) = self.obs_actions.remove(&idx).ok_or_else(|| {
+                        RuntimeError::State(
+                            "unexpected observation_action_ids row missing from signed log".into(),
+                        )
+                    })?;
+                    if row.get_ref(1).map_err(storage)? != ValueRef::Blob(&exp_stream)
+                        || row.get_ref(2).map_err(storage)? != ValueRef::Blob(&exp_ids)
+                    {
+                        return Err(RuntimeError::State(
+                            "observation_action_ids bytes disagree with signed log".into(),
+                        ));
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        if !self.obs_actions.is_empty() {
+            return Err(RuntimeError::State(
+                "observation_action_ids count disagrees with signed log".into(),
             ));
         }
         Ok(())

@@ -568,7 +568,11 @@ fn verify_row_cryptography_and_linkage<'a>(
         &parsed.signature,
     )
     .map_err(|e| RuntimeError::State(format!("SIEM row signature verification failed: {e}")))?;
-    let computed = digest_slot(signer_key.suite, DomainId::RecordDigest, &row.record_bytes);
+    let computed = digest_slot(
+        signer_key.suite,
+        DomainId::RecordDigest,
+        parsed.hash_input(),
+    );
     if computed.as_bytes() != &row.record_hash {
         return Err(RuntimeError::State(format!(
             "SIEM log record_hash mismatch at log_index {}",

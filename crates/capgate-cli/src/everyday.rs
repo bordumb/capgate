@@ -4,7 +4,7 @@
 
 use super::{
     CliResult,
-    args::{ParsedArgs, parse_mode, parse_ttl_duration},
+    args::{ParsedArgs, parse_mode, parse_read_log_mode, parse_ttl_duration},
     delegate::submit_signed_revoke_order,
     enforced_session::{
         BackingTree, EnforcedGatewayMode, EnforcedSessionEnd, EnforcedSessionRequest,
@@ -114,7 +114,8 @@ pub(super) fn init_dispatch(rest: &[String]) -> CliResult<()> {
     } else {
         (None, rest)
     };
-    let p = ParsedArgs::parse(flags, &["--mode"], &["--relink", "--json"])?;
+    let p = ParsedArgs::parse(flags, &["--mode", "--read-log"], &["--relink", "--json"])?;
+    let read_log = p.opt("--read-log").map(parse_read_log_mode).transpose()?;
     let project_dir = match dir_opt {
         Some(d) => d,
         None => std::env::current_dir()?,
@@ -123,6 +124,18 @@ pub(super) fn init_dispatch(rest: &[String]) -> CliResult<()> {
         && p.opt("--mode").is_none()
         && let Some(existing) = inspect_exact_project_link(&project_dir)?
     {
+        if let Some(rl) = read_log {
+            let label = match rl {
+                capgate_protocol::ObservationRelease::Fast => "fast",
+                capgate_protocol::ObservationRelease::Strict => "strict",
+            };
+            return Err(CliError::new(
+                "already_linked",
+                "project is already linked; use 'capgate read-log' to change its read log mode",
+            )
+            .with_next(vec!["capgate".into(), "read-log".into(), label.into()])
+            .into());
+        }
         return print_everyday_init_outcome(
             &project_dir,
             LinkOutcome::AlreadyLinked(existing),
@@ -133,8 +146,52 @@ pub(super) fn init_dispatch(rest: &[String]) -> CliResult<()> {
         confirm_relink_if_needed(&project_dir, &p)?;
     }
     let mode = resolve_everyday_init_mode(&p)?;
-    let outcome = link_or_inspect_project(&project_dir, mode, p.has("--relink"))?;
+    let effective_read_log = Some(read_log.unwrap_or(capgate_protocol::ObservationRelease::Fast));
+    let outcome =
+        link_or_inspect_project(&project_dir, mode, p.has("--relink"), effective_read_log)?;
     print_everyday_init_outcome(&project_dir, outcome, p.has("--json"))
+}
+
+/// Rotate the active policy epoch's schema 3 read log mode (`capgate read-log fast|strict`).
+pub(super) fn read_log(rest: &[String]) -> CliResult<()> {
+    refuse_inside_active_session()?;
+    let Some(mode_arg) = rest.first().filter(|a| !a.starts_with('-')) else {
+        return Err(CliError::new(
+            "missing_read_log_mode",
+            "expected 'fast' or 'strict': capgate read-log fast|strict",
+        )
+        .into());
+    };
+    let release = parse_read_log_mode(mode_arg)?;
+    let p = ParsedArgs::parse(&rest[1..], &["--home"], &["--json"])?;
+    let home = if let Some(h) = p.opt_path("--home") {
+        DeploymentHome::open(h)?
+    } else {
+        require_linked_project()?.1
+    };
+    let (epoch_num, digest) = home.rotate_read_log_mode(release)?;
+    let label = match release {
+        capgate_protocol::ObservationRelease::Fast => "fast",
+        capgate_protocol::ObservationRelease::Strict => "strict",
+    };
+    if p.has("--json") {
+        writeln!(
+            std::io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "read_log": label,
+                "epoch": epoch_num,
+                "policy_digest": to_hex(&digest),
+            }))?
+        )?;
+    } else {
+        writeln!(
+            std::io::stdout().lock(),
+            "Read log mode set to {label} (epoch={epoch_num} policy_digest={})",
+            &to_hex(&digest)[..16]
+        )?;
+    }
+    Ok(())
 }
 
 fn confirm_relink_if_needed(project_dir: &Path, p: &ParsedArgs) -> CliResult<()> {
@@ -253,6 +310,7 @@ fn print_everyday_init_outcome(
             previous_home_dir,
         } => (home, "relinked", Some(previous_home_dir)),
     };
+    let read_log_label = home.read_log_label();
     let mut out = std::io::stdout().lock();
     if as_json {
         let mut val = json!({
@@ -261,6 +319,7 @@ fn print_everyday_init_outcome(
             "project_dir": project_dir.canonicalize().unwrap_or_else(|_| project_dir.to_path_buf()).display().to_string(),
             "home_dir": home.root().display().to_string(),
             "mode": mode_str(home.mode()),
+            "read_log": read_log_label,
             "audience": home.audience().as_str(),
             "workspace_id": to_hex(home.workspace_id().as_bytes()),
         });
@@ -271,7 +330,7 @@ fn print_everyday_init_outcome(
     } else {
         writeln!(
             out,
-            "Linked project {} ({status_label}) · mode={}\n  home={}",
+            "Linked project {} ({status_label}) · mode={} · read log={read_log_label}\n  home={}",
             home.audience().as_str(),
             mode_str(home.mode()),
             home.root().display(),
@@ -785,20 +844,28 @@ fn emit_run_banner(
     (connect, passed): (Option<&ChannelTarget>, &PassedVariables),
 ) {
     let short = &to_hex(session_id.as_bytes())[..8];
+    let read_log = home.read_log_label();
     let mut err = std::io::stderr().lock();
+    let _ = writeln!(
+        err,
+        "[capgate] project={} session={short} allow={} access={} read_log={read_log}",
+        home.audience().as_str(),
+        escape_terminal_text(include.path_str()),
+        if read_only { "read-only" } else { "review" },
+    );
     if home.mode() == EnforcementMode::Cooperative {
         let _ = writeln!(
             err,
             "[capgate] cooperative mode: this computer cannot stop the command from reading other files"
         );
     }
-    let _ = writeln!(
-        err,
-        "[capgate] project={} session={short} allow={} access={}",
-        home.audience().as_str(),
-        escape_terminal_text(include.path_str()),
-        if read_only { "read-only" } else { "review" },
-    );
+    if read_log == "legacy" && !home.legacy_read_log_hint_path().exists() {
+        let _ = writeln!(
+            err,
+            "[capgate] legacy per-open read log: run 'capgate read-log fast' to switch to fast read logs"
+        );
+        let _ = super::home::write_private_file(&home.legacy_read_log_hint_path(), b"1\n");
+    }
     if let Some(target) = connect {
         let _ = writeln!(
             err,

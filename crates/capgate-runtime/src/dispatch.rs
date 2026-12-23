@@ -39,7 +39,7 @@ impl<S: StateBackend> Gateway<S> {
         let exec_mode = self.executor.mode();
         let clock = self.clock.clone();
         let exec_id = self.resolve_executor_name(sub.action().call().namespace_id())?;
-        self.store.with_write_tx(TxCommitKind::Event, |tx| {
+        let res = self.store.with_write_tx(TxCommitKind::Event, |tx| {
             claim_dispatch_in_tx(
                 tx,
                 &gw_key,
@@ -49,7 +49,9 @@ impl<S: StateBackend> Gateway<S> {
                 auth_receipt_id,
                 input,
             )
-        })
+        })?;
+        self.fast_observations.invalidate_write_caches();
+        Ok(res)
     }
 
     /// Transaction 3: persist terminal execution outcome using stored `executor_id` and `started_at`.
@@ -72,7 +74,9 @@ impl<S: StateBackend> Gateway<S> {
                 output_bytes,
                 effect_digest,
             )
-        })
+        })?;
+        self.fast_observations.invalidate_write_caches();
+        Ok(())
     }
 
     /// Reconcile a terminal `Unknown` or `TimedOut` attempt under `Policy.schema >= 2` by querying
@@ -91,6 +95,7 @@ impl<S: StateBackend> Gateway<S> {
         if self.checkpoint_required_for_admission || admission.explicit_checkpoint_halt {
             return Err(RuntimeError::CheckpointRequired);
         }
+        let _ = self.flush_pending_observations()?;
         let target = self.load_reconcile_target(auth_receipt_id)?;
         let idk = derive_idempotency_key(&target.deployment, auth_receipt_id, target.attempt_id);
         let ns = target.call.namespace_id();
@@ -173,7 +178,9 @@ impl<S: StateBackend> Gateway<S> {
                 output_digest,
                 effect_digest,
             )
-        })
+        })?;
+        self.fast_observations.invalidate_write_caches();
+        Ok(())
     }
 }
 

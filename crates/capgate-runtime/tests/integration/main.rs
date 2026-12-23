@@ -7,8 +7,12 @@ mod epochs;
 mod exports;
 mod fixtures;
 mod gateway_workflow;
+#[cfg(unix)]
+mod in_process;
 mod ipc;
 mod mcp;
+mod observations;
+mod pending_journal;
 mod pins;
 mod replay;
 mod roles;

@@ -9,6 +9,7 @@ export const FLAG_REQUIRE_ANCHOR = 0x01;
 export const FLAG_REQUIRE_FINAL_ANCHOR = 0x02;
 export const FLAG_STRICT_VERDICT = 0x04;
 export const FLAG_REDACTED = 0x08;
+export const FLAG_REQUIRE_STRICT_READ_LOG = 0x10;
 export const MAX_WASM_ALLOC_BYTES = 32 * 1024 * 1024;
 export const MAX_WASM_BINARY_BYTES = 1_572_864;
 
@@ -160,6 +161,7 @@ export function encodeVerifyBundleRequest(req) {
   if (req.requireFinalAnchor) flags |= FLAG_REQUIRE_FINAL_ANCHOR;
   if (req.strictVerdict) flags |= FLAG_STRICT_VERDICT;
   if (req.redacted) flags |= FLAG_REDACTED;
+  if (req.requireStrictReadLog) flags |= FLAG_REQUIRE_STRICT_READ_LOG;
   if (typeof req.rawFlags === "number") flags = req.rawFlags & 0xff;
 
   const workspaceBytes =

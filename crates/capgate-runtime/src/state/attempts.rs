@@ -547,7 +547,7 @@ pub(super) fn authenticate_stored_log_record(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(storage)?;
-    let epoch = capgate_crypto::ValidatedEpoch::validate(
+    let epoch = capgate_crypto::ValidatedEpoch::validate_with_observable_adapters(
         capgate_protocol::PolicyRecord::decode_exact(&p_bytes)?,
         capgate_protocol::TrustBundle::decode_exact(&t_bytes)?,
     )?;

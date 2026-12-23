@@ -18,6 +18,7 @@ use std::{
 pub(super) struct ExportCache {
     prefix: RefCell<Option<VerifiedPrefix>>,
     sidecar: RefCell<Option<(i64, Arc<[u8]>)>>,
+    published_sidecar: RefCell<Option<(PathBuf, FileIdentity, [u8; 32])>>,
     #[cfg(test)]
     compared_rows: Cell<u64>,
     #[cfg(test)]
@@ -27,6 +28,7 @@ pub(super) struct ExportCache {
 impl ExportCache {
     pub(super) fn invalidate_sidecar(&mut self) {
         self.sidecar.get_mut().take();
+        self.published_sidecar.get_mut().take();
     }
 }
 
@@ -375,7 +377,8 @@ impl StateStore {
             let trust = read_sidecar_blob(&mut r, 1_048_576)?;
             let policy = PolicyRecord::decode_exact(&policy).map_err(SidecarError::Policy)?;
             let trust = TrustBundle::decode_exact(&trust).map_err(SidecarError::Trust)?;
-            let epoch = ValidatedEpoch::validate(policy, trust).map_err(SidecarError::Epoch)?;
+            let epoch = ValidatedEpoch::validate_with_observable_adapters(policy, trust)
+                .map_err(SidecarError::Epoch)?;
             if epoch.policy().deployment != expected_dep {
                 return Err(SidecarError::DeploymentMismatch.into());
             }
@@ -385,6 +388,52 @@ impl StateStore {
             return Err(SidecarError::Empty.into());
         }
         Ok(())
+    }
+
+    /// True when `canon_sidecar` was already atomically published by this process with the exact
+    /// same bytes, inode, and on-disk contents (so incremental appends can skip redundant sidecar
+    /// rewrite/fsyncs while `ExportVerifyMode::Full` always re-publishes).
+    pub(crate) fn sidecar_matches_published(
+        &self,
+        canon_sidecar: &Path,
+        expected_bytes: &[u8],
+    ) -> Result<bool, RuntimeError> {
+        let digest: [u8; 32] = Sha256::digest(expected_bytes).into();
+        let cached = self.exports.published_sidecar.borrow();
+        let Some((ref cached_path, cached_id, cached_digest)) = *cached else {
+            return Ok(false);
+        };
+        if cached_path != canon_sidecar || cached_digest != digest {
+            return Ok(false);
+        }
+        let Ok(meta) = std::fs::symlink_metadata(canon_sidecar) else {
+            return Ok(false);
+        };
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_file()
+            || file_identity(&meta) != cached_id
+            || meta.len() != expected_bytes.len() as u64
+        {
+            return Ok(false);
+        }
+        let mut f = open_private_regular_checked(canon_sidecar, false)?;
+        let mut actual = Vec::with_capacity(expected_bytes.len());
+        f.read_to_end(&mut actual).map_err(file_error)?;
+        Ok(actual == expected_bytes)
+    }
+
+    pub(crate) fn record_published_sidecar(&self, canon_sidecar: &Path, published_bytes: &[u8]) {
+        if let Ok(meta) = std::fs::symlink_metadata(canon_sidecar)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+        {
+            let digest: [u8; 32] = Sha256::digest(published_bytes).into();
+            self.exports.published_sidecar.replace(Some((
+                canon_sidecar.to_path_buf(),
+                file_identity(&meta),
+                digest,
+            )));
+        }
     }
 
     pub fn is_export_halted(&self) -> Result<bool, RuntimeError> {
@@ -473,9 +522,10 @@ impl StateStore {
                 .map_err(file_error)?;
             cursor.complete(line.as_bytes());
         }
-        file.sync_all()
-            .and_then(|()| sync_dir_fsync(export_parent))
-            .map_err(file_error)?;
+        file.sync_all().map_err(file_error)?;
+        if create || mode == ExportVerifyMode::Full {
+            sync_dir_fsync(export_parent).map_err(file_error)?;
+        }
         self.exports
             .prefix
             .replace(Some(cursor.verified(version, file_id, full_scanned)));

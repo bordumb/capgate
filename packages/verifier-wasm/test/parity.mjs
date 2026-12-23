@@ -51,6 +51,7 @@ function buildReq(c) {
     requireFinalAnchor: Boolean(c.require_final_anchor),
     strictVerdict: Boolean(c.strict_verdict),
     redacted: Boolean(c.redacted),
+    requireStrictReadLog: Boolean(c.require_strict_read_log),
   };
 }
 

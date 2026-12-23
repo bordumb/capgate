@@ -13,9 +13,30 @@ use capgate_protocol::{
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const SNAPSHOT_FORMAT_VERSION: u16 = 1;
+pub const SNAPSHOT_FORMAT_VERSION_V2: u16 = 2;
 pub const SNAPSHOT_CONTEXT_PREFIX: &[u8] = b"capgate/state-snapshot/v1\0";
 const MAX_SNAPSHOT_BLOB_BYTES: usize = 264 * 1024 * 1024;
 const MAX_SNAPSHOT_ENTRIES: usize = 1_000_000;
+
+/// Lifecycle state of a fast observation session persisted inside a checkpoint state snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SnapshotObservationState {
+    Open = 1,
+    CleanlyClosed = 2,
+    UncleanlyClosed = 3,
+}
+
+impl SnapshotObservationState {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Open),
+            2 => Some(Self::CleanlyClosed),
+            3 => Some(Self::UncleanlyClosed),
+            _ => None,
+        }
+    }
+}
 
 /// Active (non-settled) attempt phase persisted inside a checkpoint state snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +215,8 @@ pub struct SnapshotFields {
     pub quota_pools: Vec<SnapshotQuotaPool>,
     pub quota_receipts: Vec<SnapshotQuotaReceipt>,
     pub active_attempts: Vec<SnapshotAttempt>,
+    pub observation_sessions: BTreeMap<Vec<u8>, SnapshotObservationState>,
+    pub unclosed_completed_sessions: u64,
 }
 
 /// Canonical active-state projection captured atomically at a signed `Checkpoint` record.
@@ -212,6 +235,8 @@ pub struct CheckpointStateSnapshot {
     quota_pools: Vec<SnapshotQuotaPool>,
     quota_receipts: Vec<SnapshotQuotaReceipt>,
     active_attempts: Vec<SnapshotAttempt>,
+    observation_sessions: BTreeMap<Vec<u8>, SnapshotObservationState>,
+    unclosed_completed_sessions: u64,
 }
 
 impl CheckpointStateSnapshot {
@@ -261,6 +286,8 @@ impl CheckpointStateSnapshot {
             quota_pools: fields.quota_pools,
             quota_receipts: fields.quota_receipts,
             active_attempts: fields.active_attempts,
+            observation_sessions: fields.observation_sessions,
+            unclosed_completed_sessions: fields.unclosed_completed_sessions,
         })
     }
 
@@ -303,10 +330,22 @@ impl CheckpointStateSnapshot {
     pub fn active_attempts(&self) -> &[SnapshotAttempt] {
         &self.active_attempts
     }
+    pub const fn observation_sessions(&self) -> &BTreeMap<Vec<u8>, SnapshotObservationState> {
+        &self.observation_sessions
+    }
+    pub const fn unclosed_completed_sessions(&self) -> u64 {
+        self.unclosed_completed_sessions
+    }
 
     pub fn encode(&self) -> Vec<u8> {
+        let has_obs =
+            !self.observation_sessions.is_empty() || self.unclosed_completed_sessions != 0;
         let mut w = Writer::new();
-        w.write_u16(SNAPSHOT_FORMAT_VERSION);
+        w.write_u16(if has_obs {
+            SNAPSHOT_FORMAT_VERSION_V2
+        } else {
+            SNAPSHOT_FORMAT_VERSION
+        });
         w.write_u64(self.checkpoint_log_index);
         w.write_u64(self.checkpoint_recorded_at);
         w.write_bytes(&self.head_record_hash);
@@ -320,6 +359,10 @@ impl CheckpointStateSnapshot {
         encode_quota_pools(&mut w, &self.quota_pools);
         encode_quota_receipts(&mut w, &self.quota_receipts);
         encode_active_attempts(&mut w, &self.active_attempts);
+        if has_obs {
+            encode_obs_sessions(&mut w, &self.observation_sessions);
+            w.write_u64(self.unclosed_completed_sessions);
+        }
         w.into_bytes()
     }
 
@@ -331,7 +374,7 @@ impl CheckpointStateSnapshot {
         }
         let mut r = Reader::new(bytes);
         let version = r.read_u16()?;
-        if version != SNAPSHOT_FORMAT_VERSION {
+        if version != SNAPSHOT_FORMAT_VERSION && version != SNAPSHOT_FORMAT_VERSION_V2 {
             return Err(CryptoError::LogVerificationFailed(format!(
                 "unsupported checkpoint snapshot version {version}"
             )));
@@ -349,6 +392,15 @@ impl CheckpointStateSnapshot {
         let quota_pools = decode_quota_pools(&mut r)?;
         let quota_receipts = decode_quota_receipts(&mut r)?;
         let active_attempts = decode_active_attempts(&mut r)?;
+        let (observation_sessions, unclosed_completed_sessions) =
+            if version == SNAPSHOT_FORMAT_VERSION_V2 {
+                (
+                    decode_obs_sessions(&mut r, "snapshot.observation_sessions")?,
+                    r.read_u64()?,
+                )
+            } else {
+                (BTreeMap::new(), 0)
+            };
         r.finish()?;
         Self::new(SnapshotFields {
             checkpoint_log_index,
@@ -364,6 +416,8 @@ impl CheckpointStateSnapshot {
             quota_pools,
             quota_receipts,
             active_attempts,
+            observation_sessions,
+            unclosed_completed_sessions,
         })
     }
 }
@@ -527,6 +581,7 @@ pub struct TailReplayReport {
     pub head_hash: [u8; 64],
     pub last_recorded_at: u64,
     pub last_epoch: u64,
+    pub unclosed_observation_sessions: u64,
 }
 
 /// Encode a canonical `streams.stream_key` byte blob.
@@ -742,6 +797,40 @@ fn encode_kid_map(w: &mut Writer, map: &BTreeMap<Vec<u8>, [u8; 32]>) {
         w.write_blob(k);
         w.write_bytes(kid);
     }
+}
+
+fn encode_obs_sessions(w: &mut Writer, map: &BTreeMap<Vec<u8>, SnapshotObservationState>) {
+    w.write_u32(map.len() as u32);
+    for (k, st) in map {
+        w.write_blob(k);
+        w.write_u8(*st as u8);
+    }
+}
+
+fn decode_obs_sessions(
+    r: &mut Reader<'_>,
+    field: &'static str,
+) -> Result<BTreeMap<Vec<u8>, SnapshotObservationState>, CryptoError> {
+    let count = read_count(r, field)?;
+    let mut out = BTreeMap::new();
+    let mut prev: Option<Vec<u8>> = None;
+    for _ in 0..count {
+        let k = r.read_blob(4096, field)?.to_vec();
+        if prev.as_ref().is_some_and(|p| p >= &k) {
+            return Err(CryptoError::LogVerificationFailed(format!(
+                "{field} keys must be strictly ascending"
+            )));
+        }
+        let raw_st = r.read_u8()?;
+        let st = SnapshotObservationState::from_u8(raw_st).ok_or_else(|| {
+            CryptoError::LogVerificationFailed(format!(
+                "invalid observation session state {raw_st}"
+            ))
+        })?;
+        prev = Some(k.clone());
+        out.insert(k, st);
+    }
+    Ok(out)
 }
 
 fn decode_kid_map(

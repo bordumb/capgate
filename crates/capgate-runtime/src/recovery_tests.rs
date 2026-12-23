@@ -79,6 +79,7 @@ pub(super) fn setup(dir: &Path, lifetime: u64) -> (ValidatedEpoch, Vec<u8>) {
         skew: 30,
         schema: SCHEMA_VERSION,
         trust_digest: trust_digest(profile.commitment_suite(), &trust),
+        observation: None,
     };
     let epoch = ValidatedEpoch::validate(policy, trust).unwrap();
     let chain_id = ObjectId::from_bytes([2; 16]).unwrap();

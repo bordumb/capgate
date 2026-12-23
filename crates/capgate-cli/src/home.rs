@@ -3,21 +3,24 @@
 
 use super::{
     CliResult,
-    args::{ParsedArgs, parse_duration_s, parse_id, parse_mode, parse_profile, parse_ttl_duration},
+    args::{
+        ParsedArgs, parse_duration_s, parse_id, parse_mode, parse_profile, parse_read_log_mode,
+        parse_ttl_duration,
+    },
     format::CliError,
 };
 use capgate_files::{open_regular, read_bounded};
 use capgate_protocol::{
-    CanonicalName, Deployment, EnforcementMode, ObjectId, PolicyRecord, ProfileId,
-    SCHEMA_VERSION_V2, SuiteId, TrustBundle, to_hex,
+    CanonicalName, Deployment, EnforcementMode, ObjectId, ObservationPolicy, ObservationRelease,
+    PolicyRecord, ProfileId, SCHEMA_VERSION_V2, SCHEMA_VERSION_V3, SuiteId, TrustBundle, to_hex,
 };
 use capgate_runtime::{
-    ExportPaths, GatewayConfig, HostContainmentCapabilities, ProvisionFiles,
+    ExportPaths, GatewayConfig, HostContainmentCapabilities, ProvisionFiles, StateStore,
     local_session::LocalSessionStore,
 };
 use capgate_sdk::{
     CustodyEpochInput, Provisioning, UnitCatalog, ValidatedEpoch, generate_keypair,
-    init_custody_dir, load_public_key, read_input, save_public_key,
+    init_custody_dir, load_public_key, pack_trusted_history, read_input, save_public_key,
 };
 use serde_json::{Value, json};
 use std::io::Write;
@@ -54,6 +57,7 @@ pub(super) struct CreateHomeParams<'a> {
     pub gateway_pub: Option<&'a Path>,
     pub unit_catalog: Option<&'a Path>,
     pub init_managed_workspace: bool,
+    pub read_log: Option<ObservationRelease>,
 }
 
 impl DeploymentHome {
@@ -138,6 +142,96 @@ impl DeploymentHome {
     }
     pub(super) fn journals_dir(&self) -> PathBuf {
         self.root.join("writeback")
+    }
+    pub(super) fn legacy_read_log_hint_path(&self) -> PathBuf {
+        self.root.join("legacy-read-log-hint-shown")
+    }
+
+    pub(super) fn read_log_label(&self) -> &'static str {
+        let Ok(epoch) = self.load_epoch() else {
+            return "legacy";
+        };
+        read_log_label_for_policy(epoch.policy())
+    }
+
+    /// Perform a signed epoch rotation switching this deployment home's schema 3 read log mode
+    /// (`fast` or `strict`), updating SQLite, `policy.bin`, `trust.bin`, and custody history.
+    pub(super) fn rotate_read_log_mode(
+        &self,
+        release: ObservationRelease,
+    ) -> CliResult<(u64, [u8; 64])> {
+        // Recover any crashed pending fast-mode observation journals under the *current* epoch
+        // BEFORE rotating to a new epoch (e.g. fast -> strict), so recovered batches are always
+        // recorded under the Fast epoch that opened them (`Spec 0038 §3.5`).
+        self.recover_pending_observations_if_local()?;
+        let mut store = StateStore::open_existing(&self.state_path(), &self.deployment())?;
+        let current = store.current_epoch()?;
+        let intervals = store.epoch_intervals()?;
+        let hwm = store.clock_high_water()?;
+        let cur_from = intervals.last().map_or(0, |iv| iv.valid_from);
+        let min_valid_from = cur_from.max(hwm).saturating_add(1);
+        let mut now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "system clock before UNIX epoch")?
+            .as_secs();
+        while now < min_valid_from {
+            if min_valid_from.saturating_sub(now) > 2 {
+                return Err(CliError::new(
+                    "clock_behind_state",
+                    format!(
+                        "system clock ({now}) is behind persisted state timestamp ({min_valid_from})"
+                    ),
+                )
+                .into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "system clock before UNIX epoch")?
+                .as_secs();
+        }
+        let valid_from = now;
+        let valid_until = valid_from.saturating_add(DEFAULT_EPOCH_LIFETIME_S);
+        let next_epoch_num = current.policy().epoch + 1;
+        let mut next_trust = current.trust().clone();
+        next_trust.epoch = next_epoch_num;
+        let mut next_policy = current.policy().clone();
+        next_policy.epoch = next_epoch_num;
+        next_policy.schema = SCHEMA_VERSION_V3;
+        next_policy.trust_digest =
+            capgate_sdk::trust_digest(next_policy.profile.commitment_suite(), &next_trust);
+        next_policy.observation = Some(ObservationPolicy::default_filesystem(release));
+        let next_epoch = ValidatedEpoch::validate(next_policy, next_trust)?;
+        let digest = *next_epoch.policy_digest().as_bytes();
+        store.activate_epoch(&next_epoch, &digest, valid_from, valid_until)?;
+        write_private_file(&self.policy_path(), next_epoch.policy_bytes())?;
+        write_private_file(&self.trust_path(), next_epoch.trust_bytes())?;
+        refresh_home_custody_history(self, &store)?;
+        write_private_file(&self.audit_sidecar_path(), &store.load_sidecar_bytes()?)?;
+        Ok((next_epoch_num, digest))
+    }
+
+    fn recover_pending_observations_if_local(&self) -> CliResult<()> {
+        if !self.has_gateway_key || !self.gateway_key_path().is_file() {
+            return Ok(());
+        }
+        let owned = self.gateway_config_owned()?;
+        let cfg = owned.as_config();
+        let mut gw = cfg.open_with_adapters_and_genesis_check(
+            false,
+            Vec::new(),
+            capgate_sdk::load_secret_key,
+        )?;
+        let needs_cp = gw.store().is_checkpoint_required()?;
+        let has_records = gw.store().current_log_index()? > 0;
+        if has_records && !needs_cp {
+            let _ = gw.export_bundle_full(&self.audit_jsonl_path(), &self.audit_sidecar_path())?;
+        }
+        drop(gw);
+        if needs_cp {
+            let _ = cfg.checkpoint(None, capgate_sdk::load_secret_key)?;
+        }
+        Ok(())
     }
 
     pub(super) fn load_epoch(&self) -> CliResult<ValidatedEpoch> {
@@ -289,6 +383,7 @@ pub(super) fn init_expert_home(rest: &[String]) -> CliResult<()> {
             "--root-pub",
             "--gateway-pub",
             "--unit-catalog",
+            "--read-log",
         ],
         &["--json"],
     )?;
@@ -333,6 +428,12 @@ fn create_home_from_parsed_args(p: &ParsedArgs) -> CliResult<(DeploymentHome, [u
         gateway_pub: p.opt_path("--gateway-pub"),
         unit_catalog: p.opt_path("--unit-catalog"),
         init_managed_workspace: true,
+        read_log: Some(
+            p.opt("--read-log")
+                .map(parse_read_log_mode)
+                .transpose()?
+                .unwrap_or(ObservationRelease::Fast),
+        ),
     })
 }
 
@@ -620,31 +721,22 @@ fn provision_home_epoch(
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "system clock before UNIX epoch")?
         .as_secs();
-    let valid_from = now.saturating_sub(60);
-    let valid_until = now.saturating_add(DEFAULT_EPOCH_LIFETIME_S);
-    let root_pub_path = home.join("keys").join("root.pub");
-    let gw_pub_path = home.join("keys").join("gateway.pub");
-    let validated = Provisioning {
-        deployment: Deployment {
-            audience: params.audience.clone(),
-            workspace: workspace_id,
-        },
-        profile: params.profile,
-        mode: params.mode,
-        epoch: 1,
-        ttl_limit: params.ttl_limit_s,
-        skew: 30,
-        root: load_public_key(&root_pub_path)?,
-        gateway: load_public_key(&gw_pub_path)?,
-        valid_from,
-        valid_until,
-    }
-    .build_with_schema(SCHEMA_VERSION_V2)?;
-    let policy_path = home.join("policy.bin");
-    let trust_path = home.join("trust.bin");
+    let (valid_from, valid_until) = (
+        now.saturating_sub(60),
+        now.saturating_add(DEFAULT_EPOCH_LIFETIME_S),
+    );
+    let root_pub = home.join("keys").join("root.pub");
+    let gw_pub = home.join("keys").join("gateway.pub");
+    let validated = build_initial_home_epoch(
+        params,
+        workspace_id,
+        (&root_pub, &gw_pub),
+        (valid_from, valid_until),
+    )?;
+    let (policy_path, trust_path) = (home.join("policy.bin"), home.join("trust.bin"));
     ProvisionFiles {
-        root_public: Some(&root_pub_path),
-        gateway_public: Some(&gw_pub_path),
+        root_public: Some(&root_pub),
+        gateway_public: Some(&gw_pub),
         policy: Some(&policy_path),
         trust: Some(&trust_path),
     }
@@ -655,13 +747,11 @@ fn provision_home_epoch(
         valid_from,
         valid_until,
     )?;
-    let policy_bytes = read_input(&policy_path)?;
-    let trust_bytes = read_input(&trust_path)?;
     init_custody_dir(
         &validated.policy().deployment,
         &[CustodyEpochInput {
-            policy_bytes: &policy_bytes,
-            trust_bytes: &trust_bytes,
+            policy_bytes: validated.policy_bytes(),
+            trust_bytes: validated.trust_bytes(),
             valid_from,
             valid_until,
         }],
@@ -669,6 +759,36 @@ fn provision_home_epoch(
         &home.join("custody"),
     )?;
     Ok((workspace_id, *validated.policy_digest().as_bytes()))
+}
+
+fn build_initial_home_epoch(
+    params: &CreateHomeParams<'_>,
+    workspace_id: ObjectId,
+    (root_pub, gw_pub): (&Path, &Path),
+    (valid_from, valid_until): (u64, u64),
+) -> CliResult<ValidatedEpoch> {
+    let prov = Provisioning {
+        deployment: Deployment {
+            audience: params.audience.clone(),
+            workspace: workspace_id,
+        },
+        profile: params.profile,
+        mode: params.mode,
+        epoch: 1,
+        ttl_limit: params.ttl_limit_s,
+        skew: 30,
+        root: load_public_key(root_pub)?,
+        gateway: load_public_key(gw_pub)?,
+        valid_from,
+        valid_until,
+    };
+    let validated = match params.read_log {
+        Some(release) => {
+            prov.build_with_observation(ObservationPolicy::default_filesystem(release))?
+        }
+        None => prov.build_with_schema(SCHEMA_VERSION_V2)?,
+    };
+    Ok(validated)
 }
 
 fn req_manifest_str<'a>(val: &'a Value, field: &str) -> CliResult<&'a str> {
@@ -784,6 +904,7 @@ fn print_home_init_result(
     policy_digest: &[u8; 64],
     as_json: bool,
 ) -> CliResult<()> {
+    let read_log_label = home.read_log_label();
     let mut out = std::io::stdout().lock();
     if as_json {
         let val = json!({
@@ -793,6 +914,7 @@ fn print_home_init_result(
             "workspace_id": to_hex(home.workspace_id().as_bytes()),
             "profile": profile_str(home.profile()),
             "mode": mode_str(home.mode()),
+            "read_log": read_log_label,
             "default_ttl_s": home.default_ttl_s(),
             "has_root_key": home.has_root_key(),
             "has_gateway_key": home.has_gateway_key(),
@@ -802,7 +924,7 @@ fn print_home_init_result(
     } else {
         writeln!(
             out,
-            "Initialized Capgate deployment home: {}\n  audience={} workspace={} mode={} profile={}\n  policy_digest={}",
+            "Initialized Capgate deployment home: {}\n  audience={} workspace={} mode={} profile={} read_log={read_log_label}\n  policy_digest={}",
             home.root().display(),
             home.audience().as_str(),
             to_hex(home.workspace_id().as_bytes()),
@@ -812,5 +934,47 @@ fn print_home_init_result(
         )?;
     }
     out.flush()?;
+    Ok(())
+}
+
+fn read_log_label_for_policy(policy: &PolicyRecord) -> &'static str {
+    if policy.schema < SCHEMA_VERSION_V3 {
+        return "legacy";
+    }
+    match policy.observation.as_ref().map(ObservationPolicy::release) {
+        Some(ObservationRelease::Fast) => "fast",
+        Some(ObservationRelease::Strict) => "strict",
+        None => "legacy",
+    }
+}
+
+fn refresh_home_custody_history(home: &DeploymentHome, store: &StateStore) -> CliResult<()> {
+    let epochs = store.all_epochs()?;
+    let intervals = store.epoch_intervals()?;
+    let mut owned: Vec<(Vec<u8>, Vec<u8>, u64, u64)> = Vec::with_capacity(intervals.len());
+    for iv in &intervals {
+        let ep = epochs
+            .get(&iv.epoch)
+            .ok_or_else(|| format!("missing epoch {} in state store", iv.epoch))?;
+        owned.push((
+            ep.policy_bytes().to_vec(),
+            ep.trust_bytes().to_vec(),
+            iv.valid_from,
+            iv.valid_until,
+        ));
+    }
+    let inputs: Vec<CustodyEpochInput<'_>> = owned
+        .iter()
+        .map(|(p, t, vf, vu)| CustodyEpochInput {
+            policy_bytes: p,
+            trust_bytes: t,
+            valid_from: *vf,
+            valid_until: *vu,
+        })
+        .collect();
+    let (history_bytes, intervals_txt) = pack_trusted_history(&home.deployment(), &inputs)?;
+    let custody = home.custody_dir();
+    write_private_file(&custody.join("history.bin"), &history_bytes)?;
+    write_private_file(&custody.join("intervals.txt"), intervals_txt.as_bytes())?;
     Ok(())
 }

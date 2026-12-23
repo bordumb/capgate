@@ -1,8 +1,8 @@
 use crate::SdkError;
 use capgate_crypto::{ValidatedEpoch, key_id, trust_digest};
 use capgate_protocol::{
-    Deployment, EncodedKey, EnforcementMode, PolicyRecord, ProfileId, SCHEMA_VERSION, TrustBundle,
-    TrustEntry, TrustRole,
+    Deployment, EncodedKey, EnforcementMode, ObservationPolicy, PolicyRecord, ProfileId,
+    SCHEMA_VERSION, SCHEMA_VERSION_V3, TrustBundle, TrustEntry, TrustRole,
 };
 
 /// Initial policy and pinned authorities, independent of any local storage.
@@ -25,6 +25,21 @@ impl Provisioning {
     }
 
     pub fn build_with_schema(self, schema: u16) -> Result<ValidatedEpoch, SdkError> {
+        self.build_with_schema_and_observation(schema, None)
+    }
+
+    pub fn build_with_observation(
+        self,
+        observation: ObservationPolicy,
+    ) -> Result<ValidatedEpoch, SdkError> {
+        self.build_with_schema_and_observation(SCHEMA_VERSION_V3, Some(observation))
+    }
+
+    pub fn build_with_schema_and_observation(
+        self,
+        schema: u16,
+        observation: Option<ObservationPolicy>,
+    ) -> Result<ValidatedEpoch, SdkError> {
         let Self {
             deployment,
             profile,
@@ -64,6 +79,7 @@ impl Provisioning {
             skew,
             schema,
             trust_digest: trust_digest(profile.commitment_suite(), &trust),
+            observation,
         };
 
         Ok(ValidatedEpoch::validate(policy, trust)?)

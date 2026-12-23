@@ -23,6 +23,7 @@ fn epoch_activation_rejects_switching_enforcement_mode() {
         skew: 30,
         schema: SCHEMA_VERSION,
         trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust2),
+        observation: None,
     };
     let epoch2 = ValidatedEpoch::validate(policy2, trust2).unwrap();
     assert!(
@@ -122,6 +123,7 @@ fn epoch_rotation_preserves_revocation_cutoff() {
                     skew: 30,
                     schema: SCHEMA_VERSION,
                     trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &trust),
+                    observation: None,
                 };
                 ValidatedEpoch::validate(policy, trust).unwrap()
             };
@@ -297,6 +299,7 @@ fn retired_key_cannot_return_after_cutoff() {
             skew: 30,
             schema: SCHEMA_VERSION,
             trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &ep2_trust),
+            observation: None,
         };
         let ep2 = ValidatedEpoch::validate(ep2_policy, ep2_trust).unwrap();
         let ep3 = make_epoch(3, &root_pub, &gw_pub, &deployment, now);

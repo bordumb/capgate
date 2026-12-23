@@ -154,3 +154,67 @@ fn a_pinned_client_refuses_a_gateway_with_another_key() {
         Err(RuntimeError::Crypto(_))
     ));
 }
+
+#[test]
+fn in_process_source_skips_socket_handshakes_and_honors_socket_revocation() {
+    use super::revocation::SessionRevocationTracker;
+    use capgate_runtime::{
+        Gateway,
+        in_process::{GatewayObserver, InProcessPort},
+    };
+    use capgate_sdk::sign_revoke_submission;
+
+    let tracker = Arc::new(SessionRevocationTracker::default());
+    let tracker_srv = Arc::clone(&tracker);
+    let fx = LiveGatewayFixture::start_observed(
+        "inproc-src",
+        SCHEMA_VERSION_V2,
+        |_| {},
+        move |gw| tracker_srv.sync_from_gateway(gw),
+    );
+    let (_relay_sock, connections) = counting_relay(&fx.sock_path);
+    let leaf = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let chain = read_grant(&fx, &leaf);
+    let tracker_obs = Arc::clone(&tracker);
+    let obs: GatewayObserver = Arc::new(move |gw: &Gateway| tracker_obs.sync_from_gateway(gw));
+    let port = InProcessPort::open(
+        Arc::clone(&fx.shared_gateway),
+        None,
+        &leaf,
+        &chain,
+        Some(obs),
+    )
+    .unwrap();
+    let mut source = KeyringGatewaySource::connect_in_process(
+        leaf,
+        chain.clone(),
+        fx.epoch.clone(),
+        port,
+        fx.now,
+        Some(Arc::clone(&tracker)),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        assert!(
+            read_login(&mut source, fx.now)
+                .unwrap()
+                .starts_with(b"pub fn login")
+        );
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+
+    // Revoke over the authenticated Unix socket and verify the in-process source fails closed.
+    let revoke_bytes =
+        sign_revoke_submission(chain.raw(), 0, &fx.root_kp, fx.epoch.policy(), fx.now).unwrap();
+    let mut rev_client = GatewayClient::connect(&fx.sock_path, &fx.gw_pub, &fx.root_kp).unwrap();
+    let rev_res = rev_client.submit_revoke(&revoke_bytes).unwrap();
+    assert_eq!(
+        rev_res.decision.decision,
+        capgate_protocol::DecisionKind::RevokedAck
+    );
+    assert!(matches!(
+        read_login(&mut source, fx.now),
+        Err(VfsFault::Denied)
+    ));
+    source.close_observations().unwrap();
+}

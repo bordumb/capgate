@@ -6,6 +6,11 @@ impl StateStore {
         load_current_epoch(&self.conn)
     }
 
+    pub fn all_epochs(&self) -> Result<BTreeMap<u64, ValidatedEpoch>, RuntimeError> {
+        let dep = self.current_epoch()?.policy().deployment.clone();
+        load_all_epochs(&self.conn, &dep)
+    }
+
     /// Return the persisted `[valid_from, valid_until)` activation schedule for all stored epochs.
     pub fn epoch_intervals(&self) -> Result<Vec<EpochInterval>, RuntimeError> {
         let current = self.current_epoch()?;
@@ -198,7 +203,7 @@ pub(crate) fn load_current_epoch(conn: &Connection) -> Result<ValidatedEpoch, Ru
         .map_err(|e| RuntimeError::State(e.to_string()))?;
     let p = PolicyRecord::decode_exact(&p_bytes)?;
     let t = TrustBundle::decode_exact(&t_bytes)?;
-    Ok(ValidatedEpoch::validate(p, t)?)
+    Ok(ValidatedEpoch::validate_with_observable_adapters(p, t)?)
 }
 
 pub(super) fn validate_window_bounds(
@@ -561,7 +566,7 @@ pub(super) fn load_all_epochs(
         let (ep_num, p_b, t_b, db_digest) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
         let p = PolicyRecord::decode_exact(&p_b)?;
         let t = TrustBundle::decode_exact(&t_b)?;
-        let ep = ValidatedEpoch::validate(p, t)?;
+        let ep = ValidatedEpoch::validate_with_observable_adapters(p, t)?;
         if ep.policy().epoch != ep_num as u64 {
             return Err(RuntimeError::Epoch(crate::EpochError::EpochMismatch));
         }

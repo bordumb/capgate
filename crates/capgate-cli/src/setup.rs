@@ -1,6 +1,10 @@
 use super::CliResult;
-use super::args::{ParsedArgs, parse_duration_s, parse_mode, parse_profile, parse_suite};
-use capgate_protocol::{SCHEMA_VERSION, SCHEMA_VERSION_V2, to_hex};
+use super::args::{
+    ParsedArgs, parse_duration_s, parse_mode, parse_profile, parse_read_log_mode, parse_suite,
+};
+use capgate_protocol::{
+    ObservationPolicy, SCHEMA_VERSION, SCHEMA_VERSION_V2, SCHEMA_VERSION_V3, to_hex,
+};
 use capgate_runtime::{ProvisionFiles, migrate_epoch_windows};
 use capgate_sdk::{Provisioning, generate_keypair, load_effective_intervals, load_public_key};
 
@@ -46,6 +50,7 @@ pub(super) fn provision(rest: &[String]) -> CliResult<()> {
             "--ttl-limit",
             "--skew",
             "--schema",
+            "--read-log",
             "--root-pub",
             "--gateway-pub",
             "--valid-from",
@@ -61,15 +66,23 @@ pub(super) fn provision(rest: &[String]) -> CliResult<()> {
     let epoch_num = p.number("--epoch")?;
     let valid_from = p.number("--valid-from")?;
     let valid_until = p.number("--valid-until")?;
-    let schema = match p.opt_number("--schema")? {
-        None => SCHEMA_VERSION,
-        Some(1) => SCHEMA_VERSION,
-        Some(2) => SCHEMA_VERSION_V2,
-        Some(other) => return Err(format!("unsupported policy schema: {other}").into()),
+    let read_log = p.opt("--read-log").map(parse_read_log_mode).transpose()?;
+    let schema = match (p.opt_number("--schema")?, read_log) {
+        (None, None) => SCHEMA_VERSION,
+        (None, Some(_)) | (Some(3), Some(_)) => SCHEMA_VERSION_V3,
+        (Some(1), None) => SCHEMA_VERSION,
+        (Some(2), None) => SCHEMA_VERSION_V2,
+        (Some(3), None) => {
+            return Err("policy schema 3 requires --read-log fast|strict".into());
+        }
+        (Some(_), Some(_)) => {
+            return Err("--read-log requires policy schema 3 (or omit --schema)".into());
+        }
+        (Some(other), None) => return Err(format!("unsupported policy schema: {other}").into()),
     };
     let root = p.path("--root-pub")?;
     let gateway = p.path("--gateway-pub")?;
-    let validated = Provisioning {
+    let prov = Provisioning {
         deployment: p.deployment()?,
         profile: parse_profile(p.req("--profile")?)?,
         mode: parse_mode(p.req("--mode")?)?,
@@ -84,8 +97,13 @@ pub(super) fn provision(rest: &[String]) -> CliResult<()> {
         gateway: load_public_key(gateway)?,
         valid_from,
         valid_until,
-    }
-    .build_with_schema(schema)?;
+    };
+    let validated = match read_log {
+        Some(release) => {
+            prov.build_with_observation(ObservationPolicy::default_filesystem(release))?
+        }
+        None => prov.build_with_schema(schema)?,
+    };
     ProvisionFiles {
         root_public: Some(root),
         gateway_public: Some(gateway),

@@ -64,6 +64,7 @@ fn build_epoch(
         skew: 30,
         schema,
         trust_digest: td,
+        observation: None,
     };
     ValidatedEpoch::validate(policy, trust).unwrap()
 }

@@ -86,12 +86,10 @@ impl ChannelTarget {
         Ok(target)
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn host(&self) -> &str {
         &self.host
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub const fn port(&self) -> u16 {
         self.port
     }

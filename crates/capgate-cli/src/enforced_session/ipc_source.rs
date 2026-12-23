@@ -213,7 +213,6 @@ impl KeyringGatewaySource {
     }
 
     /// Connect an embedded session directly via its verified [`InProcessPort`] (`Spec 0038 §3.1`).
-    #[cfg(any(target_os = "linux", test))]
     pub fn connect_in_process(
         leaf_key: KeyPair,
         primary_chain: DelegationChain,
@@ -688,7 +687,6 @@ impl KeyringGatewaySource {
     }
 
     /// Cleanly close any fast observation stream on session shutdown (`Spec 0038 §3.4 item 6`).
-    #[cfg(any(target_os = "linux", test))]
     pub fn close_observations(&self) -> Result<(), String> {
         if let GatewayTransport::InProcess(port) = &self.transport {
             port.close_observations()
@@ -714,31 +712,22 @@ impl KeyringGatewaySource {
             return None;
         }
         let expected_digest = *self.epoch.policy_digest().as_bytes();
-        let attempt = match obs.release() {
-            ObservationRelease::Strict => {
-                match port.active_policy_matches(&expected_digest) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        self.routes[route_idx].sequence = SequenceHint::Stopped;
-                        return Some(Err(VfsFault::Denied));
-                    }
-                    Err(err) => {
-                        self.routes[route_idx].sequence = SequenceHint::Refresh;
-                        return Some(Err(fault_from_gateway_error(&err)));
-                    }
-                }
-                port.submit_strict_observation(
-                    &self.leaf_key,
-                    &self.routes[route_idx].chain,
-                    call.clone(),
-                )
-            }
-            ObservationRelease::Fast => port.submit_fast_observation_for_policy(
-                &expected_digest,
-                &self.routes[route_idx].chain,
-                call.clone(),
-            ),
-        };
+        let attempt = dispatch_observation_attempt(
+            port,
+            obs.release(),
+            &expected_digest,
+            &self.leaf_key,
+            &self.routes[route_idx].chain,
+            call,
+        );
+        self.apply_observation_attempt(route_idx, attempt)
+    }
+
+    fn apply_observation_attempt(
+        &mut self,
+        route_idx: usize,
+        attempt: Result<ObservationOutcome, RuntimeError>,
+    ) -> Option<Result<Vec<u8>, VfsFault>> {
         match attempt {
             Ok(ObservationOutcome::Recorded {
                 seq,
@@ -751,7 +740,9 @@ impl KeyringGatewaySource {
                     .map_or(SequenceHint::Stopped, SequenceHint::Ready);
                 match outcome {
                     ExecOutcome::Succeeded => Some(output.ok_or(VfsFault::ExecutionFailed)),
-                    _ => Some(Err(VfsFault::ExecutionFailed)),
+                    ExecOutcome::Failed | ExecOutcome::NotExecuted | ExecOutcome::Unknown => {
+                        Some(Err(VfsFault::ExecutionFailed))
+                    }
                 }
             }
             Ok(ObservationOutcome::FallbackIndividual) => None,
@@ -763,6 +754,29 @@ impl KeyringGatewaySource {
                 self.routes[route_idx].sequence = SequenceHint::Refresh;
                 Some(Err(fault_from_gateway_error(&err)))
             }
+        }
+    }
+}
+
+fn dispatch_observation_attempt(
+    port: &InProcessPort,
+    release: ObservationRelease,
+    expected_digest: &[u8; 64],
+    leaf_key: &KeyPair,
+    chain: &DelegationChain,
+    call: &TypedToolCall,
+) -> Result<ObservationOutcome, RuntimeError> {
+    match release {
+        ObservationRelease::Strict => {
+            if !port.active_policy_matches(expected_digest)? {
+                return Err(RuntimeError::Conflict(
+                    "active gateway policy disagrees with session policy",
+                ));
+            }
+            port.submit_strict_observation(leaf_key, chain, call.clone())
+        }
+        ObservationRelease::Fast => {
+            port.submit_fast_observation_for_policy(expected_digest, chain, call.clone())
         }
     }
 }

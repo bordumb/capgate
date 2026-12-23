@@ -137,7 +137,6 @@ impl ProgramDir {
         &self.path
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn is_same_dir(&self, meta: &std::fs::Metadata) -> bool {
         self.id == (meta.dev(), meta.ino())
     }

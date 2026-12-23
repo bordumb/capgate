@@ -12,7 +12,6 @@ pub(crate) struct Traffic {
     pub refused: BTreeMap<&'static str, u64>,
 }
 
-#[cfg(target_os = "linux")]
 impl Traffic {
     /// Leave out the one refusal that Capgate's own startup check causes.
     pub fn without_startup_check(mut self) -> Self {

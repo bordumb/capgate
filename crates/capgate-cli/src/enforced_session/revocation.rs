@@ -5,7 +5,6 @@
 //! ACK is written to the Unix socket so the very next `read(2)` / `write(2)` / `lookup(2)`
 //! returns `EACCES` with zero stale window.
 
-#[cfg(any(target_os = "linux", test))]
 use capgate_runtime::{Gateway, StateStore};
 use capgate_sdk::TombstoneKey;
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,7 +50,6 @@ impl SessionRevocationTracker {
 
     /// Synchronously inspect `gw` (including fast observation halt state) and its backing `store`
     /// for any committed revocation or export/observation halt.
-    #[cfg(any(target_os = "linux", test))]
     pub fn sync_from_gateway(&self, gw: &Gateway) {
         if gw.is_observation_halted() {
             let mut guard = self.lock();
@@ -66,7 +64,6 @@ impl SessionRevocationTracker {
 
     /// Synchronously inspect `store` for any committed revocation or export halt.
     /// Must run before the gateway writes a revocation ACK back over IPC.
-    #[cfg(any(target_os = "linux", test))]
     pub fn sync_from_store(&self, store: &StateStore) {
         let mut guard = self.lock();
         let mut changed = false;
@@ -109,7 +106,6 @@ impl SessionRevocationTracker {
     }
 
     /// Mark the tracker halted when the embedded gateway thread stops or errors.
-    #[cfg(any(target_os = "linux", test))]
     pub fn mark_halted(&self) {
         let mut guard = self.lock();
         if !guard.halted {

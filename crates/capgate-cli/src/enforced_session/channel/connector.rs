@@ -249,7 +249,10 @@ mod tests {
             call(9, 0, vec![1], good),
             call(9, 0, vec![], "connect/api.example.com"),
         ] {
-            assert!(connector.derive_cost(&bad).is_err());
+            assert!(matches!(
+                connector.derive_cost(&bad),
+                Err(RuntimeError::Executor(_))
+            ));
             assert!(matches!(
                 connector.execute(&[0; 32], &bad, ProfileId::Default),
                 AdapterExecOutcome::ConfirmedNoEffect(_)

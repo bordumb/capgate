@@ -1428,3 +1428,351 @@ print("FROZEN_WRITER_DENIED_OK", flush=True)
         assert_eq!(explain_json["coverage"]["effects_verified"], json!(1));
     }
 }
+
+#[cfg(target_os = "macos")]
+mod macos_native_acceptance {
+    use super::*;
+    use crate::linked_projects::{
+        LinkedProjectCleanup, TempDirGuard, json_out, lock_registry, run_capgate,
+        setup_dirty_project,
+    };
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+
+    fn macos_enforced_ready() -> bool {
+        capgate_files::HostContainmentCapabilities::probe().enforced_ready()
+    }
+
+    fn link_enforced_project(tmp: &Path) -> (PathBuf, LinkedProjectCleanup) {
+        let (proj, mut cleanup) = setup_dirty_project(tmp);
+        fs::write(proj.join(".env"), "PROD_KEY=do-not-leak\n").expect("env");
+        fs::create_dir_all(proj.join("src/other")).expect("sibling");
+        fs::write(proj.join("src/other/private.rs"), "TOP_SECRET\n").expect("private");
+        let init = run_capgate(Some(&proj), &["init", "--mode", "enforced", "--json"], &[]);
+        assert!(
+            init.status.success(),
+            "init failed: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        cleanup.track_home(PathBuf::from(json_out(&init)["home_dir"].as_str().unwrap()));
+        (proj, cleanup)
+    }
+
+    fn apply_review(proj: &Path, sid: &str) -> (Value, std::process::Output) {
+        let rev_out = run_capgate(Some(proj), &["review", sid, "--json"], &[]);
+        let rev_json = crate::linked_projects::json_err(&rev_out);
+        let rev_id = rev_json["next_command"][4]
+            .as_str()
+            .expect("review id in next_command");
+        let applied = run_capgate(
+            Some(proj),
+            &["review", sid, "--apply", rev_id, "--json"],
+            &[],
+        );
+        (rev_json, applied)
+    }
+
+    #[test]
+    fn macos_enforced_atomic_save_applies_without_appledouble() {
+        if !macos_enforced_ready() {
+            return;
+        }
+        let _serial = lock_registry();
+        let tmp = TempDirGuard::new("mac-atomic-save");
+        let (proj, _cleanup) = link_enforced_project(tmp.path());
+        let save_py = "import os, pathlib\n\
+            pathlib.Path('src/auth/.tmp_patch').write_text('pub fn patched() -> bool { true }\\n')\n\
+            os.replace('src/auth/.tmp_patch', 'src/auth/patch.rs')\n\
+            assert pathlib.Path('src/auth/patch.rs').read_text() == 'pub fn patched() -> bool { true }\\n'\n";
+        let out = run_capgate(
+            Some(&proj),
+            &[
+                "run",
+                "--allow",
+                "src/auth",
+                "--",
+                "/usr/bin/python3",
+                "-c",
+                save_py,
+            ],
+            &[],
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "atomic save failed: {err}");
+        let sid = err.split("session=").nth(1).expect("session id")[..8].to_owned();
+        let (rev_json, applied) = apply_review(&proj, &sid);
+        let rev_str = rev_json.to_string();
+        assert!(
+            !rev_str.contains("._"),
+            "macOS AppleDouble sidecar leaked into review overlay: {rev_str}"
+        );
+        assert!(
+            applied.status.success(),
+            "apply failed: {}",
+            String::from_utf8_lossy(&applied.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(proj.join("src/auth/patch.rs")).unwrap(),
+            "pub fn patched() -> bool { true }\n"
+        );
+    }
+
+    const OPEN_FD_REVOKE_PY: &str = r#"
+import errno, os, sys, time
+fd = os.open("src/auth/login.rs", os.O_RDONLY)
+assert os.pread(fd, 16, 0).startswith(b"pub fn login")
+sys.stdout.write("OPENED\n")
+sys.stdout.flush()
+deadline = time.time() + 15.0
+while time.time() < deadline:
+    try:
+        os.pread(fd, 16, 0)
+        time.sleep(0.05)
+    except OSError as e:
+        assert e.errno == errno.EACCES, f"expected EACCES, got {e}"
+        print("REVOKED_EACCES")
+        os.close(fd)
+        sys.exit(0)
+sys.exit(2)
+"#;
+
+    const OUTBOUND_CHANNEL_PY: &str = r#"
+import os, socket, sys, urllib.parse
+forbidden_port = int(sys.argv[1])
+parsed = urllib.parse.urlparse(os.environ["HTTPS_PROXY"])
+assert parsed.hostname == "127.0.0.1" and parsed.port
+for target in [("1.1.1.1", 443), ("127.0.0.1", forbidden_port)]:
+    try:
+        s = socket.create_connection(target, timeout=1.0)
+        s.close()
+        raise AssertionError(f"blocked target succeeded: {target}")
+    except OSError:
+        pass
+s = socket.create_connection(("127.0.0.1", parsed.port), timeout=2.0)
+s.sendall(b"CONNECT evil.example.com:443 HTTP/1.1\r\nHost: evil.example.com:443\r\n\r\n")
+reply = s.recv(256).decode("utf-8", errors="replace")
+s.close()
+assert reply.startswith("HTTP/1.1 403"), f"expected 403 refusal, got {reply!r}"
+print("MAC_CHANNEL_PINNED_OK")
+"#;
+
+    fn read_session_id(
+        stderr: std::process::ChildStderr,
+    ) -> (String, BufReader<std::process::ChildStderr>) {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 {
+            if let Some(sid) = line
+                .split("session=")
+                .nth(1)
+                .and_then(|r| r.split_whitespace().next())
+            {
+                return (sid.to_owned(), reader);
+            }
+            line.clear();
+        }
+        panic!("expected session id on stderr");
+    }
+
+    #[test]
+    fn macos_enforced_open_fd_revocation_cuts_off_pread_immediately() {
+        if !macos_enforced_ready() {
+            return;
+        }
+        let _serial = lock_registry();
+        let tmp = TempDirGuard::new("mac-open-fd-revoke");
+        let (proj, _cleanup) = link_enforced_project(tmp.path());
+        let mut child = Command::new(capgate_bin())
+            .current_dir(&proj)
+            .args([
+                "run",
+                "--allow",
+                "src/auth",
+                "--read-only",
+                "--",
+                "/usr/bin/python3",
+                "-c",
+                OPEN_FD_REVOKE_PY,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (sid, _keep_stderr_open) = read_session_id(child.stderr.take().unwrap());
+        let mut stdout_reader = BufReader::new(child.stdout.take().unwrap());
+        let mut marker = String::new();
+        stdout_reader.read_line(&mut marker).unwrap();
+        assert_eq!(marker.trim(), "OPENED");
+        let revoke = run_capgate(Some(&proj), &["revoke", &sid, "--json"], &[]);
+        assert!(
+            revoke.status.success(),
+            "capgate revoke failed: {}",
+            String::from_utf8_lossy(&revoke.stderr)
+        );
+        let mut after_line = String::new();
+        stdout_reader.read_line(&mut after_line).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(after_line.trim(), "REVOKED_EACCES");
+    }
+
+    #[test]
+    fn macos_enforced_outbound_channel_pins_loopback_and_blocks_direct_egress() {
+        if !macos_enforced_ready() {
+            return;
+        }
+        let _serial = lock_registry();
+        let tmp = TempDirGuard::new("mac-channel");
+        let (proj, _cleanup) = link_enforced_project(tmp.path());
+        let forbidden = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_arg = forbidden.local_addr().unwrap().port().to_string();
+        let out = run_capgate(
+            Some(&proj),
+            &[
+                "run",
+                "--allow",
+                "src/auth",
+                "--connect",
+                "api.example.com",
+                "--read-only",
+                "--",
+                "/usr/bin/python3",
+                "-c",
+                OUTBOUND_CHANNEL_PY,
+                &port_arg,
+            ],
+            &[],
+        );
+        assert!(
+            out.status.success(),
+            "macOS outbound channel run failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("MAC_CHANNEL_PINNED_OK"));
+        drop(forbidden);
+    }
+
+    const MACH_DENY_PROBE_PY: &str = r#"
+import ctypes, sys
+lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+bp = ctypes.c_uint32.in_dll(lib, "bootstrap_port").value
+assert bp != 0, "expected valid bootstrap_port"
+lib.bootstrap_look_up.argtypes = [ctypes.c_uint32, ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32)]
+lib.bootstrap_look_up.restype = ctypes.c_int
+for name in [
+    b"com.apple.pasteboard.1",
+    b"com.apple.SecurityServer",
+    b"com.apple.coreservices.launchservicesd",
+    b"com.apple.lsd.open",
+]:
+    port = ctypes.c_uint32(0)
+    rc = lib.bootstrap_look_up(bp, name, ctypes.byref(port))
+    assert rc != 0 and port.value == 0, f"sensitive Mach service reachable: {name!r} rc={rc} port={port.value}"
+print("MACH_DENY_VERIFIED_OK")
+"#;
+
+    #[test]
+    fn macos_enforced_blocks_sensitive_mach_services() {
+        if !macos_enforced_ready() {
+            return;
+        }
+        let _serial = lock_registry();
+        let tmp = TempDirGuard::new("mac-mach-deny");
+        let (proj, _cleanup) = link_enforced_project(tmp.path());
+        let out = run_capgate(
+            Some(&proj),
+            &[
+                "run",
+                "--allow",
+                "src/auth",
+                "--read-only",
+                "--",
+                "/usr/bin/python3",
+                "-c",
+                MACH_DENY_PROBE_PY,
+            ],
+            &[],
+        );
+        assert!(
+            out.status.success(),
+            "macOS Mach deny probe failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("MACH_DENY_VERIFIED_OK"));
+    }
+
+    fn wait_for_reaped_capgate_mounts_and_pid(child_pid: &str) -> (bool, bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            let mounts = Command::new("/sbin/mount").output().unwrap();
+            let mount_text = String::from_utf8_lossy(&mounts.stdout);
+            let no_mounts = !mount_text.contains("capgate://session");
+            let child_dead = !Command::new("/bin/kill")
+                .args(["-0", child_pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if no_mounts && child_dead {
+                return (true, true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let mounts = Command::new("/sbin/mount").output().unwrap();
+        let no_mounts = !String::from_utf8_lossy(&mounts.stdout).contains("capgate://session");
+        let child_dead = !Command::new("/bin/kill")
+            .args(["-0", child_pid])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        (no_mounts, child_dead)
+    }
+
+    #[test]
+    fn macos_enforced_sigkill_reaps_mount_and_child_process_group() {
+        if !macos_enforced_ready() {
+            return;
+        }
+        let _serial = lock_registry();
+        let tmp = TempDirGuard::new("mac-sigkill-reap");
+        let (proj, _cleanup) = link_enforced_project(tmp.path());
+        let mut child = Command::new(capgate_bin())
+            .current_dir(&proj)
+            .args([
+                "run",
+                "--allow",
+                "src/auth",
+                "--read-only",
+                "--",
+                "/usr/bin/python3",
+                "-c",
+                "import os, sys, time; print(f'READY {os.getpid()}', flush=True); time.sleep(60)",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let child_pid = line
+            .trim()
+            .strip_prefix("READY ")
+            .expect("expected READY <pid>")
+            .to_owned();
+        child.kill().unwrap();
+        let _ = child.wait().unwrap();
+        let (no_mounts, child_dead) = wait_for_reaped_capgate_mounts_and_pid(&child_pid);
+        assert!(
+            no_mounts,
+            "leaked capgate://session mount remained after SIGKILL"
+        );
+        assert!(
+            child_dead,
+            "sandboxed child pid {child_pid} survived SIGKILL"
+        );
+    }
+}

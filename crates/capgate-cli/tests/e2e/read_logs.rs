@@ -1,6 +1,6 @@
-//! Linux enforced FUSE end-to-end tests for fast and strict read logs (`Spec 0038 §7`).
+//! Linux and macOS enforced end-to-end tests for fast and strict read logs (`Spec 0038 §7`, `Spec 0033 §7`).
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use crate::linked_projects::{REGISTRY_TEST_LOCK, TempDirGuard, run_capgate};
 use capgate_runtime::HostContainmentCapabilities;

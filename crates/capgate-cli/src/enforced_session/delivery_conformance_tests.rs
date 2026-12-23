@@ -10,7 +10,10 @@ use super::control::{
 };
 use super::ipc_source::{KeyringGatewaySource, SourceConnectParams};
 use super::link::{
-    host::{HostLinkOutcome, SingleAcceptLinkServer, serve_host_link},
+    host::{
+        HostLinkOutcome, LinkStream, SingleAcceptLinkServer, SingleAcceptLoopbackServer,
+        serve_host_link, serve_host_link_stream,
+    },
     wire::{
         GuestSessionStart, LINK_MAGIC, LINK_PROTOCOL_VERSION, LinkError, LinkFrame,
         MAX_ACTIVE_STREAMS, MAX_LINK_FILE_IO_BYTES, MAX_LINK_FRAME_BYTES, read_frame, write_frame,
@@ -1125,4 +1128,100 @@ fn shared_fate_kills_hung_hostile_guest_and_fails_fast_on_early_exit() {
         early_err.contains("guest process exited before connecting"),
         "unexpected early-exit error: {early_err}"
     );
+}
+
+fn decode_hex_32(hex: &str) -> [u8; 32] {
+    assert_eq!(hex.len(), 64);
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    out
+}
+
+#[test]
+fn loopback_link_server_enforces_token_auth_and_single_accept() {
+    // 1. Wrong 32-byte auth token fails closed and closes the listener immediately.
+    let mut bad_srv = SingleAcceptLoopbackServer::bind_loopback().unwrap();
+    let bad_port = bad_srv.port();
+    let bad_client = std::thread::spawn(move || {
+        let mut s = TcpStream::connect(("127.0.0.1", bad_port)).unwrap();
+        let _ = s.write_all(&[0xAAu8; 32]);
+    });
+    let err = bad_srv
+        .accept_authenticated(Duration::from_secs(2), || Ok(()))
+        .unwrap_err();
+    assert!(
+        err.contains("token mismatch"),
+        "expected auth token mismatch error, got {err}"
+    );
+    let _ = bad_client.join();
+    let second_err = TcpStream::connect(("127.0.0.1", bad_port)).unwrap_err();
+    assert!(
+        matches!(
+            second_err.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+        ),
+        "second connection after failed auth must be refused, got {second_err:?}"
+    );
+
+    // 2. Valid 32-byte token authenticates and runs a live CGLK file operation over TCP loopback.
+    let session = HarnessSession::start("loopback-tcp-link", false);
+    let port = SessionDeliveryPort::new(Arc::clone(&session.engine), None);
+    let mut ok_srv = SingleAcceptLoopbackServer::bind_loopback().unwrap();
+    let ok_port = ok_srv.port();
+    let token = decode_hex_32(&ok_srv.token_hex());
+    let peer = std::thread::spawn(move || {
+        let mut s = TcpStream::connect(("127.0.0.1", ok_port)).unwrap();
+        s.write_all(&token).unwrap();
+        write_frame(
+            &mut s,
+            0,
+            &LinkFrame::GuestReady {
+                protocol_version: LINK_PROTOCOL_VERSION,
+                helper_uid: 501,
+                helper_gid: 20,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_frame(&mut s).unwrap().1,
+            LinkFrame::SessionStart(_)
+        ));
+        write_frame(
+            &mut s,
+            1,
+            &LinkFrame::FileRequest(FileOpRequest::GetAttr {
+                ino: INO_ROOT,
+                fh: None,
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            read_frame(&mut s).unwrap().1,
+            LinkFrame::FileReply(Ok(FileOpReply::Attr { .. }))
+        ));
+        write_frame(
+            &mut s,
+            0,
+            &LinkFrame::GuestExited {
+                exit_code: 0,
+                degraded_detach: false,
+                ran_startup_check: false,
+            },
+        )
+        .unwrap();
+    });
+    let accepted = ok_srv
+        .accept_authenticated(Duration::from_secs(2), || Ok(()))
+        .unwrap();
+    let outcome = serve_host_link_stream(
+        LinkStream::Tcp(accepted),
+        &port,
+        sample_start_spec(false),
+        || false,
+    )
+    .unwrap();
+    assert_eq!(outcome.exit_code, 0);
+    peer.join().unwrap();
 }

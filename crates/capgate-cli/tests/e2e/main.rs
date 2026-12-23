@@ -1,8 +1,8 @@
-//! Tests that run real protected sessions. Most need Linux and are empty elsewhere.
+//! Tests that run real protected sessions on Linux (FUSE) and macOS (FSKit v3 + Seatbelt).
 
 mod everyday_commands;
 mod file_access;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../support/linked_projects.rs"]
 mod linked_projects;
 mod outbound_connections;

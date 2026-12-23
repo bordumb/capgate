@@ -250,7 +250,7 @@ fn resolve_everyday_init_mode(p: &ParsedArgs) -> CliResult<EnforcementMode> {
     match p.opt("--mode").map(parse_mode).transpose()? {
         Some(EnforcementMode::Enforced) => {
             if !caps.enforced_ready() {
-                return Err(CliError::new(
+                let mut err = CliError::new(
                     "enforced_unavailable",
                     format!(
                         "this host cannot run enforced mode (missing: {})",
@@ -262,24 +262,36 @@ fn resolve_everyday_init_mode(p: &ParsedArgs) -> CliResult<EnforcementMode> {
                     "init".into(),
                     "--mode".into(),
                     "cooperative".into(),
-                ])
-                .into());
+                ]);
+                if caps.os() == "macos" && !caps.macos_fskit_enabled() {
+                    err = err.with_why(
+                        "install CapgateFS.app and enable CapgateFS in System Settings -> General -> Login Items & Extensions -> File System Extensions",
+                    );
+                }
+                return Err(err.into());
             }
             Ok(EnforcementMode::Enforced)
         }
         Some(EnforcementMode::Cooperative) => Ok(EnforcementMode::Cooperative),
         None if caps.enforced_ready() => Ok(EnforcementMode::Enforced),
-        None => confirm_cooperative_mode_interactive(),
+        None => confirm_cooperative_mode_interactive(&caps),
     }
 }
 
-fn confirm_cooperative_mode_interactive() -> CliResult<EnforcementMode> {
+fn confirm_cooperative_mode_interactive(
+    caps: &HostContainmentCapabilities,
+) -> CliResult<EnforcementMode> {
     if !std::io::stdin().is_terminal() {
+        let why = if caps.os() == "macos" && !caps.macos_fskit_enabled() {
+            "enable CapgateFS in System Settings -> File System Extensions for enforced mode, or pass --mode cooperative"
+        } else {
+            "stdin is not interactive; pass --mode cooperative to confirm explicitly"
+        };
         return Err(CliError::new(
             "cooperative_confirmation_required",
             "this computer cannot enforce filesystem containment (cooperative mode only)",
         )
-        .with_why("stdin is not interactive; pass --mode cooperative to confirm explicitly")
+        .with_why(why)
         .with_next(vec![
             "capgate".into(),
             "init".into(),
@@ -289,6 +301,12 @@ fn confirm_cooperative_mode_interactive() -> CliResult<EnforcementMode> {
         .into());
     }
     let mut err = std::io::stderr().lock();
+    if caps.os() == "macos" && !caps.macos_fskit_enabled() {
+        writeln!(
+            err,
+            "CapgateFS is not enabled in System Settings -> General -> Login Items & Extensions -> File System Extensions."
+        )?;
+    }
     write!(
         err,
         "This computer cannot stop a command from reading other files (cooperative mode only).\n\

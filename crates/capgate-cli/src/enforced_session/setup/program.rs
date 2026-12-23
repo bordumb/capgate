@@ -11,6 +11,27 @@ pub(crate) const SYSTEM_DIRS: [&str; 7] = [
     "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
 ];
 
+#[cfg(target_os = "macos")]
+const MACOS_SYSTEM_DIRS: [&str; 5] = [
+    "/System",
+    "/Library",
+    "/usr/local",
+    "/Applications/Xcode.app",
+    "/Applications/Xcode-beta.app",
+];
+
+fn is_system_dir(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        SYSTEM_DIRS.iter().any(|dir| path.starts_with(dir))
+            || MACOS_SYSTEM_DIRS.iter().any(|dir| path.starts_with(dir))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        SYSTEM_DIRS.iter().any(|dir| path.starts_with(dir))
+    }
+}
+
 /// Places the session fills itself. A program directory there would be hidden or would replace
 /// part of the session.
 pub(crate) const SESSION_DIRS: &[&str] = &[
@@ -194,7 +215,7 @@ pub(crate) fn resolve_command(
     let real = found.canonicalize().map_err(|_| CommandError::NotFound)?;
     let opt = opt_dirs(Some(command), search_path);
     let visible = |path: &Path| {
-        SYSTEM_DIRS.iter().any(|dir| path.starts_with(dir))
+        is_system_dir(path)
             || opt.iter().any(|dir| path.starts_with(dir))
             || programs.iter().any(|dir| path.starts_with(dir.path()))
     };

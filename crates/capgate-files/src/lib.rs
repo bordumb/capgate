@@ -181,6 +181,8 @@ pub struct HostContainmentCapabilities {
     openat2_resolve_beneath: bool,
     seccomp_unotify: bool,
     user_ns_mount_isolation: bool,
+    macos_fskit_enabled: bool,
+    macos_seatbelt_available: bool,
     enforced_ready: bool,
 }
 
@@ -189,6 +191,11 @@ impl HostContainmentCapabilities {
     pub fn probe() -> Self {
         let os = std::env::consts::OS;
         let unprivileged = is_unprivileged_euid();
+        if os == "macos" {
+            let fskit = probe_macos_fskit_extension();
+            let seatbelt = Path::new("/usr/bin/sandbox-exec").is_file();
+            return Self::from_macos_parts(unprivileged, fskit, seatbelt);
+        }
         let fuse = os == "linux"
             && is_char_device_no_follow(Path::new("/dev/fuse"))
             && is_rw_accessible_cstr(c"/dev/fuse");
@@ -221,6 +228,28 @@ impl HostContainmentCapabilities {
             openat2_resolve_beneath,
             seccomp_unotify,
             user_ns_mount_isolation,
+            macos_fskit_enabled: false,
+            macos_seatbelt_available: false,
+            enforced_ready,
+        }
+    }
+
+    /// Deterministic constructor for macOS native FSKit v3 + Seatbelt preflight tests.
+    pub const fn from_macos_parts(
+        unprivileged_caller: bool,
+        macos_fskit_enabled: bool,
+        macos_seatbelt_available: bool,
+    ) -> Self {
+        let enforced_ready = unprivileged_caller && macos_fskit_enabled && macos_seatbelt_available;
+        Self {
+            os: "macos",
+            unprivileged_caller,
+            fuse_available: false,
+            openat2_resolve_beneath: false,
+            seccomp_unotify: false,
+            user_ns_mount_isolation: false,
+            macos_fskit_enabled,
+            macos_seatbelt_available,
             enforced_ready,
         }
     }
@@ -243,6 +272,12 @@ impl HostContainmentCapabilities {
     pub const fn user_ns_mount_isolation(&self) -> bool {
         self.user_ns_mount_isolation
     }
+    pub const fn macos_fskit_enabled(&self) -> bool {
+        self.macos_fskit_enabled
+    }
+    pub const fn macos_seatbelt_available(&self) -> bool {
+        self.macos_seatbelt_available
+    }
     pub const fn enforced_ready(&self) -> bool {
         self.enforced_ready
     }
@@ -250,6 +285,18 @@ impl HostContainmentCapabilities {
     /// Ordered list of missing prerequisites preventing `EnforcementMode::Enforced`.
     pub fn missing_enforced_prerequisites(&self) -> Vec<&'static str> {
         let mut missing = Vec::new();
+        if self.os == "macos" {
+            if !self.unprivileged_caller {
+                missing.push("unprivileged_euid");
+            }
+            if !self.macos_fskit_enabled {
+                missing.push("fskit_extension(dev.capgate.fs)");
+            }
+            if !self.macos_seatbelt_available {
+                missing.push("seatbelt_sandbox_exec");
+            }
+            return missing;
+        }
         if self.os != "linux" {
             missing.push("linux_kernel");
         }
@@ -270,6 +317,37 @@ impl HostContainmentCapabilities {
         }
         missing
     }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_fskit_extension() -> bool {
+    let mut candidates = Vec::new();
+    if let Ok(home) = account_home_dir() {
+        candidates.push(home.join("Applications/CapgateFS.app/Contents/MacOS/CapgateFS"));
+    }
+    candidates.push(std::path::PathBuf::from(
+        "/Applications/CapgateFS.app/Contents/MacOS/CapgateFS",
+    ));
+    for bin in candidates {
+        if !bin.is_file() {
+            continue;
+        }
+        let Ok(output) = std::process::Command::new(&bin).arg("--check").output() else {
+            continue;
+        };
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if stdout.contains("installed=true enabled=true") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn probe_macos_fskit_extension() -> bool {
+    false
 }
 
 #[cfg(unix)]

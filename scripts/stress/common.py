@@ -172,14 +172,17 @@ def detect_host_mode(bin_path: Path) -> str:
     if res.returncode == 0:
         try:
             doc = json.loads(res.stdout)
-            if doc.get("enforced_supported") or doc.get("mode") == "enforced":
+            if (
+                doc.get("enforced_ready")
+                or doc.get("enforced_supported")
+                or doc.get("mode") == "enforced"
+            ):
                 return "Enforced"
         except json.JSONDecodeError:
             pass
-    if sys.platform.startswith("linux"):
-        res2 = run_capgate(bin_path, ["session", "check", "--require-enforced"], timeout=15.0)
-        if res2.returncode == 0:
-            return "Enforced"
+    res2 = run_capgate(bin_path, ["session", "check", "--require-enforced"], timeout=15.0)
+    if res2.returncode == 0:
+        return "Enforced"
     return "Cooperative"
 
 

@@ -311,11 +311,24 @@ impl WorkspaceExecutor {
         #[cfg(not(target_os = "linux"))]
         {
             if mode == EnforcementMode::Enforced {
-                return Err(RuntimeError::Executor(
-                    "enforced mode requires Linux openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_XDEV); \
-                     select cooperative mode explicitly on non-Linux hosts"
-                        .into(),
-                ));
+                #[cfg(target_os = "macos")]
+                {
+                    let caps = capgate_files::HostContainmentCapabilities::probe();
+                    if !caps.enforced_ready() {
+                        return Err(RuntimeError::Executor(format!(
+                            "enforced mode on macOS requires CapgateFS and Seatbelt (missing: {})",
+                            caps.missing_enforced_prerequisites().join(", ")
+                        )));
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    return Err(RuntimeError::Executor(
+                        "enforced mode requires Linux openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_XDEV); \
+                         select cooperative mode explicitly on non-Linux hosts"
+                            .into(),
+                    ));
+                }
             }
             Ok(Self {
                 root: canon,
@@ -643,6 +656,15 @@ fn resolve_cooperative_target(
     rel_path: &str,
     op: CallOperation,
 ) -> Result<std::path::PathBuf, FilesystemError> {
+    #[cfg(unix)]
+    let root_dev = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(root)
+            .map_err(|e| {
+                FilesystemError::PreMutation(RuntimeError::Executor(format!("stat root: {e}")))
+            })?
+            .dev()
+    };
     let mut current = root.to_path_buf();
     let components: Vec<&str> = rel_path.split('/').collect();
     for (i, comp) in components.iter().enumerate() {
@@ -659,6 +681,15 @@ fn resolve_cooperative_target(
             return Err(FilesystemError::PreMutation(RuntimeError::Executor(
                 "symlink rejected".into(),
             )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.dev() != root_dev {
+                return Err(FilesystemError::PreMutation(RuntimeError::Executor(
+                    "cross-device mount traversal rejected".into(),
+                )));
+            }
         }
         if !is_last && !meta.is_dir() {
             return Err(FilesystemError::PreMutation(RuntimeError::Executor(

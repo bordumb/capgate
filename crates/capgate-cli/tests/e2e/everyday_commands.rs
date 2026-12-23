@@ -1,5 +1,5 @@
-//! Everyday `run --allow` on a real enforced Linux host (`Spec 0029 §2.2`).
-#![cfg(target_os = "linux")]
+//! Everyday `run --allow` on a real enforced Linux or macOS host (`Spec 0029 §2.2`, `Spec 0033 §7`).
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use crate::linked_projects::*;
 use std::fs;

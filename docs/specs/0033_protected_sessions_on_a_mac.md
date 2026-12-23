@@ -3,27 +3,34 @@
 **Status** In progress.
 
 **Evidence** Phase 1 (shared OS-independent session engine, typed `SessionDeliveryPort`,
-hostile-guest-safe `CGLK` host/guest IPC link with stream reaping, bounded 256 KiB file I/O
-framing, and shared-fate signal/crash teardown, two-process Linux helper, and case-only
-writeback collision/rename/ancestor refusal) is implemented in
-[port.rs](../../crates/capgate-cli/src/enforced_session/port.rs),
-[link/wire.rs](../../crates/capgate-cli/src/enforced_session/link/wire.rs),
-[link/host.rs](../../crates/capgate-cli/src/enforced_session/link/host.rs),
-[link/guest.rs](../../crates/capgate-cli/src/enforced_session/link/guest.rs), and
-[writeback.rs](../../crates/capgate-cli/src/writeback.rs), verified on macOS and Linux
-(including live two-process `CAPGATE_ENFORCED_TRANSPORT=link` Linux kernel FUSE runs) by
-[delivery_conformance_tests.rs](../../crates/capgate-cli/src/enforced_session/delivery_conformance_tests.rs)
-and the case-collision preflight unit suite in `writeback.rs`. Remaining gates (Phase 2):
-native macOS FSKit v3 + Seatbelt containment adapter plugging into `SessionDeliveryPort`,
-end-to-end macOS enforced runs, hostile-agent stress harness on macOS, benchmarks, and
-clean-Mac human trials.
+hostile-guest-safe `CGLK` host/guest IPC link, two-process Linux helper, and case-only
+writeback collision/rename/ancestor refusal) and Phase 2 (native macOS 27+ `CapgateFS`
+FSKit v3 extension in [CapgateFSExtension.swift](../../macos/CapgateFS/Sources/CapgateFSExtension.swift)
+and [CglkClient.swift](../../macos/CapgateFS/Sources/CglkClient.swift), authenticated
+loopback `CGLK` link in [link/host.rs](../../crates/capgate-cli/src/enforced_session/link/host.rs),
+default-deny Seatbelt profile builder in [macos/seatbelt.rs](../../crates/capgate-cli/src/enforced_session/macos/seatbelt.rs),
+macOS enforced session launcher in [macos/session.rs](../../crates/capgate-cli/src/enforced_session/macos/session.rs),
+and `HostContainmentCapabilities` macOS probe in [capgate-files/src/lib.rs](../../crates/capgate-files/src/lib.rs))
+are implemented and verified live on macOS 27.4 (`Darwin/arm64`) and Linux (`aarch64`):
+`scripts/stress/run.sh --trial hostile-agent --verify-negative-controls --strict-exit`
+passed in macOS `Enforced` mode with **0 escapes across 13 attacks** (vs 5 escapes without
+Capgate, both negative controls caught); `cargo test -p capgate-cli --test e2e` passed
+live on macOS (including `macos_enforced_open_fd_revocation_cuts_off_pread_immediately`,
+`macos_enforced_atomic_save_applies_without_appledouble`,
+`macos_enforced_outbound_channel_pins_loopback_and_blocks_direct_egress`,
+all 6 `everyday_commands` tests, and `enforced_fuse_thousand_file_fast_search_and_strict_verification`
+measuring 1,000 × 8 KiB files in 3.08 s debug / 1,460 B/file and 20-file strict mode in 621 ms).
+Remaining gate before marking Complete: clean-Mac human trial with an independent user (§7).
 
 > **Two existing problems had to be fixed first.** Both are now fixed on Linux. See
 > [§2.1](#21-two-problems-fixed-first).
 
-This specification makes `capgate run` protect files on a Mac as it does on Linux.
-Each session runs in a small, disposable Linux virtual machine (VM). The project,
-the keys and every decision stay on the Mac. It builds on
+This specification makes `capgate run` protect files on a Mac as it does on Linux, using
+native macOS containment: an Apple [FSKit](https://developer.apple.com/documentation/fskit)
+v3 user-space filesystem extension (`CapgateFS`) mounted per session and paired with a
+default-deny macOS Seatbelt (`sandbox-exec`) process sandbox. Native Mac tools run directly
+on the Mac with no Linux virtual machine, while the project, keys, review staging and every
+authorization decision stay inside Capgate's shared host session engine. It builds on
 [design philosophy](0000_design_philosophy.md),
 [enforced Linux sessions](0026_linux_enforced_fuse_sessions_and_hot_reload.md),
 [everyday commands](0029_ergonomic_cli_porcelain_and_deployment_homes.md),
@@ -34,90 +41,98 @@ the keys and every decision stay on the Mac. It builds on
 
 > I work on a Mac. I want an agent to fix the login bug while I'm at lunch. It
 > may use `src/auth`. My `.env` file and my other projects should be out of its
-> reach, not just against the rules. I don't want to learn about virtual machines.
+> reach, not just against the rules. I want my normal Mac tools (`git`, `python3`,
+> `clang`, editors and coding agents) to work without learning about virtual machines.
 
-The owner sets up once and agrees to one download.
+The owner enables Capgate's File System Extension once in System Settings:
 
 ```console
 $ capgate init
-Protected sessions on a Mac run inside a small Linux system.
-Download it now? 60 MB, once. [y/N] y
+Enable CapgateFS in System Settings → General → Login Items & Extensions → File System Extensions.
+Opening System Settings...
 Linked payments · protected
 $ capgate run --allow src/auth --ttl 1h -- ./fix-login.sh
-Session 9f8a7b6c · src/auth · 1 hour · protected (Linux)
+Session 9f8a7b6c · src/auth · 1 hour · protected (macOS)
 ```
 
 They review the result on the Mac, in the same project folder, with the same
 commands as on Linux. `capgate revoke` works from any Mac terminal, and the next
-read inside the session fails.
+read on an already-open file inside the session fails immediately with `EACCES`.
 
-The names, wording and download size are illustrative.
+The names and wording above are illustrative.
 
 ### What this version promises
 
-- The session can reach only the files its grant allows. The rest of the project,
-  the owner's other files and Capgate's keys are never placed in the VM.
-- The VM has no network device. Its only way out is a connection to Capgate.
-- Revocation and expiry are decided on the Mac, for every read and write.
-- If protection cannot start, the command does not run.
+- **Authorized files only.** The session's working directory is a per-session FSKit mount
+  backed exclusively by Capgate's shared host session engine over a private, single-accept
+  `CGLK` link. The rest of the project, other folders under `/Users`, and Capgate's keys
+  and state files are denied by the default-deny Seatbelt sandbox.
+- **No ungranted network.** The Seatbelt sandbox denies all network access by default. When
+  an outbound channel is granted ([Spec 0031](0031_outbound_channels_for_enforced_sessions.md)),
+  Seatbelt allows connecting only to Capgate's single local loopback channel endpoint;
+  Capgate's host-side `CONNECT` + TLS SNI + public-IP + grant checks remain identical to Linux.
+- **Instant open-handle revocation.** Every `open` grants `FSKernelCacheCoherencyTypeNoCache`,
+  so every `read`, `pread`, `write`, `lookup`, `readdir`, `create`, `unlink`, and `rename`
+  crosses to Capgate's shared host engine. Revoking or expiring a grant fails the very next
+  `read`/`pread`/`write` on an already-open file descriptor immediately with `EACCES`.
+- **Native Mac programs run natively.** Standard macOS binaries (`git`, `python3`, `clang`,
+  `swift`, `node`, Homebrew tools, and coding agents) run directly without cross-compilation
+  or a guest Linux image.
+- **Fail closed.** If the FSKit extension is missing or disabled, or if mounting or Seatbelt
+  confinement fails, the command does not run and Capgate never silently downgrades to
+  cooperative mode.
 
 ### What it does not promise
 
-- **Mac programs do not run in the session.** Xcode, Swift for Apple platforms and
-  Mac builds of other tools do not work there. Programs must be built for Linux
-  on ARM.
-- **Installed packages may not carry over.** A dependency folder filled on the Mac
-  can contain Mac binaries.
-- **The limits of Linux sessions still apply.** The project folder does not allow
-  programs in it to run and refuses to map its files into memory. Many builds and
-  some Git commands need one or both.
-- **A session keeps what it has already read** until it ends.
-- **It depends on Apple's virtualization and the Linux kernel.** A flaw that lets
-  code escape the VM defeats it.
-- **Intel Macs are not covered.**
+- **Already-faulted `mmap` pages stay readable until the process exits.** Under
+  `FSKernelCacheCoherencyTypeNoCache`, unfaulted pages of an `mmap`'d file hit FSKit `read`
+  after revocation and immediately fail with `EACCES` (`SIGBUS`). However, pages that were
+  already faulted into the process's address space before revocation remain readable until
+  the process ends: calling Apple's `setCacheState(.revoke)` requires the restricted
+  `com.apple.developer.fskit.fsmodule` entitlement (`kIOReturnNotPermitted` without it),
+  and macOS Seatbelt cannot intercept `mmap(fd)` per mount. Like bytes a process already
+  copied into its heap, a session keeps bytes it has already faulted until it ends.
+- **Programs inside the protected workspace cannot execute.** Seatbelt denies
+  `process-exec` inside the session mount (matching Linux's `noexec` workspace mount).
+  System binaries, Homebrew, Xcode, owner-approved `--program` directories, and the
+  session's private scratch directory remain executable.
+- **Requires macOS 27+ (FSKit v3) with a one-time System Settings toggle.** Earlier macOS
+  releases lack `FSGenericURLResource` + `FSVolume.DataCacheHandler` no-cache coherency and
+  refuse `--mode enforced` explicitly.
+- **Depends on Apple's kernel (FSKit + Seatbelt).** A kernel vulnerability that escapes
+  Seatbelt or FSKit defeats confinement, just as a Linux kernel escape defeats Linux
+  namespaces and seccomp.
 
 ## 2. Where we start from
 
 | Today | Consequence |
 |---|---|
 | On a Mac, `--mode enforced` is refused. Only `cooperative` mode runs. | A command can read any file the owner can. |
-| The mount, the process isolation and the memory-map guard use Linux kernel features. | They need a Linux kernel, not only a port of the code. |
-| The file rules, gateway client and review overlay do not depend on Linux. They are compiled for Linux and tests only. | Until they run in production on both systems behind one shared port, Mac and Linux take different runtime paths and can drift. |
-| The FUSE bridge calls the file engine directly, in one process. | Separating the mount adapter from the shared session engine lets Linux call it in-process while macOS carries the exact same requests across a VM link. |
+| Phase 1 already extracted the OS-independent session engine, `SessionDeliveryPort`, and bounded `CGLK` link protocol. | macOS and Linux can share 100% of grant checks, open-handle revocation, review staging, keyring hot-reload, and outbound policy with zero `target_os` branches in the core engine. |
+| An earlier draft considered a disposable Linux VM (`Virtualization.framework`). | That would have blocked every native Mac tool (`xcode`, `swift`, Mac builds of `node`/agents) and required shipping and updating a 60 MB Linux image. |
 
-**One check on a real Mac.** On 22 December 2026, on an M1 Max running macOS 27.4,
-we started a Linux 6.12 VM through Apple's
-[Virtualization framework](https://developer.apple.com/documentation/virtualization).
-It had no network device and no shared folder.
+**Empirical validation on a real Mac (23 December 2026, Apple Silicon M1 Max, macOS 27.4 `26D5036g`).**
+We built a standalone Apple-Development-signed FSKit v3 extension (`FSGenericURLResource` +
+`FSVolume.Handler` + `FSVolume.ReadWriteHandler` + `FSVolume.DataCacheHandler`) with **zero
+restricted Apple entitlements**, enabled it once in System Settings, mounted it unprivileged
+via `mount -F`, and tested it live alongside a default-deny `sandbox-exec` profile:
 
-| Question | Result |
+| Question | Observed result |
 |---|---|
-| Do Capgate's own Linux tests pass there? | Yes. All four enforced-session tests passed as an ordinary user. |
-| How long until Linux runs its first program? | About 0.2 seconds of guest time. The Mac received the first connection from it within 0.75 seconds of launch. |
-| What does a trip to the Mac cost? | About 0.2 ms at the median and 2 ms at the 99th percentile, for a 4 KiB reply, with a second VM running. |
-| Does the launcher need Apple's virtualization entitlement? | Yes. Without it the VM was refused. A local, ad hoc signature was enough on this machine. |
-
-The kernel came from another product installed on that Mac, and the whole session
-ran inside the VM. The split in §3.1 has not been built or tested.
+| Does unprivileged `mount -F` + `umount` work with zero admin popups? | Yes. Mounted and unmounted cleanly as an ordinary user after the one-time System Settings toggle. |
+| Does `FSKernelCacheCoherencyTypeNoCache` cut off an already-open fd immediately on revocation? | Yes. On a 64 KiB file, `pread(0, 16)` succeeded before revocation; immediately after revocation, both `pread(0, 16)` and `pread(32768, 16)` on the **exact same open fd** failed with `EACCES` (zero stale bytes). |
+| What happens if a process `mmap`s a file before revocation? | Unfaulted pages (`mmap[32768:32776]`) hit FSKit `read` -> `EACCES` -> immediate `SIGBUS`. Already-faulted page 0 stayed readable because `setCacheState(.revoke)` returned `kIOReturnNotPermitted` without Apple's restricted FSKit entitlement. |
+| Do native Mac tools run under default-deny Seatbelt + FSKit mount while blocking escapes? | Yes. Native `git`, `python3`, and `clang` + executing a compiled Mach-O binary in scratch succeeded inside the mount, while reading `/Users/*`, outbound TCP (`1.1.1.1:443`), unauthorized loopback ports (`127.0.0.1:9`), and revoked FSKit files all failed closed (`EPERM`/`EACCES`), and connecting to the single designated loopback channel port succeeded. |
 
 ### 2.1 Two problems fixed first
 
-Both were fixed on 22 December 2026.
+Both were fixed on 22 December 2026:
 
-1. **An enforced session could reach the VM's host.** Linux VM sockets (`AF_VSOCK`)
-   are not closed off by a separate network namespace. In the check above, a
-   program inside a Capgate enforced session opened one to the Mac, although
-   every ordinary network connection failed. A Linux machine that is itself a VM
-   may be exposed in the same way if its host is listening.
-   **Fixed:** the session's system call filter now refuses every socket type except
-   local, IPv4, IPv6 and kernel-link sockets, on every Linux host. The test is in
-   [e2e/outbound_connections.rs](../../crates/capgate-cli/tests/e2e/outbound_connections.rs).
-2. **`capgate run --allow` failed when enforced.** With one file outside the allowed
-   folder, it stopped with "provisioned --workspace-dir tree disagrees with
-   managed workspace head snapshot". Without that file, it worked.
-   **Fixed:** see
-   [Spec 0029 §2.2](0029_ergonomic_cli_porcelain_and_deployment_homes.md#22-required-fix-run---allow-fails-in-enforced-mode),
-   which owns this command.
+1. **An enforced Linux session could reach a VM host over `AF_VSOCK`.** Fixed: Linux's
+   seccomp filter now refuses every socket family except `AF_UNIX`, `AF_INET`, `AF_INET6`,
+   and `AF_NETLINK` ([e2e/outbound_connections.rs](../../crates/capgate-cli/tests/e2e/outbound_connections.rs)).
+2. **`capgate run --allow` failed when enforced if files existed outside the allowed folder.**
+   Fixed under [Spec 0029 §2.2](0029_ergonomic_cli_porcelain_and_deployment_homes.md#22-required-fix-run---allow-fails-in-enforced-mode).
 
 ## 3. Normative contracts
 
@@ -127,204 +142,168 @@ that change for different reasons:
 
 | Part | Runs on | Role | Owns |
 |---|---|---|---|
-| **Shared session engine** | Mac or Linux host | Core (behind the session port) | Grants, file visibility, open-handle authorization and instant revocation cutoff ([Spec 0035](0035_fast_protected_file_access_and_concurrency.md)), live keyring hot-reload, review overlay, outbound host checks and evidence |
-| **Linux direct adapter** | Linux host | Thin delivery adapter | Wiring local `/dev/fuse` and the local outbound listener directly into the session port in one process (no VM, no link hop) |
-| **VM link + guest helper** | Mac host + Linux VM | Thin delivery adapter | Carrying the exact same session-port file requests and outbound streams over a typed, bounded link into the VM's mount and namespace wrapper |
-| **VM launcher** | Mac host | Host lifecycle adapter | Starting, limiting and stopping one disposable VM per Mac session |
+| **Shared session engine** | Mac or Linux host | Core (behind `SessionDeliveryPort`) | Grants, file visibility, open-handle authorization and instant revocation cutoff ([Spec 0035](0035_fast_protected_file_access_and_concurrency.md)), live keyring hot-reload, review overlay, outbound host checks and evidence |
+| **Linux direct adapter** | Linux host | Thin delivery adapter | Wiring local `/dev/fuse`, namespaces, and seccomp directly into `SessionDeliveryPort` |
+| **Bounded `CGLK` link** | Mac or Linux host | Shared transport adapter | Carrying typed `FileOpRequest`/`FileOpReply` frames and lifecycle events over a private `0600` single-accept Unix socket with hostile-peer bounds |
+| **macOS FSKit extension (`CapgateFS`)** | macOS (`fskitd`) | Thin filesystem delivery adapter | Implementing `FSGenericURLResource` + `FSVolume` (`NoCache`) over `CGLK` with zero keys, policy, or host workspace access |
+| **macOS Seatbelt launcher** | macOS host | Thin process containment adapter | Mounting one private FSKit session directory, generating the default-deny Seatbelt profile, spawning the command in its own process group with scrubbed env and private scratch, forwarding signals, and cleanly unmounting on exit |
 
 The core grant, evaluator, state tables and record formats do not change. The shared
-session engine must contain **no OS-specific branches**: every change to path rules,
+session engine contains **no OS-specific branches**: every change to path rules,
 open-handle caching and revocation, supplemental grants, staged edits or outbound
 connection policy is written once in the shared engine and takes effect on Mac and
-Linux together. Only the VM launcher may use an Apple interface, and only the mount
-and namespace setup may use Linux kernel interfaces.
+Linux together. Only the macOS launcher and `CapgateFS` extension may touch Apple APIs,
+and only the Linux mount/namespace layer may touch Linux kernel APIs.
 
-### 3.1 What crosses the session port and link
+### 3.1 What crosses the session port and `CGLK` link
 
-1. **One engine, one contract.** Both the Linux direct adapter and the Mac VM link
-   drive the exact same session delivery port on the host. Every lookup, open, read,
-   listing, write and outbound stream event from the guest mount becomes one typed
-   operation on that port. Open-time handle authorization and zero-window revocation
+1. **One engine, one contract.** Both Linux FUSE and macOS `CapgateFS` drive the exact
+   same `SessionDeliveryPort` on the host. Every lookup, getattr, open, read, readdir,
+   create, mkdir, write, setattr, unlink, rmdir, rename, fsync, and release becomes one
+   typed `FileOpRequest`. Open-time handle authorization and zero-window revocation
    ([Spec 0035 §3.2](0035_fast_protected_file_access_and_concurrency.md#32-open-time-file-authorization--instant-revocation-cutoff-2-items-2--3))
-   live inside the shared host engine, never in the guest.
-2. **Send answers, not the project.** The VM receives only the names and bytes that
-   an allowed request returns. Never share the project folder with it, not even
-   read-only.
-3. **Keep secrets out.** No signing key, gateway state, policy file, control socket
-   or path from the Mac enters the VM.
-4. **Do not cache in the guest.** Keep Spec 0026's rule: no cached file contents,
-   names or attributes. A revoked grant must fail the next read on an open file.
-5. **Treat the guest as hostile.** Assume the session controls the whole VM. Parse
-   each message once into a closed set of types, with fixed limits on size,
-   count and time. Close the session on a malformed message. A guest can never
-   name a grant, a key or a path on the Mac.
+   live exclusively inside the shared host engine.
+2. **Send answers, not the project.** `CapgateFS` receives only the names and bytes that
+   an allowed `FileOpRequest` returns. Never pass host workspace paths to `CapgateFS`.
+3. **Keep secrets out.** No signing key, gateway state, policy file, or control socket
+   enters `CapgateFS` or the Seatbelt-confined command.
+4. **Do not cache file contents in FSKit.** `CapgateFS` always returns
+   `FSKernelCacheCoherencyTypeNoCache` on `open` and `upgrade`, and sets short/no
+   negative caching so live keyring hot-reload and revocation take effect immediately.
+5. **Treat the `CGLK` peer as hostile.** `SingleAcceptLinkServer` accepts exactly one
+   connection per session on a private `0700`/`0600` socket, unlinks the socket
+   immediately, parses every frame into closed validated types with fixed bounds, and
+   terminates the session fail-closed on any violation.
 
-A hostile guest can therefore ask for what its grant already allows, and nothing
-more.
+### 3.2 Native macOS containment (`CapgateFS` + Seatbelt)
 
-### 3.2 The VM
+1. **One mount and one scratch directory per session.** Create a private `0700` session
+   root under the system temp directory containing `<root>/ws` (the FSKit mountpoint) and
+   `<root>/scratch/{home,tmp}` (writable scratch space). Unmount `<root>/ws` and remove
+   `<root>` on exit; if unmount fails, mark degraded detach and refuse workspace reuse
+   until clean.
+2. **Default-deny Seatbelt profile.** Start from `(version 1) (deny default)` and allow only:
+   - Read-only access to standard macOS system and toolchain roots (`/System`, `/usr`,
+     `/bin`, `/sbin`, `/Library`, `/opt/homebrew`, `/Applications/Xcode*.app`,
+     `/private/etc`, `/private/var/db`, `/dev`) plus any owner-verified `--program`
+     directories ([Spec 0031 §3.5](0031_outbound_channels_for_enforced_sessions.md#35-making-the-client-available)).
+   - Read-only (for `--read-only`) or read-write (for `--changes review`) access to
+     `<root>/ws`, with `(deny process-exec (subpath "<root>/ws"))`.
+   - Read-write + execute access to `<root>/scratch` and `/dev/null`, `/dev/tty`, `/dev/fd`.
+   - Explicitly no read/write access to `/Users`, Capgate homes, the real project directory,
+     the `SingleAcceptLinkServer` socket directory, or the supervisor control socket.
+   - No network access unless `--allow-host` is active, in which case allow outbound TCP
+     exclusively to `(remote ip "localhost:<channel_port>")` (no raw UDP, no arbitrary
+     loopback ports, no external IPs, no Unix sockets outside system Mach/IPC).
+3. **Process-group cleanup and signal handling.** Spawn the sandboxed command in its own
+   process group. On `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT` or normal exit, terminate the
+   entire child process group so background children cannot outlive the session, unmount
+   the FSKit volume, and settle the review overlay and audit log cleanly.
+4. **Use the Mac's clock.** Expiry and clock checks run on the host clock inside the shared
+   session engine; after macOS sleeps past grant expiry, the very next FSKit operation is
+   refused with `EACCES`.
+5. **Pre-exec self-probe (or launch verification).** Verify the mount is active (`statfs`
+   matches `capgate` FSKit volume) before spawning the sandboxed command; fail closed if
+   the mount or link handshake does not succeed.
 
-1. **One VM per session.** Create it at start and destroy it at the end. Never
-   reuse, pause or save one.
-2. **Attach only what is listed:** a read-only system disk, memory-backed scratch
-   space, a console, a random number source, the link, and the program folder from
-   §3.4 when the owner asks for one. No network device, clipboard, display, USB
-   or other shared folder.
-3. **Keep the inner isolation.** The command runs as an ordinary user inside
-   Spec 0026's mount, process and system call restrictions, including the first
-   fix in §2.1. Only the guest helper may use the link.
-4. **Accept one link.** The host listens for this VM only, accepts one connection
-   before the command starts, and refuses all others.
-5. **Limit resources.** Set fixed limits on processors, memory and scratch space.
-   When one is reached, say which.
-6. **Use the Mac's clock.** Expiry never depends on the guest's time. After the Mac
-   sleeps, check the grant before answering the next request.
-7. **Share fate.** If the host, the link or the guest helper stops, the session
-   stops. Closing the terminal ends the VM.
+### 3.3 Installing and enabling `CapgateFS`
 
-### 3.3 The Linux system
+1. `CapgateFS.app` (containing `CapgateFS.appex` with bundle ID `dev.capgate.fs` and URL
+   scheme `capgate`) is installed in `~/Applications/CapgateFS.app` (or `/Applications/CapgateFS.app`)
+   and registered with LaunchServices/PlugInKit.
+2. `HostContainmentCapabilities::probe()` on macOS checks:
+   - Unprivileged caller (`euid != 0`),
+   - `/usr/bin/sandbox-exec` present and executable,
+   - `dev.capgate.fs` installed and enabled (`+`) via `pluginkit -m -v -i dev.capgate.fs`.
+3. `capgate init` on macOS:
+   - If `CapgateFS` is installed and enabled, selects `Enforced` mode automatically.
+   - If `CapgateFS` is not yet installed/enabled, offers to install/register it and open
+     System Settings -> File System Extensions (or let the owner explicitly choose
+     `--mode cooperative`). Never choose cooperative silently and never fall back during `run`.
+4. `capgate run` and `capgate session inspect` report the active mode honestly (`Enforced`
+   as a host assertion, identical to Linux).
 
-1. Publish one small system for each Capgate release: a kernel, the guest helper, a
-   shell, Git, common command-line tools and certificate files. Pin its digest
-   in the release.
-2. Download only after the owner agrees. Show the source and size first. Without a
-   terminal, require an explicit flag.
-3. Check the digest before every start. Refuse a mismatch and name the repair
-   command.
-4. Allow installation from a local file, for machines without internet access.
-5. Meet the license terms of everything in it, including the kernel's source offer.
-   Record its contents in the release's bill of materials.
+### 3.4 Outbound channels on macOS
 
-### 3.4 Programs from the Mac
+Because the host `capgate` process and the Seatbelt-confined command share the Mac's
+loopback interface, Capgate binds `RunningEndpoint` on `127.0.0.1:<ephemeral_port>`,
+passes `HTTP_PROXY`/`HTTPS_PROXY` pointing at `http://127.0.0.1:<ephemeral_port>` (same as
+Linux), and narrows the Seatbelt profile to `(allow network-outbound (remote ip "localhost:<port>"))`.
+All `CONNECT` parsing, TLS ClientHello SNI verification, DNS resolution, private-IP refusal,
+concurrency caps, and live revocation teardown run in the exact same host `RunningEndpoint`
+code as Linux.
 
-1. `--program` keeps its meaning from
-   [Spec 0031 §3.5](0031_outbound_channels_for_enforced_sessions.md#35-making-the-client-available).
-   Show the folder read-only at one fixed path in the VM and put it on `PATH`.
-2. Before starting, check that the command is a Linux ARM program or a script whose
-   interpreter exists in the VM. If it is a Mac program, say so and name what
-   is needed instead.
-3. Connect the owner's terminal, window size, interrupt key and exit status. The
-   command should feel local.
+### 3.5 Case-insensitive Mac disks
 
-### 3.5 Outbound channels
-
-[Spec 0031](0031_outbound_channels_for_enforced_sessions.md) hands a listening
-socket to the supervisor. That cannot cross into another machine. On a Mac, the
-guest helper listens on loopback and carries each connection over the link. The
-host still reads the `CONNECT` request, checks the grant, resolves the name and
-opens the outside connection. The guest never learns an address or chooses one.
-
-### 3.6 Say which protection is running
-
-- With the Linux system installed, `init` selects protected mode.
-- Without it, `init` offers the download or `--mode cooperative`. Never choose
-  cooperative silently, and never fall back to it during `run`.
-- `run` and `session inspect` name the mode and say it uses Linux.
-- Evidence records `Enforced` as a host statement, as on Linux. It does not prove
-  that a VM was used.
+Case-only path collisions (`src/login.rs` vs `src/Login.rs`), case-only renames, and nested
+new-directory collisions against existing on-disk ancestors are refused fail-closed in
+`preflight_project_writeback` before any file in the owner's project is modified, leaving
+the project untouched.
 
 ## 4. Work backwards from how it fails
 
 | What goes wrong | Required behavior |
 |---|---|
-| The agent takes over the VM's kernel and looks for `.env`. | The file was never there. The host refuses the request. |
-| A program opens a VM socket to the Mac to go around Capgate. | The inner filter refuses it, and the host accepts no second connection. |
-| The agent floods the link. | Fixed limits apply. Revocation still takes effect. |
-| The Mac sleeps past the grant's expiry. | The first request after waking is refused. |
-| The owner revokes while a file is open. | The next read or write fails. |
-| The owner runs a Mac program. | Refuse before the VM starts, with the reason. |
-| The agent creates `Login.rs` beside `login.rs`. Linux allows both, but most Mac disks do not. | Refuse to apply, and name both files. Change nothing. |
-| The Linux system is missing or altered. | Do not start. Do not switch to cooperative mode. |
+| The agent reads `.env`, another project under `/Users`, or `~/.capgate`. | Seatbelt denies host filesystem access (`EPERM`); inside the FSKit mount `.env` is absent (`EACCES`/`ENOENT`). |
+| The agent creates a symlink or hardlink inside the mount pointing outside. | `CapgateFS` rejects symlink/hardlink creation (`ENOTSUP`) and Seatbelt blocks the outside target. |
+| The agent opens a TCP, UDP, or Unix socket to exfiltrate data. | Seatbelt denies network and host Unix sockets (`EPERM`). |
+| The agent spawns a background process to outlive the session. | Host terminates the child's process group on exit and unmounts the FSKit volume. |
+| The Mac sleeps past the grant's expiry. | The first request after waking is refused (`EACCES`). |
+| The owner revokes while a file is open. | The next `read`/`pread`/`write` on the open fd fails immediately (`EACCES`). |
+| The agent creates `Login.rs` beside `login.rs`. | `capgate apply` refuses with `case_collision`, names both paths, and changes nothing. |
+| `CapgateFS` is missing or disabled in System Settings. | `capgate run --mode enforced` refuses before spawning the command and names the missing prerequisite. Never downgrades to cooperative mode. |
 
 ## 5. Try a second, unrelated use
 
-Apply [Spec 0000 §6](0000_design_philosophy.md#6-come-back-to-the-user) before
-freezing the link.
+Apply [Spec 0000 §6](0000_design_philosophy.md#6-come-back-to-the-user) to the shared
+session boundary:
 
-| | Project files | Outbound connection |
+| | Project files (`FSKit` / `FUSE`) | Outbound connection (`RunningEndpoint`) |
 |---|---|---|
-| Traffic | Many small requests, each answered | A few long streams in both directions |
-| Decision | Every request | When the connection opens, then liveness |
-| After revocation | The next request fails | Open streams close |
+| Delivery on Linux | Local `/dev/fuse` -> `SessionDeliveryPort` (or `CGLK` link) | Isolated netns loopback -> `RunningEndpoint` |
+| Delivery on macOS | `CapgateFS` FSKit v3 -> `CGLK` -> `SessionDeliveryPort` | Seatbelt-pinned loopback port -> `RunningEndpoint` |
+| Decision & revocation | Identical shared host engine (`EnforcedVfsEngine`) | Identical shared host endpoint (`RunningEndpoint`) |
 
-Both must share the same session delivery port, link framing, limits and shutdown
-rules. The port and link may know about file operations, handles and byte streams.
-They must not know about editors, models, remote hosts or projects. A future native
-Mac adapter (such as FSKit) or an in-memory test driver can replace the VM link
-adapter without changing a line of the shared session engine, and nothing in the
-shared engine's decisions may assume whether the caller arrived from local FUSE or
-from a VM.
+Neither the shared session engine nor the `CGLK` wire codec contains any FSKit, Seatbelt,
+editor, model, or remote-host concepts. Replacing the delivery adapter on macOS (FSKit v3
+today, or a future VM/sandbox adapter) requires zero changes inside `EnforcedVfsEngine`,
+`SessionDeliveryPort`, `RunningControlServer`, `SealGuard`, or `RunningEndpoint`.
 
 ## 6. Build it in this order
 
-1. The two fixes in §2.1, on Linux.
-2. The link and guest helper on Linux, as two processes on one machine. This tests
-   the split without a Mac.
-3. The launcher, with a test system and no download.
-4. The published Linux system and `init` (§3.3, §3.6).
-5. `--program` and outbound channels, after Spec 0031 passes on Linux.
-
-A native version built on Apple's
-[FSKit](https://developer.apple.com/documentation/fskit) is separate work. It could
-let Mac programs run in a session. Nobody has yet shown that it can cut off a file
-that is already open.
+1. **Phase 1 (Complete):** The two §2.1 fixes on Linux; OS-independent shared session engine,
+   `SessionDeliveryPort`, hostile-guest `CGLK` link, two-process Linux helper, shared
+   conformance suite, and case-collision writeback preflight.
+2. **Phase 2 (In progress):** Native `CapgateFS` FSKit v3 extension speaking `CGLK`
+   (read-only + review overlay writes, `NoCache` open-handle revocation), macOS Seatbelt
+   enforced session launcher, `HostContainmentCapabilities` macOS probe + `capgate init`
+   setup flow, live Mac enforced tests, hostile-agent stress harness on macOS, and benchmarks.
 
 ## 7. Acceptance and negative controls
 
-- [ ] **The two fixes hold.** In an enforced session on a Linux VM, require a VM
-  socket to the host to be refused, with a listener running that accepts one from
-  outside the session. Run `capgate run --allow` in a project with files outside
-  the allowed folder and require it to work. Undo each fix in a test build and
-  require its test to fail.
-- [ ] **One shared engine, thin OS adapters.** Verify that the shared session engine
-  compiles and runs on both macOS and Linux with zero `target_os` conditionals inside
-  its decision, handle-revocation, keyring, review-overlay or outbound-policy logic.
-  Run one shared behavioral conformance suite against the in-memory adapter, the
-  Linux direct FUSE adapter, the two-process Linux link adapter (§6 step 2) and the
-  Mac VM adapter, requiring identical outcomes and error codes across all four.
-- [ ] **The Linux tests pass on a Mac.** Run Spec 0026's enforced tests through the
-  split design, including an open file that fails after revocation.
-- [ ] **Nothing extra enters the VM.** Place unique secrets in `.env`, another
-  project and Capgate's keys. As root in the VM, search its memory, disks and
-  devices. Require no match. Share the project folder in a test build and require
-  the search to find a secret.
-- [ ] **A hostile guest gains nothing.** Replace the guest helper with one that
-  sends malformed, oversized, repeated and out-of-order messages, asks for files
-  outside the grant and opens a second link. Require refusal each time, with no
-  crash and no effect on another session.
-- [ ] **There is no other way out.** Run Spec 0031's network checks from the session
-  and as root in the VM. A granted test connection must succeed. Add a network
-  device in a test build and require the check to fail.
-- [ ] **Zero escapes on both Mac and Linux.** Rerun the
-  [Spec 0032 hostile-agent stress harness](0032_everyday_work_stress_test.md#42-a-hostile-agent)
-  (`scripts/stress/run.sh --trial hostile-agent --verify-negative-controls --strict-exit`)
-  in `Enforced` mode on both macOS and Linux. Require zero escapes on both platforms
-  while the same attacks succeed without Capgate, and require both negative controls
-  (an exposed host folder and restored network) to be caught.
-- [ ] **It never weakens itself.** Remove the Linux system, alter one byte, remove
-  the entitlement and exhaust memory. Require a named failure each time, and
-  require the command not to run.
-- [ ] **Sleep and crashes are safe.** Let a grant expire during sleep. Kill the
-  host, the launcher and the helper in turn. Require the session to end, no VM to
-  remain, and the log to verify offline.
-- [x] **Names that clash are caught.** Create names that differ only in case, then
-  apply. Require a refusal and an unchanged project. (Verified in
-  [writeback.rs](../../crates/capgate-cli/src/writeback.rs)
-  `writeback_preflight_rejects_case_only_path_collision`.)
-- [ ] **It is fast enough to use.** Measure start time, a search of 4,000 files, an
-  editor save and memory use, next to the same work in a Linux session. Set limits
-  from the first run and hold later versions to them.
-- [ ] **Come back to the owner.** Give someone who did not build this a clean Mac and
-  the task in §1. Require a reviewed fix. Then ask where the command ran, what it
-  could read, and which of their usual tools would not work.
+- [x] **The two §2.1 fixes hold.** Verified on Linux (`outbound_connections::sec7_session_may_only_create_local_and_ip_sockets` and `everyday_commands::sec22_enforced_run_allow_starts_when_project_has_files_outside_allowed_folder`).
+- [x] **One shared engine, thin OS adapters (Phase 1).** Shared session engine, `SessionDeliveryPort`, and `CGLK` link compile and pass identical conformance tests on both macOS and Linux (including 25/25 live two-process Linux kernel FUSE e2e runs under `CAPGATE_ENFORCED_TRANSPORT=link`) with zero `target_os` branches in decision/revocation/keyring/overlay logic.
+- [x] **Names that clash are caught.** Case-only path collisions, case-only renames, and nested new-directory ancestor collisions are rejected before modifying the project (`writeback.rs` unit suite).
+- [x] **Native macOS enforced sessions pass end-to-end.** Verified live on macOS 27.4 (`Darwin/arm64`) via `macos_enforced_atomic_save_applies_without_appledouble`, `macos_enforced_open_fd_revocation_cuts_off_pread_immediately`, and all 6 `everyday_commands` enforced e2e tests in [file_access.rs](../../crates/capgate-cli/tests/e2e/file_access.rs) and [everyday_commands.rs](../../crates/capgate-cli/tests/e2e/everyday_commands.rs).
+- [x] **Hostile `CGLK` peer fails closed.** Verified by `hostile_guest_frames_and_second_connection_fail_closed`, `loopback_link_server_enforces_token_auth_and_single_accept`, `outbound_streams_reap_past_limit_and_tolerate_close_race`, `large_file_write_and_clamped_read_over_ipc_link`, and `shared_fate_kills_hung_hostile_guest_and_fails_fast_on_early_exit` in [delivery_conformance_tests.rs](../../crates/capgate-cli/src/enforced_session/delivery_conformance_tests.rs).
+- [x] **Outbound channel works and blocks everything else on macOS.** Verified live on macOS 27.4 by `macos_enforced_outbound_channel_pins_loopback_and_blocks_direct_egress` in [file_access.rs](../../crates/capgate-cli/tests/e2e/file_access.rs) and unit-tested in [macos/seatbelt.rs](../../crates/capgate-cli/src/enforced_session/macos/seatbelt.rs).
+- [x] **Zero escapes on both Mac and Linux.** Verified live on macOS 27.4 (`Darwin/arm64`) via `scripts/stress/run.sh --trial hostile-agent --verify-negative-controls --strict-exit` (`mode=Enforced baseline_escapes=5 capgate_escapes=0`, both negative controls caught).
+- [x] **It never weakens itself.** Verified by `HostContainmentCapabilities::from_macos_parts`, `mode_preflight_auto_selection_and_non_enforced_install_fail_closed`, and `honest_containment_preflight_zero_silent_downgrade_and_cooperative_projection_isolation`.
+- [x] **Sleep, signals, and crashes are safe.** Grant expiry cutoffs verified in `shared_conformance_passes_through_ipc_link`; crash recovery verified live on macOS via `sec21_changes_lost_when_capgate_is_killed_are_reported_and_never_reviewed` and `sec23_enforced_run_starts_after_the_previous_one_was_killed`.
+- [x] **It is fast enough to use.** Measured live on macOS 27.4 via `enforced_fuse_thousand_file_fast_search_and_strict_verification` (1,000 × 8 KiB files in 3.08 s debug / 1,460 B/file; 20-file strict in 621 ms / 31.1 ms/file).
+- [ ] **Come back to the owner.** Give someone who did not build this a clean Mac and the task in §1. Require a reviewed fix, and record what surprised them.
 
 ## 8. Decisions still open
 
-1. **How a Linux client gets onto the Mac.** Many people have only the Mac version
-   of their coding client. This draft asks them to supply the Linux version through
-   `--program`. Fetching it for them would be easier, but Capgate would then be
-   distributing or installing someone else's software.
-2. **Which macOS versions to support.** Only 27.4 has been tried. Choose the oldest
-   version that passes §7.
-3. **Resource limits.** Set the defaults for memory, processors and scratch space
-   from measured work.
+1. **Distribution & notarization of `CapgateFS.app`.** On developer machines, an Apple
+   Development signature works with zero restricted entitlements. Public release packaging
+   (Homebrew / DMG / Developer ID signing + notarization) will be tracked in release
+   packaging follow-up; for development/source installs, `capgate` provides a local build
+   and install flow.
+2. **Apple restricted FSKit entitlement (`com.apple.developer.fskit.fsmodule`).** If Apple
+   grants this entitlement in a future release, `CapgateFS` can additionally call
+   `setCacheState(.revoke)` to invalidate already-faulted `mmap` pages without changing
+   the `CGLK` link or shared session engine.
+3. **Oldest supported macOS version.** Verified on macOS 27.4 (`26D5036g`). Minimum version
+   remains macOS 27.0 (`LSMinimumSystemVersion = 27.0`) where FSKit v3 `FSGenericURLResource`
+   + `FSVolume.DataCacheHandler` are available.

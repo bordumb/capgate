@@ -17,9 +17,11 @@ use super::wire::{
 use capgate_protocol::to_hex;
 use capgate_runtime::random_object_id;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{self, Read};
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+#[cfg(any(target_os = "linux", test))]
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(any(target_os = "linux", test))]
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
@@ -42,12 +44,14 @@ pub(crate) struct HostLinkOutcome {
 }
 
 /// Private `0700` directory + `0600` Unix listener that accepts at most one guest connection.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) struct SingleAcceptLinkServer {
     dir: PathBuf,
     sock_path: PathBuf,
     listener: Option<UnixListener>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl SingleAcceptLinkServer {
     pub fn bind_private() -> Result<Self, String> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -124,12 +128,186 @@ impl SingleAcceptLinkServer {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Drop for SingleAcceptLinkServer {
     fn drop(&mut self) {
         self.listener.take();
         let _ = std::fs::remove_file(&self.sock_path);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Transport stream for a host-side `CGLK` link session (Unix domain socket on Linux two-process
+/// sessions, or authenticated loopback TCP for macOS App-Sandboxed `CapgateFS`).
+pub(crate) enum LinkStream {
+    #[cfg(any(target_os = "linux", test))]
+    Unix(UnixStream),
+    #[cfg(any(target_os = "macos", test))]
+    Tcp(TcpStream),
+}
+
+impl LinkStream {
+    fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            #[cfg(any(target_os = "linux", test))]
+            Self::Unix(s) => s.try_clone().map(Self::Unix),
+            #[cfg(any(target_os = "macos", test))]
+            Self::Tcp(s) => s.try_clone().map(Self::Tcp),
+        }
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            #[cfg(any(target_os = "linux", test))]
+            Self::Unix(s) => s.set_read_timeout(dur),
+            #[cfg(any(target_os = "macos", test))]
+            Self::Tcp(s) => s.set_read_timeout(dur),
+        }
+    }
+
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match self {
+            #[cfg(any(target_os = "linux", test))]
+            Self::Unix(s) => s.shutdown(how),
+            #[cfg(any(target_os = "macos", test))]
+            Self::Tcp(s) => s.shutdown(how),
+        }
+    }
+}
+
+impl Read for LinkStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(any(target_os = "linux", test))]
+            Self::Unix(s) => s.read(buf),
+            #[cfg(any(target_os = "macos", test))]
+            Self::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for LinkStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(any(target_os = "linux", test))]
+            Self::Unix(s) => s.write(buf),
+            #[cfg(any(target_os = "macos", test))]
+            Self::Tcp(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            #[cfg(any(target_os = "linux", test))]
+            Self::Unix(s) => s.flush(),
+            #[cfg(any(target_os = "macos", test))]
+            Self::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+/// Ephemeral `127.0.0.1:0` single-accept TCP listener authenticated by a 256-bit per-session
+/// CSPRNG token for macOS App-Sandboxed `CapgateFS` (`Spec 0033 §3.1, §3.2`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct SingleAcceptLoopbackServer {
+    listener: Option<TcpListener>,
+    port: u16,
+    token: [u8; 32],
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl SingleAcceptLoopbackServer {
+    pub fn bind_loopback() -> Result<Self, String> {
+        let lo = random_object_id().map_err(|e| e.to_string())?;
+        let hi = random_object_id().map_err(|e| e.to_string())?;
+        let mut token = [0u8; 32];
+        token[..16].copy_from_slice(lo.as_bytes());
+        token[16..].copy_from_slice(hi.as_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("bind loopback session link: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("read loopback session link port: {e}"))?
+            .port();
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("set loopback link listener nonblocking: {e}"))?;
+        Ok(Self {
+            listener: Some(listener),
+            port,
+            token,
+        })
+    }
+
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn token_hex(&self) -> String {
+        to_hex(&self.token)
+    }
+
+    /// Accept the sole peer connection within `timeout`, verify loopback peer + constant-time
+    /// 32-byte auth token, and immediately close the listening socket so no second peer can connect.
+    pub fn accept_authenticated(
+        &mut self,
+        timeout: Duration,
+        mut check_alive: impl FnMut() -> Result<(), String>,
+    ) -> Result<TcpStream, String> {
+        let listener = self.listener.take().ok_or_else(|| {
+            "loopback session link already accepted its sole connection".to_owned()
+        })?;
+        let deadline = Instant::now() + timeout;
+        let accepted = loop {
+            match listener.accept() {
+                Ok((stream, addr)) => break Ok((stream, addr)),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if let Err(early) = check_alive() {
+                        break Err(early);
+                    }
+                    if Instant::now() >= deadline {
+                        break Err(
+                            "timed out waiting for CapgateFS session link connection".to_owned()
+                        );
+                    }
+                    std::thread::sleep(ACCEPT_POLL);
+                }
+                Err(err) => break Err(format!("accept loopback session link: {err}")),
+            }
+        };
+        drop(listener);
+        let (mut stream, peer_addr) = accepted?;
+        if !peer_addr.ip().is_loopback() {
+            return Err(format!(
+                "refused non-loopback session link peer {peer_addr}"
+            ));
+        }
+        stream
+            .set_nonblocking(false)
+            .map_err(|e| format!("configure loopback session link blocking mode: {e}"))?;
+        let _ = stream.set_nodelay(true);
+        stream
+            .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+            .map_err(|e| format!("configure loopback link auth timeout: {e}"))?;
+        let mut received = [0u8; 32];
+        stream
+            .read_exact(&mut received)
+            .map_err(|e| format!("read session link auth token: {e}"))?;
+        if !constant_time_eq_32(&received, &self.token) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err("session link auth token mismatch".to_owned());
+        }
+        Ok(stream)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 /// Explicit host-side state machine for one guest link session.
@@ -153,7 +331,7 @@ struct ActiveOutboundStream {
 
 struct HostStreams {
     endpoint: Option<SocketAddr>,
-    writer: Arc<Mutex<UnixStream>>,
+    writer: Arc<Mutex<LinkStream>>,
     active: BTreeMap<u32, ActiveOutboundStream>,
     recently_closed: BTreeSet<u32>,
     closed_order: VecDeque<u32>,
@@ -162,7 +340,7 @@ struct HostStreams {
 }
 
 impl HostStreams {
-    fn new(endpoint: Option<SocketAddr>, writer: Arc<Mutex<UnixStream>>) -> Self {
+    fn new(endpoint: Option<SocketAddr>, writer: Arc<Mutex<LinkStream>>) -> Self {
         let (done_tx, done_rx) = mpsc::channel();
         Self {
             endpoint,
@@ -338,8 +516,24 @@ pub(crate) fn serve_host_link(
 
 /// Serve one accepted guest link stream while forwarding host termination signals via
 /// [`LinkFrame::HostShutdown`] so the guest helper can tear down cleanly and restore terminals.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn serve_host_link_with_shutdown(
     stream: UnixStream,
+    port: &SessionDeliveryPort,
+    start_spec: GuestSessionStart,
+    shutdown_requested: fn() -> bool,
+) -> Result<HostLinkOutcome, LinkError> {
+    serve_host_link_stream(
+        LinkStream::Unix(stream),
+        port,
+        start_spec,
+        shutdown_requested,
+    )
+}
+
+/// Serve one accepted [`LinkStream`] (Unix or authenticated loopback TCP) over `CGLK`.
+pub(crate) fn serve_host_link_stream(
+    stream: LinkStream,
     port: &SessionDeliveryPort,
     start_spec: GuestSessionStart,
     shutdown_requested: fn() -> bool,
@@ -379,7 +573,7 @@ pub(crate) fn serve_host_link_with_shutdown(
 }
 
 fn spawn_shutdown_watcher(
-    writer: Arc<Mutex<UnixStream>>,
+    writer: Arc<Mutex<LinkStream>>,
     running: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     shutdown_requested: fn() -> bool,
@@ -399,8 +593,8 @@ fn spawn_shutdown_watcher(
 }
 
 fn run_host_link_loop(
-    reader: &mut UnixStream,
-    writer: &Arc<Mutex<UnixStream>>,
+    reader: &mut LinkStream,
+    writer: &Arc<Mutex<LinkStream>>,
     port: &SessionDeliveryPort,
     start_spec: &GuestSessionStart,
     streams: &mut HostStreams,
@@ -425,8 +619,8 @@ fn run_host_link_loop(
 }
 
 fn handle_awaiting_ready(
-    reader: &mut UnixStream,
-    writer: &Arc<Mutex<UnixStream>>,
+    reader: &mut LinkStream,
+    writer: &Arc<Mutex<LinkStream>>,
     start_spec: &GuestSessionStart,
     frame: LinkFrame,
     phase: &mut HostLinkPhase,
@@ -465,7 +659,7 @@ fn handle_awaiting_ready(
 fn handle_running_frame(
     req_id: u64,
     frame: LinkFrame,
-    writer: &Arc<Mutex<UnixStream>>,
+    writer: &Arc<Mutex<LinkStream>>,
     port: &SessionDeliveryPort,
     streams: &mut HostStreams,
     phase: &mut HostLinkPhase,
@@ -502,7 +696,7 @@ fn handle_running_frame(
 }
 
 fn send_shared(
-    writer: &Arc<Mutex<UnixStream>>,
+    writer: &Arc<Mutex<LinkStream>>,
     req_id: u64,
     frame: &LinkFrame,
 ) -> Result<(), LinkError> {
@@ -515,7 +709,7 @@ fn send_shared(
 fn pump_host_endpoint_to_guest(
     stream_id: u32,
     mut peer: TcpStream,
-    writer: Arc<Mutex<UnixStream>>,
+    writer: Arc<Mutex<LinkStream>>,
     done_tx: mpsc::Sender<HostPumpDone>,
 ) {
     let mut buf = [0u8; MAX_STREAM_CHUNK_BYTES];

@@ -19,6 +19,7 @@ mod ipc_source_tests;
 pub(crate) mod link;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_sys;
+pub(crate) mod macos;
 pub(crate) mod overlay;
 pub(crate) mod port;
 pub(crate) mod revocation;
@@ -38,10 +39,12 @@ use self::channel::{
 };
 use self::control::{ControlEndpointGuard, RunningControlServer};
 use self::ipc_source::{KeyringGatewaySource, SourceConnectParams};
-use self::link::{
-    host::{HostLinkOutcome, SingleAcceptLinkServer, serve_host_link_with_shutdown},
-    wire::GuestSessionStart,
-};
+#[cfg(any(target_os = "linux", test))]
+use self::link::host::HostLinkOutcome;
+#[cfg(any(target_os = "linux", test))]
+use self::link::host::{SingleAcceptLinkServer, serve_host_link_with_shutdown};
+use self::link::wire::GuestSessionStart;
+#[cfg(any(target_os = "linux", test))]
 use self::port::SessionDeliveryPort;
 use self::revocation::SessionRevocationTracker;
 use self::setup::{SessionSetup, passed_env::SealGuard};
@@ -72,9 +75,11 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+#[cfg(any(target_os = "linux", test))]
 use std::time::Duration;
 
 const GUEST_GIT_SHIM_PATH_DIR: &str = "/run/capgate/bin";
+#[cfg(any(target_os = "linux", test))]
 const LINK_ACCEPT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Directory tree an embedded gateway serves, and how much of it must equal the session snapshot
@@ -232,7 +237,7 @@ pub(crate) fn run_enforced_fuse_session(
         Some(EnforcementMode::Enforced),
         req.epoch.policy().mode,
         req.host_caps,
-        cfg!(target_os = "linux"),
+        cfg!(any(target_os = "linux", target_os = "macos")),
     )
     .map_err(|e| e.to_string())?;
     let primary_chain =
@@ -261,15 +266,56 @@ pub(crate) fn run_enforced_fuse_session(
         run_enforced_on_linux(req, primary_chain)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        // Preflight above always rejects non-Linux hosts until a native macOS adapter is wired.
-        // Calling the OS-independent linked host runner here keeps the shared engine, delivery
-        // port, and link server compiled without dead-code exceptions on macOS.
+        run_enforced_on_macos(req, primary_chain)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        // Preflight above always rejects unsupported hosts. Calling the OS-independent linked host
+        // runner keeps the shared engine, delivery port, and link server compiled cleanly.
         run_enforced_linked_session(req, primary_chain, |_sock| {
             Err("no local guest containment adapter is attached on this host".into())
         })
     }
+}
+
+#[cfg(target_os = "macos")]
+fn run_enforced_on_macos(
+    req: EnforcedSessionRequest<'_>,
+    primary_chain: DelegationChain,
+) -> Result<EnforcedSessionEnd, String> {
+    let store = req.store;
+    let mut host = start_linked_host(req, primary_chain)?;
+    let (exit_code, degraded_detach) = match macos::session::execute_macos_session(
+        &host.engine,
+        host.outbound_addr,
+        &host.start_spec,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            abort_host_services(
+                &mut host.ctl_srv,
+                host.channel.as_mut(),
+                &host.engine,
+                host.embedded_running.take(),
+            );
+            return Err(err);
+        }
+    };
+    finalize_host_session(FinalizeSessionParams {
+        store,
+        session_id: host.session_id,
+        engine: &host.engine,
+        seal: &host.seal,
+        ctl_srv: &mut host.ctl_srv,
+        channel: host.channel.as_mut(),
+        embedded_running: host.embedded_running.take(),
+        exit_code,
+        degraded_detach,
+        ran_startup_check: false,
+    })
 }
 
 /// Shared, OS-independent host runtime for a two-process / linked enforced session
@@ -278,6 +324,7 @@ pub(crate) fn run_enforced_fuse_session(
 /// Drives the exact same `PreparedEmbeddedGateway`, `EnforcedVfsEngine`, `SessionDeliveryPort`,
 /// `RunningControlServer`, `SealGuard`, and `RunningEndpoint` as direct Linux FUSE sessions,
 /// delegating only guest process attachment to `attach_guest`.
+#[cfg(target_os = "linux")]
 pub(crate) fn run_enforced_linked_session(
     req: EnforcedSessionRequest<'_>,
     primary_chain: DelegationChain,
@@ -494,6 +541,7 @@ fn build_guest_start_spec(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn run_link_exchange(
     attach_guest: impl FnOnce(&Path) -> Result<LinkedGuestChild, String>,
     engine: &Arc<Mutex<EnforcedVfsEngine>>,
@@ -524,6 +572,7 @@ pub(crate) fn run_link_exchange(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn host_shutdown_requested() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -556,10 +605,12 @@ fn abort_host_services(
 }
 
 /// Handle to an attached guest helper process or background link peer.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) struct LinkedGuestChild {
     child: Option<std::process::Child>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl LinkedGuestChild {
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn from_child(child: std::process::Child) -> Self {
@@ -598,6 +649,7 @@ impl LinkedGuestChild {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Drop for LinkedGuestChild {
     fn drop(&mut self) {
         self.kill_and_reap();

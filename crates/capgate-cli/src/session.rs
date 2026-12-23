@@ -81,8 +81,8 @@ fn resolve_effective_run_mode(
         RequestedRunMode::Cooperative => Some(EnforcementMode::Cooperative),
         RequestedRunMode::Auto => Some(policy_mode),
     };
-    let supervisor_attached =
-        target == Some(EnforcementMode::Enforced) && cfg!(target_os = "linux");
+    let supervisor_attached = target == Some(EnforcementMode::Enforced)
+        && cfg!(any(target_os = "linux", target_os = "macos"));
     Ok(verify_session_mode_with_supervisor(
         target,
         policy_mode,
@@ -423,6 +423,8 @@ fn cmd_check(flags: &[String]) -> CliResult<()> {
             "openat2_resolve_beneath": caps.openat2_resolve_beneath(),
             "seccomp_unotify": caps.seccomp_unotify(),
             "user_ns_mount_isolation": caps.user_ns_mount_isolation(),
+            "macos_fskit_enabled": caps.macos_fskit_enabled(),
+            "macos_seatbelt_available": caps.macos_seatbelt_available(),
             "enforced_ready": caps.enforced_ready(),
             "missing_prerequisites": missing,
         });
@@ -430,13 +432,15 @@ fn cmd_check(flags: &[String]) -> CliResult<()> {
     } else {
         writeln!(
             std::io::stdout().lock(),
-            "os={} unprivileged={} fuse={} openat2={} seccomp_unotify={} user_ns_mount={} enforced_ready={}",
+            "os={} unprivileged={} fuse={} openat2={} seccomp_unotify={} user_ns_mount={} macos_fskit={} macos_seatbelt={} enforced_ready={}",
             caps.os(),
             caps.unprivileged_caller(),
             caps.fuse_available(),
             caps.openat2_resolve_beneath(),
             caps.seccomp_unotify(),
             caps.user_ns_mount_isolation(),
+            caps.macos_fskit_enabled(),
+            caps.macos_seatbelt_available(),
             caps.enforced_ready(),
         )?;
     }

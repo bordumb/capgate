@@ -77,9 +77,11 @@ fn end_to_end_gateway_scenario_and_offline_replay() {
     )
     .unwrap();
 
-    // Non-Linux host must refuse Enforced mode!
+    // Non-Linux host without native enforced containment must refuse Enforced mode!
     #[cfg(not(target_os = "linux"))]
-    assert!(WorkspaceExecutor::open(&workspace, EnforcementMode::Enforced, "local").is_err());
+    if !capgate_runtime::HostContainmentCapabilities::probe().enforced_ready() {
+        assert!(WorkspaceExecutor::open(&workspace, EnforcementMode::Enforced, "local").is_err());
+    }
 
     let chain_id = ObjectId::from_bytes([0x33; 16]).unwrap();
     let hop0_body = HopBody {

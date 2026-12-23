@@ -8,6 +8,7 @@
 mod budgets;
 mod containment;
 mod definitions;
+mod live_stripe;
 mod mcp_proxy;
 
 use base64ct::{Base64, Base64Url, Base64UrlUnpadded, Encoding};

@@ -130,7 +130,7 @@ fn shared_budget_across_three_callers_with_lost_reply_hold_never_exceeds_ceiling
     );
 }
 
-fn reopen_gateway_after_crash(
+pub(super) fn reopen_gateway_after_crash(
     dir: &Path,
     dep: &Deployment,
     gw_key_bytes: &[u8],

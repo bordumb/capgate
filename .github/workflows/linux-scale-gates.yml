@@ -218,7 +218,8 @@ jobs:
       - name: Install Python test dependencies and enable Linux FUSE + user namespaces
         run: |
           chmod +x target/release/capgate
-          python3 -m pip install --quiet --break-system-packages pytest pytest-mock
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-pytest
+          sudo python3 -m pip install --quiet --break-system-packages pytest pytest-mock
           if [ -e /dev/fuse ]; then sudo chmod 0666 /dev/fuse; fi
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -233,6 +234,7 @@ jobs:
             --trial everyday-work \
             --size full \
             --verify-negative-controls \
+            --strict-exit \
             --out-dir target/scale-reports/everyday-work
       - uses: actions/upload-artifact@v4
         if: always()

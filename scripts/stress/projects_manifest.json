@@ -67,7 +67,7 @@
       "language": "Rust",
       "repo": "https://github.com/serde-rs/serde.git",
       "ref": "v1.0.219",
-      "allow_path": "serde",
+      "allow_path": "serde/src",
       "challenges": ["Rust proc-macro/core split", "long Git history"],
       "build_cmd": ["cargo", "check", "-p", "serde"],
       "test_cmd": ["cargo", "test", "-p", "serde", "--lib"]

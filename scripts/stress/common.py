@@ -156,6 +156,18 @@ def resolve_session_command(cmd: list[str], host_mode: str) -> tuple[list[str], 
     if not found:
         return list(cmd), []
     real = Path(found).resolve()
+    # Resolve rustup proxy wrappers (`~/.cargo/bin/cargo`) to the underlying toolchain binary
+    # so enforced sessions mount the real toolchain directory without needing `$HOME/.rustup`.
+    if prog in ("cargo", "rustc") and ("/.cargo/" in str(real) or real.name == "rustup"):
+        ru = subprocess.run(
+            ["rustup", "which", prog],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        if ru.returncode == 0 and ru.stdout.strip().startswith("/"):
+            real = Path(ru.stdout.strip()).resolve()
     if str(real).startswith(("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/")):
         return [str(real), *cmd[1:]], []
     prog_dir = (
@@ -335,11 +347,15 @@ def init_expert_home(bin_path: Path, home: Path, workspace: Path, mode: str = "c
 
 
 def wait_for_socket(sock_path: Path, proc: subprocess.Popen[str], timeout: float = 15.0) -> None:
-    """Wait until `capgate serve` creates its Unix domain socket or exits."""
+    """Wait until `capgate serve` creates and chmods (`0600`/`0660`) its Unix domain socket."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if sock_path.exists():
-            return
+        try:
+            st = sock_path.stat()
+            if (st.st_mode & 0o077) == 0 or (st.st_mode & 0o777) == 0o660:
+                return
+        except OSError:
+            pass
         if proc.poll() is not None:
             stderr = proc.stderr.read() if proc.stderr else ""
             stdout = proc.stdout.read() if proc.stdout else ""

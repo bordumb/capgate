@@ -18,7 +18,9 @@ use capgate_protocol::to_hex;
 use capgate_runtime::random_object_id;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+#[cfg(any(target_os = "macos", test))]
+use std::net::TcpListener;
+use std::net::{Shutdown, SocketAddr, TcpStream};
 #[cfg(any(target_os = "linux", test))]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(any(target_os = "linux", test))]

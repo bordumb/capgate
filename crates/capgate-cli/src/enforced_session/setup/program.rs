@@ -20,16 +20,14 @@ const MACOS_SYSTEM_DIRS: [&str; 4] = [
 ];
 
 fn is_system_dir(path: &Path) -> bool {
-    if SYSTEM_DIRS.iter().any(|dir| path.starts_with(dir)) {
-        return true;
-    }
     #[cfg(target_os = "macos")]
     {
-        MACOS_SYSTEM_DIRS.iter().any(|dir| path.starts_with(dir))
+        SYSTEM_DIRS.iter().any(|dir| path.starts_with(dir))
+            || MACOS_SYSTEM_DIRS.iter().any(|dir| path.starts_with(dir))
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        SYSTEM_DIRS.iter().any(|dir| path.starts_with(dir))
     }
 }
 

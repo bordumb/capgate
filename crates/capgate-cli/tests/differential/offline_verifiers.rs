@@ -7,7 +7,8 @@ use capgate_crypto::witness::{
     sign_witness_tree_head,
 };
 use capgate_crypto::{
-    KeyPair, ValidatedEpoch, random_object_id, sign_log_record, sign_release_manifest,
+    KeyPair, ValidatedEpoch, compute_observation_part_digest, random_object_id, sign_log_record,
+    sign_observation_batch, sign_observations_record, sign_release_manifest,
 };
 use capgate_protocol::stage2::{RattleReleaseManifestBody, ReleaseManifestParams};
 use capgate_protocol::witness::{
@@ -16,9 +17,12 @@ use capgate_protocol::witness::{
 use capgate_protocol::{
     AuthRecordBody, BackendId, CallOperation, CanonicalName, CheckpointRecordBody, DelegationChain,
     Deployment, DispatchRecordBody, DomainId, EnforcementMode, ExecOutcome, ExecRecordBody,
-    HOST_FLAGS_ENFORCED_ALL, MatchMode, ProfileId, QuotaLimit, RecordCommon, RecordDomain,
-    RequestKind, ResourceScope, SCHEMA_VERSION_V2, SuiteId, TombstoneDependency, TypedToolCall,
-    Writer, evaluate_envelope, to_hex,
+    HOST_FLAGS_ENFORCED_ALL, MatchMode, NAMESPACE_FILESYSTEM, OBSERVATION_FLAG_CLOSED,
+    OBSERVATION_FLAG_OPENED, ObservationBatchParams, ObservationOpening, ObservationPolicy,
+    ObservationRelease, ObservationRequest, ObservationResult, ObservationsRecordBody,
+    ObservationsRecordParams, ProfileId, QuotaLimit, RecordCommon, RecordDomain, RequestKind,
+    ResourceScope, SCHEMA_VERSION_V2, SuiteId, TombstoneDependency, TypedToolCall, Writer,
+    encode_observation_openings, evaluate_envelope, to_hex,
 };
 use capgate_sdk::{
     CustodyEpochInput, GrantParams, GrantV2Params, Provisioning, RedactSourcePaths,
@@ -64,6 +68,7 @@ struct BundleSpec {
     require_final_anchor: bool,
     strict_verdict: bool,
     redacted: bool,
+    require_strict_read_log: bool,
     has_anchor: bool,
     has_witness: bool,
     has_manifest: bool,
@@ -80,6 +85,7 @@ impl BundleSpec {
             require_final_anchor: true,
             strict_verdict: false,
             redacted: false,
+            require_strict_read_log: false,
             has_anchor: true,
             has_witness: false,
             has_manifest: false,
@@ -594,6 +600,7 @@ fn push_optional_verify_flags(args: &mut Vec<String>, spec: &BundleSpec) {
         (spec.require_final_anchor, "--require-final-anchor"),
         (spec.strict_verdict, "--strict-verdict"),
         (spec.redacted, "--redacted"),
+        (spec.require_strict_read_log, "--require-strict-read-log"),
     ] {
         if cond {
             args.push(flag.into());
@@ -669,7 +676,7 @@ fn verify_in_pure_rust(spec: &BundleSpec, expected_native: &Value) {
         require_anchor: spec.require_anchor,
         require_final_anchor: spec.require_final_anchor,
         redacted: spec.redacted,
-        require_strict_read_log: false,
+        require_strict_read_log: spec.require_strict_read_log,
     };
     let outcome = verify_bundle_bytes(&input, reqs).expect("pure rust verify_bundle_bytes");
     assert_eq!(
@@ -708,6 +715,7 @@ fn bundle_manifest_entry(root: &Path, spec: &BundleSpec, expected_native: Option
         "require_final_anchor": spec.require_final_anchor,
         "strict_verdict": spec.strict_verdict,
         "redacted": spec.redacted,
+        "require_strict_read_log": spec.require_strict_read_log,
         "expected_native_json": expected_native,
     })
 }
@@ -921,8 +929,113 @@ fn neg_omission_and_flags(
         "neg-e-reserved-flags",
         Some("invalid_flags"),
     );
-    e_e["raw_flags"] = json!(0x10);
+    e_e["raw_flags"] = json!(0x20);
     vec![e_d, e_d2, e_e]
+}
+
+fn build_schema3_fast_observation_bundle(root: &Path) -> BundleSpec {
+    let dir = root.join("schema3-fast-obs");
+    fs::create_dir_all(&dir).unwrap();
+    let now = 1_760_000_000u64;
+    let root_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let gw_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let leaf_kp = KeyPair::generate(SuiteId::HybridEd25519MlDsa65).unwrap();
+    let dep = Deployment {
+        audience: CanonicalName::parse("schema3-fast-obs").unwrap(),
+        workspace: random_object_id().unwrap(),
+    };
+    let epoch = Provisioning {
+        deployment: dep.clone(),
+        profile: ProfileId::Default,
+        mode: EnforcementMode::Cooperative,
+        epoch: 1,
+        ttl_limit: 3600,
+        skew: 30,
+        root: root_kp.public_key(),
+        gateway: gw_kp.public_key(),
+        valid_from: now - 100,
+        valid_until: now + 3600,
+    }
+    .build_with_observation(ObservationPolicy::default_filesystem(
+        ObservationRelease::Fast,
+    ))
+    .unwrap();
+    write_epoch_custody(&dir, &dep, &epoch, (now - 100, now + 3600));
+    let chain_raw = mint_root_grant_v2(
+        &root_kp,
+        &leaf_kp.public_key(),
+        dep.clone(),
+        GrantV2Params {
+            namespace_id: NAMESPACE_FILESYSTEM,
+            scope: ResourceScope::parse_fs(MatchMode::PrefixSubtree, "src").unwrap(),
+            excludes: Vec::new(),
+            quotas: Vec::new(),
+            mask: CallOperation::ReadFile.required_mask(),
+            can_delegate: false,
+            not_before: now - 10,
+            exp: now + 600,
+        },
+    )
+    .unwrap();
+    let chain = DelegationChain::decode_exact(&chain_raw).unwrap();
+    let (obs_rec, cp_rec, cp_h) =
+        build_schema3_obs_record_and_checkpoint(&dep, &epoch, &gw_kp, &leaf_kp, &chain, now);
+    write_log_and_anchor(&dir, &[obs_rec, cp_rec], 2, cp_h);
+    BundleSpec::standard("schema3-fast-obs", dir, dep)
+}
+
+fn build_schema3_obs_record_and_checkpoint(
+    dep: &Deployment,
+    epoch: &ValidatedEpoch,
+    gw_kp: &KeyPair,
+    leaf_kp: &KeyPair,
+    chain: &DelegationChain,
+    now: u64,
+) -> (Vec<u8>, Vec<u8>, [u8; 64]) {
+    let verified = capgate_crypto::verify_chain(chain, epoch, now).unwrap();
+    let call = TypedToolCall::new_with_schema(
+        SCHEMA_VERSION_V2,
+        CallOperation::ReadFile,
+        ResourceScope::parse_fs(MatchMode::Exact, "src/lib.rs").unwrap(),
+        None,
+    )
+    .unwrap();
+    let req = ObservationRequest::new([0x11; 32], now, call).unwrap();
+    let res = ObservationResult::new([0x33; 32], now, ExecOutcome::Succeeded, [0x22; 64]).unwrap();
+    let rd = compute_observation_part_digest(leaf_kp.suite(), &req.to_bytes()).into_bytes();
+    let od = compute_observation_part_digest(gw_kp.suite(), &res.to_bytes()).into_bytes();
+    let batch = capgate_protocol::ObservationBatch::new(ObservationBatchParams {
+        deployment: dep.clone(),
+        policy_digest: *epoch.policy_digest().as_bytes(),
+        chain_digest: *verified.chain_digest.as_bytes(),
+        leaf_kid: verified.leaf_kid,
+        batch_id: random_object_id().unwrap(),
+        first_seq: 1,
+        flags: OBSERVATION_FLAG_OPENED | OBSERVATION_FLAG_CLOSED,
+        request_digests: vec![rd],
+    })
+    .unwrap();
+    let leaf_sig = sign_observation_batch(leaf_kp, &batch).unwrap();
+    let body = ObservationsRecordBody::new(ObservationsRecordParams {
+        common: make_common(epoch, gw_kp, 1, now, [0u8; 64]),
+        chain_bytes: chain.raw().to_vec(),
+        batch_bytes: batch.to_bytes(),
+        leaf_signature: leaf_sig,
+        result_digests: vec![od],
+        backend: BackendId::ReferenceRust,
+    })
+    .unwrap();
+    let openings = encode_observation_openings(&[ObservationOpening::new(req, res)]);
+    let (obs_rec, obs_h) = sign_observations_record(gw_kp, &body, &openings).unwrap();
+    let obs_h_bytes = obs_h.into_bytes();
+    let cp_body = CheckpointRecordBody {
+        common: make_common(epoch, gw_kp, 2, now + 1, obs_h_bytes),
+        record_count: 1,
+        head_record_hash: obs_h_bytes,
+    };
+    let (cp_rec, cp_h) =
+        sign_log_record(gw_kp, RecordDomain::Checkpoint, &cp_body.to_bytes()).unwrap();
+    (obs_rec, cp_rec, cp_h.into_bytes())
 }
 
 fn run_node_wasm_parity(manifest_path: &Path) {
@@ -992,27 +1105,47 @@ fn spec0030_native_vs_pure_rust_and_zero_import_wasm_differential_parity() {
     let b_thr = build_threshold_bundle(tmp.path());
     let b_mul = build_multidomain_adapter_v3_bundle(tmp.path());
     let b_red = build_redacted_bundle(tmp.path(), &b_mul);
+    let b_obs = build_schema3_fast_observation_bundle(tmp.path());
 
     let mut entries = Vec::new();
-    for spec in [&b_def, &b_cnsa, &b_slh, &b_thr, &b_mul, &b_red] {
+    for spec in [&b_def, &b_cnsa, &b_slh, &b_thr, &b_mul, &b_red, &b_obs] {
         let native_json = run_native_verify_json(spec);
         verify_in_pure_rust(spec, &native_json);
         entries.push(bundle_manifest_entry(tmp.path(), spec, Some(native_json)));
     }
-    let mut negs = neg_tamper_and_trunc(tmp.path(), &b_def);
-    negs.push(neg_witness_downgrade(
-        tmp.path(),
-        "neg-c-default-ed25519-witness",
-        &b_def,
-    ));
-    negs.push(neg_witness_downgrade(
-        tmp.path(),
-        "neg-c-cnsa2-ed25519-witness",
-        &b_cnsa,
-    ));
-    negs.extend(neg_omission_and_flags(tmp.path(), &b_def, &b_red));
+    let negs = build_all_negative_controls(tmp.path(), &b_def, &b_cnsa, &b_red, &b_obs);
     let manifest_path = tmp.path().join("manifest.json");
     let doc = json!({"bundles": entries, "chains": build_chain_fixtures(tmp.path()), "negative_controls": negs});
     fs::write(&manifest_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
     run_node_wasm_parity(&manifest_path);
+}
+
+fn build_all_negative_controls(
+    root: &Path,
+    b_def: &BundleSpec,
+    b_cnsa: &BundleSpec,
+    b_red: &BundleSpec,
+    b_obs: &BundleSpec,
+) -> Vec<Value> {
+    let mut negs = neg_tamper_and_trunc(root, b_def);
+    negs.push(neg_witness_downgrade(
+        root,
+        "neg-c-default-ed25519-witness",
+        b_def,
+    ));
+    negs.push(neg_witness_downgrade(
+        root,
+        "neg-c-cnsa2-ed25519-witness",
+        b_cnsa,
+    ));
+    negs.extend(neg_omission_and_flags(root, b_def, b_red));
+    let mut strict_obs_neg = b_obs.clone();
+    strict_obs_neg.require_strict_read_log = true;
+    negs.push(neg_entry(
+        root,
+        strict_obs_neg,
+        "neg-f-require-strict-read-log",
+        None,
+    ));
+    negs
 }

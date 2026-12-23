@@ -371,7 +371,7 @@ impl<S: StateBackend> Gateway<S> {
                     .advance_stream_seq(&sk, res.1.next_seq + 1);
             }
         }
-        self.fast_observations.cached_head = None;
+        self.fast_observations.invalidate_write_caches();
         self.fast_observations.cached_clock_hwm = None;
         Ok(res)
     }

@@ -260,6 +260,7 @@ pub struct ObservationsTxCommit<'a> {
     pub hops: &'a [capgate_protocol::ParsedSignedHop],
     pub action_ids: &'a [ObjectId],
     pub final_seq: Option<u64>,
+    pub batch_flags: u8,
     pub log_index: u64,
     pub record_bytes: &'a [u8],
     pub record_hash: &'a [u8; 64],
@@ -380,6 +381,30 @@ pub trait StateBackend {
     ) -> Result<(), RuntimeError>;
 
     fn clock_high_water(&self) -> Result<u64, RuntimeError>;
+
+    /// Read-only query of the active policy epoch's `[valid_from, valid_until)` window.
+    fn active_epoch_window(&self) -> Result<(u64, u64), RuntimeError> {
+        Ok((0, u64::MAX))
+    }
+
+    /// Read-only snapshot of head context for pre-tx validation without opening a write transaction.
+    fn read_head_context(
+        &self,
+        _signer_kid: [u8; 32],
+        _chain: Option<&DelegationChain>,
+    ) -> Result<Option<TxHeadContext>, RuntimeError> {
+        Ok(None)
+    }
+
+    /// Read-only lookup of a previously committed revocation order for idempotent replay detection.
+    fn lookup_replayed_revoke(
+        &self,
+        _deployment: &Deployment,
+        _sub: &RevokeSubmission,
+        _revoke_bytes: &[u8],
+    ) -> Result<Option<crate::ActionResult>, RuntimeError> {
+        Ok(None)
+    }
 
     fn admission_state(&self) -> Result<BackendAdmissionState, RuntimeError>;
 

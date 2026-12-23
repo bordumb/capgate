@@ -4,21 +4,12 @@
 //! See `docs/specs/0001_initial_spec.md` §4 for the normative layout and invariants.
 
 pub mod codec;
-pub mod observation;
 pub mod policy;
 pub mod stage2;
 pub mod wire;
 pub mod witness;
 
 pub use codec::*;
-pub use observation::{
-    OBSERVATION_FLAG_CLOSED, OBSERVATION_FLAG_OPENED, OBSERVATION_FLAG_RECOVERED,
-    OBSERVATION_FLAGS_KNOWN, ObservableEntry, ObservationBatch, ObservationBatchParams,
-    ObservationOpening, ObservationPolicy, ObservationRelease, ObservationRequest,
-    ObservationResult, ObservationsRecordBody, ObservationsRecordParams, RedactedObservationSlot,
-    decode_observation_openings, decode_redacted_observation_openings, encode_observation_openings,
-    encode_redacted_observation_openings,
-};
 pub use policy::*;
 pub use wire::*;
 

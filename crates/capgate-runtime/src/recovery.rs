@@ -29,6 +29,7 @@ impl<S: StateBackend> Gateway<S> {
             } else {
                 self.persist_checkpoint_halt()?;
             }
+            self.fast_observations.invalidate_write_caches();
         }
         Ok((canceled, unknown))
     }

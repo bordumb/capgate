@@ -160,16 +160,37 @@ impl DeploymentHome {
         &self,
         release: ObservationRelease,
     ) -> CliResult<(u64, [u8; 64])> {
+        // Recover any crashed pending fast-mode observation journals under the *current* epoch
+        // BEFORE rotating to a new epoch (e.g. fast -> strict), so recovered batches are always
+        // recorded under the Fast epoch that opened them (`Spec 0038 §3.5`).
+        self.recover_pending_observations_if_local()?;
         let mut store = StateStore::open_existing(&self.state_path(), &self.deployment())?;
         let current = store.current_epoch()?;
         let intervals = store.epoch_intervals()?;
         let hwm = store.clock_high_water()?;
-        let now = SystemTime::now()
+        let cur_from = intervals.last().map_or(0, |iv| iv.valid_from);
+        let min_valid_from = cur_from.max(hwm).saturating_add(1);
+        let mut now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "system clock before UNIX epoch")?
             .as_secs();
-        let cur_from = intervals.last().map_or(0, |iv| iv.valid_from);
-        let valid_from = now.max(cur_from + 1).max(hwm + 1);
+        while now < min_valid_from {
+            if min_valid_from.saturating_sub(now) > 2 {
+                return Err(CliError::new(
+                    "clock_behind_state",
+                    format!(
+                        "system clock ({now}) is behind persisted state timestamp ({min_valid_from})"
+                    ),
+                )
+                .into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "system clock before UNIX epoch")?
+                .as_secs();
+        }
+        let valid_from = now;
         let valid_until = valid_from.saturating_add(DEFAULT_EPOCH_LIFETIME_S);
         let next_epoch_num = current.policy().epoch + 1;
         let mut next_trust = current.trust().clone();
@@ -187,6 +208,25 @@ impl DeploymentHome {
         write_private_file(&self.trust_path(), next_epoch.trust_bytes())?;
         refresh_home_custody_history(self, &store)?;
         Ok((next_epoch_num, digest))
+    }
+
+    fn recover_pending_observations_if_local(&self) -> CliResult<()> {
+        if !self.has_gateway_key || !self.gateway_key_path().is_file() {
+            return Ok(());
+        }
+        let owned = self.gateway_config_owned()?;
+        let cfg = owned.as_config();
+        let gw = cfg.open_with_adapters_and_genesis_check(
+            false,
+            Vec::new(),
+            capgate_sdk::load_secret_key,
+        )?;
+        let needs_cp = gw.store().is_checkpoint_required()?;
+        drop(gw);
+        if needs_cp {
+            let _ = cfg.checkpoint(None, capgate_sdk::load_secret_key)?;
+        }
+        Ok(())
     }
 
     pub(super) fn load_epoch(&self) -> CliResult<ValidatedEpoch> {

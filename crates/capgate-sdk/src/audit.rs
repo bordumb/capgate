@@ -984,14 +984,19 @@ fn event_included_in_timeline(
                 && in_range(event.recorded_at)
         }
         EventKind::Observation {
+            operation_label,
             resource,
             decided_at,
+            withheld,
             ..
         } => {
             query.receipt.is_none()
                 && query.operation_id.is_none()
                 && query.grant.is_none()
                 && in_range(*decided_at)
+                && query
+                    .operation
+                    .is_none_or(|op| !*withheld && operation_label == op.tool_name())
                 && query.resource.as_ref().is_none_or(|scope| {
                     resource.as_ref().is_some_and(|r| {
                         scope.contains(r)

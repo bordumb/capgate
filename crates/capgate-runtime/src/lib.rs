@@ -12,10 +12,7 @@ mod checkpoint;
 pub mod cursor_line;
 mod dispatch;
 mod error;
-pub(crate) mod observation_session;
-pub(crate) mod observations;
-pub mod pending_journal;
-mod pending_recovery;
+pub mod observations;
 mod publication;
 mod recovery;
 mod revocation;
@@ -23,7 +20,8 @@ mod worker;
 
 use authorization::ParsedAction;
 use checkpoint::{
-    maybe_auto_checkpoint_in_tx, next_record_common_from_head, sample_and_verify_head,
+    maybe_auto_checkpoint_head_in_tx, maybe_auto_checkpoint_in_tx, next_record_common_from_head,
+    sample_and_verify_head,
 };
 pub use error::{AttemptError, EpochError, ErrorCode, RuntimeError, SidecarError};
 use worker::{AuthJob, run_auth_job};
@@ -51,16 +49,14 @@ pub use adapter::{
 pub use capgate_files::HostContainmentCapabilities;
 pub use classifier::*;
 pub use executor::*;
-#[cfg(unix)]
-pub use in_process::{GatewayObserver, InProcessPort};
 pub use ipc::*;
 pub use mcp::{
     MAX_MULTIPLEXED_PRINCIPALS, McpSession, MultiplexedMcpSession, MultiplexedPrincipal,
 };
-pub use observations::ObservationOutcome;
+pub use observations::{
+    ObservationOutcome, PendingRecoveryReport, pending_journal, pending_observations_dir,
+};
 pub use operations::*;
-pub use pending_journal::pending_observations_dir;
-pub use pending_recovery::PendingRecoveryReport;
 pub use state::*;
 #[cfg(unix)]
 pub use transport::*;
@@ -173,7 +169,7 @@ pub struct Gateway<S: StateBackend = StateStore> {
     /// last saved log record during startup recovery (`Spec 0038 §3.5`).
     mismatched_observation_journals: Vec<std::path::PathBuf>,
     /// Embedded fast-mode observation streams and causal/revocation flush state (`Spec 0038 §3.4`).
-    pub(crate) fast_observations: observation_session::FastObservationCoordinator,
+    pub(crate) fast_observations: observations::session::FastObservationCoordinator,
 }
 
 impl Gateway<StateStore> {
@@ -261,7 +257,7 @@ impl<S: StateBackend> Gateway<S> {
             inflight_worker: None,
             inflight_attempts: std::collections::BTreeSet::new(),
             mismatched_observation_journals: Vec::new(),
-            fast_observations: observation_session::FastObservationCoordinator::default(),
+            fast_observations: observations::session::FastObservationCoordinator::default(),
         })
     }
 

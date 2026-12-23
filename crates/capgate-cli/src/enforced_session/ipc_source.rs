@@ -11,7 +11,7 @@ use capgate_protocol::{
     TypedToolCall, decode_read_slice_output,
 };
 use capgate_runtime::{
-    GatewayClient, InProcessPort, ObservationOutcome, PublishedSubmission, RuntimeError,
+    GatewayClient, ObservationOutcome, PublishedSubmission, RuntimeError, in_process::InProcessPort,
 };
 use capgate_sdk::{
     KeyPair, MAX_KEYRING_CHAINS, ValidatedEpoch, extract_chain_dependencies,
@@ -366,6 +366,22 @@ impl KeyringGatewaySource {
         target: &ResourceScope,
         now: u64,
     ) -> Option<usize> {
+        if self.routes.len() == 1 {
+            let r = &self.routes[0];
+            if r.evicted {
+                return None;
+            }
+            return select_unambiguous_chain_at(
+                std::slice::from_ref(&r.chain),
+                &[],
+                NAMESPACE_FILESYSTEM,
+                op.required_mask(),
+                target,
+                Some(now),
+            )
+            .ok()
+            .map(|_| 0);
+        }
         let active_indices: Vec<usize> = self
             .routes
             .iter()
@@ -409,16 +425,7 @@ impl KeyringGatewaySource {
     }
 
     pub fn is_covered_for_op(&self, target: &ResourceScope, op: CallOperation, now: u64) -> bool {
-        let chains = self.active_chains();
-        select_unambiguous_chain_at(
-            &chains,
-            &[],
-            NAMESPACE_FILESYSTEM,
-            op.required_mask(),
-            target,
-            Some(now),
-        )
-        .is_ok()
+        self.select_active_route(op, target, now).is_some()
     }
 
     /// Verify and hot-install a `Hop.version = 3` supplemental `.cap` chain tethered to the
@@ -619,29 +626,9 @@ impl KeyringGatewaySource {
         target: &ResourceScope,
         now: u64,
     ) -> Result<usize, VfsFault> {
-        let active_indices: Vec<usize> = self
-            .routes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| (!r.evicted).then_some(i))
-            .collect();
-        let active_chains: Vec<DelegationChain> = active_indices
-            .iter()
-            .map(|&i| self.routes[i].chain.clone())
-            .collect();
-        match select_unambiguous_chain_at(
-            &active_chains,
-            &[],
-            NAMESPACE_FILESYSTEM,
-            op.required_mask(),
-            target,
-            Some(now),
-        ) {
-            Ok(pos) => Ok(active_indices[pos]),
-            // Fall back to primary route 0 so out-of-scope / carved-out probes record a signed
-            // gateway `Deny` receipt and return `EACCES`.
-            Err(_) => Ok(0),
-        }
+        // Fall back to primary route 0 so out-of-scope / carved-out probes record a signed
+        // gateway `Deny` receipt and return `EACCES`.
+        Ok(self.select_active_route(op, target, now).unwrap_or(0))
     }
 
     fn submit_on_route(
@@ -726,15 +713,31 @@ impl KeyringGatewaySource {
         {
             return None;
         }
+        let expected_digest = *self.epoch.policy_digest().as_bytes();
         let attempt = match obs.release() {
-            ObservationRelease::Strict => port.submit_strict_observation(
-                &self.leaf_key,
+            ObservationRelease::Strict => {
+                match port.active_policy_matches(&expected_digest) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.routes[route_idx].sequence = SequenceHint::Stopped;
+                        return Some(Err(VfsFault::Denied));
+                    }
+                    Err(err) => {
+                        self.routes[route_idx].sequence = SequenceHint::Refresh;
+                        return Some(Err(fault_from_gateway_error(&err)));
+                    }
+                }
+                port.submit_strict_observation(
+                    &self.leaf_key,
+                    &self.routes[route_idx].chain,
+                    call.clone(),
+                )
+            }
+            ObservationRelease::Fast => port.submit_fast_observation_for_policy(
+                &expected_digest,
                 &self.routes[route_idx].chain,
                 call.clone(),
             ),
-            ObservationRelease::Fast => {
-                port.submit_fast_observation(&self.routes[route_idx].chain, call.clone())
-            }
         };
         match attempt {
             Ok(ObservationOutcome::Recorded {
@@ -752,6 +755,10 @@ impl KeyringGatewaySource {
                 }
             }
             Ok(ObservationOutcome::FallbackIndividual) => None,
+            Err(RuntimeError::Conflict(_)) => {
+                self.routes[route_idx].sequence = SequenceHint::Stopped;
+                Some(Err(VfsFault::Denied))
+            }
             Err(err) => {
                 self.routes[route_idx].sequence = SequenceHint::Refresh;
                 Some(Err(fault_from_gateway_error(&err)))

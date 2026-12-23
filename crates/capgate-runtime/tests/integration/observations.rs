@@ -10,8 +10,8 @@ use capgate_protocol::{
     ScopeKind, TypedToolCall, Writer,
 };
 use capgate_runtime::{
-    AdapterExecOutcome, InProcessPort, ObservationOutcome, ResourceAdapter, RuntimeError,
-    ServerExportConfig,
+    AdapterExecOutcome, ObservationOutcome, ResourceAdapter, RuntimeError, ServerExportConfig,
+    in_process::InProcessPort,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -81,7 +81,7 @@ fn build_strict_epoch(
         trust_digest: trust_digest(profile.commitment_suite(), &trust),
         observation: Some(obs_policy),
     };
-    ValidatedEpoch::validate(policy, trust).unwrap()
+    ValidatedEpoch::validate_with_observable_adapters(policy, trust).unwrap()
 }
 
 impl StrictObsHarness {

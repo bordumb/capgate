@@ -79,18 +79,34 @@ impl<S: StateBackend> Gateway<S> {
         &mut self,
         input: &ParsedRevoke<'_>,
     ) -> Result<ActionResult, RuntimeError> {
-        let prepared = self.stop_and_prepare_fast_batches_for_revoke(input)?;
         let gw_key = Arc::clone(&self.gateway_key);
         let clock = self.clock.clone();
         let backend = self.backend.clone();
+        // Verify authentication, trust cutoffs, and replay BEFORE stopping any fast streams or
+        // stealing unsaved entries (`Spec 0038 §3.4` + anti-DoS).
+        if let Some(ctx) = self
+            .store
+            .read_head_context(gw_key.kid(), Some(input.submission.target_chain()))?
+        {
+            let now = sample_and_verify_head(&clock, &ctx, gw_key.kid())?;
+            if let Some(replayed) = self.store.lookup_replayed_revoke(
+                &ctx.epoch.policy().deployment,
+                &input.submission,
+                input.original,
+            )? {
+                return Ok(replayed);
+            }
+            let _ = verify_revoke_against_snapshot(&input.submission, &ctx, now)?;
+        }
+        let prepared = self.stop_and_prepare_fast_batches_for_revoke(input)?;
         let inflight_worker = &mut self.inflight_worker;
 
-        let res = self.store.with_write_tx(TxCommitKind::Event, |tx| {
+        let tx_res = self.store.with_write_tx(TxCommitKind::Event, |tx| {
             for item in &prepared.to_commit {
                 for signed in &item.batches {
                     let ctx = tx.head_context(gw_key.kid(), Some(&item.handle.chain))?;
                     let now = sample_and_verify_head(&clock, &ctx, gw_key.kid())?;
-                    let _ = crate::observation_session::commit_presigned_batch_in_tx(
+                    let _ = crate::observations::session::commit_presigned_batch_in_tx(
                         tx,
                         gw_key.as_ref(),
                         &ctx,
@@ -101,9 +117,21 @@ impl<S: StateBackend> Gateway<S> {
                 }
             }
             submit_revoke_in_tx(tx, &gw_key, &clock, backend, inflight_worker, input)
-        })?;
+        });
+        let res = match tx_res {
+            Ok(res) => res,
+            Err(err) => {
+                // Never leave a live stream running with stolen entries and an advanced next_seq;
+                // halt affected streams and preserve their pending journals on disk for recovery.
+                for item in &prepared.to_commit {
+                    item.handle.mark_halted(err.to_string());
+                }
+                self.fast_observations.invalidate_write_caches();
+                return Err(err);
+            }
+        };
         self.finalize_fast_batches_after_revoke(prepared);
-        self.fast_observations.cached_head = None;
+        self.fast_observations.invalidate_write_caches();
         Ok(res)
     }
 
@@ -160,8 +188,8 @@ impl<S: StateBackend> Gateway<S> {
 }
 
 struct RevokeStreamCommit {
-    handle: Arc<crate::observation_session::FastStreamHandle>,
-    batches: Vec<crate::observation_session::PreSignedBatch>,
+    handle: Arc<crate::observations::session::FastStreamHandle>,
+    batches: Vec<crate::observations::session::PreSignedBatch>,
     journals: Vec<std::path::PathBuf>,
     close_stream: bool,
 }
@@ -173,7 +201,7 @@ struct PreparedRevokeBatches {
 fn prepare_single_stream_for_revoke(
     epoch: &capgate_crypto::ValidatedEpoch,
     gw_suite: capgate_protocol::SuiteId,
-    handle: Arc<crate::observation_session::FastStreamHandle>,
+    handle: Arc<crate::observations::session::FastStreamHandle>,
     is_target: bool,
     #[cfg(test)] fail_sign: bool,
 ) -> Option<RevokeStreamCommit> {
@@ -181,7 +209,7 @@ fn prepare_single_stream_for_revoke(
     if entries.is_empty() && (!is_target || handle.is_halted()) {
         return None;
     }
-    let chunks = crate::observation_session::split_fast_chunks(&handle.chain, &entries, gw_suite);
+    let chunks = crate::observations::session::split_fast_chunks(&handle.chain, &entries, gw_suite);
     let total = chunks.len();
     let mut seq_cursor = first_seq;
     let mut batches = Vec::with_capacity(total);
@@ -192,7 +220,7 @@ fn prepare_single_stream_for_revoke(
             0
         };
         let chunk_len = chunk.len() as u64;
-        match crate::observation_session::pre_sign_batch(
+        match crate::observations::session::pre_sign_batch(
             epoch,
             &handle,
             chunk.to_vec(),

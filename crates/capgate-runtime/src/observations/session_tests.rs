@@ -2,7 +2,8 @@
 //! and deliberate-breakage negative controls (`Spec 0038 §3.4, §3.5, §5, §7`).
 
 use super::*;
-use crate::{GatewayClient, GatewayServer, InProcessPort, ServerExportConfig};
+use crate::in_process::InProcessPort;
+use crate::{GatewayClient, GatewayServer, ServerExportConfig};
 use capgate_crypto::{
     EpochInterval, KeyPair, VerifyOptions, digest_slot, key_id, policy_digest, trust_digest,
     verify_log_from_genesis,
@@ -139,10 +140,24 @@ impl FastHarness {
     }
 
     fn mint_fs_chain(&self, scope: &str, mask: u64) -> DelegationChain {
+        self.mint_fs_chain_custom(scope, mask, 0x82, 3600)
+    }
+
+    fn mint_fs_chain_with_ttl(&self, scope: &str, mask: u64, ttl_s: u64) -> DelegationChain {
+        self.mint_fs_chain_custom(scope, mask, 0x82, ttl_s)
+    }
+
+    fn mint_fs_chain_custom(
+        &self,
+        scope: &str,
+        mask: u64,
+        chain_byte: u8,
+        ttl_s: u64,
+    ) -> DelegationChain {
         let hop = HopBody {
-            chain_id: ObjectId::from_bytes([0x82; 16]).unwrap(),
+            chain_id: ObjectId::from_bytes([chain_byte; 16]).unwrap(),
             index: 0,
-            revocation_id: ObjectId::from_bytes([0x83; 16]).unwrap(),
+            revocation_id: ObjectId::from_bytes([chain_byte.wrapping_add(1); 16]).unwrap(),
             parent_kid: self.root.kid(),
             parent_suite: self.root.suite(),
             child: self.leaf.public_key(),
@@ -151,10 +166,14 @@ impl FastHarness {
             mask,
             can_delegate: false,
             not_before: self.now - 60,
-            exp: self.now + 3600,
+            exp: self.now + ttl_s,
             previous: [0; 64],
         };
         finish_hop(&self.root, &hop.to_bytes())
+    }
+
+    fn verified_chain(&self, chain: &DelegationChain) -> VerifiedChain {
+        capgate_crypto::verify_chain(chain, &self.epoch, self.now).unwrap()
     }
 
     fn sign_action(&self, chain: &DelegationChain, seq: u64, call: TypedToolCall) -> Vec<u8> {
@@ -259,7 +278,7 @@ fn make_epoch(
         trust_digest: trust_digest(profile.commitment_suite(), &trust),
         observation: Some(obs_pol),
     };
-    ValidatedEpoch::validate(policy, trust).unwrap()
+    ValidatedEpoch::validate_with_observable_adapters(policy, trust).unwrap()
 }
 
 fn finish_hop(root: &KeyPair, body_bytes: &[u8]) -> DelegationChain {
@@ -882,7 +901,7 @@ fn run_thousand_file_and_100k_scaling_bench() {
     let chain = fx.mint_fs_chain("src", 0x03);
     let port =
         InProcessPort::open(fx.shared(), Some(fx.export_cfg()), &fx.leaf, &chain, None).unwrap();
-    let (med1, tot1) = measure_thousand_fast_opens(&port, &chain);
+    let (med1, tot1) = measure_thousand_fast_opens(&fx, &port, &chain);
     for round in 0..99 {
         for i in 0..1000 {
             let _ = port
@@ -893,7 +912,12 @@ fn run_thousand_file_and_100k_scaling_bench() {
             eprintln!("scaling warmup: {} opens done", (round + 2) * 1000);
         }
     }
-    let (med2, tot2) = measure_thousand_fast_opens(&port, &chain);
+    fx.shared()
+        .lock()
+        .unwrap()
+        .flush_pending_observations()
+        .unwrap();
+    let (med2, tot2) = measure_thousand_fast_opens(&fx, &port, &chain);
     port.close_observations().unwrap();
     let records = fx
         .shared()
@@ -920,7 +944,11 @@ fn run_thousand_file_and_100k_scaling_bench() {
     );
 }
 
-fn measure_thousand_fast_opens(port: &InProcessPort, chain: &DelegationChain) -> (f64, f64) {
+fn measure_thousand_fast_opens(
+    fx: &FastHarness,
+    port: &InProcessPort,
+    chain: &DelegationChain,
+) -> (f64, f64) {
     let mut lats = Vec::with_capacity(1000);
     let t_all = Instant::now();
     for i in 0..1000 {
@@ -931,6 +959,11 @@ fn measure_thousand_fast_opens(port: &InProcessPort, chain: &DelegationChain) ->
         lats.push(t0.elapsed().as_micros());
         assert!(matches!(res, ObservationOutcome::Recorded { .. }));
     }
+    fx.shared()
+        .lock()
+        .unwrap()
+        .flush_pending_observations()
+        .unwrap();
     let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
     lats.sort_unstable();
     (lats[500] as f64 / 1000.0, total_ms)
@@ -963,61 +996,212 @@ fn run_strict_latency_bench() {
     assert!(med_ms <= 14.0, "strict median {med_ms:.3}ms > 14.0ms");
 }
 
+fn run_strict_parallel_revocation_trial() {
+    let obs_s = ObservationPolicy::default_filesystem(ObservationRelease::Strict);
+    let fx = FastHarness::new(
+        SuiteId::Ed25519Compat,
+        ProfileId::Ed25519Compat,
+        obs_s,
+        8,
+        Vec::new(),
+    );
+    let chain = fx.mint_fs_chain("src", 0x03);
+    let rev_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rev_obs = Arc::clone(&rev_flag);
+    let rev_tk = fx.verified_chain(&chain).revocation_tombstones()[0].clone();
+    let observer: crate::in_process::GatewayObserver = Arc::new(move |gw: &Gateway| {
+        if gw
+            .store()
+            .has_any_tombstone(std::slice::from_ref(&rev_tk))
+            .unwrap_or(false)
+        {
+            rev_obs.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let port =
+        Arc::new(InProcessPort::open(fx.shared(), None, &fx.leaf, &chain, Some(observer)).unwrap());
+    let rev_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (p1, ch1, rd1, dn1, rf1) = (
+        Arc::clone(&port),
+        chain.clone(),
+        Arc::clone(&rev_done),
+        Arc::clone(&done),
+        Arc::clone(&rev_flag),
+    );
+    let leaf1 = fx.leaf.try_clone().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut i = 0usize;
+        while !dn1.load(std::sync::atomic::Ordering::SeqCst) {
+            let after = rd1.load(std::sync::atomic::Ordering::SeqCst);
+            if after {
+                assert!(rf1.load(std::sync::atomic::Ordering::SeqCst));
+            }
+            let res = p1
+                .submit_strict_observation(
+                    &leaf1,
+                    &ch1,
+                    read_call(&format!("src/f{:04}.rs", i % 8)),
+                )
+                .unwrap();
+            if after {
+                assert!(matches!(res, ObservationOutcome::FallbackIndividual));
+            }
+            i += 1;
+        }
+    });
+    let _ = port
+        .submit_strict_observation(&fx.leaf, &chain, read_call("src/f0000.rs"))
+        .unwrap();
+    let rev = fx.sign_revoke(&chain);
+    {
+        let shared = fx.shared();
+        let mut gw = shared.lock().unwrap();
+        let _ = gw.submit_revoke(&rev).unwrap();
+        rev_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    rev_done.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1));
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    worker.join().unwrap();
+}
+
 fn run_thousand_revocation_races_per_mode() {
     for _ in 0..1000 {
         run_revocation_race_trial(false).unwrap();
     }
     assert!(run_revocation_race_trial(true).is_err());
-    let obs_s = ObservationPolicy::default_filesystem(ObservationRelease::Strict);
     for _ in 0..1000 {
-        let fx = FastHarness::new(
-            SuiteId::Ed25519Compat,
-            ProfileId::Ed25519Compat,
-            obs_s.clone(),
-            2,
-            Vec::new(),
-        );
-        let chain = fx.mint_fs_chain("src", 0x03);
-        let port = InProcessPort::open(fx.shared(), None, &fx.leaf, &chain, None).unwrap();
-        let _ = port
-            .submit_strict_observation(&fx.leaf, &chain, read_call("src/f0000.rs"))
-            .unwrap();
-        let rev = fx.sign_revoke(&chain);
-        let _ = fx.shared().lock().unwrap().submit_revoke(&rev).unwrap();
-        let post = port
-            .submit_strict_observation(&fx.leaf, &chain, read_call("src/f0001.rs"))
-            .unwrap();
-        assert!(matches!(post, ObservationOutcome::FallbackIndividual));
+        run_strict_parallel_revocation_trial();
     }
     eprintln!(
-        "STRESS_REVOKE: 1000x fast + 1000x strict revocation races PASSED (+ negative control)"
+        "STRESS_REVOKE: 1000x fast + 1000x strict parallel revocation races PASSED (+ negative control)"
     );
 }
 
+fn submit_n_fast_reads(
+    port: &InProcessPort,
+    ch: &DelegationChain,
+    range: std::ops::Range<usize>,
+) -> u64 {
+    let mut n = 0u64;
+    for i in range {
+        let _ = port
+            .submit_fast_observation(ch, read_call(&format!("src/f{i:04}.rs")))
+            .unwrap();
+        n += 1;
+    }
+    n
+}
+
+fn prepare_crash_step(
+    fx: &FastHarness,
+    port: &InProcessPort,
+    ch: &DelegationChain,
+    step: usize,
+) -> u64 {
+    match step {
+        0 => {
+            let _ = port.open_fast_observation_marker(&fx.leaf, ch).unwrap();
+            0
+        }
+        1 => submit_n_fast_reads(port, ch, 0..5),
+        2 => {
+            let a = submit_n_fast_reads(port, ch, 0..4);
+            let _ = fx.shared().lock().unwrap().flush_pending_observations();
+            a + submit_n_fast_reads(port, ch, 4..7)
+        }
+        3 => {
+            let a = submit_n_fast_reads(port, ch, 0..4);
+            let dir = pending_observations_dir(&fx.db);
+            let saved = std::fs::read_dir(&dir)
+                .ok()
+                .and_then(|mut rd| rd.next())
+                .and_then(Result::ok)
+                .map(|e| (e.path(), std::fs::read(e.path()).unwrap()));
+            let _ = fx.shared().lock().unwrap().flush_pending_observations();
+            if let Some((p, bytes)) = saved {
+                std::fs::write(p, bytes).unwrap();
+            }
+            a
+        }
+        4 => {
+            let a = submit_n_fast_reads(port, ch, 0..270);
+            if let Ok(rd) = std::fs::read_dir(pending_observations_dir(&fx.db)) {
+                for ent in rd.flatten() {
+                    use std::io::Write;
+                    let mut f = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(ent.path())
+                        .unwrap();
+                    let _ = f.write_all(b"partial-torn-tail");
+                }
+            }
+            a
+        }
+        _ => {
+            let a = submit_n_fast_reads(port, ch, 0..3);
+            let _ = fx.shared().lock().unwrap().flush_pending_observations();
+            a
+        }
+    }
+}
+
+fn run_crash_step_trial(step: usize) {
+    let file_n = if step == 4 { 270 } else { 8 };
+    let mut fx = FastHarness::new(
+        SuiteId::Ed25519Compat,
+        ProfileId::Ed25519Compat,
+        ObservationPolicy::default_filesystem(ObservationRelease::Fast),
+        file_n,
+        Vec::new(),
+    );
+    let ch = fx.mint_fs_chain("src", 0x03);
+    let port = InProcessPort::open(fx.shared(), None, &fx.leaf, &ch, None).unwrap();
+    let released = prepare_crash_step(&fx, &port, &ch, step);
+    drop(port);
+    let mut gw = fx.crash_and_reopen();
+    let _ = gw.recover_pending_observations().unwrap();
+    let rep = fx.verify_records(&gw.store().load_log_records().unwrap());
+    assert_eq!(rep.fast_observations + rep.recovered_observations, released);
+    assert_eq!(rep.unclosed_observation_sessions, 1);
+}
+
+fn run_fast_power_loss_trial(trial: usize) {
+    let opens = if trial < 10 { 600 } else { 12 };
+    let mut fx_f = FastHarness::new(
+        SuiteId::Ed25519Compat,
+        ProfileId::Ed25519Compat,
+        ObservationPolicy::default_filesystem(ObservationRelease::Fast),
+        opens.min(16),
+        Vec::new(),
+    );
+    let ch = fx_f.mint_fs_chain("src", 0x03);
+    let port = InProcessPort::open(fx_f.shared(), None, &fx_f.leaf, &ch, None).unwrap();
+    for i in 0..opens {
+        let _ = port
+            .submit_fast_observation(&ch, read_call(&format!("src/f{:04}.rs", i % opens.min(16))))
+            .unwrap();
+    }
+    // Simulate sudden power loss before clean close: discard unsaved pending journal dir.
+    drop(port);
+    let _ = std::fs::remove_dir_all(pending_observations_dir(&fx_f.db));
+    let mut gw = fx_f.crash_and_reopen();
+    let _ = gw.recover_pending_observations().unwrap();
+    let rep = fx_f.verify_records(&gw.store().load_log_records().unwrap());
+    let logged = rep.fast_observations + rep.recovered_observations;
+    let lost = (opens as u64).saturating_sub(logged);
+    assert!(lost <= 512, "trial {trial}: lost {lost} > 512 ceiling");
+    assert_eq!(rep.unclosed_observation_sessions, 1);
+}
+
 fn run_thousand_crash_and_200_power_loss_trials() {
-    for _ in 0..1000 {
-        run_crash_recovery_trial(false).unwrap();
+    for trial in 0..1000 {
+        run_crash_step_trial(trial % 6);
     }
     assert!(run_crash_recovery_trial(true).is_err());
-    for _ in 0..200 {
-        let mut fx_f = FastHarness::new(
-            SuiteId::Ed25519Compat,
-            ProfileId::Ed25519Compat,
-            ObservationPolicy::default_filesystem(ObservationRelease::Fast),
-            2,
-            Vec::new(),
-        );
-        let ch = fx_f.mint_fs_chain("src", 0x03);
-        let port = InProcessPort::open(fx_f.shared(), None, &fx_f.leaf, &ch, None).unwrap();
-        let _ = port
-            .submit_fast_observation(&ch, read_call("src/f0000.rs"))
-            .unwrap();
-        drop(port);
-        let _ = std::fs::remove_dir_all(pending_observations_dir(&fx_f.db));
-        let mut gw = fx_f.crash_and_reopen();
-        let _ = gw.recover_pending_observations().unwrap();
-        let rep = fx_f.verify_records(&gw.store().load_log_records().unwrap());
-        assert_eq!(rep.unclosed_observation_sessions, 1);
+    for trial in 0..200 {
+        run_fast_power_loss_trial(trial);
     }
     for _ in 0..200 {
         let fx_s = FastHarness::new(
@@ -1046,6 +1230,174 @@ fn run_thousand_crash_and_200_power_loss_trials() {
         assert_eq!(rep.strict_observations, 1);
     }
     eprintln!(
-        "STRESS_CRASH_POWER: 1000x crash-kill + 200x fast power-loss + 200x strict power-loss PASSED"
+        "STRESS_CRASH_POWER: 1000x 6-point crash-kill + 200x fast (incl. 600-open multi-batch) + 200x strict power-loss PASSED"
+    );
+}
+
+#[test]
+fn reopen_sqlite_and_checkpoint_snapshot_spanning_fast_session() {
+    let mut fx = FastHarness::new(
+        SuiteId::Ed25519Compat,
+        ProfileId::Ed25519Compat,
+        ObservationPolicy::default_filesystem(ObservationRelease::Fast),
+        4,
+        Vec::new(),
+    );
+    let ch1 = fx.mint_fs_chain_custom("src", 0x03, 0x82, 3600);
+    let ch2 = fx.mint_fs_chain_custom("src/f0000.rs", 0x01, 0x92, 3600);
+    let port = InProcessPort::open(fx.shared(), None, &fx.leaf, &ch1, None).unwrap();
+    for i in 0..2 {
+        let _ = port
+            .submit_fast_observation(&ch1, read_call(&format!("src/f{i:04}.rs")))
+            .unwrap();
+    }
+    port.flush_observations().unwrap();
+    port.open_fast_observation_marker(&fx.leaf, &ch2).unwrap();
+    let (cp_idx, _) = fx.shared().lock().unwrap().append_checkpoint().unwrap();
+    assert!(cp_idx >= 3);
+    // Continue ch1 AFTER the checkpoint snapshot, then close cleanly.
+    let _ = port
+        .submit_fast_observation(&ch1, read_call("src/f0002.rs"))
+        .unwrap();
+    port.close_observations().unwrap();
+    drop(port);
+    fx.shared = None;
+
+    // Both bounded O(tail) snapshot reopen AND full genesis reopen must succeed!
+    let reopened = StateStore::open_existing(&fx.db, &fx.dep).unwrap();
+    drop(reopened);
+    let full = StateStore::open_full_genesis(&fx.db, &fx.dep).unwrap();
+    let recs = full.load_log_records().unwrap();
+    let rep = fx.verify_records(&recs);
+    assert_eq!(
+        (rep.fast_observations, rep.unclosed_observation_sessions),
+        (3, 1)
+    );
+    // Verify tail replay directly from the persisted checkpoint snapshot reports unclosed=1
+    // AND enforces `require_strict_read_log: true` fail-closed.
+    let conn = rusqlite::Connection::open(&fx.db).unwrap();
+    let snap_bytes: Vec<u8> = conn
+        .query_row("SELECT snapshot_bytes FROM checkpoint_snapshots", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let snap =
+        capgate_crypto::snapshot::CheckpointStateSnapshot::decode_exact(&snap_bytes).unwrap();
+    let cp_raw = &recs[(cp_idx - 1) as usize];
+    let tail = &recs[cp_idx as usize..];
+    let hist = BTreeMap::from([(1u64, fx.epoch.clone())]);
+    let mut opts = VerifyOptions {
+        effective_intervals: Some(vec![EpochInterval {
+            epoch: 1,
+            policy_digest: *fx.epoch.policy_digest().as_bytes(),
+            valid_from: fx.now - 3600,
+            valid_until: fx.now + 86_400,
+        }]),
+        ..Default::default()
+    };
+    let tail_rep =
+        capgate_crypto::verify_log_tail_from_snapshot(cp_raw, tail, &fx.dep, &hist, &snap, &opts)
+            .unwrap();
+    assert_eq!(tail_rep.unclosed_observation_sessions, 1);
+    opts.require_strict_read_log = true;
+    assert!(
+        capgate_crypto::verify_log_tail_from_snapshot(cp_raw, tail, &fx.dep, &hist, &snap, &opts)
+            .is_err()
+    );
+}
+
+#[test]
+fn forged_revoke_does_not_halt_or_corrupt_active_fast_session() {
+    let fx = FastHarness::new(
+        SuiteId::Ed25519Compat,
+        ProfileId::Ed25519Compat,
+        ObservationPolicy::default_filesystem(ObservationRelease::Fast),
+        8,
+        Vec::new(),
+    );
+    let ch = fx.mint_fs_chain("src", 0x03);
+    let port = InProcessPort::open(fx.shared(), None, &fx.leaf, &ch, None).unwrap();
+    for i in 0..4 {
+        let _ = port
+            .submit_fast_observation(&ch, read_call(&format!("src/f{i:04}.rs")))
+            .unwrap();
+    }
+    // Forge a revoke with a corrupted signature byte and submit it directly.
+    let mut forged = fx.sign_revoke(&ch);
+    let last = forged.len() - 1;
+    forged[last] ^= 0xff;
+    assert!(fx.shared().lock().unwrap().submit_revoke(&forged).is_err());
+
+    // Active fast session must NOT be halted and must keep contiguous sequences.
+    assert!(!fx.shared().lock().unwrap().is_observation_halted());
+    for i in 4..7 {
+        let out = port
+            .submit_fast_observation(&ch, read_call(&format!("src/f{i:04}.rs")))
+            .unwrap();
+        assert!(matches!(out, ObservationOutcome::Recorded { seq, .. } if seq == (i as u64 + 1)));
+    }
+    port.close_observations().unwrap();
+    let recs = fx
+        .shared()
+        .lock()
+        .unwrap()
+        .store()
+        .load_log_records()
+        .unwrap();
+    let rep = fx.verify_records(&recs);
+    assert_eq!(
+        (rep.fast_observations, rep.unclosed_observation_sessions),
+        (7, 0)
+    );
+}
+
+#[test]
+fn crash_recovery_after_ttl_expiry_and_corrupt_chain_quarantine() {
+    let mut fx = FastHarness::new(
+        SuiteId::Ed25519Compat,
+        ProfileId::Ed25519Compat,
+        ObservationPolicy::default_filesystem(ObservationRelease::Fast),
+        4,
+        Vec::new(),
+    );
+    let ch = fx.mint_fs_chain_with_ttl("src", 0x03, 10);
+    let port = InProcessPort::open(fx.shared(), None, &fx.leaf, &ch, None).unwrap();
+    for i in 0..3 {
+        let _ = port
+            .submit_fast_observation(&ch, read_call(&format!("src/f{i:04}.rs")))
+            .unwrap();
+    }
+    drop(port);
+    // Write BOTH a mismatched-anchor journal (must be quarantined) AND a corrupt-chain journal
+    // (must never abort gateway startup).
+    let dir = pending_observations_dir(&fx.db);
+    let bad_hdr =
+        PendingJournalHeader::new(999, [0xaa; 64], ch.raw().to_vec(), fx.leaf.kid(), 1).unwrap();
+    let _ = PendingJournalWriter::create(
+        &dir,
+        "0000000000000000-0000000000000000-mismatch.obs.journal",
+        &bad_hdr,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("0000000000000000-0000000000000000-corrupt.obs.journal"),
+        b"H deadbeef 00\n",
+    )
+    .unwrap();
+
+    // Advance time past the 10-second grant TTL before reopening & recovering.
+    fx.now += 20;
+    let mut gw = fx.crash_and_reopen();
+    let report = gw.recover_pending_observations().unwrap();
+    assert_eq!(report.recovered_entries, 3);
+    assert_eq!(report.mismatched_journals.len(), 1);
+    let recs = gw.store().load_log_records().unwrap();
+    let rep = fx.verify_records(&recs);
+    assert_eq!(
+        (
+            rep.recovered_observations,
+            rep.unclosed_observation_sessions
+        ),
+        (3, 1)
     );
 }

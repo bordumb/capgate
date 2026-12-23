@@ -60,6 +60,7 @@ impl<S: StateBackend> Gateway<S> {
             )
         })?;
         self.checkpoint_required_for_admission = false;
+        self.fast_observations.invalidate_write_caches();
         self.fast_observations.cached_head = Some(checkpoint);
         Ok(checkpoint)
     }
@@ -106,6 +107,29 @@ pub(super) fn next_record_common_from_head(
     })
 }
 
+pub(super) fn maybe_auto_checkpoint_head_in_tx(
+    tx: &mut dyn StateWriteTx,
+    gateway_key: &dyn DomainSigner,
+    epoch: &capgate_crypto::ValidatedEpoch,
+    non_checkpoint_after_event: u64,
+    prev_log_index: u64,
+    prev_record_hash: [u8; 64],
+    now: u64,
+) -> Result<Option<(u64, [u8; 64])>, RuntimeError> {
+    if non_checkpoint_after_event >= AUTO_CHECKPOINT_INTERVAL {
+        let head = build_and_commit_checkpoint(
+            tx,
+            gateway_key,
+            epoch,
+            prev_log_index,
+            prev_record_hash,
+            now,
+        )?;
+        return Ok(Some(head));
+    }
+    Ok(None)
+}
+
 pub(super) fn maybe_auto_checkpoint_in_tx(
     tx: &mut dyn StateWriteTx,
     gateway_key: &dyn DomainSigner,
@@ -115,18 +139,16 @@ pub(super) fn maybe_auto_checkpoint_in_tx(
     prev_record_hash: [u8; 64],
     now: u64,
 ) -> Result<bool, RuntimeError> {
-    if non_checkpoint_after_event >= AUTO_CHECKPOINT_INTERVAL {
-        build_and_commit_checkpoint(
-            tx,
-            gateway_key,
-            epoch,
-            prev_log_index,
-            prev_record_hash,
-            now,
-        )?;
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(maybe_auto_checkpoint_head_in_tx(
+        tx,
+        gateway_key,
+        epoch,
+        non_checkpoint_after_event,
+        prev_log_index,
+        prev_record_hash,
+        now,
+    )?
+    .is_some())
 }
 
 fn build_and_commit_checkpoint(

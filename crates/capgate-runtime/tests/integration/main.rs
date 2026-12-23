@@ -7,6 +7,8 @@ mod epochs;
 mod exports;
 mod fixtures;
 mod gateway_workflow;
+#[cfg(unix)]
+mod in_process;
 mod ipc;
 mod mcp;
 mod observations;

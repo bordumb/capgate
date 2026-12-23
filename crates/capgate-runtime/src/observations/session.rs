@@ -8,14 +8,14 @@
 //! Code holding Lock 2 NEVER acquires Lock 1. Leaf signing runs with NO locks held on the
 //! background worker, and inside bounded helper calls during explicit causal/revocation flushes.
 
-use super::*;
-use crate::observations::{
+use super::pending_journal::{
+    PendingJournalEntry, PendingJournalHeader, PendingJournalWriter, pending_observations_dir,
+};
+use super::{
     ObservationOutcome, derive_action_id_from_digest, eval_observation_decision,
     execute_observable_call, is_call_observable, random_nonzero_salt_32, stream_key_for_chain,
 };
-use crate::pending_journal::{
-    PendingJournalEntry, PendingJournalHeader, PendingJournalWriter, pending_observations_dir,
-};
+use crate::*;
 use capgate_crypto::{
     StreamKey, TombstoneKey, ValidatedEpoch, VerifiedChain, compute_observation_part_digest,
     sign_observation_batch, sign_observations_record,
@@ -29,6 +29,9 @@ use capgate_protocol::{
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// Observer callback invoked synchronously under the gateway lock after a committed call.
+pub type GatewayObserver = Arc<dyn Fn(&Gateway) + Send + Sync>;
 
 pub(crate) const FAST_FLUSH_AGE: Duration = Duration::from_millis(100);
 pub(crate) const FAST_FLUSH_COUNT: usize = 256;
@@ -71,6 +74,7 @@ struct InFlightBatch {
 
 pub(crate) struct FastBatchState {
     next_seq: u64,
+    last_decided_at: Option<u64>,
     next_batch_gen: u64,
     committed_batch_gen: u64,
     active: Option<ActiveBatch>,
@@ -120,6 +124,7 @@ pub(crate) struct FastStreamHandle {
     pub stream_key: StreamKey,
     pub chain: DelegationChain,
     pub verified: VerifiedChain,
+    pub hop_child_kids: Vec<Vec<[u8; 32]>>,
     pub leaf_signer: Arc<dyn DomainSigner>,
     pub journal_dir: Option<PathBuf>,
     pub state: Mutex<FastBatchState>,
@@ -135,14 +140,21 @@ impl FastStreamHandle {
         journal_dir: Option<PathBuf>,
         first_seq: u64,
     ) -> Self {
+        let hop_child_kids = chain
+            .hops()
+            .iter()
+            .map(|h| capgate_crypto::expand_key_kids(&h.body().child))
+            .collect();
         Self {
             stream_key,
             chain,
             verified,
+            hop_child_kids,
             leaf_signer,
             journal_dir,
             state: Mutex::new(FastBatchState {
                 next_seq: first_seq,
+                last_decided_at: None,
                 next_batch_gen: 1,
                 committed_batch_gen: 0,
                 active: None,
@@ -309,6 +321,7 @@ pub(crate) struct PreSignedBatch {
     pub req_digests_count: usize,
     pub action_ids: Vec<ObjectId>,
     pub first_seq: u64,
+    pub flags: u8,
     pub entries: Vec<PendingJournalEntry>,
 }
 
@@ -354,12 +367,15 @@ pub(crate) fn pre_sign_batch(
         req_digests_count: entries.len(),
         action_ids,
         first_seq,
+        flags,
         entries,
     })
 }
 
+pub(crate) type LogHead = (u64, [u8; 64]);
+
 /// Commit a pre-signed observation batch inside an existing `StateWriteTx`, returning
-/// `(log_index, record_hash, auto_checkpointed)`.
+/// `(log_index, record_hash, optional_auto_checkpoint_head)`.
 pub(crate) fn commit_presigned_batch_in_tx(
     tx: &mut dyn StateWriteTx,
     gw_key: &dyn DomainSigner,
@@ -367,7 +383,7 @@ pub(crate) fn commit_presigned_batch_in_tx(
     handle: &FastStreamHandle,
     signed: &PreSignedBatch,
     now: u64,
-) -> Result<(u64, [u8; 64], bool), RuntimeError> {
+) -> Result<(u64, [u8; 64], Option<LogHead>), RuntimeError> {
     let mut res_digests = Vec::with_capacity(signed.entries.len());
     let mut openings = Vec::with_capacity(signed.entries.len());
     for entry in &signed.entries {
@@ -396,13 +412,14 @@ pub(crate) fn commit_presigned_batch_in_tx(
         hops: handle.chain.hops(),
         action_ids: &signed.action_ids,
         final_seq,
+        batch_flags: signed.flags,
         log_index,
         record_bytes: &rec_bytes,
         record_hash: rec_hash.as_bytes(),
         now,
     })?;
     let hash_bytes = rec_hash.into_bytes();
-    let cp = maybe_auto_checkpoint_in_tx(
+    let cp = maybe_auto_checkpoint_head_in_tx(
         tx,
         gw_key,
         &ctx.epoch,
@@ -414,18 +431,54 @@ pub(crate) fn commit_presigned_batch_in_tx(
     Ok((log_index, hash_bytes, cp))
 }
 
+type AdmittedFastOpen = (Arc<ValidatedEpoch>, u64, u64, ObservationRequest);
+
 /// Fast-mode coordinator owned by [`Gateway`].
 #[derive(Default)]
 pub(crate) struct FastObservationCoordinator {
     streams: BTreeMap<StreamKey, Arc<FastStreamHandle>>,
     pub(crate) cached_head: Option<(u64, [u8; 64])>,
-    pub(crate) cached_epoch: Option<(ValidatedEpoch, (u64, u64))>,
+    pub(crate) cached_epoch: Option<(Arc<ValidatedEpoch>, (u64, u64))>,
     pub(crate) cached_clock_hwm: Option<u64>,
+    pub(crate) cached_trust: Option<Arc<crate::adapter::TrustSnapshot>>,
+    pub(crate) clean_tombstone_streams: std::collections::BTreeSet<StreamKey>,
     #[cfg(test)]
     pub(crate) fault_knobs: FastFaultKnobs,
 }
 
 impl FastObservationCoordinator {
+    pub(crate) fn invalidate_write_caches(&mut self) {
+        self.cached_head = None;
+        self.cached_clock_hwm = None;
+        self.clean_tombstone_streams.clear();
+    }
+
+    pub(crate) fn invalidate_all_caches(&mut self) {
+        self.cached_head = None;
+        self.cached_epoch = None;
+        self.cached_clock_hwm = None;
+        self.cached_trust = None;
+        self.clean_tombstone_streams.clear();
+    }
+
+    pub(crate) fn next_seq_override(&self, chain_bytes: &[u8], leaf_kid: &[u8; 32]) -> Option<u64> {
+        let mut max_seq: Option<u64> = None;
+        for h in self.streams.values() {
+            if h.chain.raw() == chain_bytes
+                && &h.verified.leaf_kid == leaf_kid
+                && let Ok(st) = h.state.lock()
+            {
+                max_seq = Some(max_seq.map_or(st.next_seq, |m| m.max(st.next_seq)));
+            }
+        }
+        max_seq
+    }
+
+    pub(crate) fn stop_all_streams(&self) {
+        for h in self.streams.values() {
+            h.stop_new_opens();
+        }
+    }
     pub(crate) fn is_any_halted(&self) -> bool {
         self.streams.values().any(|s| s.is_halted())
     }
@@ -471,6 +524,31 @@ impl<S: StateBackend> Gateway<S> {
     /// True if any embedded fast observation stream halted due to a signing, save, or export error.
     pub fn is_observation_halted(&self) -> bool {
         self.fast_observations.is_any_halted()
+    }
+
+    /// Return the next unused sequence number for `(chain_bytes, leaf_kid)`, accounting for both
+    /// persisted SQLite records and unsaved in-memory fast observations (`Spec 0038 §3.4`).
+    pub(crate) fn next_seq_for_stream(
+        &self,
+        chain_bytes: &[u8],
+        leaf_kid: &[u8; 32],
+    ) -> Result<u64, RuntimeError> {
+        let db_seq = self.store.next_seq_for_stream(chain_bytes, leaf_kid)?;
+        Ok(self
+            .fast_observations
+            .next_seq_override(chain_bytes, leaf_kid)
+            .map_or(db_seq, |fast_seq| db_seq.max(fast_seq)))
+    }
+
+    /// Close all active fast observation batches cleanly and stop running sessions from opening
+    /// new files across a policy mode rotation (`Spec 0038 §3.2 item 5`).
+    pub fn prepare_for_policy_rotation(&mut self) -> Result<(), RuntimeError> {
+        self.fast_observations.stop_all_streams();
+        for handle in self.fast_observations.all_handles() {
+            self.close_fast_stream(&handle)?;
+        }
+        self.fast_observations.invalidate_all_caches();
+        Ok(())
     }
 
     /// Ensure an embedded fast observation stream is registered and its `OPENED` marker has been
@@ -545,7 +623,76 @@ impl<S: StateBackend> Gateway<S> {
         &mut self,
         handle: &Arc<FastStreamHandle>,
         call: &TypedToolCall,
-    ) -> Result<Option<(ValidatedEpoch, u64, u64, ObservationRequest)>, RuntimeError> {
+    ) -> Result<Option<AdmittedFastOpen>, RuntimeError> {
+        let Some((epoch, now, seq)) = self.check_fast_open_preconditions(handle, call)? else {
+            return Ok(None);
+        };
+        let req = ObservationRequest::new(random_nonzero_salt_32()?, now, call.clone())?;
+        let req_digest =
+            compute_observation_part_digest(handle.leaf_signer.suite(), &req.to_bytes());
+        let dec = eval_observation_decision(
+            &handle.chain,
+            &handle.verified,
+            call,
+            (seq - 1, seq, false, now),
+            req_digest,
+        )?;
+        Ok((dec.decision == DecisionKind::Allow).then_some((epoch, now, seq, req)))
+    }
+
+    fn check_fast_open_preconditions(
+        &mut self,
+        handle: &Arc<FastStreamHandle>,
+        call: &TypedToolCall,
+    ) -> Result<Option<(Arc<ValidatedEpoch>, u64, u64)>, RuntimeError> {
+        let Some((seq, last_decided_at, skip_stop)) =
+            self.check_fast_stream_handle_ready(handle)?
+        else {
+            return Ok(None);
+        };
+        let (epoch, window) = self.cached_or_load_epoch_window()?;
+        if !is_fast_epoch_eligible(&epoch, &self.adapters, call) {
+            return Ok(None);
+        }
+        let hwm = self.cached_or_load_clock_hwm()?;
+        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
+        if last_decided_at.is_some_and(|prev| now < prev) {
+            return Err(RuntimeError::Clock(
+                "clock moved backward within fast observation batch",
+            ));
+        }
+        if now < window.0 || now >= window.1 {
+            return Err(RuntimeError::Epoch(EpochError::InactiveCurrent));
+        }
+        let trust = self.cached_or_load_trust_snapshot(&handle.chain)?;
+        if !chain_liveness_valid_at(handle, &epoch, &trust, now) {
+            return Ok(None);
+        }
+        if !skip_stop
+            && !self
+                .fast_observations
+                .clean_tombstone_streams
+                .contains(&handle.stream_key)
+        {
+            if self
+                .store
+                .has_any_tombstone(handle.verified.revocation_tombstones())?
+            {
+                handle.stop_new_opens();
+                return Ok(None);
+            }
+            self.fast_observations
+                .clean_tombstone_streams
+                .insert(handle.stream_key.clone());
+        }
+        self.fast_observations.cached_clock_hwm = Some(hwm.max(now));
+        Ok(Some((epoch, now, seq)))
+    }
+
+    fn check_fast_stream_handle_ready(
+        &self,
+        handle: &Arc<FastStreamHandle>,
+    ) -> Result<Option<(u64, Option<u64>, bool)>, RuntimeError> {
         if !matches!(self.backend, EvaluatorBackend::ReferenceRust)
             || handle.chain.hops().iter().any(|h| !h.quotas().is_empty())
         {
@@ -561,41 +708,21 @@ impl<S: StateBackend> Gateway<S> {
             .skip_in_memory_revoke_stop;
         #[cfg(not(test))]
         let skip_stop = false;
-        let stop_or_closed = handle
-            .state
-            .lock()
-            .map_or(true, |st| st.stop_opens || st.closed_in_log);
+        let (stop_or_closed, seq, last_decided_at) = {
+            let st = handle
+                .state
+                .lock()
+                .map_err(|_| RuntimeError::State("fast batch mutex poisoned".into()))?;
+            (
+                st.stop_opens || st.closed_in_log,
+                st.next_seq,
+                st.last_decided_at,
+            )
+        };
         if !skip_stop && stop_or_closed {
             return Ok(None);
         }
-        let (epoch, window) = self.cached_or_load_epoch_window()?;
-        if !is_fast_epoch_eligible(&epoch, &self.adapters, call) {
-            return Ok(None);
-        }
-        let hwm = self.cached_or_load_clock_hwm()?;
-        let now = self.clock.sample_checked(hwm, epoch.policy().skew)?;
-        if now < window.0 || now >= window.1 {
-            return Err(RuntimeError::Epoch(EpochError::InactiveCurrent));
-        }
-        if !chain_valid_at(&handle.chain, &epoch, now) {
-            return Ok(None);
-        }
-        let seq = handle
-            .state
-            .lock()
-            .map_err(|_| RuntimeError::State("fast batch mutex poisoned".into()))?
-            .next_seq;
-        let req = ObservationRequest::new(random_nonzero_salt_32()?, now, call.clone())?;
-        let req_digest =
-            compute_observation_part_digest(handle.leaf_signer.suite(), &req.to_bytes());
-        let dec = eval_observation_decision(
-            &handle.chain,
-            &handle.verified,
-            call,
-            (seq - 1, seq, false, now),
-            req_digest,
-        )?;
-        Ok((dec.decision == DecisionKind::Allow).then_some((epoch, now, seq, req)))
+        Ok(Some((seq, last_decided_at, skip_stop)))
     }
 
     fn append_fast_entry_to_buffer(
@@ -630,6 +757,7 @@ impl<S: StateBackend> Gateway<S> {
                 st.active.insert(fresh)
             }
         };
+        let decided_at = entry.opening().request().issued_at();
         if !skip_journal && let Some(ref mut writer) = active.journal {
             writer.append(&entry)?;
         }
@@ -637,6 +765,7 @@ impl<S: StateBackend> Gateway<S> {
         active.est_bytes += entry_est;
         let notify =
             active.entries.len() >= FAST_FLUSH_COUNT || active.est_bytes >= FAST_FLUSH_BYTE_BUDGET;
+        st.last_decided_at = Some(st.last_decided_at.map_or(decided_at, |p| p.max(decided_at)));
         st.next_seq = st
             .next_seq
             .checked_add(1)
@@ -665,10 +794,13 @@ impl<S: StateBackend> Gateway<S> {
             let now = sample_and_verify_head(&clock, &ctx, gw_key.kid())?;
             commit_presigned_batch_in_tx(tx, gw_key.as_ref(), &ctx, handle, &signed, now)
         })?;
-        if cp {
+        if let Some(cp_head) = cp {
             self.checkpoint_required_for_admission = false;
+            self.fast_observations.cached_head = Some(cp_head);
+        } else {
+            self.fast_observations.cached_head = Some((log_idx, rec_hash));
         }
-        self.fast_observations.cached_head = Some((log_idx, rec_hash));
+        self.fast_observations.cached_clock_hwm = None;
         if let Some(p) = journal_path {
             let _ = std::fs::remove_file(p);
         }
@@ -774,26 +906,46 @@ impl<S: StateBackend> Gateway<S> {
                 commit_presigned_batch_in_tx(tx, gw_key.as_ref(), &ctx, handle, &signed, now)
             })
             .inspect_err(|e| handle.mark_halted(e.to_string()))?;
-        if cp {
+        if let Some(cp_head) = cp {
             self.checkpoint_required_for_admission = false;
+            self.fast_observations.cached_head = Some(cp_head);
+        } else {
+            self.fast_observations.cached_head = Some((log_idx, rec_hash));
         }
-        self.fast_observations.cached_head = Some((log_idx, rec_hash));
+        self.fast_observations.cached_clock_hwm = None;
         Ok(())
     }
 
     pub(crate) fn cached_or_load_epoch_window(
         &mut self,
-    ) -> Result<(ValidatedEpoch, (u64, u64)), RuntimeError> {
+    ) -> Result<(Arc<ValidatedEpoch>, (u64, u64)), RuntimeError> {
         if let Some((ref ep, win)) = self.fast_observations.cached_epoch {
-            return Ok((ep.clone(), win));
+            return Ok((Arc::clone(ep), win));
         }
-        let live_epoch = self.store.current_epoch()?;
-        let gw_kid = self.gateway_key.kid();
-        let win = self.store.with_write_tx(TxCommitKind::Event, |tx| {
-            Ok(tx.head_context(gw_kid, None)?.active_window)
-        })?;
-        self.fast_observations.cached_epoch = Some((live_epoch.clone(), win));
+        let live_epoch = Arc::new(self.store.current_epoch()?);
+        let win = self.store.active_epoch_window()?;
+        self.fast_observations.cached_epoch = Some((Arc::clone(&live_epoch), win));
         Ok((live_epoch, win))
+    }
+
+    fn cached_or_load_trust_snapshot(
+        &mut self,
+        chain: &DelegationChain,
+    ) -> Result<Arc<crate::adapter::TrustSnapshot>, RuntimeError> {
+        if let Some(ref trust) = self.fast_observations.cached_trust {
+            return Ok(Arc::clone(trust));
+        }
+        let trust = Arc::new(
+            match self
+                .store
+                .read_head_context(self.gateway_key.kid(), Some(chain))?
+            {
+                Some(ctx) => ctx.trust,
+                None => crate::adapter::TrustSnapshot::default(),
+            },
+        );
+        self.fast_observations.cached_trust = Some(Arc::clone(&trust));
+        Ok(trust)
     }
 
     fn cached_or_load_clock_hwm(&mut self) -> Result<u64, RuntimeError> {
@@ -834,20 +986,48 @@ fn is_fast_epoch_eligible(
     obs.release() == ObservationRelease::Fast && is_call_observable(obs, adapters, call)
 }
 
-fn chain_valid_at(chain: &DelegationChain, epoch: &ValidatedEpoch, now: u64) -> bool {
-    let Some(hop0) = chain.hops().first() else {
+fn key_not_retroactively_revoked(
+    revoked: &BTreeMap<[u8; 32], u64>,
+    key: &capgate_protocol::EncodedKey,
+    now: u64,
+) -> bool {
+    if revoked.is_empty() {
+        return true;
+    }
+    capgate_crypto::expand_key_kids(key)
+        .iter()
+        .all(|rkid| ensure_not_retroactively_revoked(revoked, rkid, now).is_ok())
+}
+
+fn chain_liveness_valid_at(
+    handle: &FastStreamHandle,
+    epoch: &ValidatedEpoch,
+    trust: &crate::adapter::TrustSnapshot,
+    now: u64,
+) -> bool {
+    let Ok(root_entry) = epoch.lookup_key(&handle.verified.root_kid, TrustRole::Root, now) else {
         return false;
     };
-    if epoch
-        .lookup_key(&hop0.body().parent_kid, TrustRole::Root, now)
-        .is_err()
-    {
+    if !key_not_retroactively_revoked(&trust.revoked, &root_entry.key, now) {
         return false;
     }
-    chain
-        .hops()
-        .iter()
-        .all(|h| now >= h.body().not_before && now < h.body().exp)
+    for (hop, kids) in handle.chain.hops().iter().zip(&handle.hop_child_kids) {
+        if now < hop.body().not_before || now >= hop.body().exp {
+            return false;
+        }
+        if ensure_delegated_kids_valid(&trust.revoked, &trust.trusted, kids, now).is_err() {
+            return false;
+        }
+    }
+    for dep in handle.verified.dependency_tombstones() {
+        let Ok(dep_root) = epoch.lookup_key(&dep.root_kid, TrustRole::Root, now) else {
+            return false;
+        };
+        if !key_not_retroactively_revoked(&trust.revoked, &dep_root.key, now) {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn split_fast_chunks<'a>(
@@ -886,7 +1066,7 @@ pub(crate) fn split_fast_chunks<'a>(
 pub(crate) fn spawn_fast_batch_worker(
     gateway: Arc<Mutex<Gateway>>,
     export_cfg: Option<crate::ServerExportConfig>,
-    observer: Option<crate::GatewayObserver>,
+    observer: Option<GatewayObserver>,
     handle: Arc<FastStreamHandle>,
 ) -> Result<std::thread::JoinHandle<()>, RuntimeError> {
     std::thread::Builder::new()
@@ -899,7 +1079,7 @@ pub(crate) fn spawn_fast_batch_worker(
 fn run_fast_batch_worker(
     gateway: Arc<Mutex<Gateway>>,
     export_cfg: Option<crate::ServerExportConfig>,
-    observer: Option<crate::GatewayObserver>,
+    observer: Option<GatewayObserver>,
     handle: Arc<FastStreamHandle>,
 ) {
     while let Some(drained) = wait_for_next_worker_batch(&handle) {
@@ -921,7 +1101,7 @@ fn run_fast_batch_worker(
 fn process_one_worker_batch(
     gateway: &Arc<Mutex<Gateway>>,
     export_cfg: Option<&crate::ServerExportConfig>,
-    observer: Option<&crate::GatewayObserver>,
+    observer: Option<&GatewayObserver>,
     handle: &Arc<FastStreamHandle>,
     drained: DrainedBatch,
 ) -> Result<(), RuntimeError> {
@@ -965,7 +1145,7 @@ fn process_one_worker_batch(
 fn commit_worker_batch_under_lock(
     gateway: &Arc<Mutex<Gateway>>,
     export_cfg: Option<&crate::ServerExportConfig>,
-    observer: Option<&crate::GatewayObserver>,
+    observer: Option<&GatewayObserver>,
     handle: &Arc<FastStreamHandle>,
     batch_gen: u64,
     journal_path: Option<PathBuf>,
@@ -1053,5 +1233,5 @@ fn wait_for_next_worker_batch(handle: &Arc<FastStreamHandle>) -> Option<DrainedB
 }
 
 #[cfg(test)]
-#[path = "observation_session_tests.rs"]
+#[path = "session_tests.rs"]
 mod tests;

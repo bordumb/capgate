@@ -14,10 +14,11 @@
 //!   and unlinks only its own `(dev, ino)` socket on drop.
 
 use crate::{
-    ActionResult, DomainSigner, ExportPaths, Gateway, PublishedSubmission, RuntimeError,
-    StateBackend,
+    ActionResult, DomainSigner, Gateway, RuntimeError, StateBackend,
     authorization::PreparedAction,
-    operations::{export, preflight, submit_and_publish},
+    operations::{
+        ExportPaths, PublishedSubmission, ServerExportConfig, export, preflight, submit_and_publish,
+    },
 };
 use capgate_crypto::ipc_wire::{
     ExpectedPolicy, IPC_HANDSHAKE_TIMEOUT as HANDSHAKE_TIMEOUT, IPC_MAGIC,
@@ -116,13 +117,6 @@ impl WorkerTestFlags {
             }
         }
     }
-}
-
-/// Optional paired JSONL + sidecar export targets synchronized by `GatewayServer` after commits.
-#[derive(Debug, Clone)]
-pub struct ServerExportConfig {
-    pub jsonl_path: PathBuf,
-    pub sidecar_path: PathBuf,
 }
 
 /// Standalone principal-bound gateway daemon serving authenticated clients over a Unix socket.
@@ -757,7 +751,7 @@ impl GatewayServer {
                 if &verified.leaf_kid != peer_kid {
                     return Err(RuntimeError::WrongPrincipal);
                 }
-                let next_seq = gw.store().next_seq_for_stream(chain.raw(), peer_kid)?;
+                let next_seq = gw.next_seq_for_stream(chain.raw(), peer_kid)?;
                 let mut w = Writer::new();
                 w.write_bytes(IPC_MAGIC);
                 w.write_u16(IPC_VERSION);

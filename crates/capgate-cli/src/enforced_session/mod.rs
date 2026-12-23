@@ -52,8 +52,9 @@ use capgate_protocol::{
 };
 #[cfg(target_os = "linux")]
 use capgate_runtime::{
-    AnchoredClock, EvaluatorBackend, Gateway, GatewayObserver, GatewayServer, InProcessPort,
-    RuntimeError, ServerExportConfig, StateStore, WorkspaceExecutor,
+    AnchoredClock, EvaluatorBackend, Gateway, GatewayServer, RuntimeError, ServerExportConfig,
+    StateStore, WorkspaceExecutor,
+    in_process::{GatewayObserver, InProcessPort},
     local_session::{PrepareEnforcedParams, PreparedEnforcedSession, WorkspaceTreeSnapshot},
     operations::ExportPaths,
     random_object_id,

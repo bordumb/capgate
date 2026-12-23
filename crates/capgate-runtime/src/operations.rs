@@ -95,6 +95,13 @@ pub struct ExportPaths<'a> {
     pub sidecar: &'a Path,
 }
 
+/// Owned JSONL/sidecar export destination shared by `GatewayServer` and `InProcessPort`.
+#[derive(Debug, Clone)]
+pub struct ServerExportConfig {
+    pub jsonl_path: std::path::PathBuf,
+    pub sidecar_path: std::path::PathBuf,
+}
+
 /// A long-lived gateway publishes after submission and checkpoints independently.
 #[derive(Debug)]
 #[must_use]

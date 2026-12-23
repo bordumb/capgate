@@ -6,14 +6,15 @@
 //! within the 262,144-byte record limit, and preserves any mismatched journal intact for
 //! operator inspection.
 
-use super::*;
-use crate::observations::{
-    derive_action_id_from_digest, stream_key_for_chain, verify_chain_against_snapshot,
-};
-use crate::pending_journal::{
+use super::pending_journal::{
     ParsedPendingJournal, PendingJournalEntry, PendingJournalHeader, list_pending_journals,
     parse_pending_journal, pending_observations_dir,
 };
+use super::{
+    PendingRecoveryReport, derive_action_id_from_digest, stream_key_for_chain,
+    verify_chain_against_snapshot,
+};
+use crate::*;
 use capgate_crypto::{
     StreamKey, TombstoneKey, compute_observation_part_digest, sign_observations_record,
     terminal_hop_digest,
@@ -28,16 +29,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 const MAX_OBSERVATIONS_RECORD_BYTES: usize = 262_144;
-
-/// Summary returned by [`Gateway::recover_pending_observations`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PendingRecoveryReport {
-    pub recovered_batches: u64,
-    pub recovered_entries: u64,
-    pub closed_empty_sessions: u64,
-    pub skipped_duplicate_entries: u64,
-    pub mismatched_journals: Vec<PathBuf>,
-}
 
 struct ScannedRow {
     hash: [u8; 64],
@@ -137,9 +128,15 @@ impl<S: StateBackend> Gateway<S> {
             let _ = std::fs::remove_file(path);
             return Ok(());
         };
-        let chain = DelegationChain::decode_exact(parsed.header.chain_bytes())?;
+        let Ok(chain) = DelegationChain::decode_exact(parsed.header.chain_bytes()) else {
+            report.mismatched_journals.push(path.to_path_buf());
+            return Ok(());
+        };
         let dep = self.store.current_epoch()?.policy().deployment.clone();
-        let stream_key = stream_key_from_raw(&dep, &chain, *parsed.header.leaf_kid())?;
+        let Ok(stream_key) = stream_key_from_raw(&dep, &chain, *parsed.header.leaf_kid()) else {
+            report.mismatched_journals.push(path.to_path_buf());
+            return Ok(());
+        };
         if !journal_follows_log(scan, &parsed.header, &stream_key) {
             report.mismatched_journals.push(path.to_path_buf());
             return Ok(());
@@ -246,9 +243,11 @@ impl<S: StateBackend> Gateway<S> {
     ) -> Result<(u64, [u8; 64], bool, StreamKey), RuntimeError> {
         let gw_key = Arc::clone(&self.gateway_key);
         let clock = self.clock.clone();
-        self.store.with_write_tx(TxCommitKind::Event, |tx| {
+        let res = self.store.with_write_tx(TxCommitKind::Event, |tx| {
             commit_recovered_batch_tx(tx, gw_key.as_ref(), &clock, chain, chunk, first_seq, flags)
-        })
+        })?;
+        self.fast_observations.invalidate_write_caches();
+        Ok(res)
     }
 }
 
@@ -264,8 +263,14 @@ fn commit_recovered_batch_tx(
     let gw_kid = gw_key.kid();
     let ctx = tx.head_context(gw_kid, Some(chain))?;
     let now = sample_and_verify_head(clock, &ctx, gw_kid)?;
-    let verified =
-        verify_chain_against_snapshot(chain, &ctx.epoch, &ctx.trust, &ctx.component_owners, now)?;
+    let chain_check_at = recovered_chain_check_time(chain, chunk);
+    let verified = verify_chain_against_snapshot(
+        chain,
+        &ctx.epoch,
+        &ctx.trust,
+        &ctx.component_owners,
+        chain_check_at,
+    )?;
     let dep = &ctx.epoch.policy().deployment;
     let (state_seq, _) =
         tx.prepare_observation_stream(dep, &verified, chain.hops()[0].raw_signed())?;
@@ -288,17 +293,41 @@ fn commit_recovered_batch_tx(
     )?;
     let stream_key = stream_key_for_chain(dep, &verified);
     let final_seq = (!chunk.is_empty()).then_some(first_seq + chunk.len() as u64 - 1);
+    let cp = persist_recovered_record_in_tx(
+        tx,
+        gw_key,
+        &ctx,
+        (&stream_key, chain.hops(), &built),
+        (final_seq, flags, log_index, now),
+    )?;
+    Ok((log_index, built.rec_hash, cp, stream_key))
+}
+
+fn persist_recovered_record_in_tx(
+    tx: &mut dyn StateWriteTx,
+    gw_key: &dyn DomainSigner,
+    ctx: &TxHeadContext,
+    target: (
+        &StreamKey,
+        &[capgate_protocol::ParsedSignedHop],
+        &SignedRecoveredBatch,
+    ),
+    meta: (Option<u64>, u8, u64, u64),
+) -> Result<bool, RuntimeError> {
+    let (stream_key, hops, built) = target;
+    let (final_seq, flags, log_index, now) = meta;
     tx.commit_observations(ObservationsTxCommit {
-        stream_key: &stream_key,
-        hops: chain.hops(),
+        stream_key,
+        hops,
         action_ids: &built.action_ids,
         final_seq,
+        batch_flags: flags,
         log_index,
         record_bytes: &built.rec_bytes,
         record_hash: &built.rec_hash,
         now,
     })?;
-    let cp = maybe_auto_checkpoint_in_tx(
+    maybe_auto_checkpoint_in_tx(
         tx,
         gw_key,
         &ctx.epoch,
@@ -306,8 +335,21 @@ fn commit_recovered_batch_tx(
         log_index,
         built.rec_hash,
         now,
-    )?;
-    Ok((log_index, built.rec_hash, cp, stream_key))
+    )
+}
+
+fn recovered_chain_check_time(chain: &DelegationChain, chunk: &[PendingJournalEntry]) -> u64 {
+    chunk
+        .first()
+        .map(|e| e.opening().request().issued_at())
+        .unwrap_or_else(|| {
+            chain
+                .hops()
+                .iter()
+                .map(|h| h.body().not_before)
+                .max()
+                .unwrap_or(0)
+        })
 }
 
 struct SignedRecoveredBatch {

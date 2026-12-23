@@ -158,7 +158,10 @@ fn a_pinned_client_refuses_a_gateway_with_another_key() {
 #[test]
 fn in_process_source_skips_socket_handshakes_and_honors_socket_revocation() {
     use super::revocation::SessionRevocationTracker;
-    use capgate_runtime::{Gateway, GatewayObserver, InProcessPort};
+    use capgate_runtime::{
+        Gateway,
+        in_process::{GatewayObserver, InProcessPort},
+    };
     use capgate_sdk::sign_revoke_submission;
 
     let tracker = Arc::new(SessionRevocationTracker::default());

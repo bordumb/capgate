@@ -2,6 +2,7 @@ export declare const FLAG_REQUIRE_ANCHOR: number;
 export declare const FLAG_REQUIRE_FINAL_ANCHOR: number;
 export declare const FLAG_STRICT_VERDICT: number;
 export declare const FLAG_REDACTED: number;
+export declare const FLAG_REQUIRE_STRICT_READ_LOG: number;
 export declare const MAX_WASM_ALLOC_BYTES: number;
 export declare const MAX_WASM_BINARY_BYTES: number;
 
@@ -25,6 +26,7 @@ export interface VerifyBundleRequest {
   requireFinalAnchor?: boolean;
   strictVerdict?: boolean;
   redacted?: boolean;
+  requireStrictReadLog?: boolean;
   rawFlags?: number;
 }
 
@@ -77,6 +79,11 @@ export interface VerificationReport {
   checkpoints: number;
   anchored: boolean;
   unanchored_suffix: number;
+  strict_observations: number;
+  fast_observations: number;
+  recovered_observations: number;
+  recovered_after_revocation_observations: number;
+  unclosed_observation_sessions: number;
   quota_completeness_certified: boolean;
   host_assertions: HostAssertionsSummary;
   backends: number[];

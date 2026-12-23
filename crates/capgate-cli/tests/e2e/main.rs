@@ -6,3 +6,4 @@ mod file_access;
 #[path = "../support/linked_projects.rs"]
 mod linked_projects;
 mod outbound_connections;
+mod read_logs;

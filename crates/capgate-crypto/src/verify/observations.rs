@@ -37,14 +37,13 @@ impl Replay {
         omitted_positions: Option<&BTreeSet<u16>>,
     ) -> Result<ObservationReplayOutcome, CryptoError> {
         let index = record.common.log_index;
-        let (obs_policy, obs_body, chain, verified_chain) =
-            self.validate_observations_header(record, options)?;
+        let (obs_policy, obs_body, chain, slots, verified_chain) =
+            self.validate_observations_header(record, options, omitted_positions)?;
         let batch = obs_body.batch();
         let stream_key = stream_key_for(record, &verified_chain);
         self.advance_observation_session_state(&stream_key, obs_policy, batch, index)?;
         self.check_batch_first_seq(&stream_key, batch.first_seq(), index)?;
         let earliest_rev = self.check_batch_revocation_gate(&verified_chain, batch, index)?;
-        let slots = decode_opening_slots(record, batch.count(), omitted_positions, index)?;
         let ctx = BatchReplayCtx {
             record,
             obs_policy,
@@ -68,11 +67,13 @@ impl Replay {
         &mut self,
         record: &'a AuthenticatedRecord<'_>,
         options: &VerifyOptions,
+        omitted_positions: Option<&BTreeSet<u16>>,
     ) -> Result<
         (
             &'a ObservationPolicy,
             ObservationsRecordBody,
             DelegationChain,
+            Vec<RedactedObservationSlot>,
             VerifiedChain,
         ),
         CryptoError,
@@ -102,14 +103,17 @@ impl Replay {
                 "record {index}: grants with quotas cannot use observation batches"
             )));
         }
-        let verified_chain = verify_batch_chain_and_leaf_sig(record, &obs_body, &chain, index)?;
+        let slots =
+            decode_opening_slots(record, obs_body.batch().count(), omitted_positions, index)?;
+        let verified_chain =
+            verify_batch_chain_and_leaf_sig(record, &obs_body, &chain, &slots, index)?;
         self.bind_root(
             (verified_chain.root_kid, verified_chain.chain_id),
             chain.hops()[0].raw_signed(),
             index,
             "in observations",
         )?;
-        Ok((obs_policy, obs_body, chain, verified_chain))
+        Ok((obs_policy, obs_body, chain, slots, verified_chain))
     }
 
     fn check_batch_first_seq(
@@ -473,10 +477,28 @@ fn verify_batch_chain_and_leaf_sig(
     record: &AuthenticatedRecord<'_>,
     obs_body: &ObservationsRecordBody,
     chain: &DelegationChain,
+    slots: &[RedactedObservationSlot],
     index: u64,
 ) -> Result<VerifiedChain, CryptoError> {
     let batch = obs_body.batch();
-    let verified_chain = verify_chain(chain, record.epoch, record.common.recorded_at)?;
+    let check_at = if batch.is_recovered() {
+        let earliest_disclosed = slots.iter().find_map(|s| match s {
+            RedactedObservationSlot::Disclosed(op) => Some(op.request().issued_at()),
+            RedactedObservationSlot::Withheld => None,
+        });
+        let candidate = earliest_disclosed.unwrap_or_else(|| {
+            chain
+                .hops()
+                .iter()
+                .map(|h| h.body().not_before)
+                .max()
+                .unwrap_or(0)
+        });
+        candidate.min(record.common.recorded_at)
+    } else {
+        record.common.recorded_at
+    };
+    let verified_chain = verify_chain(chain, record.epoch, check_at)?;
     if batch.chain_digest() != verified_chain.chain_digest.as_bytes() {
         return Err(CryptoError::LogVerificationFailed(format!(
             "record {index}: observation batch chain_digest mismatch"

@@ -125,10 +125,83 @@ impl Drop for DbInodeLock {
     }
 }
 
+/// Compact in-memory index of derived observation action IDs (`log_index`-ordered on disk)
+/// so live `ActionSubmission` checks reject collisions in `O(1)` without random B-tree writes.
+#[derive(Default)]
+pub(crate) struct ObsActionIndex {
+    streams: std::collections::HashMap<Vec<u8>, u32>,
+    used: std::collections::HashSet<(u32, [u8; 16])>,
+}
+
+impl ObsActionIndex {
+    pub(crate) fn contains(&self, stream_key: &[u8], action_id: ObjectId) -> bool {
+        self.streams
+            .get(stream_key)
+            .is_some_and(|&sid| self.used.contains(&(sid, *action_id.as_bytes())))
+    }
+
+    pub(crate) fn insert(&mut self, stream_key: &[u8], action_id: ObjectId) -> bool {
+        let sid = if let Some(&id) = self.streams.get(stream_key) {
+            id
+        } else {
+            let next = self.streams.len() as u32;
+            self.streams.insert(stream_key.to_vec(), next);
+            next
+        };
+        self.used.insert((sid, *action_id.as_bytes()))
+    }
+
+    fn load_from_conn(conn: &Connection) -> Result<Self, RuntimeError> {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observation_action_ids')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        if !exists {
+            return Ok(Self::default());
+        }
+        let mut idx = Self::default();
+        let mut stmt = conn
+            .prepare(
+                "SELECT stream_key, action_ids FROM observation_action_ids ORDER BY log_index ASC",
+            )
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| RuntimeError::State(e.to_string()))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| RuntimeError::State(e.to_string()))?
+        {
+            let sk: Vec<u8> = row.get(0).map_err(|e| RuntimeError::State(e.to_string()))?;
+            let packed: Vec<u8> = row.get(1).map_err(|e| RuntimeError::State(e.to_string()))?;
+            if !packed.len().is_multiple_of(16) {
+                return Err(RuntimeError::State(
+                    "corrupt observation_action_ids packed length".into(),
+                ));
+            }
+            for chunk in packed.chunks_exact(16) {
+                let mut raw = [0u8; 16];
+                raw.copy_from_slice(chunk);
+                let aid = ObjectId::from_bytes(raw)?;
+                if !idx.insert(&sk, aid) {
+                    return Err(RuntimeError::State(
+                        "duplicate action_id in observation_action_ids".into(),
+                    ));
+                }
+            }
+        }
+        Ok(idx)
+    }
+}
+
 /// Durable SQLite WAL transactional state authority holding an inode-bound `flock` on the DB file.
 pub struct StateStore {
     conn: Connection,
     exports: exports::ExportCache,
+    obs_action_ids: ObsActionIndex,
     db_path: PathBuf,
     #[cfg(unix)]
     db_identity: (u64, u64),
@@ -273,6 +346,7 @@ impl StateStore {
             conn,
             db_path: canon_db,
             exports: exports::ExportCache::default(),
+            obs_action_ids: ObsActionIndex::default(),
             #[cfg(unix)]
             db_identity,
             lock_path,
@@ -352,10 +426,12 @@ impl StateStore {
         }
         attempts::init_outcomes(&conn)?;
         let replayed = verify_and_prepare_store(&mut conn, expected_deployment, mode)?;
+        let obs_action_ids = ObsActionIndex::load_from_conn(&conn)?;
         Ok(Self {
             conn,
             db_path: canon_db,
             exports: exports::ExportCache::default(),
+            obs_action_ids,
             #[cfg(unix)]
             db_identity,
             lock_path,
@@ -532,8 +608,10 @@ fn configure_and_verify_pragmas(conn: &Connection) -> Result<(), RuntimeError> {
             "failed to enable WAL mode (got {mode})"
         )));
     }
-    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")
-        .map_err(|e| RuntimeError::State(e.to_string()))?;
+    conn.execute_batch(
+        "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -65536;",
+    )
+    .map_err(|e| RuntimeError::State(e.to_string()))?;
     let sync: i64 = conn
         .query_row("PRAGMA synchronous;", [], |r| r.get(0))
         .map_err(|e| RuntimeError::State(e.to_string()))?;

@@ -5,9 +5,9 @@ use capgate_crypto::redaction::{
     JournalEntry, OmissionEntry, OmissionEntryFields, OmissionKind, OmissionManifest,
 };
 use capgate_crypto::{
-    EpochInterval, KeyPair, ValidatedEpoch, VerifyOptions, compute_observation_part_digest,
-    compute_output_digest, digest_slot, key_id, sign_log_record, sign_observation_batch,
-    sign_observations_record, trust_digest, verify_log_from_genesis,
+    CryptoError, EpochInterval, KeyPair, ValidatedEpoch, VerifyOptions,
+    compute_observation_part_digest, compute_output_digest, digest_slot, key_id, sign_log_record,
+    sign_observation_batch, sign_observations_record, trust_digest, verify_log_from_genesis,
     verify_redacted_log_from_genesis,
 };
 use capgate_protocol::{
@@ -72,6 +72,23 @@ impl ObsFixture {
     }
 
     fn epoch(&self, epoch_num: u64, obs: ObservationPolicy) -> ValidatedEpoch {
+        self.epoch_with_validator(epoch_num, obs, ValidatedEpoch::validate)
+    }
+
+    fn epoch_with_custom_adapters(&self, epoch_num: u64, obs: ObservationPolicy) -> ValidatedEpoch {
+        self.epoch_with_validator(
+            epoch_num,
+            obs,
+            ValidatedEpoch::validate_with_observable_adapters,
+        )
+    }
+
+    fn epoch_with_validator(
+        &self,
+        epoch_num: u64,
+        obs: ObservationPolicy,
+        validate: fn(PolicyRecord, TrustBundle) -> Result<ValidatedEpoch, CryptoError>,
+    ) -> ValidatedEpoch {
         let mut trust = self.trust.clone();
         trust.epoch = epoch_num;
         let profile = ProfileId::Ed25519Compat;
@@ -86,7 +103,7 @@ impl ObsFixture {
             trust_digest: trust_digest(profile.commitment_suite(), &trust),
             observation: Some(obs),
         };
-        ValidatedEpoch::validate(policy, trust).unwrap()
+        validate(policy, trust).unwrap()
     }
 
     fn mint_fs_chain(
@@ -347,7 +364,7 @@ fn schema3_policy_rejects_bad_observable_encodings_and_preserves_strict_vs_fast(
 
     let fx = ObsFixture::new(1_760_000_000);
     let obs_pol = ObservationPolicy::new(ObservationRelease::Strict, vec![e1, e2]).unwrap();
-    let epoch = fx.epoch(1, obs_pol);
+    let epoch = fx.epoch_with_custom_adapters(1, obs_pol);
     let chain = fx.mint_fs_chain("src", 0x03, Vec::new());
     let op = fx.make_opening(1, read_call("src/a.rs"), fx.now, b"abc");
     let (rec, _) = fx.sign_batch_record(&epoch, &chain, (1, [0; 64], fx.now), (1, 0, 1), &[op]);
@@ -690,10 +707,23 @@ fn second_domain_local_catalogue_adapter_composes_without_core_changes() {
     const NS_CAT: u16 = 200;
     let fx = ObsFixture::new(1_760_000_000);
     let entry = ObservableEntry::new(NS_CAT, 0x01).unwrap();
-    let ep = fx.epoch(
-        1,
-        ObservationPolicy::new(ObservationRelease::Fast, vec![entry]).unwrap(),
-    );
+    let custom_obs = ObservationPolicy::new(ObservationRelease::Fast, vec![entry]).unwrap();
+    // Default v1 policy validation must reject non-filesystem observable namespaces (Spec 0038 §3.2).
+    let mut t_check = fx.trust.clone();
+    t_check.epoch = 1;
+    let p_check = PolicyRecord {
+        deployment: fx.dep.clone(),
+        profile: ProfileId::Ed25519Compat,
+        mode: EnforcementMode::Enforced,
+        epoch: 1,
+        ttl_limit: 86_400,
+        skew: 30,
+        schema: SCHEMA_VERSION_V3,
+        trust_digest: trust_digest(ProfileId::Ed25519Compat.commitment_suite(), &t_check),
+        observation: Some(custom_obs.clone()),
+    };
+    assert!(ValidatedEpoch::validate(p_check, t_check).is_err());
+    let ep = fx.epoch_with_custom_adapters(1, custom_obs);
     let chain = fx.mint_adapter_chain(NS_CAT, "parts/bolts", 0x03);
     let (hist, mut opts) = single_epoch_opts(&ep, fx.now);
     opts.observable_adapters.insert(NS_CAT, 0x01);

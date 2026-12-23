@@ -12,6 +12,8 @@ use capgate_protocol::{DelegationChain, ExecOutcome, MAX_HOPS, MAX_QUOTA_SLOTS, 
 
 struct SqliteWriteTx<'a> {
     tx: rusqlite::Transaction<'a>,
+    obs_action_ids: &'a ObsActionIndex,
+    staged_obs_actions: Vec<(Vec<u8>, Vec<ObjectId>)>,
 }
 
 impl StateWriteTx for SqliteWriteTx<'_> {
@@ -20,28 +22,7 @@ impl StateWriteTx for SqliteWriteTx<'_> {
         signer_kid: [u8; 32],
         chain: Option<&DelegationChain>,
     ) -> Result<TxHeadContext, RuntimeError> {
-        let epoch = load_current_epoch(&self.tx)?;
-        let active_window = load_active_window(&self.tx, epoch.policy().epoch)?;
-        let clock_hwm = load_clock_hwm(&self.tx)?;
-        let (prev_log_index, prev_record_hash) = log_head(&self.tx)?;
-        let non_checkpoint_since_last = non_checkpoint_since_last_tx(&self.tx)?;
-        let (trust, component_owners) = match chain {
-            Some(c) => (
-                trust::for_chain(&self.tx, signer_kid, &epoch, c)?,
-                ownership::for_hops(&self.tx, c.hops())?,
-            ),
-            None => (trust::for_signer(&self.tx, signer_kid)?, BTreeMap::new()),
-        };
-        Ok(TxHeadContext {
-            epoch,
-            active_window,
-            clock_hwm,
-            prev_log_index,
-            prev_record_hash,
-            non_checkpoint_since_last,
-            trust,
-            component_owners,
-        })
+        build_head_context(&self.tx, signer_kid, chain)
     }
 
     fn prepare_action(
@@ -67,6 +48,9 @@ impl StateWriteTx for SqliteWriteTx<'_> {
                 receipt_id,
                 decision,
             });
+        }
+        if self.obs_action_ids.contains(&sk, sub.action().action_id()) {
+            return Err(RuntimeError::ActionIdReuse);
         }
         let (state_seq, state_revoked) =
             load_action_stream_state(&self.tx, &sk, verified.chain().revocation_tombstones())?;
@@ -326,22 +310,80 @@ impl StateWriteTx for SqliteWriteTx<'_> {
                 )
                 .map_err(sql_err)?;
         }
-        for action_id in commit.action_ids {
+        if !commit.action_ids.is_empty() {
+            let packed =
+                pack_unique_observation_ids(&self.tx, self.obs_action_ids, &sk, commit.action_ids)?;
             self.tx
                 .execute(
-                    "INSERT INTO action_ids (stream_key, action_id, submission_bytes, auth_record) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        sk,
-                        action_id.as_bytes().as_slice(),
-                        &[][..],
-                        commit.record_bytes,
-                    ],
+                    "INSERT INTO observation_action_ids (log_index, stream_key, action_ids) \
+                     VALUES (?1, ?2, ?3)",
+                    params![commit.log_index as i64, sk.as_slice(), packed.as_slice()],
                 )
                 .map_err(sql_err)?;
+            self.staged_obs_actions
+                .push((sk.clone(), commit.action_ids.to_vec()));
         }
+        record_observation_session_state(&self.tx, &sk, commit.batch_flags)?;
         advance_clock_hwm(&self.tx, commit.now)
     }
+}
+
+fn pack_unique_observation_ids(
+    tx: &rusqlite::Transaction<'_>,
+    obs_index: &ObsActionIndex,
+    stream_key: &[u8],
+    action_ids: &[ObjectId],
+) -> Result<Vec<u8>, RuntimeError> {
+    let mut batch_seen = std::collections::HashSet::with_capacity(action_ids.len());
+    let mut packed = Vec::with_capacity(action_ids.len() * 16);
+    let mut check_stmt = tx
+        .prepare("SELECT EXISTS(SELECT 1 FROM action_ids WHERE stream_key = ?1 AND action_id = ?2)")
+        .map_err(sql_err)?;
+    for &aid in action_ids {
+        if obs_index.contains(stream_key, aid) || !batch_seen.insert(aid) {
+            return Err(RuntimeError::ActionIdReuse);
+        }
+        let exists_in_actions: bool = check_stmt
+            .query_row(params![stream_key, aid.as_bytes().as_slice()], |r| r.get(0))
+            .map_err(sql_err)?;
+        if exists_in_actions {
+            return Err(RuntimeError::ActionIdReuse);
+        }
+        packed.extend_from_slice(aid.as_bytes());
+    }
+    Ok(packed)
+}
+
+fn record_observation_session_state(
+    tx: &rusqlite::Transaction<'_>,
+    stream_key: &[u8],
+    batch_flags: u8,
+) -> Result<(), RuntimeError> {
+    let opened = (batch_flags & capgate_protocol::OBSERVATION_FLAG_OPENED) != 0;
+    let closed = (batch_flags & capgate_protocol::OBSERVATION_FLAG_CLOSED) != 0;
+    let recovered = (batch_flags & capgate_protocol::OBSERVATION_FLAG_RECOVERED) != 0;
+    if !opened && !closed {
+        return Ok(());
+    }
+    let (next_state, inc_unclean): (i64, i64) = if opened && closed {
+        (2, 0)
+    } else if opened {
+        (1, 0)
+    } else if recovered {
+        (3, 1)
+    } else {
+        (2, 0)
+    };
+    tx.execute(
+        "INSERT INTO observation_sessions (stream_key, state, unclean_closes) \
+         VALUES (?1, ?2, ?3) \
+         ON CONFLICT(stream_key) DO UPDATE SET \
+         state = excluded.state, \
+         unclean_closes = observation_sessions.unclean_closes + excluded.unclean_closes",
+        params![stream_key, next_state, inc_unclean],
+    )
+    .map_err(sql_err)?;
+    Ok(())
 }
 
 impl StateBackend for StateStore {
@@ -350,18 +392,35 @@ impl StateBackend for StateStore {
         kind: TxCommitKind,
         f: impl FnOnce(&mut dyn StateWriteTx) -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_err)?;
-        let mut wrap = SqliteWriteTx { tx };
-        let value = f(&mut wrap)?;
-        #[cfg(test)]
-        crate::recovery_tests::boundary(match kind {
-            TxCommitKind::Event => "before",
-            TxCommitKind::Checkpoint => "checkpoint",
-        });
-        wrap.tx.commit().map_err(sql_err)?;
+        let (value, staged_obs_actions) = {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let mut wrap = SqliteWriteTx {
+                tx,
+                obs_action_ids: &self.obs_action_ids,
+                staged_obs_actions: Vec::new(),
+            };
+            let value = f(&mut wrap)?;
+            let SqliteWriteTx {
+                tx,
+                staged_obs_actions,
+                ..
+            } = wrap;
+            #[cfg(test)]
+            crate::recovery_tests::boundary(match kind {
+                TxCommitKind::Event => "before",
+                TxCommitKind::Checkpoint => "checkpoint",
+            });
+            tx.commit().map_err(sql_err)?;
+            (value, staged_obs_actions)
+        };
+        for (sk, ids) in staged_obs_actions {
+            for id in ids {
+                self.obs_action_ids.insert(&sk, id);
+            }
+        }
         #[cfg(test)]
         crate::recovery_tests::boundary(match kind {
             TxCommitKind::Event => "after",
@@ -388,6 +447,28 @@ impl StateBackend for StateStore {
 
     fn clock_high_water(&self) -> Result<u64, RuntimeError> {
         self.clock_high_water()
+    }
+
+    fn active_epoch_window(&self) -> Result<(u64, u64), RuntimeError> {
+        let epoch = load_current_epoch(&self.conn)?;
+        load_active_window(&self.conn, epoch.policy().epoch)
+    }
+
+    fn read_head_context(
+        &self,
+        signer_kid: [u8; 32],
+        chain: Option<&DelegationChain>,
+    ) -> Result<Option<TxHeadContext>, RuntimeError> {
+        Ok(Some(build_head_context(&self.conn, signer_kid, chain)?))
+    }
+
+    fn lookup_replayed_revoke(
+        &self,
+        deployment: &Deployment,
+        sub: &RevokeSubmission,
+        revoke_bytes: &[u8],
+    ) -> Result<Option<ActionResult>, RuntimeError> {
+        lookup_replayed_revoke(&self.conn, &deployment.to_bytes(), sub, revoke_bytes)
     }
 
     fn admission_state(&self) -> Result<BackendAdmissionState, RuntimeError> {
@@ -476,6 +557,35 @@ fn sql_err(e: rusqlite::Error) -> RuntimeError {
     RuntimeError::State(e.to_string())
 }
 
+fn build_head_context(
+    conn: &rusqlite::Connection,
+    signer_kid: [u8; 32],
+    chain: Option<&DelegationChain>,
+) -> Result<TxHeadContext, RuntimeError> {
+    let epoch = load_current_epoch(conn)?;
+    let active_window = load_active_window(conn, epoch.policy().epoch)?;
+    let clock_hwm = load_clock_hwm(conn)?;
+    let (prev_log_index, prev_record_hash) = log_head(conn)?;
+    let non_checkpoint_since_last = non_checkpoint_since_last_tx(conn)?;
+    let (trust, component_owners) = match chain {
+        Some(c) => (
+            trust::for_chain(conn, signer_kid, &epoch, c)?,
+            ownership::for_hops(conn, c.hops())?,
+        ),
+        None => (trust::for_signer(conn, signer_kid)?, BTreeMap::new()),
+    };
+    Ok(TxHeadContext {
+        epoch,
+        active_window,
+        clock_hwm,
+        prev_log_index,
+        prev_record_hash,
+        non_checkpoint_since_last,
+        trust,
+        component_owners,
+    })
+}
+
 fn advance_clock_hwm(tx: &rusqlite::Transaction<'_>, now: u64) -> Result<(), RuntimeError> {
     tx.execute(
         "UPDATE meta SET clock_hwm = MAX(clock_hwm, ?1) WHERE id = 1",
@@ -517,7 +627,7 @@ fn bind_or_verify_root_grant(
 }
 
 fn authenticate_cached_auth_record(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     orig_rec: &[u8],
     expected_kind: RequestKind,
     submission_bytes: &[u8],
@@ -889,7 +999,7 @@ fn commit_complete_reconcile(
 }
 
 fn lookup_replayed_revoke(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     dep_bytes: &[u8],
     sub: &RevokeSubmission,
     revoke_bytes: &[u8],

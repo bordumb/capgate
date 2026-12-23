@@ -118,7 +118,30 @@ pub struct ValidatedEpoch {
 }
 
 impl ValidatedEpoch {
+    /// Validate a policy and trust bundle under the v1 observation-namespace gate (`Spec 0038 §3.2`),
+    /// rejecting any schema 3 policy that lists operations outside filesystem `read_file` and
+    /// `list_directory`.
     pub fn validate(policy: PolicyRecord, trust: TrustBundle) -> Result<Self, CryptoError> {
+        if let Some(obs) = policy.observation.as_ref() {
+            for entry in obs.observable() {
+                if entry.namespace_id() != capgate_protocol::NAMESPACE_FILESYSTEM
+                    || (entry.op_mask() & !capgate_protocol::FILESYSTEM_OBSERVABLE_MASK) != 0
+                {
+                    return Err(CryptoError::PolicyMismatch(
+                        "v1 observation policy only permits filesystem read_file and list_directory",
+                    ));
+                }
+            }
+        }
+        Self::validate_with_observable_adapters(policy, trust)
+    }
+
+    /// Validate a policy and trust bundle while permitting explicitly registered custom
+    /// read-only observable adapter namespaces (`Spec 0038 §5`).
+    pub fn validate_with_observable_adapters(
+        policy: PolicyRecord,
+        trust: TrustBundle,
+    ) -> Result<Self, CryptoError> {
         if policy.schema < capgate_protocol::SCHEMA_VERSION_V3 && policy.observation.is_some() {
             return Err(CryptoError::PolicyMismatch(
                 "observation policy configuration requires schema >= 3",
@@ -147,45 +170,7 @@ impl ValidatedEpoch {
             return Err(CryptoError::PolicyMismatch("trust_digest mismatch"));
         }
 
-        // Verify strict (role, kid) sort order, unique key IDs, allowed suites, role consistency
-        // across quorum custodians, and RFC 10073 §9.3 component separation.
-        let mut prev_sort_key: Option<(TrustRole, [u8; 32])> = None;
-        let mut keys_by_kid = BTreeMap::new();
-        let mut trusted_role_by_kid = BTreeMap::new();
-        let mut seen_components: BTreeMap<Vec<u8>, [u8; 32]> = BTreeMap::new();
-        for entry in &trust.entries {
-            if entry.role == TrustRole::ReceiptSigner && !entry.key.suite.is_base_suite() {
-                return Err(CryptoError::KeyRoleMismatch);
-            }
-            validate_key_for_profile(&entry.key, policy.profile)?;
-            let kid = key_id(&entry.key);
-            let sort_key = (entry.role, kid);
-            if let Some(prev) = prev_sort_key
-                && sort_key <= prev
-            {
-                return Err(CryptoError::Protocol(ProtocolError::InvalidTrustOrder));
-            }
-            if keys_by_kid.insert(kid, entry.clone()).is_some() {
-                return Err(CryptoError::AmbiguousKeyId);
-            }
-            for ekid in expand_key_kids(&entry.key) {
-                if let Some(&prev_role) = trusted_role_by_kid.get(&ekid) {
-                    if prev_role != entry.role {
-                        return Err(CryptoError::KeyRoleMismatch);
-                    }
-                } else {
-                    trusted_role_by_kid.insert(ekid, entry.role);
-                }
-            }
-            for (comp, base_kid) in owned_base_components(&entry.key) {
-                if *seen_components.entry(comp).or_insert(base_kid) != base_kid {
-                    return Err(CryptoError::InvalidKeyEncoding(
-                        "component public key reused across trust entries (RFC 10073 §9.3)",
-                    ));
-                }
-            }
-            prev_sort_key = Some(sort_key);
-        }
+        let (keys_by_kid, trusted_role_by_kid) = validate_trust_entries(&trust, policy.profile)?;
 
         let policy_digest_val = policy_digest(&policy);
         Ok(Self {
@@ -199,7 +184,52 @@ impl ValidatedEpoch {
             trusted_role_by_kid,
         })
     }
+}
 
+type ValidatedTrustMaps = (
+    BTreeMap<[u8; 32], TrustEntry>,
+    BTreeMap<[u8; 32], TrustRole>,
+);
+
+fn validate_trust_entries(
+    trust: &TrustBundle,
+    profile: ProfileId,
+) -> Result<ValidatedTrustMaps, CryptoError> {
+    let mut prev_sort_key: Option<(TrustRole, [u8; 32])> = None;
+    let mut keys_by_kid = BTreeMap::new();
+    let mut trusted_role_by_kid = BTreeMap::new();
+    let mut seen_components: BTreeMap<Vec<u8>, [u8; 32]> = BTreeMap::new();
+    for entry in &trust.entries {
+        if entry.role == TrustRole::ReceiptSigner && !entry.key.suite.is_base_suite() {
+            return Err(CryptoError::KeyRoleMismatch);
+        }
+        validate_key_for_profile(&entry.key, profile)?;
+        let kid = key_id(&entry.key);
+        let sort_key = (entry.role, kid);
+        if prev_sort_key.is_some_and(|prev| sort_key <= prev) {
+            return Err(CryptoError::Protocol(ProtocolError::InvalidTrustOrder));
+        }
+        if keys_by_kid.insert(kid, entry.clone()).is_some() {
+            return Err(CryptoError::AmbiguousKeyId);
+        }
+        for ekid in expand_key_kids(&entry.key) {
+            if *trusted_role_by_kid.entry(ekid).or_insert(entry.role) != entry.role {
+                return Err(CryptoError::KeyRoleMismatch);
+            }
+        }
+        for (comp, base_kid) in owned_base_components(&entry.key) {
+            if *seen_components.entry(comp).or_insert(base_kid) != base_kid {
+                return Err(CryptoError::InvalidKeyEncoding(
+                    "component public key reused across trust entries (RFC 10073 §9.3)",
+                ));
+            }
+        }
+        prev_sort_key = Some(sort_key);
+    }
+    Ok((keys_by_kid, trusted_role_by_kid))
+}
+
+impl ValidatedEpoch {
     pub const fn policy(&self) -> &PolicyRecord {
         &self.policy
     }

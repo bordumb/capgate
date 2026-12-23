@@ -203,7 +203,7 @@ pub(crate) fn load_current_epoch(conn: &Connection) -> Result<ValidatedEpoch, Ru
         .map_err(|e| RuntimeError::State(e.to_string()))?;
     let p = PolicyRecord::decode_exact(&p_bytes)?;
     let t = TrustBundle::decode_exact(&t_bytes)?;
-    Ok(ValidatedEpoch::validate(p, t)?)
+    Ok(ValidatedEpoch::validate_with_observable_adapters(p, t)?)
 }
 
 pub(super) fn validate_window_bounds(
@@ -566,7 +566,7 @@ pub(super) fn load_all_epochs(
         let (ep_num, p_b, t_b, db_digest) = r.map_err(|e| RuntimeError::State(e.to_string()))?;
         let p = PolicyRecord::decode_exact(&p_b)?;
         let t = TrustBundle::decode_exact(&t_b)?;
-        let ep = ValidatedEpoch::validate(p, t)?;
+        let ep = ValidatedEpoch::validate_with_observable_adapters(p, t)?;
         if ep.policy().epoch != ep_num as u64 {
             return Err(RuntimeError::Epoch(crate::EpochError::EpochMismatch));
         }

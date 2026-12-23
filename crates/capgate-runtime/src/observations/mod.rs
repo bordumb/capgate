@@ -4,6 +4,22 @@
 //! Strictly crate-internal (`pub(crate)`): reachable ONLY through [`crate::InProcessPort`] for
 //! embedded sessions, never through Unix socket listeners.
 
+pub mod pending_journal;
+pub(crate) mod pending_recovery;
+pub(crate) mod session;
+
+pub use pending_journal::pending_observations_dir;
+
+/// Summary returned by [`Gateway::recover_pending_observations`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingRecoveryReport {
+    pub recovered_batches: u64,
+    pub recovered_entries: u64,
+    pub closed_empty_sessions: u64,
+    pub skipped_duplicate_entries: u64,
+    pub mismatched_journals: Vec<std::path::PathBuf>,
+}
+
 use super::*;
 use capgate_crypto::{
     StreamKey, ValidatedEpoch, VerifiedChain, compute_observation_part_digest, random_nonce_32,
@@ -61,7 +77,7 @@ impl<S: StateBackend> Gateway<S> {
         let clock = self.clock.clone();
         let executor = &self.executor;
         let adapters = &self.adapters;
-        self.store.with_write_tx(TxCommitKind::Event, |tx| {
+        let outcome = self.store.with_write_tx(TxCommitKind::Event, |tx| {
             run_strict_observation_tx(
                 tx,
                 StrictObsEnv {
@@ -75,7 +91,11 @@ impl<S: StateBackend> Gateway<S> {
                 chain,
                 call,
             )
-        })
+        })?;
+        if matches!(outcome, ObservationOutcome::Recorded { .. }) {
+            self.fast_observations.invalidate_write_caches();
+        }
+        Ok(outcome)
     }
 
     /// Save a leaf-signed `OPENED` (0-entry) batch for a fast-mode session (`Spec 0038 §3.4`),
@@ -92,9 +112,11 @@ impl<S: StateBackend> Gateway<S> {
         self.ensure_admitting_and_catchup()?;
         let gw_key = Arc::clone(&self.gateway_key);
         let clock = self.clock.clone();
-        self.store.with_write_tx(TxCommitKind::Event, |tx| {
+        let res = self.store.with_write_tx(TxCommitKind::Event, |tx| {
             commit_fast_opened_tx(tx, gw_key.as_ref(), &clock, peer_kid, leaf_signer, chain)
-        })
+        })?;
+        self.fast_observations.invalidate_write_caches();
+        Ok(res)
     }
 }
 
@@ -182,13 +204,14 @@ fn persist_empty_fast_marker(
         hops: chain.hops(),
         action_ids: &[],
         final_seq: None,
+        batch_flags: capgate_protocol::OBSERVATION_FLAG_OPENED,
         log_index,
         record_bytes: &rec_bytes,
         record_hash: rec_hash.as_bytes(),
         now,
     })?;
     let hash_bytes = rec_hash.into_bytes();
-    let _ = maybe_auto_checkpoint_in_tx(
+    let cp = maybe_auto_checkpoint_head_in_tx(
         tx,
         gw_key,
         &ctx.epoch,
@@ -197,7 +220,8 @@ fn persist_empty_fast_marker(
         hash_bytes,
         now,
     )?;
-    Ok((log_index, hash_bytes, first_seq))
+    let (head_idx, head_hash) = cp.unwrap_or((log_index, hash_bytes));
+    Ok((head_idx, head_hash, first_seq))
 }
 
 struct StrictObsEnv<'a> {
@@ -304,8 +328,49 @@ fn commit_single_strict_batch(
     let (chain, verified) = chain_pair;
     let (seq, now) = timing;
     let (req, res, req_digest) = parts;
-    let res_digest = compute_observation_part_digest(gw_key.suite(), &res.to_bytes()).into_bytes();
     let batch_id = random_object_id()?;
+    let (rec_bytes, rec_hash, log_index) = sign_single_strict_record(
+        ctx,
+        gw_key,
+        leaf_signer,
+        chain_pair,
+        (batch_id, seq, now),
+        (req, res, req_digest),
+    )?;
+    let action_id = derive_action_id_from_digest(req_digest.as_bytes())?;
+    let stream_key = stream_key_for_chain(&ctx.epoch.policy().deployment, verified);
+    tx.commit_observations(ObservationsTxCommit {
+        stream_key: &stream_key,
+        hops: chain.hops(),
+        action_ids: &[action_id],
+        final_seq: Some(seq),
+        batch_flags: 0,
+        log_index,
+        record_bytes: &rec_bytes,
+        record_hash: rec_hash.as_bytes(),
+        now,
+    })?;
+    maybe_auto_checkpoint_in_tx(
+        tx,
+        gw_key,
+        &ctx.epoch,
+        ctx.non_checkpoint_since_last + 1,
+        log_index,
+        rec_hash.into_bytes(),
+        now,
+    )?;
+    Ok(batch_id)
+}
+
+fn sign_single_strict_record(
+    ctx: &TxHeadContext,
+    gw_key: &dyn DomainSigner,
+    leaf_signer: &dyn DomainSigner,
+    (chain, verified): (&DelegationChain, &VerifiedChain),
+    (batch_id, seq, now): (ObjectId, u64, u64),
+    (req, res, req_digest): (ObservationRequest, ObservationResult, CanonicalDigest64),
+) -> Result<(Vec<u8>, CanonicalDigest64, u64), RuntimeError> {
+    let res_digest = compute_observation_part_digest(gw_key.suite(), &res.to_bytes()).into_bytes();
     let batch = ObservationBatch::new(ObservationBatchParams {
         deployment: ctx.epoch.policy().deployment.clone(),
         policy_digest: *ctx.epoch.policy_digest().as_bytes(),
@@ -329,28 +394,7 @@ fn commit_single_strict_batch(
     })?;
     let openings_bytes = encode_observation_openings(&[ObservationOpening::new(req, res)]);
     let (rec_bytes, rec_hash) = sign_observations_record(gw_key, &body, &openings_bytes)?;
-    let action_id = derive_action_id_from_digest(req_digest.as_bytes())?;
-    let stream_key = stream_key_for_chain(&ctx.epoch.policy().deployment, verified);
-    tx.commit_observations(ObservationsTxCommit {
-        stream_key: &stream_key,
-        hops: chain.hops(),
-        action_ids: &[action_id],
-        final_seq: Some(seq),
-        log_index,
-        record_bytes: &rec_bytes,
-        record_hash: rec_hash.as_bytes(),
-        now,
-    })?;
-    maybe_auto_checkpoint_in_tx(
-        tx,
-        gw_key,
-        &ctx.epoch,
-        ctx.non_checkpoint_since_last + 1,
-        log_index,
-        rec_hash.into_bytes(),
-        now,
-    )?;
-    Ok(batch_id)
+    Ok((rec_bytes, rec_hash, log_index))
 }
 
 pub(crate) fn strict_policy_if_eligible<'a>(

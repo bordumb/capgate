@@ -7,7 +7,7 @@ use capgate_protocol::{
     ExecOutcome, ObservationOpening, ObservationPolicy, ObservationRelease, ObservationRequest,
     ObservationResult, SCHEMA_VERSION_V2, SCHEMA_VERSION_V3, TypedToolCall, Writer,
 };
-use capgate_runtime::InProcessPort;
+use capgate_runtime::in_process::InProcessPort;
 use capgate_runtime::pending_journal::{
     PendingJournalEntry, PendingJournalHeader, PendingJournalWriter, parse_pending_journal,
     pending_observations_dir,

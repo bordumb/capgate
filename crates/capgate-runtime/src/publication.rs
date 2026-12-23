@@ -21,15 +21,23 @@ impl ExportBundle {
         #[cfg(test)]
         recovery_tests::boundary("jsonl");
         let sidecar = store.sidecar_for_export()?;
-        crate::files::publish_atomic("sidecar", &self.sidecar, &sidecar, || {
+        let skip_sidecar_rewrite = mode == ExportVerifyMode::Incremental
+            && store.sidecar_matches_published(&self.sidecar, &sidecar)?;
+        if skip_sidecar_rewrite {
             #[cfg(test)]
             recovery_tests::boundary("sidecar");
-            Ok(())
-        })?;
-        let jsonl_parent = self.jsonl.parent().unwrap_or_else(|| Path::new("."));
-        if Some(jsonl_parent) != self.sidecar.parent() {
-            sync_dir_fsync(jsonl_parent)
-                .map_err(|e| RuntimeError::State(format!("sync JSONL directory: {e}")))?;
+        } else {
+            crate::files::publish_atomic("sidecar", &self.sidecar, &sidecar, || {
+                #[cfg(test)]
+                recovery_tests::boundary("sidecar");
+                Ok(())
+            })?;
+            store.record_published_sidecar(&self.sidecar, &sidecar);
+            let jsonl_parent = self.jsonl.parent().unwrap_or_else(|| Path::new("."));
+            if Some(jsonl_parent) != self.sidecar.parent() {
+                sync_dir_fsync(jsonl_parent)
+                    .map_err(|e| RuntimeError::State(format!("sync JSONL directory: {e}")))?;
+            }
         }
         ensure_distinct_export_files(&self.jsonl, &self.sidecar)?;
         Ok(count)
@@ -380,7 +388,12 @@ impl Gateway {
         // contract. Keep both destinations pinned until both are durable.
         match bundle.publish(&mut self.store, mode) {
             Ok(count) => {
-                self.store.set_export_halted(false, None, None)?;
+                if self.export_failed
+                    || self.store.is_export_halted()?
+                    || self.store.pinned_export_paths()? != (None, None)
+                {
+                    self.store.set_export_halted(false, None, None)?;
+                }
                 self.export_failed = false;
                 Ok(count)
             }

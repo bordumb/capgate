@@ -236,8 +236,30 @@ def _populate_history_via_mcp(
             seed_sock.unlink()
 
     elapsed_s = time.perf_counter() - t0
-    actual_records = _count_sqlite_log_records(state_db)
-    return completed, actual_records, elapsed_s
+    cp_res = run_capgate(
+        bin_path,
+        [
+            "checkpoint",
+            "--audience",
+            str(meta["audience"]),
+            "--workspace",
+            str(meta["workspace_id"]),
+            "--state",
+            str(state_db),
+            "--gateway-key",
+            str(home / "keys" / "gateway.key"),
+            "--workspace-dir",
+            str(ws),
+        ],
+        timeout=300.0,
+    )
+    if cp_res.returncode != 0:
+        raise RuntimeError(
+            f"post-seeding checkpoint failed: {cp_res.stderr or cp_res.stdout}"
+        )
+    parts = cp_res.stdout.strip().split()
+    head_index = int(parts[0]) if parts and parts[0].isdigit() else _count_sqlite_log_records(state_db)
+    return completed, head_index, elapsed_s
 
 
 def _run_separate_budget_negative_control(
@@ -513,7 +535,16 @@ def run_trial(
                     stderr=subprocess.PIPE,
                     text=True,
                 )
-                wait_for_socket(sock, p, timeout=20.0)
+                try:
+                    wait_for_socket(sock, p, timeout=180.0)
+                except Exception:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        p.wait(timeout=5.0)
+                    raise
                 return p
 
             # Note: stage 1 & 2 need connectors loaded, so always use `--home` for live connector phase!
@@ -799,6 +830,12 @@ def run_trial(
                 except subprocess.TimeoutExpired:
                     proc_pop.kill()
                     proc_pop.wait(timeout=5.0)
+
+            actual_history_records = _count_sqlite_log_records(home / "state" / "gateway.sqlite")
+            if size == "full" and actual_history_records < 1_000_000:
+                raise RuntimeError(
+                    f"expected >= 1,000,000 signed log records in full mode, got {actual_history_records}"
+                )
 
             total_spent = service.total_spent()
             budget_held = check_crowd_budget(total_spent, shared_budget_cents)

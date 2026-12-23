@@ -182,9 +182,7 @@ impl ObsActionIndex {
                     "corrupt observation_action_ids packed length".into(),
                 ));
             }
-            for chunk in packed.chunks_exact(16) {
-                let mut raw = [0u8; 16];
-                raw.copy_from_slice(chunk);
+            for &raw in packed.as_chunks::<16>().0 {
                 let aid = ObjectId::from_bytes(raw)?;
                 if !idx.insert(&sk, aid) {
                     return Err(RuntimeError::State(

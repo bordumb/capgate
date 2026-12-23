@@ -207,6 +207,7 @@ impl DeploymentHome {
         write_private_file(&self.policy_path(), next_epoch.policy_bytes())?;
         write_private_file(&self.trust_path(), next_epoch.trust_bytes())?;
         refresh_home_custody_history(self, &store)?;
+        write_private_file(&self.audit_sidecar_path(), &store.load_sidecar_bytes()?)?;
         Ok((next_epoch_num, digest))
     }
 
@@ -216,12 +217,16 @@ impl DeploymentHome {
         }
         let owned = self.gateway_config_owned()?;
         let cfg = owned.as_config();
-        let gw = cfg.open_with_adapters_and_genesis_check(
+        let mut gw = cfg.open_with_adapters_and_genesis_check(
             false,
             Vec::new(),
             capgate_sdk::load_secret_key,
         )?;
         let needs_cp = gw.store().is_checkpoint_required()?;
+        let has_records = gw.store().current_log_index()? > 0;
+        if has_records && !needs_cp {
+            let _ = gw.export_bundle_full(&self.audit_jsonl_path(), &self.audit_sidecar_path())?;
+        }
         drop(gw);
         if needs_cp {
             let _ = cfg.checkpoint(None, capgate_sdk::load_secret_key)?;

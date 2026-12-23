@@ -499,7 +499,7 @@ fn reconcile_durable_state(
     apply_tail_records_to_delta(deployment, tail_records, &mut delta)?;
     check_durable_lineages(conn, &delta)?;
     check_tail_submissions(conn, deployment, &delta)?;
-    check_tail_obs_actions(conn, &delta)?;
+    check_tail_obs_actions(conn, snapshot.checkpoint_log_index(), &delta)?;
     check_attempts_and_incomplete_index(conn, &delta)
 }
 
@@ -856,26 +856,57 @@ fn read_observation_sessions(
     Ok((map, total_unclean))
 }
 
-fn check_tail_obs_actions(conn: &Connection, delta: &TailDelta) -> Result<(), RuntimeError> {
-    for (&log_index, (exp_stream, exp_ids)) in &delta.tail_obs_actions {
-        let row: Option<(Vec<u8>, Vec<u8>)> = conn
-            .query_row(
-                "SELECT stream_key, action_ids FROM observation_action_ids WHERE log_index = ?1",
-                params![log_index as i64],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(storage)?;
-        let Some((actual_stream, actual_ids)) = row else {
+fn check_tail_obs_actions(
+    conn: &Connection,
+    checkpoint_log_index: u64,
+    delta: &TailDelta,
+) -> Result<(), RuntimeError> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observation_action_ids')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    if !exists {
+        if delta.tail_obs_actions.is_empty() {
+            return Ok(());
+        }
+        return Err(RuntimeError::State(
+            "tail observation_action_ids table missing".into(),
+        ));
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT log_index, stream_key, action_ids FROM observation_action_ids \
+             WHERE log_index > ?1 ORDER BY log_index ASC",
+        )
+        .map_err(storage)?;
+    let mut rows = stmt
+        .query(params![checkpoint_log_index as i64])
+        .map_err(storage)?;
+    let mut expected = delta.tail_obs_actions.iter();
+    while let Some(row) = rows.next().map_err(storage)? {
+        let idx = u64::try_from(row.get::<_, i64>(0).map_err(storage)?).map_err(|_| {
+            RuntimeError::State("invalid log_index in tail observation_action_ids".into())
+        })?;
+        let actual_stream: Vec<u8> = row.get(1).map_err(storage)?;
+        let actual_ids: Vec<u8> = row.get(2).map_err(storage)?;
+        let Some((&exp_idx, (exp_stream, exp_ids))) = expected.next() else {
             return Err(RuntimeError::State(
-                "tail observation_action_ids row missing".into(),
+                "unexpected tail observation_action_ids row missing from signed log".into(),
             ));
         };
-        if &actual_stream != exp_stream || &actual_ids != exp_ids {
+        if idx != exp_idx || &actual_stream != exp_stream || &actual_ids != exp_ids {
             return Err(RuntimeError::State(
                 "tail observation_action_ids bytes disagree with signed log".into(),
             ));
         }
+    }
+    if expected.next().is_some() {
+        return Err(RuntimeError::State(
+            "tail observation_action_ids row missing".into(),
+        ));
     }
     Ok(())
 }
